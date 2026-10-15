@@ -36,6 +36,7 @@ mod external;
 mod fido_recovery;
 mod handles;
 mod join;
+mod journal;
 mod markings;
 mod openpgp;
 mod org;
@@ -53,12 +54,13 @@ pub use admission::{
     custodian_certificate_digest, pre_send_check, validate_add_commit,
 };
 pub use controller::{
-    ControllerEvaluation, ControllerKeyInfo, ControllerSetHistory, DeviceControllerVeto,
-    IdentityAuthorityVeto, PendingChange, RecoveryControllerVeto, StatementEvaluation,
-    StatementRisk, apply_controller_change, check_template_floor, controller_set_class,
-    default_org_managed_set, evaluate_controller_change, evaluate_high_risk_statement,
+    ControllerEvaluation, ControllerKeyInfo, ControllerSetHistory, DEVICE_CONTROLLER_VETO,
+    DeviceControllerVeto, IDENTITY_AUTHORITY_CONTROLLER_VETO, IdentityAuthorityVeto, PendingChange,
+    RECOVERY_CONTROLLER_VETO, RecoveryControllerVeto, StatementEvaluation, StatementRisk,
+    apply_controller_change, check_template_floor, controller_set_class, default_org_managed_set,
+    effective_without_window, evaluate_controller_change, evaluate_high_risk_statement,
     objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
-    valid_controller_signature_count,
+    valid_controller_signature_count, valid_controller_signers,
 };
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
@@ -80,6 +82,12 @@ pub use handles::{
     RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
+pub use journal::{
+    AnnouncementSigner, IdentityContext, IdentityEvent, IdentityRecord, IdentityState,
+    JournaledIdentity, RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE,
+    RecoveryAnnouncement, RecoveryRecord, RecoveryState, StatementRecord, StatementState,
+    replay_identity,
+};
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
 pub use org::{
@@ -134,6 +142,8 @@ mod invariants {
             crate::external::REIDENTIFIED_BINDING_REVOCATION,
             crate::external::BINDING_STATUS,
             crate::handles::IDENTITY_ATTESTATION,
+            crate::journal::RECOVERY_ANNOUNCEMENT_DEVICE,
+            crate::journal::RECOVERY_ANNOUNCEMENT_AUTHORITY,
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,

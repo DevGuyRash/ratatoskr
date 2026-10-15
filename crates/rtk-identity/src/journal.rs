@@ -1,0 +1,1050 @@
+//! The principal identity journal (§4.5, §4.6, §12.9, F1, §19).
+//!
+//! Controller-set changes, one-key high-risk statements, every veto of them, and every
+//! recovery or re-issuance event are authority events, committed journal-first under the
+//! principal's scope by the principal's sequencer. The sequencer's journal position orders them
+//! and its sequencing time starts each objection window; no signer timestamp does.
+//!
+//! [`replay_identity`] runs that journal through the evaluators this crate already owns
+//! ([`evaluate_controller_change`], [`evaluate_high_risk_statement`], [`evaluate_recovery`]) and
+//! returns the controller set in force and the state of every statement and recovery event at
+//! `now`. It is the only window lifecycle and adds no decision rule of its own beyond ordering:
+//! a set change takes effect at its sequencing time on path 1 and at its window's end on path 2,
+//! and a change whose base version was superseded meanwhile is refused by the evaluator.
+//!
+//! Controller-signed statements travel as `AuthorityEvent::ControllerSetChange` (a statement
+//! awaiting or claiming effect) and `AuthorityEvent::ControllerVeto`. Everything else a
+//! principal's devices, recovery signer or identity authority signs about a pending change
+//! travels as one [`IdentityRecord`] inside `AuthorityEvent::IdentityRecord`.
+
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_proto::{
+    Admitter, AuthorityEvent, ControllerKeyId, ControllerSet, ControllerStatementBody, Signed,
+    SignedControllerStatement, Statement,
+};
+use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::controller::{
+    ControllerEvaluation, ControllerSetHistory, DeviceControllerVeto, IdentityAuthorityVeto,
+    PendingChange, RecoveryControllerVeto, StatementEvaluation, StatementRisk,
+    effective_without_window, evaluate_controller_change, evaluate_high_risk_statement,
+    objection_window_end, statement_risk, valid_controller_signers,
+};
+use crate::core::DeviceSet;
+use crate::error::IdentityError;
+use crate::handles::ExternalRoleBinding;
+use crate::org::{IdentityAuthorityKeyCertificate, OrgRoot};
+use crate::recovery::{
+    RecoveryAuthority, RecoveryDecision, RecoveryEvent, RecoveryEventKind, RecoveryLossCase,
+    authorize_recovery, evaluate_recovery, recovery_device_replacement_event, recovery_event,
+};
+
+/// Bounds for decoding an identity record received from a sequencer or a peer.
+const RECORD_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: 64 * 1024,
+    max_depth: 16,
+    max_seq_len: 256,
+};
+
+/// A recovery announcement signed by the device its loss case names.
+pub const RECOVERY_ANNOUNCEMENT_DEVICE: StatementClass = StatementClass::new(
+    "ratatoskr.identity.recovery-announcement.device",
+    KeyClass::Device,
+);
+/// A re-issuance or controller-set re-establishment announced by the identity authority.
+pub const RECOVERY_ANNOUNCEMENT_AUTHORITY: StatementClass = StatementClass::new(
+    "ratatoskr.identity.recovery-announcement.authority",
+    KeyClass::IdentityAuthority,
+);
+
+/// Who signs a recovery announcement (§4.6 loss-case table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnnouncementSigner {
+    /// The surviving device that approved a replacement, or the device the recovery signer
+    /// admitted.
+    Device(DeviceId),
+    /// The identity authority, after its re-identification procedure.
+    Authority,
+}
+
+/// A recovery or re-issuance event, announced so its objection window can run (§4.6). It
+/// carries no time the window could use: the window starts when the sequencer journals it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryAnnouncement {
+    /// The principal recovered or re-issued.
+    pub principal: PrincipalId,
+    /// The member-visible event kind.
+    pub kind: RecoveryEventKind,
+    /// The signer the loss case authorizes.
+    pub signer: AnnouncementSigner,
+    /// The device that joined: the replacement, or the device the recovery signer admitted.
+    pub device: Option<DeviceId>,
+    /// The surviving device that approved a replacement.
+    pub approving_device: Option<DeviceId>,
+    /// The device a replacement removed.
+    pub removed_device: Option<DeviceId>,
+    /// The org named in re-issuance and re-establishment text.
+    pub org: Option<OrgId>,
+    /// The controller set the identity authority re-establishes after a contested change.
+    pub controller_set: Option<ControllerSet>,
+    /// When the signer proposed it; displayed only, never used for the window.
+    pub proposed_at: Timestamp,
+}
+
+impl Statement for RecoveryAnnouncement {
+    fn statement_class(&self) -> StatementClass {
+        match self.signer {
+            AnnouncementSigner::Device(_) => RECOVERY_ANNOUNCEMENT_DEVICE,
+            AnnouncementSigner::Authority => RECOVERY_ANNOUNCEMENT_AUTHORITY,
+        }
+    }
+}
+
+impl RecoveryAnnouncement {
+    /// Verify the announcement under the authority its loss case names and build the event
+    /// whose objection window starts at `sequenced_at` (§4.6).
+    ///
+    /// - A replacement is signed by the surviving device that admitted the new device.
+    /// - A recovery-key recovery is signed by the device the recovery signer admitted.
+    /// - A re-issuance or a controller-set re-establishment is signed by an identity-authority
+    ///   key certified by the pinned org root at the sequencing time.
+    pub fn verify(
+        signed: &Signed<Self>,
+        device_set: &DeviceSet,
+        authority: Option<(&IdentityAuthorityKeyCertificate, &OrgRoot)>,
+        sequenced_at: Timestamp,
+        window: DurationMs,
+    ) -> Result<RecoveryEvent, IdentityError> {
+        let announcement = &signed.statement;
+        let principal = announcement.principal;
+        if principal != device_set.principal() {
+            return Err(IdentityError::NotAdmitted);
+        }
+        let proposed_at = announcement.proposed_at;
+        match (announcement.kind, announcement.signer) {
+            (RecoveryEventKind::NewDevice, AnnouncementSigner::Device(approver)) => {
+                authorize_recovery(
+                    RecoveryLossCase::ReplaceDevice,
+                    RecoveryAuthority::SurvivingDevice(approver),
+                )?;
+                if announcement.approving_device != Some(approver) {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                let approving = device_set
+                    .device(approver)
+                    .ok_or(IdentityError::NotAdmitted)?;
+                signed
+                    .verify(&approving.current_key())
+                    .map_err(|_| IdentityError::SignatureInvalid)?;
+                let replacement = announcement.device.ok_or(IdentityError::Invalid(
+                    "replacement announcement names no device",
+                ))?;
+                let admitted = device_set
+                    .device(replacement)
+                    .ok_or(IdentityError::NotAdmitted)?;
+                if admitted.certificate().admitted_by != Admitter::Device(approver) {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                match announcement.removed_device {
+                    Some(removed) => recovery_device_replacement_event(
+                        principal,
+                        replacement,
+                        approver,
+                        removed,
+                        announcement.org,
+                        proposed_at,
+                        sequenced_at,
+                        window,
+                    ),
+                    None => {
+                        let mut event = recovery_event(
+                            principal,
+                            RecoveryEventKind::NewDevice,
+                            Some(replacement),
+                            announcement.org,
+                            proposed_at,
+                            sequenced_at,
+                            window,
+                        )?;
+                        event.approving_device = Some(approver);
+                        Ok(event)
+                    }
+                }
+            }
+            (RecoveryEventKind::RecoveredWithRecoveryKey, AnnouncementSigner::Device(device)) => {
+                authorize_recovery(
+                    RecoveryLossCase::RecoverySigner,
+                    RecoveryAuthority::RecoverySigner,
+                )?;
+                if announcement.device != Some(device) {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                let recovered = device_set
+                    .device(device)
+                    .ok_or(IdentityError::NotAdmitted)?;
+                if recovered.certificate().admitted_by != Admitter::RecoverySigner(principal) {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                signed
+                    .verify(&recovered.certificate().device_key)
+                    .map_err(|_| IdentityError::SignatureInvalid)?;
+                recovery_event(
+                    principal,
+                    RecoveryEventKind::RecoveredWithRecoveryKey,
+                    Some(device),
+                    announcement.org,
+                    proposed_at,
+                    sequenced_at,
+                    window,
+                )
+            }
+            (
+                kind @ (RecoveryEventKind::IdentityReissued
+                | RecoveryEventKind::ControllerSetReestablished),
+                AnnouncementSigner::Authority,
+            ) => {
+                let case = if kind == RecoveryEventKind::IdentityReissued {
+                    RecoveryLossCase::Reissue
+                } else {
+                    RecoveryLossCase::ControllerSet
+                };
+                authorize_recovery(case, RecoveryAuthority::IdentityAuthority)?;
+                if kind == RecoveryEventKind::ControllerSetReestablished
+                    && announcement.controller_set.is_none()
+                {
+                    return Err(IdentityError::Invalid(
+                        "re-establishment names no controller set",
+                    ));
+                }
+                let (certificate, root) = authority.ok_or(IdentityError::PolicyInputStale)?;
+                if certificate.org != root.org() {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                certificate.verify(root, sequenced_at)?;
+                signed
+                    .verify(&certificate.key)
+                    .map_err(|_| IdentityError::SignatureInvalid)?;
+                recovery_event(
+                    principal,
+                    kind,
+                    announcement.device,
+                    announcement.org,
+                    proposed_at,
+                    sequenced_at,
+                    window,
+                )
+            }
+            _ => Err(IdentityError::PolicyDenied),
+        }
+    }
+}
+
+/// A journaled identity record that is not a controller-signed statement (§4.6, §12.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)]
+pub enum IdentityRecord {
+    /// A device of the principal vetoes a pending statement or recovery event.
+    DeviceVeto(Signed<DeviceControllerVeto>),
+    /// The principal's recovery signer vetoes a pending statement or recovery event.
+    RecoveryVeto(Signed<RecoveryControllerVeto>),
+    /// The identity authority vetoes a one-key set's change; nobody else can (§12.9).
+    AuthorityVeto {
+        /// The veto.
+        veto: Signed<IdentityAuthorityVeto>,
+        /// The authority key that signed it, certified by the org root.
+        authority: IdentityAuthorityKeyCertificate,
+    },
+    /// A recovery or re-issuance event opening an objection window (§4.6).
+    Recovery {
+        /// The announcement.
+        announcement: Signed<RecoveryAnnouncement>,
+        /// The authority key for an authority-signed announcement.
+        authority: Option<IdentityAuthorityKeyCertificate>,
+    },
+}
+
+impl IdentityRecord {
+    /// The principal the record is about.
+    pub fn principal(&self) -> PrincipalId {
+        match self {
+            Self::DeviceVeto(veto) => veto.statement.principal,
+            Self::RecoveryVeto(veto) => veto.statement.principal,
+            Self::AuthorityVeto { veto, .. } => veto.statement.principal,
+            Self::Recovery { announcement, .. } => announcement.statement.principal,
+        }
+    }
+
+    /// The digest a veto names; `None` for a recovery announcement.
+    pub fn target(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::DeviceVeto(veto) => Some(veto.statement.change),
+            Self::RecoveryVeto(veto) => Some(veto.statement.change),
+            Self::AuthorityVeto { veto, .. } => Some(veto.statement.change),
+            Self::Recovery { .. } => None,
+        }
+    }
+
+    /// The canonical encoding carried in `AuthorityEvent::IdentityRecord`.
+    pub fn encode(&self) -> Result<Vec<u8>, IdentityError> {
+        rtk_codec::to_vec(self).map_err(|_| IdentityError::Invalid("identity record encoding"))
+    }
+
+    /// Decode a record within bounds; anything else is malformed input, never a panic.
+    pub fn decode(bytes: &[u8]) -> Result<Self, IdentityError> {
+        rtk_codec::from_slice_with_limits(bytes, RECORD_LIMITS)
+            .map_err(|_| IdentityError::Invalid("identity record"))
+    }
+}
+
+/// One principal identity event as the sequencer journals it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum IdentityEvent {
+    /// A controller statement awaiting or claiming effect: a set change or a high-risk
+    /// statement.
+    Statement(SignedControllerStatement),
+    /// A veto signed by controller keys.
+    ControllerVeto(SignedControllerStatement),
+    /// Device, recovery-signer and identity-authority vetoes, and recovery events.
+    Record(IdentityRecord),
+}
+
+impl IdentityEvent {
+    /// The identity event an authority event carries, or `None` for any other authority event.
+    /// A statement that does not belong under its variant is malformed.
+    pub fn from_authority(event: &AuthorityEvent) -> Result<Option<Self>, IdentityError> {
+        Ok(Some(match event {
+            AuthorityEvent::ControllerSetChange(statement) => {
+                if matches!(
+                    statement.statement.body,
+                    ControllerStatementBody::Veto { .. }
+                ) {
+                    return Err(IdentityError::Invalid("veto journaled as a statement"));
+                }
+                Self::Statement(statement.clone())
+            }
+            AuthorityEvent::ControllerVeto(statement) => {
+                if !matches!(
+                    statement.statement.body,
+                    ControllerStatementBody::Veto { .. }
+                ) {
+                    return Err(IdentityError::Invalid("statement journaled as a veto"));
+                }
+                Self::ControllerVeto(statement.clone())
+            }
+            AuthorityEvent::IdentityRecord { principal, record } => {
+                let record = IdentityRecord::decode(record)?;
+                if record.principal() != *principal {
+                    return Err(IdentityError::Invalid("identity record principal"));
+                }
+                Self::Record(record)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The authority event that journals this identity event.
+    pub fn to_authority(&self) -> Result<AuthorityEvent, IdentityError> {
+        Ok(match self {
+            Self::Statement(statement) => AuthorityEvent::ControllerSetChange(statement.clone()),
+            Self::ControllerVeto(statement) => AuthorityEvent::ControllerVeto(statement.clone()),
+            Self::Record(record) => AuthorityEvent::IdentityRecord {
+                principal: record.principal(),
+                record: record.encode()?,
+            },
+        })
+    }
+
+    /// The principal the event is about.
+    pub fn principal(&self) -> PrincipalId {
+        match self {
+            Self::Statement(statement) | Self::ControllerVeto(statement) => {
+                statement.statement.principal
+            }
+            Self::Record(record) => record.principal(),
+        }
+    }
+}
+
+/// An identity event at its journal position and sequencing time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournaledIdentity {
+    /// The position in the principal's authority journal.
+    pub position: u64,
+    /// The sequencer's time for that position.
+    pub sequenced_at: Timestamp,
+    /// The event.
+    pub event: IdentityEvent,
+}
+
+/// The authenticated inputs a replay evaluates against.
+#[derive(Clone, Copy)]
+pub struct IdentityContext<'a> {
+    /// The principal whose journal this is.
+    pub owner: PrincipalId,
+    /// The controller set before the first journaled change (the credential's set).
+    pub initial_set: &'a ControllerSet,
+    /// The principal's authenticated device set.
+    pub device_set: &'a DeviceSet,
+    /// The pinned root of the principal's org, for identity-authority vetoes and announcements.
+    pub root: Option<&'a OrgRoot>,
+    /// The principal's external-key role bindings.
+    pub bindings: &'a [ExternalRoleBinding],
+    /// When the KT head the bindings were read at was current.
+    pub kt_head_at: Timestamp,
+    /// The freshness bound for that head.
+    pub kt_max_staleness: DurationMs,
+    /// The objection window (bound-checked by the evaluators).
+    pub window: DurationMs,
+    /// Controller keys with a declared `compromised-since` time (§4.11).
+    pub suspect: &'a [(ControllerKeyId, Timestamp)],
+    /// The adopted WebAuthn verifier, for passkey controller signatures.
+    pub verifier: Option<&'a dyn crate::WebAuthnVerifier>,
+}
+
+/// Where a journaled controller statement stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatementState {
+    /// In effect since `at`: its sequencing time on path 1, its window's end on path 2.
+    Applied { at: Timestamp },
+    /// Waiting out its objection window; it has no effect and its signers can sign nothing.
+    Pending(PendingChange),
+    /// A valid, timely veto stopped it.
+    Vetoed,
+    /// It and a competing change vetoed one another: only re-identification resolves it.
+    Deadlocked,
+    /// Signed by a key at or after its declared `compromised-since` time: no effect (§4.11).
+    Suspect,
+    /// The evaluator refused it (bad signature, superseded base version, signer of an open
+    /// change, …).
+    Refused(IdentityError),
+}
+
+/// A journaled controller statement and its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementRecord {
+    /// The statement.
+    pub statement: SignedControllerStatement,
+    /// Its digest, which vetoes name.
+    pub digest: [u8; 32],
+    /// Its journal position.
+    pub position: u64,
+    /// Its sequencing time.
+    pub sequenced_at: Timestamp,
+    /// Its state at the replay's `now`.
+    pub state: StatementState,
+}
+
+/// Where a journaled recovery event stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryState {
+    /// The window is open: the event is broadcast and high-risk rights are withheld.
+    WindowOpen { until: Timestamp },
+    /// A surviving device or the recovery signer vetoed it.
+    Vetoed,
+    /// The window closed without a veto.
+    Applied { at: Timestamp },
+    /// The announcement did not verify.
+    Refused(IdentityError),
+}
+
+/// A journaled recovery announcement and its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryRecord {
+    /// The signed announcement.
+    pub announcement: Signed<RecoveryAnnouncement>,
+    /// Its journal position.
+    pub position: u64,
+    /// Its sequencing time.
+    pub sequenced_at: Timestamp,
+    /// The verified event, whose digest vetoes name.
+    pub event: Option<RecoveryEvent>,
+    /// Its state at the replay's `now`.
+    pub state: RecoveryState,
+}
+
+/// The principal's identity state at one instant, derived from its journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityState {
+    /// The controller set in force.
+    pub controller_set: ControllerSet,
+    /// Every version the set had, with the time it took effect.
+    pub history: Vec<ControllerSetHistory>,
+    /// Every journaled controller statement.
+    pub statements: Vec<StatementRecord>,
+    /// Every journaled recovery event.
+    pub recoveries: Vec<RecoveryRecord>,
+}
+
+impl IdentityState {
+    /// Statements waiting out their window.
+    pub fn pending(&self) -> impl Iterator<Item = &StatementRecord> {
+        self.statements
+            .iter()
+            .filter(|record| matches!(record.state, StatementState::Pending(_)))
+    }
+
+    /// Whether two changes vetoed one another and no identity-authority re-establishment has
+    /// resolved the deadlock since (§12.9 contested changes).
+    pub fn contested(&self) -> bool {
+        let deadlocked = self
+            .statements
+            .iter()
+            .filter(|record| record.state == StatementState::Deadlocked)
+            .map(|record| record.sequenced_at)
+            .max();
+        let resolved = self
+            .recoveries
+            .iter()
+            .filter(|record| {
+                record.announcement.statement.kind == RecoveryEventKind::ControllerSetReestablished
+                    && matches!(record.state, RecoveryState::Applied { .. })
+            })
+            .map(|record| record.sequenced_at)
+            .max();
+        deadlocked.is_some_and(|deadlocked| resolved.is_none_or(|resolved| resolved < deadlocked))
+    }
+
+    /// Until when high-risk rights stay withheld for an open recovery window (§4.6).
+    pub fn high_risk_withheld_until(&self) -> Option<Timestamp> {
+        self.recoveries
+            .iter()
+            .filter_map(|record| match record.state {
+                RecoveryState::WindowOpen { until } => Some(until),
+                _ => None,
+            })
+            .max()
+    }
+
+    /// Devices whose recovery admission was vetoed: they never gain high-risk rights.
+    pub fn vetoed_recovery_devices(&self) -> impl Iterator<Item = DeviceId> + '_ {
+        self.recoveries
+            .iter()
+            .filter(|record| record.state == RecoveryState::Vetoed)
+            .filter_map(|record| record.announcement.statement.device)
+    }
+}
+
+#[derive(Default)]
+struct Vetoes {
+    controller: Vec<(SignedControllerStatement, Timestamp)>,
+    device: Vec<(Signed<DeviceControllerVeto>, Timestamp)>,
+    recovery: Vec<(Signed<RecoveryControllerVeto>, Timestamp)>,
+    authority: Vec<(
+        Signed<IdentityAuthorityVeto>,
+        IdentityAuthorityKeyCertificate,
+        Timestamp,
+    )>,
+}
+
+impl Vetoes {
+    /// The vetoes sequenced strictly before `t`, for deciding what was still open then.
+    fn before(&self, t: Timestamp) -> Self {
+        Self {
+            controller: self
+                .controller
+                .iter()
+                .filter(|(_, at)| *at < t)
+                .cloned()
+                .collect(),
+            device: self
+                .device
+                .iter()
+                .filter(|(_, at)| *at < t)
+                .cloned()
+                .collect(),
+            recovery: self
+                .recovery
+                .iter()
+                .filter(|(_, at)| *at < t)
+                .cloned()
+                .collect(),
+            authority: self
+                .authority
+                .iter()
+                .filter(|(_, _, at)| *at < t)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+enum Evaluated {
+    Applied(Option<ControllerSet>),
+    Pending(PendingChange),
+    Vetoed,
+    Deadlocked,
+}
+
+/// Run one statement through its owning evaluator. Identity-authority vetoes are offered one
+/// at a time because the evaluators take at most one (a set has one identity authority).
+fn evaluate(
+    cx: &IdentityContext<'_>,
+    set: &ControllerSet,
+    statement: &SignedControllerStatement,
+    sequenced_at: Timestamp,
+    vetoes: &Vetoes,
+    pending: &[PendingChange],
+    now: Timestamp,
+) -> Result<Evaluated, IdentityError> {
+    let digest = statement
+        .digest()
+        .map_err(|_| IdentityError::Invalid("statement digest"))?;
+    let candidates = cx
+        .root
+        .into_iter()
+        .flat_map(|root| {
+            vetoes
+                .authority
+                .iter()
+                .filter(move |(veto, _, _)| veto.statement.change == digest)
+                .map(move |(veto, certificate, at)| Some((veto, certificate, root, *at)))
+        })
+        .chain(std::iter::once(None));
+    let mut last = None;
+    for authority in candidates {
+        let result = if matches!(
+            statement.statement.body,
+            ControllerStatementBody::ControllerChange { .. }
+        ) {
+            match evaluate_controller_change(
+                set,
+                statement,
+                cx.owner,
+                now,
+                sequenced_at,
+                cx.window,
+                &vetoes.controller,
+                authority,
+                &vetoes.device,
+                &vetoes.recovery,
+                cx.device_set,
+                pending,
+                cx.bindings,
+                cx.kt_head_at,
+                cx.kt_max_staleness,
+                cx.verifier,
+            )? {
+                ControllerEvaluation::Applied(next) => Evaluated::Applied(Some(next)),
+                ControllerEvaluation::Pending(change) => Evaluated::Pending(change),
+                ControllerEvaluation::Vetoed => Evaluated::Vetoed,
+                ControllerEvaluation::Deadlocked => Evaluated::Deadlocked,
+            }
+        } else {
+            match evaluate_high_risk_statement(
+                set,
+                statement,
+                cx.owner,
+                now,
+                sequenced_at,
+                cx.window,
+                &vetoes.controller,
+                authority,
+                &vetoes.device,
+                &vetoes.recovery,
+                cx.device_set,
+                pending,
+                cx.bindings,
+                cx.kt_head_at,
+                cx.kt_max_staleness,
+                cx.verifier,
+            )? {
+                StatementEvaluation::Applied => Evaluated::Applied(None),
+                StatementEvaluation::Pending(change) => Evaluated::Pending(change),
+                StatementEvaluation::Vetoed => Evaluated::Vetoed,
+            }
+        };
+        if matches!(result, Evaluated::Vetoed | Evaluated::Deadlocked) {
+            return Ok(result);
+        }
+        last = Some(result);
+    }
+    last.ok_or(IdentityError::Invalid("no evaluation"))
+}
+
+/// The set version a statement is based on: a set change names it, any other statement is
+/// evaluated against the set in force.
+fn base_version(statement: &SignedControllerStatement, set: &ControllerSet) -> u64 {
+    match statement.statement.body {
+        ControllerStatementBody::ControllerChange { base_version, .. } => base_version,
+        _ => set.version(),
+    }
+}
+
+/// A path-2 statement or re-establishment whose effect waits for its window's end.
+struct Open {
+    /// Index into `statements`, or into `recoveries` for a re-establishment.
+    index: usize,
+    reestablishment: bool,
+    ends: Timestamp,
+    /// The changes that were open when this one was proposed.
+    snapshot: Vec<PendingChange>,
+}
+
+struct Replay<'a, 'b> {
+    cx: &'a IdentityContext<'b>,
+    now: Timestamp,
+    vetoes: Vetoes,
+    set: ControllerSet,
+    history: Vec<ControllerSetHistory>,
+    statements: Vec<StatementRecord>,
+    recoveries: Vec<RecoveryRecord>,
+    open: Vec<Open>,
+}
+
+impl Replay<'_, '_> {
+    /// The pending change of each open statement that no veto sequenced before `t` stopped.
+    fn open_at(&self, t: Timestamp) -> Result<Vec<PendingChange>, IdentityError> {
+        let earlier = self.vetoes.before(t);
+        let mut open = Vec::new();
+        for item in self.open.iter().filter(|item| !item.reestablishment) {
+            let record = &self.statements[item.index];
+            if record.sequenced_at > t || item.ends <= t {
+                continue;
+            }
+            match evaluate(
+                self.cx,
+                &self.set,
+                &record.statement,
+                record.sequenced_at,
+                &earlier,
+                &item.snapshot,
+                self.now,
+            ) {
+                Ok(Evaluated::Vetoed | Evaluated::Deadlocked) | Err(_) => {}
+                Ok(_) => open.push(PendingChange {
+                    principal: self.cx.owner,
+                    digest: record.digest,
+                    base_version: base_version(&record.statement, &self.set),
+                    proposed_at: record.sequenced_at,
+                    window_ends: item.ends,
+                    // A signer set that no longer verifies opens nothing to protect.
+                    signers: valid_controller_signers(
+                        &self.set,
+                        &record.statement,
+                        self.cx.bindings,
+                        self.now,
+                        record.sequenced_at,
+                        self.cx.kt_head_at,
+                        self.cx.kt_max_staleness,
+                        self.cx.verifier,
+                    )
+                    .unwrap_or_default(),
+                }),
+            }
+        }
+        Ok(open)
+    }
+
+    /// Settle, in window-end order, every open item whose window ended at or before `upto`.
+    fn mature(&mut self, upto: Timestamp) -> Result<(), IdentityError> {
+        loop {
+            let Some((slot, _)) = self
+                .open
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.ends <= upto)
+                .min_by_key(|(_, item)| item.ends)
+            else {
+                return Ok(());
+            };
+            let item = self.open.remove(slot);
+            if item.reestablishment {
+                let record = &mut self.recoveries[item.index];
+                let reestablished = record.announcement.statement.controller_set.clone();
+                match reestablished {
+                    Some(next) if next.version() > self.set.version() => {
+                        self.set = next;
+                        self.history.push(ControllerSetHistory {
+                            sequenced_at: item.ends,
+                            set: self.set.clone(),
+                        });
+                        record.state = RecoveryState::Applied { at: item.ends };
+                    }
+                    _ => {
+                        record.state = RecoveryState::Refused(IdentityError::DeviceSetConflict);
+                    }
+                }
+                continue;
+            }
+            let record = &self.statements[item.index];
+            let state = match evaluate(
+                self.cx,
+                &self.set,
+                &record.statement,
+                record.sequenced_at,
+                &self.vetoes,
+                &item.snapshot,
+                self.now,
+            ) {
+                Ok(Evaluated::Applied(next)) => {
+                    if let Some(next) = next {
+                        self.set = next;
+                        self.history.push(ControllerSetHistory {
+                            sequenced_at: item.ends,
+                            set: self.set.clone(),
+                        });
+                    }
+                    StatementState::Applied { at: item.ends }
+                }
+                Ok(Evaluated::Pending(change)) => StatementState::Pending(change),
+                Ok(Evaluated::Vetoed) => StatementState::Vetoed,
+                Ok(Evaluated::Deadlocked) => StatementState::Deadlocked,
+                Err(error) => StatementState::Refused(error),
+            };
+            self.statements[item.index].state = state;
+        }
+    }
+
+    fn statement(
+        &mut self,
+        statement: &SignedControllerStatement,
+        position: u64,
+        sequenced_at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let digest = statement
+            .digest()
+            .map_err(|_| IdentityError::Invalid("statement digest"))?;
+        let index = self.statements.len();
+        self.statements.push(StatementRecord {
+            statement: statement.clone(),
+            digest,
+            position,
+            sequenced_at,
+            state: StatementState::Refused(IdentityError::PolicyDenied),
+        });
+        if statement.statement.principal != self.cx.owner {
+            self.statements[index].state = StatementState::Refused(IdentityError::NotAdmitted);
+            return Ok(());
+        }
+        if statement_risk(&statement.statement) != StatementRisk::HighRisk {
+            // Routine statements apply at the endpoint without a window; they are never
+            // journaled as pending authority events.
+            self.statements[index].state =
+                StatementState::Refused(IdentityError::Invalid("routine statement journaled"));
+            return Ok(());
+        }
+        let signers = match valid_controller_signers(
+            &self.set,
+            statement,
+            self.cx.bindings,
+            self.now,
+            sequenced_at,
+            self.cx.kt_head_at,
+            self.cx.kt_max_staleness,
+            self.cx.verifier,
+        ) {
+            Ok(signers) => signers,
+            Err(error) => {
+                self.statements[index].state = StatementState::Refused(error);
+                return Ok(());
+            }
+        };
+        if signers.iter().any(|signer| {
+            self.cx
+                .suspect
+                .iter()
+                .any(|(key, since)| key == signer && sequenced_at >= *since)
+        }) {
+            self.statements[index].state = StatementState::Suspect;
+            return Ok(());
+        }
+        let snapshot = self.open_at(sequenced_at)?;
+        let immediate =
+            effective_without_window(&self.set, &statement.statement.body, signers.len());
+        let state = match evaluate(
+            self.cx,
+            &self.set,
+            statement,
+            sequenced_at,
+            &self.vetoes,
+            &snapshot,
+            self.now,
+        ) {
+            Ok(Evaluated::Applied(next)) if immediate => {
+                if let Some(next) = next {
+                    self.set = next;
+                    self.history.push(ControllerSetHistory {
+                        sequenced_at,
+                        set: self.set.clone(),
+                    });
+                }
+                StatementState::Applied { at: sequenced_at }
+            }
+            Ok(Evaluated::Applied(_) | Evaluated::Pending(_)) => {
+                // Path 2: the effect, if any, lands at the window's end, in order with every
+                // other open item.
+                let ends = objection_window_end(sequenced_at, self.cx.window)?;
+                self.open.push(Open {
+                    index,
+                    reestablishment: false,
+                    ends,
+                    snapshot,
+                });
+                StatementState::Pending(PendingChange {
+                    principal: self.cx.owner,
+                    digest,
+                    base_version: base_version(statement, &self.set),
+                    proposed_at: sequenced_at,
+                    window_ends: ends,
+                    signers,
+                })
+            }
+            Ok(Evaluated::Vetoed) => StatementState::Vetoed,
+            Ok(Evaluated::Deadlocked) => StatementState::Deadlocked,
+            Err(error) => StatementState::Refused(error),
+        };
+        self.statements[index].state = state;
+        Ok(())
+    }
+
+    fn recovery(
+        &mut self,
+        announcement: &Signed<RecoveryAnnouncement>,
+        authority: Option<&IdentityAuthorityKeyCertificate>,
+        position: u64,
+        sequenced_at: Timestamp,
+    ) {
+        let verified = RecoveryAnnouncement::verify(
+            announcement,
+            self.cx.device_set,
+            authority.zip(self.cx.root),
+            sequenced_at,
+            self.cx.window,
+        );
+        let (event, state) = match verified {
+            Err(error) => (None, RecoveryState::Refused(error)),
+            Ok(event) => {
+                let state = match evaluate_recovery(
+                    event.clone(),
+                    self.now,
+                    &self.vetoes.device,
+                    &self.vetoes.recovery,
+                    self.cx.device_set,
+                ) {
+                    Ok(RecoveryDecision::WindowOpen(event)) => RecoveryState::WindowOpen {
+                        until: event.window_ends(),
+                    },
+                    Ok(RecoveryDecision::Vetoed) => RecoveryState::Vetoed,
+                    Ok(RecoveryDecision::Applied(event)) => RecoveryState::Applied {
+                        at: event.window_ends(),
+                    },
+                    Err(error) => RecoveryState::Refused(error),
+                };
+                (Some(event), state)
+            }
+        };
+        let index = self.recoveries.len();
+        if announcement.statement.kind == RecoveryEventKind::ControllerSetReestablished
+            && let (Some(event), RecoveryState::Applied { .. }) = (&event, &state)
+        {
+            // The re-established set takes effect at its window's end, in order.
+            self.open.push(Open {
+                index,
+                reestablishment: true,
+                ends: event.window_ends(),
+                snapshot: Vec::new(),
+            });
+        }
+        self.recoveries.push(RecoveryRecord {
+            announcement: announcement.clone(),
+            position,
+            sequenced_at,
+            event,
+            state,
+        });
+    }
+}
+
+/// Replay a principal's identity journal at `now` (§4.5, §4.6, §12.9, F1).
+///
+/// Entries are taken in journal-position order; entries sequenced after `now` are not yet in
+/// effect and are ignored. Entries about another principal are refused, never applied.
+pub fn replay_identity(
+    entries: &[JournaledIdentity],
+    cx: &IdentityContext<'_>,
+    now: Timestamp,
+) -> Result<IdentityState, IdentityError> {
+    if cx.device_set.principal() != cx.owner {
+        return Err(IdentityError::NotAdmitted);
+    }
+    let mut ordered: Vec<&JournaledIdentity> = entries
+        .iter()
+        .filter(|entry| entry.sequenced_at <= now)
+        .collect();
+    ordered.sort_by_key(|entry| entry.position);
+    if ordered.windows(2).any(|pair| {
+        pair[0].position == pair[1].position || pair[0].sequenced_at > pair[1].sequenced_at
+    }) {
+        return Err(IdentityError::Invalid("identity journal order"));
+    }
+    let mut vetoes = Vetoes::default();
+    for entry in &ordered {
+        if entry.event.principal() != cx.owner {
+            continue;
+        }
+        match &entry.event {
+            IdentityEvent::ControllerVeto(veto) => {
+                vetoes.controller.push((veto.clone(), entry.sequenced_at));
+            }
+            IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)) => {
+                vetoes.device.push((veto.clone(), entry.sequenced_at));
+            }
+            IdentityEvent::Record(IdentityRecord::RecoveryVeto(veto)) => {
+                vetoes.recovery.push((veto.clone(), entry.sequenced_at));
+            }
+            IdentityEvent::Record(IdentityRecord::AuthorityVeto { veto, authority }) => {
+                vetoes
+                    .authority
+                    .push((veto.clone(), authority.clone(), entry.sequenced_at));
+            }
+            IdentityEvent::Statement(_)
+            | IdentityEvent::Record(IdentityRecord::Recovery { .. }) => {}
+        }
+    }
+    let mut replay = Replay {
+        cx,
+        now,
+        vetoes,
+        set: cx.initial_set.clone(),
+        history: vec![ControllerSetHistory {
+            sequenced_at: Timestamp::from_millis(0),
+            set: cx.initial_set.clone(),
+        }],
+        statements: Vec::new(),
+        recoveries: Vec::new(),
+        open: Vec::new(),
+    };
+    for entry in ordered {
+        replay.mature(entry.sequenced_at)?;
+        match &entry.event {
+            IdentityEvent::Statement(statement) => {
+                replay.statement(statement, entry.position, entry.sequenced_at)?;
+            }
+            IdentityEvent::Record(IdentityRecord::Recovery {
+                announcement,
+                authority,
+            }) => {
+                if announcement.statement.principal == cx.owner {
+                    replay.recovery(
+                        announcement,
+                        authority.as_ref(),
+                        entry.position,
+                        entry.sequenced_at,
+                    );
+                }
+            }
+            IdentityEvent::ControllerVeto(_) | IdentityEvent::Record(_) => {}
+        }
+    }
+    replay.mature(now)?;
+    Ok(IdentityState {
+        controller_set: replay.set,
+        history: replay.history,
+        statements: replay.statements,
+        recoveries: replay.recoveries,
+    })
+}

@@ -403,8 +403,27 @@ pub fn valid_controller_signature_count(
     .len())
 }
 
+/// Whether `count` valid signatures from `set` make a statement effective at its sequencing
+/// position, without an objection window: the change threshold for a set change (never for a
+/// one-key set, whose only path is the window), and two keys (or the use threshold, if higher)
+/// for a high-risk statement (§12.9 path 1, F1).
+pub fn effective_without_window(
+    set: &WireControllerSet,
+    body: &ControllerStatementBody,
+    count: usize,
+) -> bool {
+    match body {
+        ControllerStatementBody::ControllerChange { .. } => {
+            !set.is_single_key() && count >= usize::from(set.change_threshold())
+        }
+        _ => count >= usize::from(set.use_threshold().max(2)),
+    }
+}
+
+/// The distinct keys of `set` whose signatures on `statement` verify, in key-ID order. External
+/// keys count only through a live role binding at a fresh KT head (§4.11).
 #[allow(clippy::too_many_arguments)]
-fn valid_controller_signers(
+pub fn valid_controller_signers(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,
     bindings: &[ExternalRoleBinding],
@@ -728,7 +747,7 @@ pub fn evaluate_controller_change(
     }
     // A one-key set is deliberately never eligible for path 1. Its sole key can only open the
     // objection window, even though the wire threshold remains one.
-    if !set.is_single_key() && count >= usize::from(set.change_threshold()) {
+    if effective_without_window(set, &statement.statement.body, count) {
         return Ok(ControllerEvaluation::Applied(apply_controller_change(
             set,
             change,
@@ -894,7 +913,7 @@ pub fn evaluate_high_risk_statement(
     }) {
         return Err(IdentityError::PolicyDenied);
     }
-    if count >= usize::from(set.use_threshold().max(2)) {
+    if effective_without_window(set, &statement.statement.body, count) {
         return Ok(StatementEvaluation::Applied);
     }
     if count != 1 {
