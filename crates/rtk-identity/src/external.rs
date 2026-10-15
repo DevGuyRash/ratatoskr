@@ -103,6 +103,50 @@ impl Statement for BindingRevocation {
     }
 }
 
+/// The attestation evidence a role binding is installed from (§4.11): the controller's and the
+/// external key's signatures over the two directions of the identity attestation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingEvidence {
+    /// The controller direction: "key K belongs to me".
+    pub controller_signature: crate::AttestationSignature,
+    /// The external key's direction: "I belong to principal P".
+    pub external_signature: crate::AttestationSignature,
+    /// The armored OpenPGP certificate of an OpenPGP key.
+    pub openpgp_certificate: Option<String>,
+    /// The external key's own expiry, when it declares one.
+    pub external_key_expiry: Option<Timestamp>,
+}
+
+/// How a binding revocation is authorized (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)]
+pub enum BindingRevocationProof {
+    /// Signed by the controller set at its change threshold.
+    Controllers {
+        /// The revocation.
+        statement: BindingRevocation,
+        /// The controller signatures.
+        signatures: Vec<(ControllerKeyId, ControllerSignature)>,
+    },
+    /// Signed by a device of the principal and its recovery signer.
+    DeviceAndRecovery {
+        /// The revocation.
+        statement: BindingRevocation,
+        /// The device's signature.
+        device_signature: Signature,
+        /// The recovery signer's signature.
+        recovery_signature: Signature,
+    },
+    /// A self-authenticating OpenPGP revocation signature over the bound key.
+    OpenPgp {
+        /// The bound key's certificate.
+        certificate: String,
+        /// The armored revocation signature.
+        revocation: String,
+    },
+}
+
 /// Identity authority's re-identification authorization, distinct from a controller signature.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReidentifiedBindingRevocation(pub BindingRevocation);
