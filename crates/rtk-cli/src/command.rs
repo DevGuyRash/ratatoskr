@@ -322,7 +322,7 @@ simple_group!(TemplateCommand { List => "list", Get => "get", Apply => "apply" }
 simple_group!(RoleCommand { List => "list", Get => "get", Create => "create", Edit => "edit", ReplaceAuthority => "replace-authority" });
 simple_group!(GrantCommand { Issue => "issue", Revoke => "revoke", List => "list" });
 simple_group!(ConsentCommand { List => "list", Narrow => "narrow", Loosen => "loosen", Replace => "replace", BridgeOptIn => "bridge-opt-in", Withdraw => "withdraw", Answer => "answer", DerivativeRelax => "derivative-relax" });
-simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert" });
+simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert", Object => "object" });
 simple_group!(StateCommand { Read => "read", Write => "write", History => "history", Watch => "watch" });
 simple_group!(WebhookCommand { Register => "register", Get => "get", List => "list", Remove => "remove", Challenge => "challenge", Verify => "verify", Rotate => "rotate", Redrive => "redrive" });
 simple_group!(BridgeCommand { Attach => "attach", Detach => "detach", List => "list", Link => "link", Confirm => "confirm" });
@@ -976,6 +976,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             ControllerCommand::Change(a) => generic(OperationId::ControllerChange, &a),
             ControllerCommand::Veto(a) => generic(OperationId::ControllerVeto, &a),
             ControllerCommand::Revert(a) => generic(OperationId::ControllerRevert, &a),
+            ControllerCommand::Object(a) => generic(OperationId::IdentityVeto, &a),
         }
         .map(Some),
         Command::Link { command } => match command {
@@ -1168,6 +1169,7 @@ fn operation_hint(command: &Command) -> OperationId {
             ControllerCommand::Change(_) => OperationId::ControllerChange,
             ControllerCommand::Veto(_) => OperationId::ControllerVeto,
             ControllerCommand::Revert(_) => OperationId::ControllerRevert,
+            ControllerCommand::Object(_) => OperationId::IdentityVeto,
         },
         Command::Link { command } => match command {
             LinkCommand::Create(_) => OperationId::LinkCreate,
