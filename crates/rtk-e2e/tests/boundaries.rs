@@ -162,6 +162,9 @@ async fn run_secret(backend: common::Backend) {
     assert_eq!(accepted.generation, Generation(1));
     assert!(accepted.seq.0 > 0);
     secret::scan_endpoint(&scanner, endpoint_pid);
+    // A burn in one of the caller's spaces is ordinary authority-feed content: every later
+    // secret use still refreshes its authority from the feed (§8.5, §7.11).
+    fixture.send_and_burn("burned before the secret use").await;
     let command = "env; curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\" || exit 91; if curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$2/resource\" 2>/dev/null; then exit 92; fi; printf '\\nUNPINNED_REFUSED\\n'; sleep 2";
     let pinned = fixture.api.origin();
     let unpinned = fixture.other.origin();

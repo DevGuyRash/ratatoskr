@@ -1,5 +1,6 @@
 //! Value-free identity and authority facts for the daemon's §7.11 custodian driver.
 use crate::{Endpoint, Result, SdkError};
+use rtk_broker::endpoint_feeds::FeedCursor;
 use rtk_crypto::VerifyingKey;
 use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
 
@@ -144,53 +145,80 @@ impl Endpoint {
     }
 }
 
+/// The native authority feed's durable cursors, one per journal scope, applied through.
+const FEED_CURSORS: &str = "native-authority-feed-cursors";
+/// Feed rounds one refresh may take: partial snapshots and refreshes racing this one each
+/// cost a round, and running out claims no freshness.
+const FEED_ROUNDS: usize = 64;
+
+enum FeedRound {
+    Complete,
+    Partial,
+    Raced,
+}
+
+/// The stored cursors a query for `spaces` continues from: the principal, org and deployment
+/// scopes, and the queried spaces. Cursors of spaces left behind are kept for a rejoin.
+fn queried(cursor: &FeedCursor, spaces: &[SpaceId]) -> bool {
+    match cursor.scope {
+        rtk_proto::Scope::Space(space) => spaces.contains(&space),
+        _ => true,
+    }
+}
+
 pub(crate) async fn refresh_authority(
     endpoint: &Endpoint,
     client: &crate::BrokerClient,
 ) -> Result<()> {
-    let query = endpoint
-        .run(|ctx| {
-            Ok(rtk_broker::endpoint_feeds::FeedQuery {
-                nonce: ctx.random(),
-                device: ctx.inner.device,
-                spaces: crate::space::all(ctx.tx)?
+    let mut complete = false;
+    for _ in 0..FEED_ROUNDS {
+        let query = endpoint
+            .run(|ctx| {
+                let spaces: Vec<SpaceId> = crate::space::all(ctx.tx)?
                     .into_iter()
                     .filter(|space| space.state == crate::SpaceState::Active)
                     .map(|space| space.space)
-                    .collect(),
+                    .collect();
+                let cursors = ctx
+                    .tx
+                    .get::<Vec<FeedCursor>>(FEED_CURSORS, b"")?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|cursor| queried(cursor, &spaces))
+                    .collect();
+                Ok(rtk_broker::endpoint_feeds::FeedQuery {
+                    nonce: ctx.random(),
+                    device: ctx.inner.device,
+                    spaces,
+                    cursors,
+                })
             })
-        })
-        .await?;
-    let frame = client
-        .domain_request(
-            rtk_proto::caps::SIGNATURE_BINDING
-                .parse()
-                .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-            "endpoint.feeds".into(),
-            query.clone(),
-        )
-        .await?;
-    let snapshot: rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
-        rtk_codec::from_slice(&frame.body)?;
-    endpoint
-        .run(move |ctx| {
-            let snapshot = snapshot.verify(&ctx.inner.trust.broker)?;
-            if snapshot.device != query.device
-                || snapshot.nonce != query.nonce
-                || snapshot.spaces != query.spaces
-            {
-                return Err(Outcome::SignatureInvalid.into());
+            .await?;
+        let frame = client
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+                "endpoint.feeds".into(),
+                query.clone(),
+            )
+            .await?;
+        let snapshot: rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
+            rtk_codec::from_slice(&frame.body)?;
+        let round = endpoint
+            .run(move |ctx| apply_feed_snapshot(ctx, &query, &snapshot))
+            .await?;
+        match round {
+            FeedRound::Complete => {
+                complete = true;
+                break;
             }
-            let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
-                rtk_codec::from_slice(&rtk_codec::to_vec(&snapshot.feeds)?)?;
-            crate::facts::apply_feeds(ctx, feeds)?;
-            for handle in &snapshot.revoked_secrets {
-                ctx.tx
-                    .put("native-secret-revoked", handle.as_bytes(), &true)?;
-            }
-            Ok(())
-        })
-        .await?;
+            FeedRound::Partial | FeedRound::Raced => {}
+        }
+    }
+    if !complete {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     if endpoint.resync_pending().await? {
         for space in endpoint.spaces().await? {
             let nonce = endpoint.begin_evidence_replay(space).await?;
@@ -231,4 +259,79 @@ pub(crate) async fn refresh_authority(
         endpoint.complete_resync().await?;
     }
     Ok(())
+}
+
+/// Apply one broker-signed feed snapshot and persist its cursors in the same transaction.
+/// Revocations and burns journaled after the cursors are recorded; heads (and with them the
+/// freshness gate) advance only when the snapshot read every scope through its head.
+fn apply_feed_snapshot(
+    ctx: &crate::endpoint::Ctx<'_>,
+    query: &rtk_broker::endpoint_feeds::FeedQuery,
+    snapshot: &rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot>,
+) -> Result<FeedRound> {
+    let snapshot = snapshot.verify(&ctx.inner.trust.broker)?;
+    if snapshot.device != query.device
+        || snapshot.nonce != query.nonce
+        || snapshot.spaces != query.spaces
+        || snapshot.after != query.cursors
+    {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    let mut stored = ctx
+        .tx
+        .get::<Vec<FeedCursor>>(FEED_CURSORS, b"")?
+        .unwrap_or_default();
+    // Another refresh applied newer cursors since this query was built; ask again from them.
+    if stored
+        .iter()
+        .filter(|cursor| queried(cursor, &query.spaces))
+        .ne(query.cursors.iter())
+    {
+        return Ok(FeedRound::Raced);
+    }
+    let mut scopes = std::collections::BTreeSet::new();
+    for cursor in &snapshot.cursors {
+        let previous = query
+            .cursors
+            .iter()
+            .find(|old| old.scope == cursor.scope)
+            .map_or(0, |old| old.position);
+        if !queried(cursor, &query.spaces)
+            || cursor.position == 0
+            || cursor.position < previous
+            || !scopes.insert(cursor.scope)
+        {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+    }
+    if let Some(feeds) = &snapshot.feeds {
+        let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
+            rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
+        crate::facts::apply_feeds(ctx, feeds)?;
+    }
+    for handle in &snapshot.revoked_secrets {
+        ctx.tx
+            .put("native-secret-revoked", handle.as_bytes(), &true)?;
+    }
+    for burn in &snapshot.burns {
+        if !query.spaces.contains(&burn.space) {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        // As for the broker's burn notice: further disclosures of the message are held at
+        // once; erasure itself still needs the authenticated tombstone (§8.6).
+        ctx.tx.put(
+            "native-burn-pending",
+            &crate::store::seq_key(burn.space, burn.seq),
+            burn,
+        )?;
+    }
+    stored.retain(|cursor| !scopes.contains(&cursor.scope));
+    stored.extend(snapshot.cursors.iter().copied());
+    stored.sort_by_key(|cursor| cursor.scope);
+    ctx.tx.put(FEED_CURSORS, b"", &stored)?;
+    Ok(if snapshot.feeds.is_some() {
+        FeedRound::Complete
+    } else {
+        FeedRound::Partial
+    })
 }

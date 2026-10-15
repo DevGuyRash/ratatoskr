@@ -240,6 +240,65 @@ impl Fixture {
         .await
         .unwrap()
     }
+    /// Send a message to the solo space and burn it through the public API.
+    pub async fn send_and_burn(&self, text: &str) {
+        let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../rtk-api/tests/golden/requests.json"
+        ))
+        .unwrap();
+        let mut send = golden["message.send"].clone();
+        send["space"] = serde_json::json!(self.up.solo.space);
+        send["text"] = text.into();
+        let mut key = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+        send["idempotency_key"] = serde_json::json!(RequestId::from_bytes(key));
+        let queued = self
+            .daemon
+            .call::<ops::MessageSend>(&serde_json::from_value(send).unwrap())
+            .await;
+        assert!(matches!(
+            queued.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ));
+        let sent = tokio::time::timeout(WAIT, async {
+            loop {
+                let page = completed(
+                    self.daemon
+                        .call::<ops::MessageSearch>(&SearchRequest {
+                            space: Some(self.up.solo.space),
+                            query: text.into(),
+                            page: PageRequest {
+                                space: Some(self.up.solo.space),
+                                cursor: None,
+                                limit: 32,
+                            },
+                        })
+                        .await,
+                );
+                if let Some(message) = page
+                    .items
+                    .into_iter()
+                    .find(|item| item.text.as_deref() == Some(text))
+                {
+                    return message;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the sent message is sequenced");
+        let burned = completed(
+            self.daemon
+                .call::<ops::Burn>(&BurnRequest {
+                    message: sent.message,
+                })
+                .await,
+        );
+        assert!(burned.seq.0 > 0, "the burn is sequenced");
+    }
     pub async fn stop(&mut self) {
         drop(self.daemon.process.take());
         drop(self.broker.take());
