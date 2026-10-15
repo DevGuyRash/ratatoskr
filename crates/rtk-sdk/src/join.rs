@@ -313,6 +313,32 @@ pub(crate) fn open_and_store_join_request(
     store_join_request(ctx, request.request, data, request.intent)
 }
 
+pub(crate) fn receive_join_notice(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    requester: PrincipalId,
+    request: RequestId,
+    sealed: &[u8],
+) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let holder = record.policy.holds(ctx.principal()?, "invite")
+        || record.policy.holds(ctx.principal()?, "admit");
+    if !holder || requester == record.policy.creator {
+        return Ok(());
+    }
+    // Invalid ciphertext or missing authority must leave the cursor unacknowledged
+    // so the broker can redeliver after the admission inputs are repaired.
+    let sealed_request = rtk_codec::from_slice::<SealedJoinRequest>(sealed)
+        .map_err(|_| SdkError::from(Outcome::Malformed))?;
+    if sealed_request.request != request
+        || sealed_request.sealed.key.space != space
+        || sealed_request.sealed.requester != requester
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    open_and_store_join_request(ctx, sealed_request)
+}
+
 impl crate::BrokerClient {
     /// Obtain and verify the public HPKE admission key from the target's signed space card.
     pub async fn space_join_key(

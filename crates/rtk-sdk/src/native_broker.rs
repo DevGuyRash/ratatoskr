@@ -62,7 +62,7 @@ pub(crate) async fn outbox_frame(
 }
 
 pub(crate) fn apply_notice(
-    ctx: &crate::endpoint::Ctx<'_>,
+    ctx: &mut crate::endpoint::Ctx<'_>,
     notice: rtk_broker::wire::NoticeDeliver,
 ) -> Result<()> {
     let annotation = notice.annotation.verify(&ctx.inner.trust.broker)?;
@@ -121,7 +121,11 @@ pub(crate) fn apply_notice(
                 &notice,
             )?;
         }
-        rtk_broker::wire::Notice::JoinRequest { .. } => {}
+        rtk_broker::wire::Notice::JoinRequest {
+            requester,
+            request,
+            sealed,
+        } => crate::join::receive_join_notice(ctx, annotation.space, *requester, *request, sealed)?,
     }
     ctx.tx.put("native-broker-notice", &key, &notice)
 }

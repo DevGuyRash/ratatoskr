@@ -283,23 +283,13 @@ impl Endpoint {
                     request,
                     sealed,
                 } => {
-                    // Notice contents are untrusted airlock data. Do not acknowledge a request
-                    // whose ciphertext cannot be opened: the broker must redeliver it after the
-                    // admission key or authority facts are repaired.
-                    let holder = record.policy.holds(ctx.principal()?, "invite")
-                        || record.policy.holds(ctx.principal()?, "admit");
-                    if holder
-                        && *requester != record.policy.creator
-                        && let Ok(sealed_request) =
-                            rtk_codec::from_slice::<crate::join::SealedJoinRequest>(sealed)
-                        && sealed_request.request == *request
-                        && sealed_request.sealed.key.space == annotation.space
-                        && sealed_request.sealed.requester == *requester
-                    {
-                        crate::join::open_and_store_join_request(ctx, sealed_request)?;
-                    } else if holder && *requester != record.policy.creator {
-                        return Err(Outcome::Malformed.into());
-                    }
+                    crate::join::receive_join_notice(
+                        ctx,
+                        annotation.space,
+                        *requester,
+                        *request,
+                        sealed,
+                    )?;
                     record.cursor = record.cursor.max(annotation.seq);
                     crate::space::store(ctx.tx, &record)?;
                     ctx.tx.put("broker-notice", &key, &delivery)
