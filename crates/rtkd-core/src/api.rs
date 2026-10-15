@@ -863,7 +863,11 @@ async fn execute<E: ApiExecutor>(
         REQUEST_DEADLINE,
         CALLER.scope(
             caller,
-            TRANSFER_SCOPE.scope(scope, state.shared.executor.execute(caller, request)),
+            TRANSFER_SCOPE.scope(
+                scope,
+                // Keep opaque executor futures out of the task-local poll frames.
+                Box::pin(state.shared.executor.execute(caller, request)),
+            ),
         ),
     )
     .await;
