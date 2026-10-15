@@ -17,7 +17,7 @@ fn workflow() -> Value {
 fn restricted_events(workflow: &Value) -> bool {
     workflow["on"].as_object().is_some_and(|events| {
         events.keys().map(String::as_str).collect::<BTreeSet<_>>()
-            == BTreeSet::from(["workflow_dispatch", "pull_request"])
+            == BTreeSet::from(["workflow_dispatch"])
     })
 }
 
@@ -88,10 +88,12 @@ fn ci_runs_only_when_requested_and_uses_real_postgres_without_skips() {
             .unwrap();
         assert!(child.wait().unwrap().success());
     }
-    let mut push = workflow;
-    push["on"]["push"] = serde_json::json!({});
-    assert!(
-        !restricted_events(&push),
-        "a push-trigger fixture violates the cost constraint"
-    );
+    for event in ["push", "pull_request", "schedule"] {
+        let mut automatic = workflow.clone();
+        automatic["on"][event] = serde_json::json!({});
+        assert!(
+            !restricted_events(&automatic),
+            "an automatic {event} trigger violates the manual-only cost constraint"
+        );
+    }
 }
