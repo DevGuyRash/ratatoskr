@@ -141,6 +141,48 @@ pub(crate) fn state_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Identity
     replay(ctx, principal, own, None)
 }
 
+/// Whether another principal's high-risk rights are withheld here, from the broadcast notices
+/// this endpoint holds: a member checking a commit has only those, not the principal's journal.
+pub(crate) fn others_withhold_high_risk(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+    device: rtk_types::DeviceId,
+) -> Result<bool> {
+    let Some(facts) = crate::facts::load(tx, principal)? else {
+        return Ok(false);
+    };
+    let Some(initial) = facts.credential.statement.controller_set.clone() else {
+        return Ok(false);
+    };
+    let entries = entries(tx, principal, false)?;
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    let device_set = facts.device_set(now)?;
+    let root = crate::trust::root_in(tx, trust, facts.credential.statement.org).ok();
+    let cx = IdentityContext {
+        owner: principal,
+        initial_set: &initial,
+        device_set: &device_set,
+        root: root.as_ref(),
+        bindings: &[],
+        kt_head_at: crate::facts::marks(tx)?
+            .kt_at
+            .unwrap_or(Timestamp::from_millis(0)),
+        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        suspect: &[],
+        verifier: None,
+    };
+    let state = rtk_identity::replay_identity(&entries, &cx, now)?;
+    Ok(state.high_risk_withheld_until().is_some()
+        || state
+            .vetoed_recovery_devices()
+            .any(|vetoed| vetoed == device))
+}
+
 /// This principal's identity state, with the local effect of every statement that took effect
 /// applied exactly once (a matured consent loosening, a bridge opt-in, …).
 pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
@@ -189,6 +231,14 @@ pub(crate) fn withholds_high_risk(
     };
     Ok(state.high_risk_withheld_until().is_some()
         || device.is_some_and(|device| state.vetoed_recovery_devices().any(|d| d == device)))
+}
+
+/// Refuse a high-risk action by this endpoint while its principal's recovery window is open.
+pub(crate) fn require_high_risk(ctx: &Ctx<'_>) -> Result<()> {
+    if withholds_high_risk(ctx, ctx.principal()?, Some(ctx.inner.device))? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }
 
 /// Seal `notice` into every operational space of this endpoint. Members deduplicate by

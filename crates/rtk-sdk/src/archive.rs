@@ -153,6 +153,7 @@ fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
     if !space.policy.holds(ctx.principal()?, "declassify") {
         return Err(Outcome::PolicyDenied.into());
     }
+    crate::identity_journal::require_high_risk(ctx)?;
     if !plan
         .custodians
         .iter()

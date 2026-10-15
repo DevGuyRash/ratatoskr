@@ -414,6 +414,9 @@ fn prepare(
         {
             return Err(Outcome::PolicyDenied.into());
         }
+        if !new_fork || weaker {
+            crate::identity_journal::require_high_risk(ctx)?;
+        }
         let bytes = crate::receive::message_body(ctx.tx, source, reference.seq)?
             .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
         total = total

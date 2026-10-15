@@ -1772,6 +1772,8 @@ fn invite_with_intent(
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    // `invite` and `admit` are withheld while this principal's recovery window is open (§4.6).
+    crate::identity_journal::require_high_risk(ctx)?;
     if record
         .policy
         .recovery
@@ -2282,6 +2284,17 @@ pub(crate) fn check_admission(
     if !record.policy.holds(committer.principal, right) {
         return Err(Outcome::PolicyDenied.into());
     }
+    // A committer whose principal is inside a recovery window, or whose recovered device was
+    // vetoed, holds no `invite` or `admit` until the window closes (§4.6).
+    if crate::identity_journal::others_withhold_high_risk(
+        tx,
+        trust,
+        now,
+        committer.principal,
+        committer.device,
+    )? {
+        return Err(Outcome::PolicyDenied.into());
+    }
     // An org whose root is compromised has its admissions treated as stale until it is
     // re-pinned out of band (§18.6); so does a credential its live root no longer certifies.
     for facts in [&candidate_facts, &committer_facts] {
@@ -2368,6 +2381,8 @@ fn admission_policy(record: &SpaceRecord, roster: &[DeviceCertificate]) -> Endpo
 pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
     // Admitting a device is never done on stale authority (§5.1).
     facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    // Nor while this principal's recovery window withholds `invite` and `admit` (§4.6).
+    crate::identity_journal::require_high_risk(ctx)?;
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.clone();
     let space = offer.invitation.statement.space;

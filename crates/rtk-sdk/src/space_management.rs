@@ -281,6 +281,7 @@ impl Endpoint {
                     if !record.policy.holds(ctx.principal()?, "declassify") {
                         return Err(Outcome::PolicyDenied.into());
                     }
+                    crate::identity_journal::require_high_risk(ctx)?;
                 }
                 crate::dispatch::retention_gate(ctx, *source)?.map_err(SdkError::Outcome)?;
             }
