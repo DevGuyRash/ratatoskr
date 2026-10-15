@@ -414,7 +414,8 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `rustls`
 
-- **Version · license:** 0.23.45 · `Apache-2.0 OR ISC OR MIT`
+- **Version · license:** 0.23.46 · `Apache-2.0 OR ISC OR MIT`
+- **Security floor:** 0.23.46 fixes RUSTSEC-2026-0346 through RUSTSEC-2026-0349; older releases in this series are refused by the advisory gate.
 - **Why:** TLS 1.3 for every connection (§22.6 A-04, SP-2), with aws-lc-rs as the recorded provider. The optional custodian RFC 7523 adapter also uses this provider’s RSA signer on ComputePool for its internally constructed assertions; it never uses the `rsa` crate for private operations.
 - **Alternatives considered:** OpenSSL bindings (large native surface, `unsafe` FFI); `ring` as provider (an alternative §22.3 allows; aws-lc-rs is the default for its FIPS lineage and post-quantum key exchange).
 - **Attack surface:** privileged position — terminates TLS from the internet and holds server keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`), but aws-lc (C and assembly) beneath (INV-1); reachable code — handshake and record layer, certificate validation via `rustls-webpki`; publishers — 26 crates beneath it; maintenance — very active, audited, with a security policy; ownership — rustls project (ISRG/Prossimo funded).
