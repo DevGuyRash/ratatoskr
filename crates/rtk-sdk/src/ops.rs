@@ -423,6 +423,11 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(error.outcome()));
                 }
             }
+            crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
+                if let Err(error) = crate::identity_journal::receive(ctx, sender, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
+                }
+            }
             crate::trust::ORG_ROOT_CONTROL if !history_only && !own => {
                 if let Err(error) = crate::trust::receive(ctx, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");

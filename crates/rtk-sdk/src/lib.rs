@@ -105,6 +105,8 @@ pub use gateway_inventory::GatewayInventory;
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handoff;
+mod identity_bindings;
+mod identity_journal;
 mod introduction;
 mod join;
 mod join_flow;
@@ -181,6 +183,8 @@ pub use governance::{ControllerWrite, RoleMutation, RoleRecord};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
+pub use identity_bindings::{BindingEvidence, BindingRevocationProof};
+pub use identity_journal::{IdentityNotice, proposal_id};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};

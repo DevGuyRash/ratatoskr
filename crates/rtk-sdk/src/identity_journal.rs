@@ -1,0 +1,548 @@
+//! The principal identity lifecycle at the endpoint (§4.5, §4.6, §12.9, F1, §19).
+//!
+//! Controller-set changes, one-key high-risk statements, vetoes and recovery announcements are
+//! authority events: a device submits each to the principal's sequencer, which journals it
+//! under the principal's scope and returns a broker-signed receipt of its position and time.
+//! This module keeps every journal entry it verified: the receipts of its own submissions, the
+//! sequencer's identity log (how every device of the principal learns of a proposal), and the
+//! sealed notices other devices broadcast. The controller set in force and the state of every
+//! objection window are never stored: they are derived from those entries by
+//! [`rtk_identity::replay_identity`], which runs the identity crate's evaluators at the
+//! sequencer's times.
+//!
+//! A proposal is broadcast when it is proposed: the proposing device seals a notice into every
+//! space the principal belongs to, and every device of the principal reads it from the
+//! principal's journal and seals it into its own spaces. Members of those spaces record the
+//! notices of other principals, so they see the event and, for a recovery, withhold the
+//! recovered principal's high-risk rights until its window closes.
+
+use rtk_broker::wire::{IdentityLogRead, IdentityReceipt, IdentitySequenced, IdentitySubmit};
+use rtk_identity::{
+    DeviceControllerVeto, IdentityContext, IdentityEvent, IdentityRecord, IdentityState,
+    JournaledIdentity, RecoveryState, StatementState,
+};
+use rtk_proto::{
+    AuthorityEvent, ControlPayload, ControllerStatementBody, Payload, Signed,
+    SignedControllerStatement,
+};
+use rtk_types::{Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::Ctx;
+use crate::store::{Tx, kind};
+use crate::{BrokerClient, Endpoint, Result, SdkError};
+
+/// The domain control name of a broadcast identity notice.
+pub(crate) const IDENTITY_CONTROL: &str = "rtk-sdk.identity";
+const CURSOR: &[u8] = b"identity-cursor";
+const NOTICE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: 256 * 1024,
+    max_depth: 24,
+    max_seq_len: 256,
+};
+/// How long an identity submission waits for the sequencer's receipt.
+const SUBMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Entries read per identity-log page, as the broker bounds them.
+const MAX_LOG_PAGES: usize = 64;
+
+/// A journaled identity event and the sequencer's signed receipt for it: the copy each device
+/// keeps and the body of a broadcast notice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityNotice {
+    /// The sequencer's signed receipt of position and time.
+    pub receipt: Signed<IdentitySequenced>,
+    /// The event.
+    pub event: AuthorityEvent,
+}
+
+/// What a controller statement submission did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControllerWrite {
+    /// The statement is in effect.
+    Applied,
+    /// One valid controller signature opened the objection window; it has no effect yet.
+    Pending(rtk_identity::PendingChange),
+    /// A valid, timely veto stopped it.
+    Vetoed,
+    /// It and a competing change vetoed one another: only the identity authority's
+    /// re-identification resolves the controller set now (§12.9).
+    Contested,
+}
+
+/// The proposal ID a pending statement or recovery event is shown and vetoed by.
+pub fn proposal_id(digest: &[u8; 32]) -> ProposalId {
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    ProposalId::from_bytes(id)
+}
+
+fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
+    notice.receipt.verify(&ctx.inner.trust.broker)?;
+    let event = IdentityEvent::from_authority(&notice.event)?
+        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    if notice.receipt.statement.event != notice.event.dedup_key()?.0
+        || event.principal() != notice.receipt.statement.principal
+    {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    Ok(event)
+}
+
+fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
+    [principal.as_bytes().as_slice(), &position.to_be_bytes()].concat()
+}
+
+/// Record a verified entry of `principal`'s journal; `true` when it was new here. Two different
+/// events at one position are equivocation by the sequencer and are refused.
+fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
+    let key = position_key(
+        notice.receipt.statement.principal,
+        notice.receipt.statement.position,
+    );
+    match tx.get::<IdentityNotice>(store, &key)? {
+        Some(held) if held.receipt.statement == notice.receipt.statement => Ok(false),
+        Some(_) => {
+            tracing::warn!(target: "rtk_sdk", "two identity events at one journal position");
+            Err(Outcome::PolicyDenied.into())
+        }
+        None => {
+            tx.put(store, &key, notice)?;
+            Ok(true)
+        }
+    }
+}
+
+/// The journal entries this endpoint holds for `principal`, in position order.
+fn entries(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<JournaledIdentity>> {
+    let store = if own {
+        kind::IDENTITY_JOURNAL
+    } else {
+        kind::IDENTITY_NOTICE
+    };
+    let mut entries = Vec::new();
+    for (_, notice) in tx.scan::<IdentityNotice>(store, principal.as_bytes())? {
+        let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
+            continue;
+        };
+        entries.push(JournaledIdentity {
+            position: notice.receipt.statement.position,
+            sequenced_at: notice.receipt.statement.sequenced_at,
+            event,
+        });
+    }
+    entries.sort_by_key(|entry| entry.position);
+    Ok(entries)
+}
+
+/// Replay `principal`'s identity journal at `ctx.now`: this endpoint's own journal for its own
+/// principal, the notices it received for any other principal it shares a space with.
+pub(crate) fn state_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<IdentityState> {
+    let own = principal == ctx.principal()?;
+    replay(ctx, principal, own, None)
+}
+
+/// This principal's identity state, with the local effect of every statement that took effect
+/// applied exactly once (a matured consent loosening, a bridge opt-in, …).
+pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
+    let state = state_of(ctx, ctx.principal()?)?;
+    for record in &state.statements {
+        if matches!(record.state, StatementState::Applied { .. })
+            && !matches!(
+                record.statement.statement.body,
+                ControllerStatementBody::ControllerChange { .. }
+            )
+            && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+        {
+            let refused = crate::governance::apply_effect(ctx, &record.statement)
+                .err()
+                .map(|error| rtk_types::HasOutcome::outcome(&error));
+            if let Some(outcome) = &refused {
+                tracing::info!(target: "rtk_sdk", %outcome, "a matured controller statement could not take local effect");
+            }
+            ctx.tx
+                .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
+        }
+    }
+    crate::identity_bindings::revert_suspect(ctx, &state)?;
+    Ok(state)
+}
+
+/// The controller set in force for this principal.
+pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<rtk_proto::ControllerSet> {
+    Ok(settle(ctx)?.controller_set)
+}
+
+/// Whether `principal`'s high-risk rights (`invite`, `admit`, `declassify`, `secret:share`,
+/// spending) are withheld: a recovery or re-issuance window is open, or a recovery that admitted
+/// `device` was vetoed (§4.6).
+pub(crate) fn withholds_high_risk(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: Option<rtk_types::DeviceId>,
+) -> Result<bool> {
+    let state = match state_of(ctx, principal) {
+        Ok(state) => state,
+        // A principal without a controller set, or one this endpoint holds no facts for, has
+        // no journal here to withhold anything by.
+        Err(SdkError::Outcome(Outcome::NotFound | Outcome::NotAdmitted)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(state.high_risk_withheld_until().is_some()
+        || device.is_some_and(|device| state.vetoed_recovery_devices().any(|d| d == device)))
+}
+
+/// Seal `notice` into every operational space of this endpoint. Members deduplicate by
+/// journal position, so a notice another device already broadcast costs one message.
+fn broadcast(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<Vec<SpaceId>> {
+    let body = rtk_codec::to_vec(notice)?;
+    let mut spaces = Vec::new();
+    for record in crate::space::all(ctx.tx)? {
+        if !record.is_operational() {
+            continue;
+        }
+        crate::outbox::queue(
+            ctx,
+            crate::Compose::new(
+                record.space,
+                record.main_thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: IDENTITY_CONTROL.into(),
+                    body: body.clone(),
+                }),
+            ),
+        )?;
+        spaces.push(record.space);
+    }
+    Ok(spaces)
+}
+
+/// Record and broadcast one of this principal's journaled events.
+fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
+    verify(ctx, notice)?;
+    if notice.receipt.statement.principal != ctx.principal()? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
+    if new {
+        broadcast(ctx, notice)?;
+    }
+    Ok(new)
+}
+
+/// A sealed identity notice delivered in `space` by a device of `sender`.
+pub(crate) fn receive(ctx: &mut Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Result<()> {
+    let notice: IdentityNotice = rtk_codec::from_slice_with_limits(bytes, NOTICE_LIMITS)?;
+    verify(ctx, &notice)?;
+    // Only a principal's own devices broadcast its identity events.
+    if notice.receipt.statement.principal != sender {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if sender == ctx.principal()? {
+        if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
+            settle(ctx)?;
+        }
+        return Ok(());
+    }
+    record(ctx.tx, kind::IDENTITY_NOTICE, &notice)?;
+    Ok(())
+}
+
+/// The digest of a pending statement or open recovery event shown under `proposal`.
+fn target_of(state: &IdentityState, proposal: ProposalId) -> Result<[u8; 32]> {
+    state
+        .pending()
+        .map(|record| record.digest)
+        .chain(state.recoveries.iter().filter_map(|record| {
+            matches!(record.state, RecoveryState::WindowOpen { .. })
+                .then(|| record.event.as_ref()?.digest().ok())
+                .flatten()
+        }))
+        .find(|digest| proposal_id(digest) == proposal)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
+}
+
+/// The replay inputs for this endpoint's view of `principal`, with `extra` appended after the
+/// journal entries held here.
+fn replay(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    own: bool,
+    extra: Option<&IdentityEvent>,
+) -> Result<IdentityState> {
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let initial = facts
+        .credential
+        .statement
+        .controller_set
+        .clone()
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let device_set = facts.device_set(ctx.now)?;
+    let root = crate::trust::root(ctx, facts.credential.statement.org).ok();
+    let bindings = crate::identity_bindings::live(ctx, principal)?;
+    let suspect = crate::identity_bindings::suspect(ctx, principal)?;
+    let kt_head_at = crate::facts::marks(ctx.tx)?
+        .kt_at
+        .unwrap_or(Timestamp::from_millis(0));
+    let mut entries = entries(ctx.tx, principal, own)?;
+    if let Some(event) = extra {
+        let last = entries.last();
+        entries.push(JournaledIdentity {
+            position: last.map_or(1, |entry| entry.position.saturating_add(1)),
+            sequenced_at: last.map_or(ctx.now, |entry| entry.sequenced_at.max(ctx.now)),
+            event: event.clone(),
+        });
+    }
+    let cx = IdentityContext {
+        owner: principal,
+        initial_set: &initial,
+        device_set: &device_set,
+        root: root.as_ref(),
+        bindings: &bindings,
+        kt_head_at,
+        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        suspect: &suspect,
+        verifier: None,
+    };
+    Ok(rtk_identity::replay_identity(&entries, &cx, ctx.now)?)
+}
+
+/// Dry-run a candidate event at `ctx.now` against this principal's journal, so a statement the
+/// evaluators would refuse is refused before it is journaled.
+fn dry_run(ctx: &Ctx<'_>, event: &IdentityEvent) -> Result<IdentityState> {
+    replay(ctx, ctx.principal()?, true, Some(event))
+}
+
+/// The result of a statement as the replay decided it.
+fn write_of(state: &IdentityState, digest: [u8; 32]) -> Result<ControllerWrite> {
+    let record = state
+        .statements
+        .iter()
+        .rev()
+        .find(|record| record.digest == digest)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    match &record.state {
+        StatementState::Applied { .. } => Ok(ControllerWrite::Applied),
+        StatementState::Pending(change) => Ok(ControllerWrite::Pending(change.clone())),
+        StatementState::Vetoed => Ok(ControllerWrite::Vetoed),
+        StatementState::Deadlocked => Ok(ControllerWrite::Contested),
+        StatementState::Suspect => Err(Outcome::PolicyDenied.into()),
+        StatementState::Refused(error) => Err(SdkError::Identity(error.clone())),
+    }
+}
+
+/// Whether the target of a veto stopped in the replay.
+fn stopped(state: &IdentityState, target: [u8; 32]) -> bool {
+    state.statements.iter().any(|record| {
+        record.digest == target
+            && matches!(
+                record.state,
+                StatementState::Vetoed | StatementState::Deadlocked
+            )
+    }) || state.recoveries.iter().any(|record| {
+        record.state == RecoveryState::Vetoed
+            && record
+                .event
+                .as_ref()
+                .and_then(|event| event.digest().ok())
+                .is_some_and(|digest| digest == target)
+    })
+}
+
+/// What an identity submission is.
+enum Submission {
+    Statement([u8; 32]),
+    Veto([u8; 32]),
+    Record,
+}
+
+impl Endpoint {
+    /// Journal one of this principal's identity events at its sequencer, record the receipt
+    /// and broadcast the event into every space it belongs to. The event must already be what
+    /// the caller means: the dry run refuses what the evaluators would refuse.
+    async fn submit_identity(
+        &self,
+        client: &BrokerClient,
+        event: IdentityEvent,
+        submission: Submission,
+    ) -> Result<IdentityState> {
+        let authority = event.to_authority()?;
+        let check = event.clone();
+        let submitted = self
+            .run(move |ctx| {
+                if check.principal() != ctx.principal()? {
+                    return Err(SdkError::Outcome(Outcome::NotAdmitted));
+                }
+                let state = dry_run(ctx, &check)?;
+                match submission {
+                    Submission::Statement(digest) => {
+                        write_of(&state, digest)?;
+                    }
+                    Submission::Veto(target) if !stopped(&state, target) => {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    Submission::Veto(_) | Submission::Record => {}
+                }
+                Ok(())
+            })
+            .await;
+        submitted?;
+        let receipt: IdentityReceipt = client
+            .request(
+                &IdentitySubmit {
+                    event: authority.clone(),
+                },
+                SUBMIT_TIMEOUT,
+            )
+            .await?;
+        self.run_changed(move |ctx| {
+            accept_own(
+                ctx,
+                &IdentityNotice {
+                    receipt: receipt.receipt,
+                    event: authority,
+                },
+            )?;
+            settle(ctx)
+        })
+        .await
+    }
+
+    /// Submit a controller statement (§12.9, F1). A controller-set change, and a high-risk
+    /// statement signed by fewer than two keys, is journaled at the principal's sequencer and
+    /// broadcast when proposed; it takes effect at once on path 1, or after an unvetoed objection
+    /// window measured from the sequencer's time. A veto is journaled the same way and must stop
+    /// its target. Routine statements apply at this endpoint at once.
+    pub async fn submit_controller_statement(
+        &self,
+        client: &BrokerClient,
+        statement: SignedControllerStatement,
+    ) -> Result<ControllerWrite> {
+        let digest = statement.digest()?;
+        match &statement.statement.body {
+            ControllerStatementBody::Veto { change } => {
+                let target = *change;
+                self.submit_identity(
+                    client,
+                    IdentityEvent::ControllerVeto(statement),
+                    Submission::Veto(target),
+                )
+                .await?;
+                Ok(ControllerWrite::Applied)
+            }
+            body if rtk_identity::statement_risk(&statement.statement)
+                == rtk_identity::StatementRisk::Routine
+                && !matches!(body, ControllerStatementBody::ControllerChange { .. }) =>
+            {
+                self.apply_controller_statement(statement).await
+            }
+            _ => {
+                let state = self
+                    .submit_identity(
+                        client,
+                        IdentityEvent::Statement(statement),
+                        Submission::Statement(digest),
+                    )
+                    .await?;
+                write_of(&state, digest)
+            }
+        }
+    }
+
+    /// Veto, as this device of the principal, the pending statement or open recovery event shown
+    /// under `proposal` (§4.6, §12.9). A device veto needs no controller key.
+    pub async fn veto_as_device(&self, client: &BrokerClient, proposal: ProposalId) -> Result<()> {
+        let (record, target) = self
+            .run(move |ctx| {
+                let state = settle(ctx)?;
+                let target = target_of(&state, proposal)?;
+                let veto = Signed::sign(
+                    DeviceControllerVeto {
+                        principal: ctx.principal()?,
+                        change: target,
+                    },
+                    ctx.inner.keys.signing(),
+                )?;
+                Ok((IdentityRecord::DeviceVeto(veto), target))
+            })
+            .await?;
+        self.submit_identity(
+            client,
+            IdentityEvent::Record(record),
+            Submission::Veto(target),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Journal an identity record signed elsewhere: a recovery-signer veto signed by the native
+    /// recovery client, an identity-authority veto, or a recovery announcement (§4.6, §12.9).
+    pub async fn submit_identity_record(
+        &self,
+        client: &BrokerClient,
+        record: IdentityRecord,
+    ) -> Result<IdentityState> {
+        let submission = match record.target() {
+            Some(target) => Submission::Veto(target),
+            None => Submission::Record,
+        };
+        self.submit_identity(client, IdentityEvent::Record(record), submission)
+            .await
+    }
+
+    /// Read this principal's identity journal from the sequencer and record every entry this
+    /// device has not seen: how each device of the principal learns of a proposal, a veto or a
+    /// recovery event when it is journaled. Newly learned events are broadcast into this
+    /// device's own spaces.
+    pub async fn sync_identity(&self, client: &BrokerClient) -> Result<IdentityState> {
+        let principal = self.run(|ctx| ctx.principal()).await?;
+        for _ in 0..MAX_LOG_PAGES {
+            let after = self
+                .run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
+                .await?;
+            let page: rtk_broker::wire::IdentityLog = client
+                .request(&IdentityLogRead { principal, after }, SUBMIT_TIMEOUT)
+                .await?;
+            if page.through < after {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let done = page.entries.is_empty() && page.through == after;
+            self.run_changed(move |ctx| {
+                for entry in page.entries {
+                    accept_own(
+                        ctx,
+                        &IdentityNotice {
+                            receipt: entry.receipt,
+                            event: entry.event,
+                        },
+                    )?;
+                }
+                ctx.tx.put(kind::SINGLETON, CURSOR, &page.through)
+            })
+            .await?;
+            if done {
+                break;
+            }
+        }
+        self.run_changed(|ctx| settle(ctx)).await
+    }
+
+    /// This principal's identity state now: the controller set in force, every journaled
+    /// statement and recovery event and where its window stands.
+    pub async fn identity_state(&self) -> Result<IdentityState> {
+        self.run(|ctx| settle(ctx)).await
+    }
+
+    /// The identity events of `principal` this endpoint holds, as a member sees them: its own
+    /// journal for this principal, the broadcast notices for any other.
+    pub async fn identity_events(&self, principal: PrincipalId) -> Result<IdentityState> {
+        self.run(move |ctx| state_of(ctx, principal)).await
+    }
+
+    /// Whether `principal`'s high-risk rights are withheld here for an open or vetoed recovery.
+    pub async fn high_risk_withheld(&self, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| withholds_high_risk(ctx, principal, None))
+            .await
+    }
+}

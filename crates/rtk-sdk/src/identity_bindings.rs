@@ -1,0 +1,498 @@
+//! External-key role bindings of this endpoint's principal (§4.11), and the suspect-range
+//! reversion a declared `compromised-since` time requires (§4.11, §12.9).
+//!
+//! A binding is installed only when its controller-direction statement (`RoleBinding`) takes
+//! effect in the principal's identity journal: at once under the change threshold, or after
+//! its objection window. The two-way attestation evidence the caller supplied waits until then
+//! and is verified at installation by the identity crate's constructors. The installed record
+//! keeps that evidence and the inputs it was verified with; every read rebuilds the binding
+//! through the same constructors, so no stored record can grant more than its evidence proves.
+//! A revocation is an authority event the principal's sequencer journals before it is recorded
+//! here; its `compromised-since` time makes statements signed by the key after it suspect.
+
+use rtk_identity::{
+    AttestationSignature, BindingRevocation, ExternalRoleBinding, IdentityAttestation,
+    IdentityState, StatementState,
+};
+use rtk_proto::{
+    ConsentManifest, ControllerKeyId, ControllerSet, ControllerSignature, ControllerStatementBody,
+    KeyMaterial, SignedControllerStatement,
+};
+use rtk_types::{Outcome, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::Ctx;
+use crate::store::kind;
+use crate::{Endpoint, Result, SdkError};
+
+/// The attestation evidence a role binding is installed from (§4.11): the controller's and the
+/// external key's signatures over the two directions of the identity attestation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingEvidence {
+    /// The controller direction: "key K belongs to me".
+    pub controller_signature: AttestationSignature,
+    /// The external key's direction: "I belong to principal P".
+    pub external_signature: AttestationSignature,
+    /// The armored OpenPGP certificate of an OpenPGP key.
+    pub openpgp_certificate: Option<String>,
+    /// The external key's own expiry, when it declares one.
+    pub external_key_expiry: Option<Timestamp>,
+}
+
+/// How a binding revocation is authorized (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+pub enum BindingRevocationProof {
+    /// Signed by the controller set at its change threshold.
+    Controllers {
+        /// The revocation.
+        statement: BindingRevocation,
+        /// The controller signatures.
+        signatures: Vec<(ControllerKeyId, ControllerSignature)>,
+    },
+    /// Signed by a device of the principal and its recovery signer.
+    DeviceAndRecovery {
+        /// The revocation.
+        statement: BindingRevocation,
+        /// The device's signature.
+        device_signature: rtk_crypto::Signature,
+        /// The recovery signer's signature.
+        recovery_signature: rtk_crypto::Signature,
+    },
+    /// A self-authenticating OpenPGP revocation signature over the bound key.
+    OpenPgp {
+        /// The bound key's certificate.
+        certificate: String,
+        /// The armored revocation signature.
+        revocation: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RevocationRecord {
+    /// The verified authorization, kept as evidence.
+    proof: BindingRevocationProof,
+    /// What it revoked and from when its key's statements are suspect.
+    statement: BindingRevocation,
+    /// When the sequencer journaled the revocation.
+    at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BindingRecord {
+    authorization: SignedControllerStatement,
+    evidence: BindingEvidence,
+    /// The controller set the authorization was verified against.
+    set: ControllerSet,
+    /// When the binding took effect.
+    installed_at: Timestamp,
+    /// When the KT head used at installation was current.
+    kt_head_at: Timestamp,
+    revocations: Vec<RevocationRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ConsentVersion {
+    /// When this manifest stopped being the one in force.
+    replaced_at: Timestamp,
+    /// The digest of the statement that replaced it.
+    manifest: ConsentManifest,
+}
+
+fn rebuild(
+    principal: PrincipalId,
+    record: &BindingRecord,
+    earlier: &[ExternalRoleBinding],
+) -> Result<ExternalRoleBinding> {
+    let ControllerStatementBody::RoleBinding(binding) = &record.authorization.statement.body else {
+        return Err(Outcome::Malformed.into());
+    };
+    let evidence = &record.evidence;
+    let attestation = IdentityAttestation::from_signatures(
+        principal,
+        binding.key.clone(),
+        binding.validity_start,
+        binding.expiry,
+        evidence.controller_signature.clone(),
+        evidence.external_signature.clone(),
+        evidence.external_key_expiry,
+    )?;
+    let staleness = rtk_types::defaults::KT_MAX_STALENESS;
+    let mut built = match &binding.key {
+        KeyMaterial::ExternalEd25519(key) => ExternalRoleBinding::new_verified_ed25519(
+            principal,
+            binding.role,
+            attestation,
+            &record.set,
+            earlier,
+            &record.authorization,
+            key,
+            record.installed_at,
+            record.kt_head_at,
+            staleness,
+            evidence.external_key_expiry,
+            None,
+        )?,
+        KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } => {
+            let certificate = evidence
+                .openpgp_certificate
+                .as_deref()
+                .map(rtk_identity::OpenPgpCert::from_armored)
+                .transpose()
+                .map_err(|_| SdkError::Outcome(Outcome::SignatureInvalid))?;
+            let openpgp = match (&certificate, &binding.key) {
+                (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {
+                    Some((certificate, fingerprint.as_slice()))
+                }
+                _ => None,
+            };
+            let mut built = ExternalRoleBinding::new_verified_external(
+                principal,
+                binding.role,
+                attestation,
+                &record.set,
+                earlier,
+                &record.authorization,
+                openpgp,
+                record.installed_at,
+                record.kt_head_at,
+                staleness,
+                evidence.external_key_expiry,
+                None,
+            )?;
+            if let Some(armored) = &evidence.openpgp_certificate {
+                built.attach_openpgp_certificate(armored)?;
+            }
+            built
+        }
+        // Passkey bindings need the adopted WebAuthn verifier, which this build's endpoint
+        // does not carry; native keys are controller keys directly and are never bound.
+        KeyMaterial::Passkey { .. } => return Err(Outcome::CapabilityAbsent.into()),
+        KeyMaterial::Ed25519(_) => return Err(Outcome::PolicyDenied.into()),
+    };
+    for revocation in &record.revocations {
+        built.record_journaled_revocation(&revocation.statement, revocation.at)?;
+    }
+    Ok(built)
+}
+
+fn records(ctx: &Ctx<'_>) -> Result<Vec<BindingRecord>> {
+    let mut records: Vec<BindingRecord> = ctx
+        .tx
+        .scan::<BindingRecord>(kind::BINDING, &[])?
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect();
+    records.sort_by_key(|record| record.installed_at);
+    Ok(records)
+}
+
+/// The role bindings of `principal` this endpoint can verify: its own principal's installed
+/// bindings. Another principal's external controller keys verify only through bindings this
+/// endpoint holds, so without them its statements by external keys fail closed.
+pub(crate) fn live(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<ExternalRoleBinding>> {
+    if principal != ctx.principal()? {
+        return Ok(Vec::new());
+    }
+    let mut built = Vec::new();
+    for record in records(ctx)? {
+        match rebuild(principal, &record, &built) {
+            Ok(binding) => built.push(binding),
+            Err(error) => {
+                tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding no longer verifies");
+            }
+        }
+    }
+    Ok(built)
+}
+
+/// Controller keys of `principal` whose binding declares a `compromised-since` time.
+pub(crate) fn suspect(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+) -> Result<Vec<(ControllerKeyId, Timestamp)>> {
+    let mut suspect = Vec::new();
+    for binding in live(ctx, principal)? {
+        if let Some(since) = binding.compromised_since() {
+            suspect.push((binding.key().id()?, since));
+        }
+    }
+    Ok(suspect)
+}
+
+/// Keep the consent manifest a controller statement is about to replace, so a suspect range
+/// can return to the version in force before it (§4.11).
+pub(crate) fn retain_manifest(ctx: &Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
+    let key = [
+        ctx.now.as_millis().to_be_bytes().as_slice(),
+        &manifest.version.to_be_bytes(),
+    ]
+    .concat();
+    ctx.tx.put(
+        kind::CONSENT_HISTORY,
+        &key,
+        &ConsentVersion {
+            replaced_at: ctx.now,
+            manifest: manifest.clone(),
+        },
+    )
+}
+
+/// Return the consent manifest to the version in force when a compromised key's suspect range
+/// began, if a statement in that range loosened or replaced it (§4.11): a loosening in the
+/// range has no effect, and the manifest only narrows back.
+pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()> {
+    let mut since: Option<Timestamp> = None;
+    for record in &state.statements {
+        if record.state == StatementState::Suspect
+            && matches!(
+                record.statement.statement.body,
+                ControllerStatementBody::ConsentLoosen(_)
+                    | ControllerStatementBody::ConsentReplace(_)
+                    | ControllerStatementBody::BridgeOptIn { .. }
+            )
+            && ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+            && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?
+        {
+            since = Some(since.map_or(record.sequenced_at, |at| at.min(record.sequenced_at)));
+            ctx.tx.put(kind::SUSPECT_REVERTED, &record.digest, &())?;
+        }
+    }
+    let Some(since) = since else {
+        return Ok(());
+    };
+    // The manifest in force at `since` is the one the first replacement at or after it
+    // replaced.
+    let first = ctx
+        .tx
+        .scan::<ConsentVersion>(kind::CONSENT_HISTORY, &[])?
+        .into_iter()
+        .map(|(_, version)| version)
+        .filter(|version| version.replaced_at >= since)
+        .min_by_key(|version| version.replaced_at);
+    if let Some(version) = first {
+        tracing::warn!(target: "rtk_sdk", "consent manifest returned to its version before a suspect range");
+        ctx.tx
+            .put(kind::SINGLETON, b"consent-manifest", &version.manifest)?;
+    }
+    Ok(())
+}
+
+/// Install the binding a `RoleBinding` statement authorized, once it took effect, from the
+/// evidence held for it.
+pub(crate) fn install_authorized(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+) -> Result<()> {
+    let digest = statement.digest()?;
+    let evidence: BindingEvidence = ctx
+        .tx
+        .get(kind::BINDING_EVIDENCE, &digest)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let principal = ctx.principal()?;
+    let state = crate::identity_journal::state_of(ctx, principal)?;
+    let applied_at = state
+        .statements
+        .iter()
+        .find_map(|record| match record.state {
+            StatementState::Applied { at } if record.digest == digest => Some(at),
+            _ => None,
+        })
+        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+    // Verify against the set in force when the authorization was sequenced.
+    let set = state
+        .history
+        .iter()
+        .filter(|version| version.sequenced_at <= applied_at)
+        .max_by_key(|version| version.sequenced_at)
+        .map(|version| version.set.clone())
+        .unwrap_or(state.controller_set);
+    // A binding is live only at a fresh KT head; without one it is not installed (§4.11).
+    let kt_head_at = crate::facts::marks(ctx.tx)?
+        .kt_at
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let record = BindingRecord {
+        authorization: statement.clone(),
+        evidence,
+        set,
+        installed_at: ctx.now.max(applied_at),
+        kt_head_at,
+        revocations: Vec::new(),
+    };
+    let earlier = live(ctx, principal)?;
+    let binding = rebuild(principal, &record, &earlier)?;
+    ctx.tx.put(kind::BINDING, &binding.binding_id()?, &record)?;
+    ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
+    tracing::info!(target: "rtk_sdk", "external-key role binding installed");
+    Ok(())
+}
+
+/// The installed binding of `key`, with its stored record.
+fn find(
+    ctx: &Ctx<'_>,
+    key: ControllerKeyId,
+) -> Result<Option<([u8; 32], BindingRecord, ExternalRoleBinding)>> {
+    let principal = ctx.principal()?;
+    let mut earlier = Vec::new();
+    for (id, record) in ctx.tx.scan::<BindingRecord>(kind::BINDING, &[])? {
+        let binding = rebuild(principal, &record, &earlier)?;
+        if binding.key().id()? == key {
+            let id: [u8; 32] = id
+                .as_slice()
+                .try_into()
+                .map_err(|_| SdkError::Invalid("binding id"))?;
+            return Ok(Some((id, record, binding)));
+        }
+        earlier.push(binding);
+    }
+    Ok(None)
+}
+
+impl Endpoint {
+    /// Bind an external key to a controller or recovery role (§4.11): the controller set signs
+    /// the `RoleBinding` statement and both directions of the identity attestation are supplied.
+    /// The statement is an authority event of the principal's journal; the binding is installed
+    /// when it takes effect and is published in KT by the identity authority.
+    pub async fn bind_external_key(
+        &self,
+        client: &crate::BrokerClient,
+        authorization: SignedControllerStatement,
+        evidence: BindingEvidence,
+    ) -> Result<crate::ControllerWrite> {
+        let digest = authorization.digest()?;
+        let held = authorization.clone();
+        self.run(move |ctx| {
+            let ControllerStatementBody::RoleBinding(binding) = &held.statement.body else {
+                return Err(SdkError::Outcome(Outcome::Malformed));
+            };
+            if held.statement.principal != ctx.principal()?
+                || matches!(binding.key, KeyMaterial::Ed25519(_))
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            // The evidence must already form a well-shaped attestation; it is verified with the
+            // authorization when the statement takes effect.
+            IdentityAttestation::from_signatures(
+                held.statement.principal,
+                binding.key.clone(),
+                binding.validity_start,
+                binding.expiry,
+                evidence.controller_signature.clone(),
+                evidence.external_signature.clone(),
+                evidence.external_key_expiry,
+            )?;
+            ctx.tx.put(kind::BINDING_EVIDENCE, &digest, &evidence)
+        })
+        .await?;
+        self.submit_controller_statement(client, authorization)
+            .await
+    }
+
+    /// Revoke an installed external-key role binding (§4.7, §4.11). The revocation is an
+    /// authority event: it is journaled at the principal's sequencer first, then recorded here
+    /// with the journal's time, and statements the key signs after it are rejected; a declared
+    /// `compromised-since` time also makes its earlier statements in that range suspect.
+    pub async fn revoke_external_key(
+        &self,
+        client: &crate::BrokerClient,
+        key: ControllerKeyId,
+        proof: BindingRevocationProof,
+    ) -> Result<()> {
+        let requested_at = self.now();
+        let (principal, statement, id) = self
+            .run({
+                let proof = proof.clone();
+                move |ctx| {
+                    let (id, _record, mut binding) =
+                        find(ctx, key)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    let set = crate::identity_journal::current_controller_set(ctx)?;
+                    let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
+                        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                    let earlier = live(ctx, ctx.principal()?)?;
+                    let statement = match &proof {
+                        BindingRevocationProof::Controllers {
+                            statement,
+                            signatures,
+                        } => {
+                            binding.revoke_by_controllers(
+                                statement,
+                                signatures,
+                                &set,
+                                &earlier,
+                                requested_at,
+                                ctx.now.max(requested_at),
+                                requested_at,
+                                rtk_types::defaults::KT_MAX_STALENESS,
+                                None,
+                            )?;
+                            statement.clone()
+                        }
+                        BindingRevocationProof::DeviceAndRecovery {
+                            statement,
+                            device_signature,
+                            recovery_signature,
+                        } => {
+                            binding.revoke_by_device_and_recovery(
+                                statement,
+                                &facts.device_set(ctx.now)?,
+                                device_signature,
+                                recovery_signature,
+                                requested_at,
+                                ctx.now.max(requested_at),
+                            )?;
+                            statement.clone()
+                        }
+                        BindingRevocationProof::OpenPgp {
+                            certificate,
+                            revocation,
+                        } => {
+                            binding.revoke_by_openpgp(
+                                certificate,
+                                revocation,
+                                requested_at,
+                                ctx.now.max(requested_at),
+                            )?;
+                            binding.revocation_statement(binding.compromised_since())?
+                        }
+                    };
+                    Ok((ctx.principal()?, statement, id))
+                }
+            })
+            .await?;
+        let mut revocation_id = [0; 16];
+        revocation_id.copy_from_slice(&id[..16]);
+        let _: rtk_broker::wire::AuthorityAck = client
+            .request(
+                &rtk_broker::wire::RevokeSubmit {
+                    id: rtk_proto::RevocationId::from_bytes(revocation_id),
+                    target: rtk_proto::RevocationTarget::ExternalBinding { principal, key },
+                    compromised_since: statement.compromised_since,
+                    requested_at,
+                },
+                std::time::Duration::from_secs(20),
+            )
+            .await?;
+        self.run_changed(move |ctx| {
+            let mut record: BindingRecord = ctx
+                .tx
+                .get(kind::BINDING, &id)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if !record.revocations.iter().any(|old| old.proof == proof) {
+                record.revocations.push(RevocationRecord {
+                    proof,
+                    statement,
+                    at: requested_at,
+                });
+                ctx.tx.put(kind::BINDING, &id, &record)?;
+            }
+            crate::identity_journal::settle(ctx)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// This principal's installed external-key role bindings, rebuilt from their evidence.
+    pub async fn external_bindings(&self) -> Result<Vec<ExternalRoleBinding>> {
+        self.run(|ctx| live(ctx, ctx.principal()?)).await
+    }
+}

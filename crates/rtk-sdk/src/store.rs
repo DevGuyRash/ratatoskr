@@ -87,15 +87,24 @@ pub(crate) mod kind {
     pub const REMINDER: &str = "reminder";
     pub const EQUIVOCATION: &str = "equivocation";
     pub const PROPOSAL: &str = "proposal";
+    /// This principal's identity journal entries with their sequencer receipts, by
+    /// `principal ‖ position`.
+    pub const IDENTITY_JOURNAL: &str = "identity-journal";
+    /// Other principals' identity events received as broadcast notices, by
+    /// `principal ‖ position`.
+    pub const IDENTITY_NOTICE: &str = "identity-notice";
+    /// Statements whose local effect was applied, by digest, with the refusal if it failed.
+    pub const IDENTITY_EFFECT: &str = "identity-effect";
     /// Live pinned org roots, by org.
     pub const ORG_ROOT: &str = "org-root";
-    /// Current controller set for the local principal, when it differs from the
-    /// credential's bootstrap set.
-    pub const CONTROLLER: &str = "controller";
-    /// Pending controller changes, keyed by their signed statement digest.
-    pub const CONTROLLER_PENDING: &str = "controller-pending";
-    /// Controller statements already applied at this endpoint.
-    pub const CONTROLLER_STATEMENT: &str = "controller-statement";
+    /// Installed external-key role bindings, by binding ID.
+    pub const BINDING: &str = "binding";
+    /// Attestation evidence awaiting its `RoleBinding` statement, by statement digest.
+    pub const BINDING_EVIDENCE: &str = "binding-evidence";
+    /// Consent manifests replaced by controller statements, by replacement time.
+    pub const CONSENT_HISTORY: &str = "consent-history";
+    /// Suspect statements whose consent effect was reverted, by digest.
+    pub const SUSPECT_REVERTED: &str = "suspect-reverted";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
     /// Metadata for capabilities issued through the governance surface.
