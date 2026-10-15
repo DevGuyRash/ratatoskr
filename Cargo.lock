@@ -6227,6 +6227,7 @@ dependencies = [
  "hyper-util",
  "proptest",
  "rtk-api",
+ "rtk-broker",
  "rtk-codec",
  "rtk-crypto",
  "rtk-delivery",

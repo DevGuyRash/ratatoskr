@@ -32,6 +32,7 @@ rtk-env.workspace = true
 rtk-codec.workspace = true
 rtk-delivery.workspace = true
 rtk-retention.workspace = true
+rtk-broker.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 rtk-net.workspace = true
 rtk-kt.workspace = true
