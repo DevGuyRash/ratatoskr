@@ -112,7 +112,8 @@ fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::Autho
                 rtk_proto::AuthorityEvent::PolicyGeneration { .. }
                 | rtk_proto::AuthorityEvent::ConsentFilterChange { .. }
                 | rtk_proto::AuthorityEvent::ControllerSetChange(_)
-                | rtk_proto::AuthorityEvent::ControllerVeto(_),
+                | rtk_proto::AuthorityEvent::ControllerVeto(_)
+                | rtk_proto::AuthorityEvent::IdentityRecord { .. },
             ) => None,
             crate::AuthorityChange::Core(event) => Some((entry.head, event)),
             _ => None,
@@ -130,6 +131,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
             op,
             wire::ops::AUTHORITY_HEADS
                 | wire::ops::PRINCIPAL_AUTHORITY_HEADS
+                | wire::ops::IDENTITY_LOG
                 | wire::ops::LINK_DIAGNOSTIC
         )
     {
@@ -2131,6 +2133,21 @@ where
             let filter: wire::ConsentFilterSubmit = frame.open()?;
             let ack = crate::authority::consent_filter(shared, &caller, filter).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
+            let submit: wire::IdentitySubmit = frame.open()?;
+            let receipt = crate::identity::submit(shared, &caller, submit).await?;
+            Ok(vec![Frame::wrap(0, &receipt)?])
+        }
+        (AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
+            let read: wire::IdentityLogRead = frame.open()?;
+            let log = crate::identity::log(shared, &caller, read).await?;
+            Ok(vec![Frame::wrap(0, &log)?])
+        }
+        (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
+            let publish: wire::KtPublish = frame.open()?;
+            let published = crate::identity::publish_kt(shared, publish).await?;
+            Ok(vec![Frame::wrap(0, &published)?])
         }
         _ if is_core(&cap, &op) => Err(BrokerError::refused(Outcome::Malformed)),
         _ => {

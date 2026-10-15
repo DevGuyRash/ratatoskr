@@ -52,6 +52,8 @@ pub(crate) struct AuthorityData {
     pub(crate) card: Option<crate::authority::StoredCard>,
     pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
     pub(crate) delivery: Option<crate::delivery_outcome::DeliveryHistory>,
+    /// The sequencer's time for a principal identity event: its objection window starts here.
+    pub(crate) sequenced_at: Option<Timestamp>,
 }
 
 #[derive(Serialize, Deserialize)]

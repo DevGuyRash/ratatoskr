@@ -15,8 +15,12 @@
 //! (socketless members through frame sinks), §17.5 (feeds of Listed transparent spaces),
 //! §18.1–§18.3 and §18.6–§18.7 (federation by peering: forwarding to a space's one sequencer,
 //! handle resolution through the hosting peer's KT, revocations first, route headers and
-//! message-ID deduplication; sequencer leases and generations), §19 (the authority and
-//! execution-evidence journals, startup repair, restore and its two fail-closed modes),
+//! message-ID deduplication; sequencer leases and generations), §4.6 and §12.9 (each
+//! principal's identity journal: controller-set changes, one-key high-risk statements, vetoes
+//! and recovery announcements committed journal-first with the sequencer's time, read back by
+//! the principal's devices), §7.6 (identity-authority KT publications by compare-and-set),
+//! §19 (the authority and execution-evidence journals, startup repair, restore and its two
+//! fail-closed modes),
 //! Appendix A (the broker as the MLS delivery service, reading framing only).
 //!
 //! # Public API
@@ -59,6 +63,7 @@ mod feed;
 #[cfg(feature = "gateway-links")]
 pub mod gateway;
 mod hub;
+mod identity;
 mod journal;
 mod keys;
 mod kt;

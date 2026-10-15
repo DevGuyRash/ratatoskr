@@ -110,6 +110,18 @@ pub mod ops {
     pub const APPROVED_BUDGET_SETTLE: &str = "budget.settle-approved";
     pub const BUDGET_SETTLE: &str = "budget.settle";
     pub const BUDGET_SETTLED: &str = "budget.settled";
+    /// [`IdentitySubmit`](super::IdentitySubmit).
+    pub const IDENTITY_SUBMIT: &str = "authority.identity";
+    /// [`IdentityReceipt`](super::IdentityReceipt).
+    pub const IDENTITY_RECEIPT: &str = "authority.identity-receipt";
+    /// [`IdentityLogRead`](super::IdentityLogRead).
+    pub const IDENTITY_LOG: &str = "authority.identity-log";
+    /// [`IdentityLog`](super::IdentityLog).
+    pub const IDENTITY_LOG_RESULT: &str = "authority.identity-log-result";
+    /// [`KtPublish`](super::KtPublish).
+    pub const KT_PUBLISH: &str = "authority.kt-publish";
+    /// [`KtPublished`](super::KtPublished).
+    pub const KT_PUBLISHED: &str = "authority.kt-published";
 }
 
 /// The capability authority submissions travel under.
@@ -590,6 +602,12 @@ frame_body!(
     ops::APPROVAL_CONSUMPTION_STATUS
 );
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
+frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
+frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
+frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);
+frame_body!(IdentityLog, AUTHORITY_CAP, ops::IDENTITY_LOG_RESULT);
+frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
+frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
@@ -597,6 +615,125 @@ frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardUnlist, AUTHORITY_CAP, ops::CARD_UNLIST);
 frame_body!(CardAck, AUTHORITY_CAP, ops::CARD_ACK);
+
+/// A principal identity event submitted by one of the principal's own devices (§4.6, §12.9):
+/// a controller-set change or one-key high-risk statement
+/// ([`AuthorityEvent::ControllerSetChange`](rtk_proto::AuthorityEvent::ControllerSetChange)), a
+/// controller veto ([`ControllerVeto`](rtk_proto::AuthorityEvent::ControllerVeto)), or a device,
+/// recovery-signer or identity-authority veto or recovery announcement
+/// ([`IdentityRecord`](rtk_proto::AuthorityEvent::IdentityRecord)). It is committed
+/// journal-first under the principal's scope (§19); the broker evaluates no window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySubmit {
+    /// The event.
+    pub event: rtk_proto::AuthorityEvent,
+}
+
+/// Where and when the principal's sequencer journaled an identity event. The objection window
+/// of a statement starts at `sequenced_at`, never at a signer's timestamp (§4.11, §12.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySequenced {
+    /// The principal whose journal holds the event.
+    pub principal: PrincipalId,
+    /// The event's position in that journal.
+    pub position: u64,
+    /// The event's journal deduplication digest
+    /// ([`AuthorityEvent::dedup_key`](rtk_proto::AuthorityEvent::dedup_key)).
+    pub event: [u8; 32],
+    /// The sequencer's time for the position.
+    pub sequenced_at: Timestamp,
+}
+
+impl rtk_proto::Statement for IdentitySequenced {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.identity-sequenced",
+            rtk_crypto::KeyClass::Broker,
+        )
+    }
+}
+
+/// The broker-signed receipt of a journaled identity event; a retry of the same event returns
+/// the receipt of its first commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityReceipt {
+    /// The signed receipt.
+    pub receipt: Signed<IdentitySequenced>,
+}
+
+/// Read the caller's own principal identity journal after a position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityLogRead {
+    /// The principal; only its own devices may read it.
+    pub principal: PrincipalId,
+    /// The last position the reader holds.
+    pub after: u64,
+}
+
+/// One journaled identity event with its receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityLogEntry {
+    /// The broker-signed receipt.
+    pub receipt: Signed<IdentitySequenced>,
+    /// The event.
+    pub event: rtk_proto::AuthorityEvent,
+}
+
+/// A page of the principal's identity journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityLog {
+    /// The identity events in the page, in journal order.
+    pub entries: Vec<IdentityLogEntry>,
+    /// The last journal position the page covered; read on from here.
+    pub through: u64,
+}
+
+/// A principal's KT entry, published by its org's identity authority (§4.1, §7.6). It replaces
+/// exactly the entry whose digest it names, so an older publication can never roll a device or
+/// controller set back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtPublication {
+    /// The principal's org.
+    pub org: OrgId,
+    /// The new entry.
+    pub entry: rtk_kt::KtEntry,
+    /// The digest ([`kt_entry_digest`]) of the entry it replaces; `None` for the first one.
+    pub previous: Option<[u8; 32]>,
+    /// When the identity authority issued it.
+    pub issued_at: Timestamp,
+}
+
+impl rtk_proto::Statement for KtPublication {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.kt-publication",
+            rtk_crypto::KeyClass::IdentityAuthority,
+        )
+    }
+}
+
+/// The digest a [`KtPublication`] names its predecessor by.
+pub fn kt_entry_digest(entry: &rtk_kt::KtEntry) -> BrokerResult<[u8; 32]> {
+    Ok(tagged_digest("ratatoskr.broker.kt-entry", entry)?)
+}
+
+/// Submit an identity-authority-signed KT publication through any authenticated session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtPublish {
+    /// The signed publication.
+    pub publication: Signed<KtPublication>,
+}
+
+/// The KT head after a publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtPublished {
+    /// The log size.
+    pub size: u64,
+    /// The log root.
+    pub root: [u8; 32],
+    /// The digest of the published entry, which the next publication names.
+    pub entry: [u8; 32],
+}
 
 /// A pinned org: its root and the identity-authority key certificates principals' credentials
 /// are verified with. Configured as RCE files.
