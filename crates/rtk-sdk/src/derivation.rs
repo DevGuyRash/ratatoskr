@@ -409,7 +409,9 @@ fn prepare(
                     })
             })
         };
-        if (weaker && !permits("declassify")) || (plan.projection && !permits("project")) {
+        if ((!new_fork || weaker) && !permits("declassify"))
+            || (plan.projection && !permits("project"))
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         let bytes = crate::receive::message_body(ctx.tx, source, reference.seq)?
