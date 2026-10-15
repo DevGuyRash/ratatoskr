@@ -684,6 +684,30 @@ fn apply_routine(
     Ok(ControllerWrite::Applied)
 }
 
+/// Refuse a statement whose local effect could not apply now: a loosening or replacement that
+/// names a manifest version other than the one in force fails its compare-and-set before it is
+/// journaled (§12.9).
+pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
+    let current = || -> Result<ConsentManifest> {
+        ctx.tx
+            .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))
+    };
+    match &statement.statement.body {
+        ControllerStatementBody::ConsentLoosen(manifest) => {
+            rtk_policy::compare_and_set_loosen(&current()?, manifest.clone())?;
+        }
+        ControllerStatementBody::ConsentReplace(manifest) => {
+            let old = current()?;
+            if manifest.principal != old.principal || manifest.base_version != Some(old.version) {
+                return Err(SdkError::Outcome(Outcome::CasConflict));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The local effect of a controller statement that took effect (§12.9): a consent narrowing,
 /// loosening or replacement, a bridge opt-in, a derivative relaxation. A set change takes
 /// effect through the replayed controller set, a role binding through the binding store, and a

@@ -428,6 +428,9 @@ impl Endpoint {
                 match submission {
                     Submission::Statement(digest) => {
                         write_of(&state, digest)?;
+                        if let IdentityEvent::Statement(statement) = &check {
+                            crate::governance::check_effect(ctx, statement)?;
+                        }
                     }
                     Submission::Veto(target) if !stopped(&state, target) => {
                         return Err(Outcome::PolicyDenied.into());
