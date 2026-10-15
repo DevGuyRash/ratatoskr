@@ -2148,8 +2148,11 @@ where
         (AUTHORITY_CAP, wire::ops::KT_READ) => {
             let read: wire::KtRead = frame.open()?;
             let kt = shared.kt.clone();
-            let entry = run_compute(shared, move || Ok(kt.entry(read.principal))).await?;
-            Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry })?])
+            let (entry, size) = run_compute(shared, move || {
+                Ok((kt.entry(read.principal), kt.head().size))
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
         }
         (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
             let publish: wire::KtPublish = frame.open()?;

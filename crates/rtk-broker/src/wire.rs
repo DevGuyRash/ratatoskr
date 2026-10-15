@@ -749,11 +749,14 @@ pub struct KtRead {
     pub principal: PrincipalId,
 }
 
-/// A principal's current KT entry, if the log holds one.
+/// A principal's current KT entry, if the log holds one, and the log's size: the position the
+/// next publication takes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KtCurrent {
     /// The entry.
     pub entry: Option<rtk_kt::KtEntry>,
+    /// The log's size.
+    pub size: u64,
 }
 
 /// A pinned org: its root and the identity-authority key certificates principals' credentials
