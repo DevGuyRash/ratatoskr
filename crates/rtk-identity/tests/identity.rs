@@ -739,8 +739,8 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         DurationMs::from_hours(72),
         &[],
         None,
-        None,
-        None,
+        &[],
+        &[],
         &device_set,
         &[],
         &[],
@@ -768,8 +768,8 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         DurationMs::from_hours(72),
         &[],
         None,
-        Some((&stranger_veto, Timestamp::from_millis(2))),
-        None,
+        &[(stranger_veto.clone(), Timestamp::from_millis(2))],
+        &[],
         &device_set,
         &[],
         &[],
@@ -788,8 +788,8 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         DurationMs::from_hours(72),
         &[],
         None,
-        None,
-        None,
+        &[],
+        &[],
         &device_set,
         &[match pending.clone() {
             ControllerEvaluation::Pending(pending) => pending,
@@ -906,8 +906,8 @@ fn pending_controller_keys_cannot_sign_high_risk_statements() {
             DurationMs::from_hours(72),
             &[],
             None,
-            None,
-            None,
+            &[],
+            &[],
             &device_set,
             &[pending],
             &[],
@@ -1020,8 +1020,8 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
             (unsigned_competing, Timestamp::from_millis(3)),
         ],
         None,
-        None,
-        None,
+        &[],
+        &[],
         &device_set,
         &[PendingChange {
             principal,
@@ -1062,8 +1062,8 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
                 (competing_veto.clone(), Timestamp::from_millis(3)),
             ],
             None,
-            None,
-            None,
+            &[],
+            &[],
             &device_set,
             &[PendingChange {
                 principal,
@@ -1820,8 +1820,8 @@ fn recovery_veto_survives_replay_after_the_window() {
         evaluate_recovery(
             event.clone(),
             Timestamp::from_millis(101),
-            Some((&veto, Timestamp::from_millis(101))),
-            None,
+            &[(veto.clone(), Timestamp::from_millis(101))],
+            &[],
             &device_set,
         )
         .unwrap(),
@@ -1839,8 +1839,8 @@ fn recovery_veto_survives_replay_after_the_window() {
                 event
                     .window_ends()
                     .saturating_add(DurationMs::from_millis(1)),
-                Some((&veto, veto_at)),
-                None,
+                &[(veto.clone(), veto_at)],
+                &[],
                 &device_set
             )
             .unwrap(),
@@ -1851,8 +1851,8 @@ fn recovery_veto_survives_replay_after_the_window() {
         evaluate_recovery(
             event,
             Timestamp::from_millis(100 + 24 * 3_600_000 + 1),
-            Some((&veto, Timestamp::from_millis(101))),
-            None,
+            &[(veto.clone(), Timestamp::from_millis(101))],
+            &[],
             &device_set,
         ),
         Ok(RecoveryDecision::Vetoed)

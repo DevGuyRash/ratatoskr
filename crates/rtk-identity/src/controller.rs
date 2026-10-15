@@ -613,44 +613,47 @@ fn has_authority_veto(
     signed.verify(&certificate.key).is_ok()
 }
 
+/// Whether any of `vetoes` is a device veto of `change_digest`, sequenced inside `window` and
+/// signed by a device that is active in the authenticated set. Every candidate is checked, so a
+/// forged or late veto never masks a valid one.
 pub(crate) fn has_device_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
+    vetoes: &[(Signed<DeviceControllerVeto>, Timestamp)],
     device_set: &DeviceSet,
     now: Timestamp,
     window: &Range<Timestamp>,
 ) -> bool {
-    let Some((signed, veto_at)) = veto else {
-        return false;
-    };
-    window.contains(&veto_at)
-        && veto_at <= now
-        && signed.statement.principal == principal
-        && signed.statement.change == change_digest
-        && device_set
-            .active_device_keys()
-            .any(|key| signed.verify(&key).is_ok())
+    vetoes.iter().any(|(signed, veto_at)| {
+        window.contains(veto_at)
+            && *veto_at <= now
+            && signed.statement.principal == principal
+            && signed.statement.change == change_digest
+            && device_set
+                .active_device_keys()
+                .any(|key| signed.verify(&key).is_ok())
+    })
 }
 
+/// Whether any of `vetoes` is a veto of `change_digest` by the enrolled recovery signer,
+/// sequenced inside `window`.
 pub(crate) fn has_recovery_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
+    vetoes: &[(Signed<RecoveryControllerVeto>, Timestamp)],
     device_set: &DeviceSet,
     now: Timestamp,
     window: &Range<Timestamp>,
 ) -> bool {
-    let Some((signed, veto_at)) = veto else {
-        return false;
-    };
-    window.contains(&veto_at)
-        && veto_at <= now
-        && signed.statement.principal == principal
-        && signed.statement.change == change_digest
-        && device_set
-            .recovery_key()
-            .is_some_and(|key| signed.verify(&key).is_ok())
+    vetoes.iter().any(|(signed, veto_at)| {
+        window.contains(veto_at)
+            && *veto_at <= now
+            && signed.statement.principal == principal
+            && signed.statement.change == change_digest
+            && device_set
+                .recovery_key()
+                .is_some_and(|key| signed.verify(&key).is_ok())
+    })
 }
 
 /// Evaluates a signed controller-set change under path 1 (threshold) or path 2 (one key plus
@@ -671,8 +674,8 @@ pub fn evaluate_controller_change(
         &OrgRoot,
         Timestamp,
     )>,
-    device_veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
-    recovery_veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
+    device_vetoes: &[(Signed<DeviceControllerVeto>, Timestamp)],
+    recovery_vetoes: &[(Signed<RecoveryControllerVeto>, Timestamp)],
     device_set: &DeviceSet,
     pending: &[PendingChange],
     bindings: &[ExternalRoleBinding],
@@ -753,15 +756,21 @@ pub fn evaluate_controller_change(
             kt_head_at,
             kt_max_staleness,
             verifier,
-        )? || has_device_veto(owner, change_digest, device_veto, device_set, now, &window)
-            || has_recovery_veto(
-                owner,
-                change_digest,
-                recovery_veto,
-                device_set,
-                now,
-                &window,
-            )
+        )? || has_device_veto(
+            owner,
+            change_digest,
+            device_vetoes,
+            device_set,
+            now,
+            &window,
+        ) || has_recovery_veto(
+            owner,
+            change_digest,
+            recovery_vetoes,
+            device_set,
+            now,
+            &window,
+        )
     };
     let mut competing_veto = false;
     for open in pending {
@@ -842,8 +851,8 @@ pub fn evaluate_high_risk_statement(
         &OrgRoot,
         Timestamp,
     )>,
-    device_veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
-    recovery_veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
+    device_vetoes: &[(Signed<DeviceControllerVeto>, Timestamp)],
+    recovery_vetoes: &[(Signed<RecoveryControllerVeto>, Timestamp)],
     device_set: &DeviceSet,
     pending: &[PendingChange],
     bindings: &[ExternalRoleBinding],
@@ -909,8 +918,8 @@ pub fn evaluate_high_risk_statement(
             kt_head_at,
             kt_max_staleness,
             verifier,
-        )? || has_device_veto(owner, digest, device_veto, device_set, now, &window)
-            || has_recovery_veto(owner, digest, recovery_veto, device_set, now, &window)
+        )? || has_device_veto(owner, digest, device_vetoes, device_set, now, &window)
+            || has_recovery_veto(owner, digest, recovery_vetoes, device_set, now, &window)
     };
     if vetoed {
         return Ok(StatementEvaluation::Vetoed);
