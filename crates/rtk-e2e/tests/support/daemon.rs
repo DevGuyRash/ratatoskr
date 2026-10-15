@@ -268,6 +268,7 @@ async fn canonical(backend: super::common::Backend) {
                 principal: None,
                 display_name: name.into(),
                 org: Some(bootstrap.anchor.org),
+                link: None,
             })
             .await;
         if !matches!(response.reply, Reply::Completed { .. }) {
