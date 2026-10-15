@@ -87,6 +87,8 @@ pub(crate) mod kind {
     pub const REMINDER: &str = "reminder";
     pub const EQUIVOCATION: &str = "equivocation";
     pub const PROPOSAL: &str = "proposal";
+    /// Live pinned org roots, by org.
+    pub const ORG_ROOT: &str = "org-root";
     /// Current controller set for the local principal, when it differs from the
     /// credential's bootstrap set.
     pub const CONTROLLER: &str = "controller";

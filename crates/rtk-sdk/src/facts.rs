@@ -373,9 +373,8 @@ pub(crate) fn record(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    let root = trust.root(facts.credential.statement.org)?;
     let credential =
-        rtk_identity::verify_principal_credential(&facts.credential, &facts.authority, root, now)?;
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
     facts.device_set(now)?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin

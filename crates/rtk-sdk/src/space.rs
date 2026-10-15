@@ -2282,6 +2282,11 @@ pub(crate) fn check_admission(
     if !record.policy.holds(committer.principal, right) {
         return Err(Outcome::PolicyDenied.into());
     }
+    // An org whose root is compromised has its admissions treated as stale until it is
+    // re-pinned out of band (§18.6); so does a credential its live root no longer certifies.
+    for facts in [&candidate_facts, &committer_facts] {
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+    }
     if record.policy.kind == SpaceKind::Group {
         crate::posture::floor(
             tx,

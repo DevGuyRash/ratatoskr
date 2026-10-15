@@ -423,6 +423,11 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(error.outcome()));
                 }
             }
+            crate::trust::ORG_ROOT_CONTROL if !history_only && !own => {
+                if let Err(error) = crate::trust::receive(ctx, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
+                }
+            }
             crate::governance::ROLE_CONTROL if !history_only => {
                 if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
                 {

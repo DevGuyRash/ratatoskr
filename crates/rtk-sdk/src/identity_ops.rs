@@ -340,7 +340,7 @@ impl Endpoint {
         let handle = rtk_identity::normalize_handle(&raw)?;
         self.run(move |ctx| {
             for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(crate::store::kind::PEER, &[])? {
-                let root = ctx.inner.trust.root(facts.credential.statement.org)?;
+                let root = crate::trust::root(ctx, facts.credential.statement.org)?;
                 if root.namespace() != Some(handle.org.as_str()) { continue; }
                 let proof = facts.kt.iter().filter(|proof| matches!(&proof.lookup.identifier, rtk_kt::LookupIdentifier::Handle(name) if name == &handle.as_str())).max_by_key(|proof| proof.lookup.head.size);
                 let Some(proof) = proof else { continue; };

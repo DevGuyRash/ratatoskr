@@ -134,6 +134,7 @@ pub mod secret_gate;
 mod space;
 pub mod space_management;
 mod store;
+mod trust;
 mod verification;
 mod wss;
 
@@ -213,4 +214,5 @@ pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpaceState, Welcome,
 };
+pub use trust::OrgRootStatement;
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};
