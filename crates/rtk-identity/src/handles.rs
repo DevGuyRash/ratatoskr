@@ -419,8 +419,10 @@ pub struct RenameEvent {
     pub initiator: RenameInitiator,
 }
 
-/// A domain-separated signature produced by one side of an external-key attestation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A domain-separated signature produced by one side of an external-key attestation. It is
+/// evidence only: an attestation built from it confers nothing until both directions verify.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AttestationSignature {
     /// Native Ed25519 evidence.
     Ed25519(Signature),

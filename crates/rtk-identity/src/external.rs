@@ -172,6 +172,19 @@ impl ExternalRoleBinding {
         Ok(())
     }
 
+    /// Re-apply a revocation this principal's sequencer journaled after it was verified. It can
+    /// only end the binding and narrow what its key's statements count for, never extend it, so
+    /// a replay needs no signer that may since have left the device set.
+    pub fn record_journaled_revocation(
+        &mut self,
+        statement: &BindingRevocation,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.check_revocation(statement, at, at)?;
+        self.record_revocation(at, statement.compromised_since);
+        Ok(())
+    }
+
     /// Revocation needs the current controller set's change threshold. Signature IDs are
     /// deduplicated; a duplicate key or signature can never manufacture a threshold.
     #[allow(clippy::too_many_arguments)]
