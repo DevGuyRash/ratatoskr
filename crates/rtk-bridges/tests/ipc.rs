@@ -750,6 +750,9 @@ impl rtk_sdk::BlobTransport for UnavailableMailBlobs {
     async fn put(&self, _: SpaceId, _: [u8; 32], _: u32, _: Vec<u8>) -> rtk_sdk::Result<()> {
         Err(Outcome::TargetUnavailable.into())
     }
+    async fn seal(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<()> {
+        Err(Outcome::TargetUnavailable.into())
+    }
     async fn get(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<Vec<u8>> {
         Err(Outcome::TargetUnavailable.into())
     }
