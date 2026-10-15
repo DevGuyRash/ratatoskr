@@ -90,6 +90,10 @@ mod implementation {
         collections::{BTreeMap, BTreeSet},
         io::Write,
         path::{Path, PathBuf},
+        sync::{
+            Mutex, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
     use tokio::io::AsyncReadExt;
@@ -225,6 +229,10 @@ mod implementation {
         arguments: Vec<u8>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
+        /// The proxy's pending request has its one decision: a permit or a refusal.
+        decided: AtomicBool,
+        /// Why the gate refused a use it never sent, as the typed outcome.
+        refused: Mutex<Option<Outcome>>,
     }
     impl ExternalSystem for ProxyEffect<'_> {
         fn declaration(&self) -> ExternalDeclaration {
@@ -257,13 +265,19 @@ mod implementation {
                 Ok(call) => call,
                 Err(error) => {
                     if let Some(proxy) = &self.proxy {
+                        self.decided.store(true, Ordering::SeqCst);
                         let _ = proxy.refuse(error.outcome()).await;
                     }
+                    *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(error.outcome());
                     return CallResult::NotSent;
                 }
             };
             let reply = match &self.proxy {
-                Some(proxy) => proxy.authorize(call).await,
+                Some(proxy) => {
+                    self.decided.store(true, Ordering::SeqCst);
+                    proxy.authorize(call).await
+                }
                 None => self
                     .binding
                     .peer
@@ -311,10 +325,46 @@ mod implementation {
         }
     }
 
+    /// One intercepted request of a confined run: journal it, ask the custodian through the
+    /// proxy and return the custodian's typed outcome. The proxy gets exactly one decision for
+    /// the request: the custodian's answer once the use was permitted, otherwise this refusal.
     async fn execute_request(
         binding: &Binding,
         proxy: ProxyConnection,
         request: HttpUse,
+        client: &rtk_sdk::BrokerClient,
+    ) -> Result<()> {
+        let content = match request.encode() {
+            Ok(content) => content,
+            Err(error) => {
+                let error = domain(error);
+                let _ = proxy.refuse(error.outcome()).await;
+                return Err(error);
+            }
+        };
+        let system = ProxyEffect {
+            binding,
+            proxy: Some(proxy.clone()),
+            arguments: content.clone(),
+            content: Some(content.clone()),
+            target: request.origin,
+            client,
+            decided: AtomicBool::new(false),
+            refused: Mutex::new(None),
+        };
+        let result = Box::pin(perform_request(binding, &system, content, client)).await;
+        if let Err(error) = &result
+            && !system.decided.load(Ordering::SeqCst)
+        {
+            let _ = proxy.refuse(error.outcome()).await;
+        }
+        result
+    }
+
+    async fn perform_request(
+        binding: &Binding,
+        system: &ProxyEffect<'_>,
+        content: Vec<u8>,
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
         client
@@ -337,7 +387,6 @@ mod implementation {
             .now()
             .saturating_add(DurationMs::from_secs(30))
             .min(binding.record.policy.expires);
-        let content = request.encode().map_err(domain)?;
         let capability = binding
             .endpoint
             .request_capability(
@@ -354,7 +403,7 @@ mod implementation {
                     space: binding.record.space,
                     thread: info.main_thread,
                     op: "secret.use".into(),
-                    args: content.clone(),
+                    args: content,
                     capability,
                     deadline,
                     parent: None,
@@ -378,17 +427,22 @@ mod implementation {
             .claim(client, binding.record.space, id, rtk_types::Generation(1))
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect claim"))?;
-        let system = ProxyEffect {
-            binding,
-            proxy: Some(proxy),
-            arguments: content.clone(),
-            content: Some(content),
-            target: request.origin,
-            client,
+        let outcome = match Box::pin(runner.run(client, binding.record.space, id, system)).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A use the gate refused before sending ends the attempt as not sent; the
+                // caller learns the gate's typed refusal, not the runner's retry outcome.
+                let refused = system
+                    .refused
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                return Err(Error::refused(
+                    refused.unwrap_or_else(|| error.outcome()),
+                    "secret effect runner",
+                ));
+            }
         };
-        let outcome = Box::pin(runner.run(client, binding.record.space, id, &system))
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect runner"))?;
         match outcome {
             rtk_sdk::EffectOutcome::Done { response, .. } => {
                 let answer: rtk_custodian::protocol::UseAnswer =
@@ -400,11 +454,29 @@ mod implementation {
                 }
                 Ok(())
             }
+            // The custodian's definite refusal (budget, rate, policy, revocation, expiry)
+            // is the run's outcome, in the PRD's exact words.
+            rtk_sdk::EffectOutcome::FailedDefinite { response, .. } => {
+                let answer: rtk_custodian::protocol::UseAnswer =
+                    rtk_codec::from_slice(&response.body)
+                        .map_err(|_| Error::malformed("secret effect answer"))?;
+                match answer.result {
+                    UseResult::Refused(outcome) => {
+                        Err(Error::refused(outcome, "custodian refused the secret use"))
+                    }
+                    UseResult::Done { .. } => Err(Error::malformed("secret effect answer")),
+                }
+            }
             rtk_sdk::EffectOutcome::OutcomeUnknown { reason } => Err(Error::refused(
                 Outcome::OutcomeUnknown { reason },
                 "secret effect outcome",
             )),
-            _ => Err(Error::refused(Outcome::Failed, "secret effect refused")),
+            rtk_sdk::EffectOutcome::Recovered { .. } | rtk_sdk::EffectOutcome::Abandoned => {
+                Err(Error::refused(
+                    Outcome::Failed,
+                    "secret effect ended without this run's call",
+                ))
+            }
         }
     }
 
@@ -527,6 +599,8 @@ mod implementation {
                 arguments: rtk_codec::to_vec(&input.args).map_err(domain)?,
                 target,
                 client: &client,
+                decided: AtomicBool::new(false),
+                refused: Mutex::new(None),
             };
             let outcome = runner
                 .run(&client, input.space, input.request, &system)
@@ -738,7 +812,7 @@ mod implementation {
                     ready = &mut pending => {
                         let ready = ready.map_err(|_| Error::refused(Outcome::Failed, "proxy request task"))??;
                         if !ready.credential_required { proxy.refuse(Outcome::SecretUseDenied { reason: None }).await?; }
-                        else if let Err(error) = Box::pin(execute_request(&binding, proxy.clone(), ready.request, &client)).await { let _ = proxy.refuse(error.outcome()).await; return Err(error); }
+                        else { Box::pin(execute_request(&binding, proxy.clone(), ready.request, &client)).await?; }
                         pending = next_request(proxy.clone());
                     },
                     bytes = output.read(&mut buffer) => {

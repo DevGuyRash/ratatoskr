@@ -255,6 +255,34 @@ async fn run_secret(backend: common::Backend) {
     );
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].handle.decode().unwrap().id(), handle);
+    // The second use spends the slice's last unit. The third is refused by the custodian and
+    // the run reports that exact outcome, not a generic failure (§7.11 partitioned budgets).
+    let use_once = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+    let once = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        use_once,
+        "tool",
+        &pinned,
+    ];
+    let (status, response) = fixture.daemon.cli(&once, None).await;
+    assert!(status.success(), "second use: {response}");
+    assert_eq!(fixture.api.authorized(), 2);
+    let (status, response) = fixture.daemon.cli(&once, None).await;
+    assert!(!status.success());
+    assert_eq!(
+        response["reply"]["outcome"], "secret-budget-exhausted",
+        "third use: {response}"
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        2,
+        "an exhausted budget sends nothing"
+    );
     secret::scan_endpoint(&scanner, endpoint_pid);
     fixture.stop().await;
     let mut files = 0;

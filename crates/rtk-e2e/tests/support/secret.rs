@@ -148,7 +148,7 @@ impl Fixture {
         metadata["policy"]["require_charged"] = false.into();
         metadata["policy"]["acknowledgments"] =
             serde_json::json!(["acknowledged: reveal-equivalent"]);
-        metadata["policy"]["contained_uses"] = serde_json::json!([{"form":{"kind":"http-header","name":"authorization"},"destination":{"kind":"origin","origin":self.api.origin(),"method":"GET","path_prefix":"/resource"},"rate":{"uses":2,"per":60_000}}]);
+        metadata["policy"]["contained_uses"] = serde_json::json!([{"form":{"kind":"http-header","name":"authorization"},"destination":{"kind":"origin","origin":self.api.origin(),"method":"GET","path_prefix":"/resource"},"rate":{"uses":10,"per":60_000}}]);
         let _: SecretMetadataInput = serde_json::from_value(metadata.clone())
             .expect("fixture uses the public secret metadata contract");
         let (status, response) = self
