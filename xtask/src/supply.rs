@@ -101,6 +101,10 @@ pub fn auditable(cargo: &Path, root: &Path, target: &Path) -> Result<Vec<PathBuf
         .arg(target))?;
     let executables = executables(&output.stdout)?;
     for binary in &executables {
+        let binary_size = std::fs::metadata(binary)
+            .map_err(|e| format!("cannot measure {} for audit: {e}", binary.display()))?
+            .len()
+            .max(1);
         let mut command = Command::new(cargo);
         command
             .current_dir(root)
@@ -109,7 +113,10 @@ pub fn auditable(cargo: &Path, root: &Path, target: &Path) -> Result<Vec<PathBuf
         for advisory in &advisory_ignores {
             command.args(["--ignore", advisory]);
         }
-        let audit = run(command.arg("bin").arg(binary))?;
+        let audit = run(command
+            .args(["bin", "--max-binary-size"])
+            .arg(binary_size.to_string())
+            .arg(binary))?;
         let embedded = format!("Found 'cargo auditable' data in {} (", binary.display());
         if !String::from_utf8_lossy(&audit.stderr)
             .lines()
