@@ -122,6 +122,11 @@ pub async fn dispatch(
             .await
         }
         (OperationId::SpacePolicySetEnvelope, Request::SpacePolicySetEnvelope(input)) => {
+            endpoint
+                .endpoint()
+                .check_space_administration(input.space)
+                .await
+                .map_err(domain)?;
             // Complete envelope edits include trigger/auditor options and therefore use the
             // SDK's freshness gate. The dedicated protective legal-hold path remains usable
             // before feeds are available (PRD §8.3).

@@ -87,7 +87,8 @@ async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api()
         daemon.call::<ops::SpacePolicySetEnvelope>(&envelope).await,
         Outcome::PolicyInputStale,
     );
-    fresh_authority(&daemon).await;
+    // The envelope operation synchronized real authority heads. Keep those monotonic
+    // observations rather than replacing them with the fixture's initial zero heads.
     let held = completed(
         daemon
             .call::<ops::SpaceLegalHoldApply>(&LegalHoldRequest {
@@ -110,7 +111,6 @@ async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api()
             .await,
         Outcome::PolicyDenied,
     );
-    fresh_authority(&daemon).await;
     let mut update: SpaceUpdateRequest =
         serde_json::from_value(serde_json::json!({ "space": space.space, "if_generation": 3 }))
             .unwrap();
