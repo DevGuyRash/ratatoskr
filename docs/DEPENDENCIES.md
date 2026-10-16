@@ -327,7 +327,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `tokio-util`
 
 - **Version · license:** 0.7.19 · `MIT`
-- **Why:** `CancellationToken` and `TaskTracker` for structured task ownership (ED-19), codecs for framed IPC.
+- **Why:** `CancellationToken` and `TaskTracker` for structured task ownership (ED-19), codecs for framed IPC, and cancellation of the rtk-net ACME renewal owner and its HTTP-01 connections.
 - **Alternatives considered:** hand-rolled cancellation over `watch` channels (repeated in every service).
 - **Attack surface:** privileged position — framing codecs parse IPC bytes; unsafe/native — 29 `unsafe` sites; reachable code — codecs and synchronization helpers; publishers — 23 crates beneath it; maintenance — active; ownership — tokio-rs organization.
 - **Features:** `default-features = false`; `rt` (its defaults are empty). The `rtk-ffi` C integration fixture additionally enables `codec` as a dev-dependency for cancellation-safe framed Unix transport; shipped FFI code does not enable it.
@@ -666,7 +666,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `tempfile`
 
 - **Version · license:** 3.27.0 · `MIT OR Apache-2.0`
-- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
+- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), atomic encrypted ACME account/order/identity state replacement in rtk-net, and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).
