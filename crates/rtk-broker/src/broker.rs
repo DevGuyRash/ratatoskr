@@ -57,6 +57,7 @@ pub struct BrokerBuilder<P, J> {
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
     inclusion: Option<OperatorInclusion>,
+    witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
 }
 
@@ -124,6 +125,7 @@ where
             links: None,
             witnessed: None,
             inclusion: None,
+            witnessing: None,
         }
     }
 
@@ -131,6 +133,13 @@ where
     /// include this broker's statement, or the broker does not start.
     pub fn operator_inclusion(mut self, inclusion: OperatorInclusion) -> Self {
         self.inclusion = Some(inclusion);
+        self
+    }
+    pub fn journal_witnessing(
+        mut self,
+        configuration: crate::witnessing::JournalWitnessing,
+    ) -> Self {
+        self.witnessing = Some(configuration);
         self
     }
 
@@ -227,7 +236,29 @@ where
     }
 
     /// Repair and check the journals, then serve.
-    pub async fn start(self) -> BrokerResult<Broker<P, J>> {
+    pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
+        if let Some(configuration) = &self.witnessing {
+            match std::fs::read(&configuration.retained_heads) {
+                Ok(bytes) => {
+                    let retained: crate::WitnessedHeads = decode(&bytes)?;
+                    if retained.policy != configuration.policy
+                        || retained.origin != configuration.origin
+                        || retained.log_key != self.keys.kt_log().public_key()
+                    {
+                        return Err(BrokerError::Config(
+                            "retained journal witness trust changed".into(),
+                        ));
+                    }
+                    self.witnessed = Some(retained);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !self.restored => {}
+                Err(error) => {
+                    return Err(BrokerError::Config(format!(
+                        "retained witnessed heads unavailable: {error}"
+                    )));
+                }
+            }
+        }
         let threads = NonZeroUsize::new(self.limits.compute_threads)
             .or_else(|| std::thread::available_parallelism().ok())
             .unwrap_or(NonZeroUsize::MIN);
@@ -253,6 +284,13 @@ where
             self.keys.kt_vrf(),
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
+        let publisher = self
+            .witnessing
+            .map(|config| {
+                crate::witnessing::Publisher::open(config, &self.state_dir, self.clock.clone())
+                    .map(Arc::new)
+            })
+            .transpose()?;
         let statement: SignedOperatorStatement =
             rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
         let inclusion = match &self.inclusion {
@@ -335,6 +373,9 @@ where
             scope_locks: Default::default(),
             spaces: Default::default(),
             kt: Arc::new(kt),
+            publisher,
+            mirror_directory: self.state_dir.join("peer-heads"),
+            audit: crate::audit::AuditStore::open(self.state_dir.join("audit.db"))?,
             blobs,
             federation,
             pools: crate::pool::Pools::new(
@@ -347,6 +388,7 @@ where
         });
         #[cfg(feature = "gateway-links")]
         gateway.attach(&shared)?;
+        crate::witnessing::start(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases
@@ -511,6 +553,14 @@ where
     pub fn authority(&self) -> crate::router::Authority {
         crate::context::authority(&self.shared)
     }
+    pub async fn audit_records(
+        &self,
+        scope: Scope,
+        from: u64,
+    ) -> BrokerResult<Vec<rtk_proto::Signed<rtk_retention::audit::AuditRecord>>> {
+        let audit = self.shared.audit.clone();
+        crate::space::run_compute(&self.shared, move || audit.read(scope, from, 256)).await
+    }
 
     /// The sequencer's persisted transport outcome for one device's copy (§8.5). Intended for
     /// trusted service/report assembly; a cursor recovery read does not claim a live delivery.
@@ -546,6 +596,14 @@ where
             rtk_store::JournalKind::Evidence => &self.shared.journals.evidence,
         };
         Ok(journal.head(scope).await?)
+    }
+    pub async fn checkpoint_journals(&self) -> BrokerResult<crate::WitnessedHeads> {
+        self.shared
+            .publisher
+            .as_ref()
+            .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::CapabilityAbsent))?
+            .publish(&self.shared)
+            .await
     }
 
     /// The address it listens on.

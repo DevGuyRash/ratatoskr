@@ -67,6 +67,10 @@ impl BrokerKeys {
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing.verifying_key()
     }
+    /// Provision public witness log pins before starting the broker; exposes no signer.
+    pub fn transparency_key(&self) -> rtk_kt::TransparencyPublicKey {
+        self.kt_log.public_key()
+    }
 
     pub(crate) fn signing(&self) -> &SigningKey {
         &self.signing

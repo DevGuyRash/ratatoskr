@@ -436,6 +436,10 @@ where
         .iter()
         .map(|path| decode(&read(&config.state_path(path))?))
         .collect::<BrokerResult<_>>()?;
+    let broker = match &config.journal.witnessing {
+        Some(path) => broker.journal_witnessing(decode(&read(&config.state_path(path))?)?),
+        None => broker,
+    };
     let broker = broker.start().await?;
     let bootstrap = (|| -> BrokerResult<()> {
         for entry in entries {

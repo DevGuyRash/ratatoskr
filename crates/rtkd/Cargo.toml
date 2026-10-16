@@ -16,6 +16,7 @@ path = "src/main.rs"
 rtkd-core.workspace = true
 rtk-types.workspace = true
 rtk-api.workspace = true
+rtk-proto.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
 rtk-ipc.workspace = true
@@ -55,7 +56,6 @@ rtk-codec.workspace = true
 toml = { workspace = true, features = ["display"] }
 rand_core.workspace = true
 rtk-crypto.workspace = true
-rtk-proto.workspace = true
 rtk-policy.workspace = true
 rtk-secrets.workspace = true
 tempfile.workspace = true

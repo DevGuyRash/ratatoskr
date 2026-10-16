@@ -61,6 +61,15 @@ enum Command {
         platform: String,
     },
     ExtHost,
+    /// Read the signed metadata-only audit stream from operator-owned broker state.
+    AuditLog {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        space: rtk_types::SpaceId,
+        #[arg(long, default_value_t = 1)]
+        from: u64,
+    },
     /// Show persisted self-monitoring alerts and operator-statement changes.
     #[cfg(unix)]
     TransparencyStatus {
@@ -148,6 +157,33 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        Command::AuditLog {
+            database,
+            space,
+            from,
+        } => {
+            #[cfg(feature = "broker")]
+            {
+                if !database.is_file() {
+                    return Err(Error::refused(Outcome::NotFound, "audit database"));
+                }
+                let audit = rtk_broker::audit::AuditStore::open(database)
+                    .map_err(|e| Error::refused(e.outcome(), "audit database"))?;
+                let records = audit
+                    .read(rtk_proto::Scope::Space(space), from, 256)
+                    .map_err(|e| Error::refused(e.outcome(), "audit stream"))?;
+                serde_json::to_writer(std::io::stdout().lock(), &records)
+                    .map_err(|_| Error::refused(Outcome::Failed, "audit output"))
+            }
+            #[cfg(not(feature = "broker"))]
+            {
+                let _ = (database, space, from);
+                Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "broker audit feature",
+                ))
+            }
+        }
         #[cfg(unix)]
         Command::TransparencyStatus { state_dir } => runtime()?.block_on(async {
             let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;

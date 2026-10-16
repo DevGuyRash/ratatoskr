@@ -62,6 +62,8 @@ zeroize.workspace = true
 data-encoding.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 age.workspace = true
@@ -69,8 +71,6 @@ h2.workspace = true
 rtk-testkit.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
-tempfile.workspace = true
-rusqlite.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 rcgen.workspace = true
 ct-merkle.workspace = true

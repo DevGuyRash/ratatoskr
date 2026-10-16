@@ -1464,6 +1464,23 @@ where
         rtk_env::failpoint!("broker.after_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         self.state = next;
+        crate::audit::record(
+            &shared,
+            Scope::Space(self.space),
+            rtk_proto::tagged_digest("ratatoskr.audit.sent", &(self.space, acceptance.seq))?,
+            rtk_retention::audit::AuditEvent {
+                kind: rtk_retention::audit::AuditKind::Sent,
+                subject: rtk_retention::audit::AuditSubject::Message(MessageRef {
+                    space: self.space,
+                    seq: acceptance.seq,
+                    header_digest: record.digest()?,
+                }),
+                actor: Some(caller.device),
+                at: now,
+            },
+            lease.generation,
+        )
+        .await?;
         self.backlog.push_back(StoredAcceptance {
             key,
             accepted: acceptance,

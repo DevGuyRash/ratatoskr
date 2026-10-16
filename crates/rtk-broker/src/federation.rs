@@ -196,6 +196,8 @@ pub struct Origin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PeerMessage {
+    /// Witness-authenticated historical heads, retained on the peer outside sender backups.
+    JournalHeads(Box<crate::WitnessedHeads>),
     /// Every revocation in the sender's startup snapshot has preceded this marker.
     AuthoritySynced,
     /// Resume the sender journal after the last fully applied batch in each scope.
@@ -455,6 +457,18 @@ impl rtk_net::Dns for PeerDns {
 }
 
 impl Federation {
+    pub(crate) fn mirror_heads(&self, heads: &crate::WitnessedHeads) {
+        let peers: Vec<_> = self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        for peer in peers {
+            self.notify(peer, PeerMessage::JournalHeads(Box::new(heads.clone())));
+        }
+    }
     #[cfg(feature = "raft")]
     pub(crate) fn is_pinned(&self, peer: BrokerId) -> bool {
         self.peers.contains_key(&peer)
@@ -1762,6 +1776,66 @@ where
                 }
                 drop(permit);
             });
+        }
+        PeerMessage::JournalHeads(heads) => {
+            let Some(configured) = federation.peers.get(&peer) else {
+                return false;
+            };
+            let Some(pinned) = configured.kt.values().find(|p| p.log_key == heads.log_key) else {
+                return false;
+            };
+            if pinned.witnesses != heads.policy {
+                return false;
+            }
+            let snapshot = *heads;
+            let now = shared.now();
+            let path = shared.mirror_directory.join(format!(
+                "{}.rce",
+                data_encoding::HEXLOWER.encode(peer.as_bytes())
+            ));
+            // Await this bounded storage job; an arbitrary peer cannot create detached tasks.
+            let result = crate::space::run_compute(shared, move || {
+                for witnessed in snapshot.authority.iter().chain(&snapshot.evidence) {
+                    rtk_kt::check_journal_mirror(
+                        witnessed,
+                        &witnessed.journal_head,
+                        &snapshot.policy,
+                        &snapshot.origin,
+                        &snapshot.log_key,
+                        now,
+                    )?;
+                }
+                if path.exists() {
+                    let old: crate::WitnessedHeads = crate::wire::decode(
+                        &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
+                    )?;
+                    for (prior, next) in [
+                        (&old.authority, &snapshot.authority),
+                        (&old.evidence, &snapshot.evidence),
+                    ] {
+                        for previous in prior {
+                            let Some(current) = next.iter().find(|head| {
+                                head.journal_head.scope == previous.journal_head.scope
+                            }) else {
+                                return Err(BrokerError::refused(Outcome::PolicyDenied));
+                            };
+                            rtk_kt::check_journal_mirror(
+                                previous,
+                                &current.journal_head,
+                                &old.policy,
+                                &old.origin,
+                                &old.log_key,
+                                now,
+                            )?;
+                        }
+                    }
+                }
+                crate::witnessing::persist(&path, &rtk_codec::to_vec(&snapshot)?)
+            })
+            .await;
+            if result.is_err() {
+                return false;
+            }
         }
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
         PeerMessage::Located { id, .. }

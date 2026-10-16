@@ -1,0 +1,442 @@
+//! Periodic journal-head witnessing, independent retention and peer mirrors (PRD §19).
+use crate::{BrokerError, BrokerResult};
+use rtk_kt::{CheckpointNote, LogHead, RecordLog, SqliteStore, WitnessedJournalHead};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{HasOutcome, Outcome};
+use serde::{Deserialize, Serialize};
+use std::{
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WitnessNetwork {
+    pub ca: Vec<Vec<u8>>,
+    pub internal_destinations: Vec<(String, Vec<IpAddr>)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JournalWitnessing {
+    pub policy: rtk_kt::WitnessPolicy,
+    pub origin: String,
+    /// This file is retained outside the broker primary and its backup set, as §19 requires.
+    pub retained_heads: PathBuf,
+    pub network: WitnessNetwork,
+}
+
+pub(crate) struct Publisher {
+    config: JournalWitnessing,
+    network: rtk_net::Network,
+    log: Mutex<RecordLog<SqliteStore>>,
+    cycle: tokio::sync::Mutex<()>,
+}
+
+pub(crate) fn network(
+    config: &WitnessNetwork,
+    endpoints: &[String],
+    clock: Arc<dyn rtk_env::Clock>,
+) -> BrokerResult<rtk_net::Network> {
+    if config.ca.len() > 8 || config.internal_destinations.len() > 128 {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    let mut policy = rtk_net::NetworkPolicy::default();
+    for endpoint in endpoints {
+        let destination =
+            rtk_net::Destination::parse(endpoint).map_err(|e| BrokerError::refused(e.outcome()))?;
+        if destination.protocol() != rtk_net::Protocol::Https {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        policy
+            .allowed_ports
+            .insert((rtk_net::Protocol::Https, destination.port()));
+    }
+    for (origin, addresses) in &config.internal_destinations {
+        if addresses.len() > 16 {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin: rtk_net::Origin::parse(origin)
+                    .map_err(|e| BrokerError::refused(e.outcome()))?,
+                addresses: addresses.iter().copied().collect(),
+            });
+    }
+    let roots = if config.ca.is_empty() {
+        rtk_net::tls::TrustRoots::Public
+    } else {
+        rtk_net::tls::TrustRoots::Private(config.ca.iter().cloned().map(Into::into).collect())
+    };
+    Ok(rtk_net::Network::new(
+        policy,
+        Arc::new(rtk_net::SystemDns::new().map_err(|e| BrokerError::refused(e.outcome()))?),
+        rtk_net::tls::ClientTls::new(roots, None, None, clock)
+            .map_err(|e| BrokerError::refused(e.outcome()))?,
+    ))
+}
+
+impl Publisher {
+    pub(crate) fn open(
+        config: JournalWitnessing,
+        state: &std::path::Path,
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> BrokerResult<Self> {
+        config.policy.validate()?;
+        let state = state
+            .canonicalize()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        let parent = config
+            .retained_heads
+            .parent()
+            .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
+        std::fs::create_dir_all(parent).map_err(|e| BrokerError::Config(e.to_string()))?;
+        let parent = parent
+            .canonicalize()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        if !config.retained_heads.is_absolute() || parent.starts_with(&state) {
+            return Err(BrokerError::Config(
+                "witnessed heads must be retained outside primary state and backups".into(),
+            ));
+        }
+        let network = network(
+            &config.network,
+            &config
+                .policy
+                .witnesses
+                .iter()
+                .map(|w| w.cosigning_endpoint.clone())
+                .collect::<Vec<_>>(),
+            clock,
+        )?;
+        let log = RecordLog::open(
+            config.origin.clone(),
+            SqliteStore::open(state.join("journal-log.db"))?,
+        )?;
+        Ok(Self {
+            config,
+            network,
+            log: Mutex::new(log),
+            cycle: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    async fn cosign<P, J>(
+        &self,
+        shared: &Arc<crate::context::Shared<P, J>>,
+        checkpoint: CheckpointNote,
+        kt: bool,
+    ) -> BrokerResult<CheckpointNote>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let hash = data_encoding::HEXLOWER
+            .encode(&rtk_crypto::sha256(checkpoint.head().origin.as_bytes()));
+        let mut combined = checkpoint.clone();
+        for witness in &self.config.policy.witnesses {
+            let endpoint = witness.cosigning_endpoint.trim_end_matches('/');
+            let old = self
+                .request(&format!("{endpoint}/{hash}/checkpoint"), Vec::new())
+                .await;
+            let old = match old {
+                Ok(response) if response.status == http::StatusCode::OK => {
+                    let note = CheckpointNote::from_note(response.body.to_vec())?;
+                    if note.head().origin != checkpoint.head().origin {
+                        continue;
+                    }
+                    note.verify_log_signature(&shared.keys.kt_log().public_key())?;
+                    note.head().clone()
+                }
+                Ok(response) if response.status == http::StatusCode::NOT_FOUND => {
+                    #[derive(Serialize)]
+                    struct Registration<'a> {
+                        origin: &'a str,
+                        key: rtk_kt::TransparencyPublicKey,
+                    }
+                    let registration = serde_json::to_vec(&Registration {
+                        origin: &checkpoint.head().origin,
+                        key: shared.keys.kt_log().public_key(),
+                    })
+                    .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+                    if !matches!(self.request(&format!("{endpoint}/register"), registration).await, Ok(response) if response.status == http::StatusCode::OK)
+                    {
+                        continue;
+                    }
+                    LogHead::empty(checkpoint.head().origin.clone())?
+                }
+                _ => continue,
+            };
+            let publisher = shared
+                .publisher
+                .clone()
+                .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
+            let kt_log = shared.kt.clone();
+            let old_head = old.clone();
+            let proof = crate::space::run_compute(shared, move || {
+                if kt {
+                    return kt_log.consistency(&old_head);
+                }
+                Ok(publisher
+                    .log
+                    .lock()
+                    .map_err(|_| BrokerError::refused(Outcome::Failed))?
+                    .consistency(&old_head)?)
+            })
+            .await?;
+            let mut request = format!("old {}\n", old.size).into_bytes();
+            for node in proof.chunks_exact(32) {
+                request.extend_from_slice(data_encoding::BASE64.encode(node).as_bytes());
+                request.push(b'\n');
+            }
+            request.push(b'\n');
+            request.extend_from_slice(checkpoint.as_bytes());
+            let response = match self
+                .request(&format!("{endpoint}/add-checkpoint"), request)
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if response.status != http::StatusCode::OK {
+                continue;
+            }
+            let mut bytes = checkpoint.as_bytes().to_vec();
+            bytes.extend_from_slice(&response.body);
+            let observed = CheckpointNote::from_note(bytes)?;
+            for signature in observed.signatures() {
+                if let Ok(cosignature) = rtk_kt::Cosignature::from_note_signature(signature)
+                    && cosignature.verify(observed.text(), &witness.public_key)
+                {
+                    combined = combined.with_signature(signature.clone())?;
+                }
+            }
+        }
+        rtk_kt::evaluate_freshness(
+            &combined,
+            None,
+            &[],
+            &self.config.policy,
+            shared.now(),
+            rtk_types::defaults::KT_MAX_STALENESS,
+            &checkpoint.head().origin,
+            &shared.keys.kt_log().public_key(),
+        )?
+        .require_fresh(shared.now())?;
+        Ok(combined)
+    }
+
+    async fn request(&self, url: &str, body: Vec<u8>) -> BrokerResult<rtk_net::HttpResponse> {
+        self.network
+            .send(
+                rtk_net::HttpRequest::new(
+                    if body.is_empty() {
+                        http::Method::GET
+                    } else {
+                        http::Method::POST
+                    },
+                    rtk_net::Destination::parse(url)
+                        .map_err(|e| BrokerError::refused(e.outcome()))?,
+                    zeroize::Zeroizing::new(body),
+                ),
+                rtk_net::Limits {
+                    response_bytes: 20_000,
+                    ..Default::default()
+                },
+                rtk_net::SendProgress::default(),
+            )
+            .await
+            .map_err(|e| BrokerError::refused(e.outcome()))
+    }
+
+    pub(crate) async fn publish<P, J>(
+        &self,
+        shared: &Arc<crate::context::Shared<P, J>>,
+    ) -> BrokerResult<crate::WitnessedHeads>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let _cycle = self.cycle.lock().await;
+        if shared.journals.mode() != crate::ServingMode::Serving {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        crate::audit::collect(shared).await?;
+        let mut inputs = Vec::new();
+        for (kind, journal) in [
+            (
+                rtk_store::JournalKind::Authority,
+                &shared.journals.authority,
+            ),
+            (rtk_store::JournalKind::Evidence, &shared.journals.evidence),
+        ] {
+            for scope in journal.scopes().await? {
+                inputs.push((kind, journal.head(scope).await?));
+            }
+        }
+        let publisher = shared
+            .publisher
+            .clone()
+            .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
+        let keys = shared.keys.clone();
+        let audit = shared.audit.clone();
+        let (checkpoint, indexed, audit_proofs) = crate::space::run_compute(shared, move || {
+            let mut log = publisher
+                .log
+                .lock()
+                .map_err(|_| BrokerError::refused(Outcome::Failed))?;
+            let mut indexed = Vec::new();
+            for (kind, head) in inputs.iter().copied() {
+                let index = log.append(rtk_kt::encode_journal_head(&head)?)?;
+                indexed.push((kind, head, index));
+            }
+            let mut audit_proofs = Vec::new();
+            for head in audit.heads()? {
+                let index = log.append(rtk_kt::encode_journal_head(&head)?)?;
+                audit_proofs.push((head, index));
+            }
+            let note = log.checkpoint(keys.kt_log())?;
+            let indexed = indexed
+                .into_iter()
+                .map(|(kind, head, index)| Ok((kind, head, index, log.inclusion(index)?)))
+                .collect::<BrokerResult<Vec<_>>>()?;
+            let audit_proofs = audit_proofs
+                .into_iter()
+                .map(|(head, index)| Ok((head, index, log.inclusion(index)?)))
+                .collect::<BrokerResult<Vec<_>>>()?;
+            Ok((note, indexed, audit_proofs))
+        })
+        .await?;
+        let checkpoint = self.cosign(shared, checkpoint, false).await?;
+        let mut retained = crate::WitnessedHeads {
+            policy: self.config.policy.clone(),
+            origin: self.config.origin.clone(),
+            log_key: shared.keys.kt_log().public_key(),
+            authority: Vec::new(),
+            evidence: Vec::new(),
+        };
+        for (kind, head, index, inclusion) in indexed {
+            let witnessed = WitnessedJournalHead {
+                journal_head: head,
+                checkpoint: checkpoint.clone(),
+                kt_index: index,
+                inclusion_proof: inclusion,
+            };
+            rtk_kt::check_journal_mirror(
+                &witnessed,
+                &head,
+                &retained.policy,
+                &retained.origin,
+                &retained.log_key,
+                shared.now(),
+            )?;
+            match kind {
+                rtk_store::JournalKind::Authority => retained.authority.push(witnessed),
+                rtk_store::JournalKind::Evidence => retained.evidence.push(witnessed),
+            }
+        }
+        let path = self.config.retained_heads.clone();
+        let bytes = rtk_codec::to_vec(&retained)?;
+        let candidate = retained.clone();
+        let now = shared.now();
+        crate::space::run_compute(shared, move || {
+            if path.exists() {
+                let old: crate::WitnessedHeads = crate::wire::decode(
+                    &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
+                )?;
+                if old.origin != candidate.origin
+                    || old.log_key != candidate.log_key
+                    || old.policy != candidate.policy
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                for (previous, current) in [
+                    (&old.authority, &candidate.authority),
+                    (&old.evidence, &candidate.evidence),
+                ] {
+                    for prior in previous {
+                        let next = current
+                            .iter()
+                            .find(|head| head.journal_head.scope == prior.journal_head.scope)
+                            .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
+                        rtk_kt::check_journal_mirror(
+                            prior,
+                            &next.journal_head,
+                            &old.policy,
+                            &old.origin,
+                            &old.log_key,
+                            now,
+                        )?;
+                    }
+                }
+            }
+            persist(&path, &bytes)
+        })
+        .await?;
+        let audit_proofs: Vec<_> = audit_proofs
+            .into_iter()
+            .map(|(head, index, inclusion)| WitnessedJournalHead {
+                journal_head: head,
+                checkpoint: checkpoint.clone(),
+                kt_index: index,
+                inclusion_proof: inclusion,
+            })
+            .collect();
+        let path = self.config.retained_heads.with_extension("audit.rce");
+        let bytes = rtk_codec::to_vec(&audit_proofs)?;
+        crate::space::run_compute(shared, move || persist(&path, &bytes)).await?;
+        if let Some(federation) = &shared.federation {
+            federation.mirror_heads(&retained);
+        }
+        let kt = shared.kt.clone();
+        let keys = shared.keys.clone();
+        let note = crate::space::run_compute(shared, move || kt.checkpoint(keys.kt_log())).await?;
+        match self.cosign(shared, note, true).await {
+            Ok(note) => shared.kt.set_cosigned(note),
+            Err(error) => tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable"),
+        }
+        Ok(retained)
+    }
+}
+
+pub(crate) fn persist(path: &std::path::Path, bytes: &[u8]) -> BrokerResult<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
+    std::fs::create_dir_all(parent).map_err(|e| BrokerError::Config(e.to_string()))?;
+    let mut pending =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| BrokerError::Config(e.to_string()))?;
+    pending
+        .write_all(bytes)
+        .map_err(|e| BrokerError::Config(e.to_string()))?;
+    pending
+        .as_file()
+        .sync_all()
+        .map_err(|e| BrokerError::Config(e.to_string()))?;
+    pending
+        .persist(path)
+        .map_err(|e| BrokerError::Config(e.to_string()))?;
+    std::fs::File::open(parent)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| BrokerError::Config(e.to_string()))
+}
+
+pub(crate) fn start<P, J>(shared: &Arc<crate::context::Shared<P, J>>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let publisher = shared.publisher.clone();
+    let owner = shared.clone();
+    shared.tracker.spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! { biased; _ = owner.cancel.cancelled() => break, _ = interval.tick() => {} }
+            // No detached publication or storage job: complete this bounded cycle before exit.
+            let result = match &publisher { Some(publisher) => publisher.publish(&owner).await.map(|_| ()), None => crate::audit::collect(&owner).await };
+            if let Err(error) = result { tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable"); }
+        }
+    });
+}

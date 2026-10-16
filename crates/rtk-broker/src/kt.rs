@@ -23,6 +23,7 @@ use crate::error::{BrokerError, BrokerResult};
 /// The hosted log.
 pub struct KtLog {
     log: Mutex<TransparencyLog<SqliteStore>>,
+    cosigned: Mutex<Option<CheckpointNote>>,
 }
 
 impl KtLog {
@@ -31,6 +32,7 @@ impl KtLog {
         let storage = SqliteStore::open(path)?;
         Ok(Self {
             log: Mutex::new(TransparencyLog::open(origin, vrf, storage)?),
+            cosigned: Mutex::new(None),
         })
     }
 
@@ -77,7 +79,19 @@ impl KtLog {
     /// The current head as a checkpoint signed by `signer`.
     pub fn checkpoint(&self, signer: &TransparencySigningKey) -> BrokerResult<CheckpointNote> {
         let head = self.with(|log| Ok(log.head()))?;
+        if let Some(cosigned) = self
+            .cosigned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|note| note.head() == &head)
+        {
+            return Ok(cosigned.clone());
+        }
         Ok(CheckpointNote::sign(head, signer)?)
+    }
+    pub(crate) fn set_cosigned(&self, note: CheckpointNote) {
+        *self.cosigned.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
     }
 
     /// A consistency proof from the head of size `size` (with `root`) to the current head.

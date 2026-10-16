@@ -39,6 +39,8 @@
 //! [`PrimaryStore`]: rtk_store::PrimaryStore
 //! [`JournalStore`]: rtk_store::JournalStore
 #![forbid(unsafe_code)]
+pub mod audit;
+pub mod witnessing;
 pub mod burn_feed;
 pub mod retention_policy;
 

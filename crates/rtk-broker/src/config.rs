@@ -164,6 +164,9 @@ pub struct JournalConfig {
     /// from the broker, to check the journals against at start (§19).
     #[serde(default)]
     pub witnessed_heads: Option<PathBuf>,
+    /// RCE public witness policy/network and external retention path for the periodic driver.
+    #[serde(default)]
+    pub witnessing: Option<PathBuf>,
 }
 
 /// One journal store.
