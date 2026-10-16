@@ -61,6 +61,12 @@ enum Command {
         platform: String,
     },
     ExtHost,
+    /// Show persisted self-monitoring alerts and operator-statement changes.
+    #[cfg(unix)]
+    TransparencyStatus {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Refresh the installer-pinned release channel and install a verified native artifact.
     #[cfg(unix)]
     ReleaseUpdate {
@@ -142,6 +148,18 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(unix)]
+        Command::TransparencyStatus { state_dir } => runtime()?.block_on(async {
+            let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+            let status = endpoint
+                .endpoint()
+                .transparency_status()
+                .await
+                .map_err(|e| Error::refused(e.outcome(), "transparency status"))?;
+            endpoint.stop_monitoring().await;
+            serde_json::to_writer(std::io::stdout().lock(), &status)
+                .map_err(|_| Error::refused(Outcome::Failed, "transparency status output"))
+        }),
         #[cfg(unix)]
         Command::ReleaseUpdate {
             state_dir,
@@ -530,6 +548,7 @@ async fn run(
             .await;
         context.close_joins().await;
         context.gateway.shutdown().await;
+        context.endpoint()?.stop_monitoring().await;
         api_result?;
         signal_result.map_err(Error::from)
     }

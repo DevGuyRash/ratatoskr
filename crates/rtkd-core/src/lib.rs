@@ -25,6 +25,8 @@ mod identity_authority;
 pub mod lan;
 #[cfg(unix)]
 pub mod ops;
+#[cfg(unix)]
+pub mod monitoring;
 pub mod platform;
 pub mod process;
 #[cfg(unix)]

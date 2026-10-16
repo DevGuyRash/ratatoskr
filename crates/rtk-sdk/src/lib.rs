@@ -97,6 +97,8 @@ mod endpoint;
 mod error;
 mod evidence;
 mod facts;
+mod transparency;
+pub use transparency::{MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
 pub mod identity_ops;

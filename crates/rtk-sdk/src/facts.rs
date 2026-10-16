@@ -32,7 +32,7 @@ pub struct ChainEntry {
 }
 
 /// Installer-pinned key-transparency authority and independent witness policy (§7.6).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KtTrust {
     /// C2SP log origin.
     pub origin: String,

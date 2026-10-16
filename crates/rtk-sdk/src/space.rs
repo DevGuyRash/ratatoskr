@@ -1736,7 +1736,7 @@ pub(crate) fn label_inputs(
         },
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
         member_embedded_sequencer: false,
-        operator: rtk_labels::labels::OperatorStatementEffects::default(),
+        operator: crate::transparency::operator_effects(ctx.tx)?,
         violated_bounds: BTreeSet::new(),
     })
 }
