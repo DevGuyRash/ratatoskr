@@ -245,6 +245,13 @@ pub enum LedgerEvent {
     Revocation,
     /// Burn: the envelope was deleted.
     Burn,
+    /// A ceremony-confirmed reveal: the value was sealed to this device of the recipient.
+    Reveal {
+        /// The recipient.
+        recipient: PrincipalId,
+        /// Its confirming device.
+        device: rtk_types::DeviceId,
+    },
 }
 
 /// A charged release reserved but not yet emitted; settled after a restart.

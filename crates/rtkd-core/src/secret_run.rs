@@ -193,25 +193,9 @@ mod implementation {
             ledger: Signed<rtk_custodian::UseLedgerEntry>,
             client: &rtk_sdk::BrokerClient,
         ) -> Result<()> {
-            let info = self
-                .endpoint
-                .space_info(self.record.space)
+            crate::ops::secret::post_ledger(&self.endpoint, client, self.record.space, &ledger)
                 .await
-                .map_err(domain)?;
-            let outbox = self
-                .endpoint
-                .send(rtk_sdk::Compose::new(
-                    self.record.space,
-                    info.main_thread,
-                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: "rtk.secret.use-ledger/1".into(),
-                        body: rtk_codec::to_vec(&ledger).map_err(domain)?,
-                    }),
-                ))
-                .await
-                .map_err(domain)?;
-            client.wait_accepted(outbox, WAIT).await.map_err(domain)?;
-            Ok(())
+                .map(|_| ())
         }
     }
     struct ProxyEffect<'a> {

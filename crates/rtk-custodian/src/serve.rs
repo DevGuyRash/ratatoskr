@@ -299,6 +299,15 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
                     }
                 })
         }
+        GateCall::Reveal(call) => {
+            custodian
+                .reveal(*call)
+                .await
+                .map_or_else(refused, |(envelope, ledger)| GateAnswer::Revealed {
+                    envelope,
+                    ledger,
+                })
+        }
         GateCall::Revoke { handle } => custodian
             .revoke(handle)
             .await

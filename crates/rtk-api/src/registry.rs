@@ -665,7 +665,7 @@ catalogue! {
     SecretReserve: "secret.reserve", 2, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
     SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
-    SecretReveal: "secret.reveal", 2, SecretRevealRequest => ProposalView, Secret, false, "Propose a separated reveal; no value can be returned by this API.";
+    SecretReveal: "secret.reveal", 3, SecretRevealRequest => SecretRevealView, Secret, false, "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.";
     WebhookRegister: "webhook.register", 2, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
     WebhookGet: "webhook.get", 2, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
     WebhookList: "webhook.list", 2, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";

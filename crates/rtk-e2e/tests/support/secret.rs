@@ -138,6 +138,14 @@ impl Fixture {
         }
     }
     pub async fn import(&self, canary: &Canary) -> (SecretHandleId, rtk_proto::Proposal) {
+        self.import_with(canary, |_| {}).await
+    }
+    /// Import with the fixture's policy, adjusted by `adjust` before submission.
+    pub async fn import_with(
+        &self,
+        canary: &Canary,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
         let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rtk-api/tests/golden/requests.json"
         ))
@@ -158,6 +166,7 @@ impl Fixture {
         metadata["policy"]["acknowledgments"] =
             serde_json::json!(["acknowledged: reveal-equivalent"]);
         metadata["policy"]["contained_uses"] = serde_json::json!([{"form":{"kind":"http-header","name":"authorization"},"destination":{"kind":"origin","origin":self.api.origin(),"method":"GET","path_prefix":"/resource"},"rate":{"uses":10,"per":60_000}}]);
+        adjust(&mut metadata);
         let _: SecretMetadataInput = serde_json::from_value(metadata.clone())
             .expect("fixture uses the public secret metadata contract");
         let (status, response) = self
@@ -500,4 +509,91 @@ pub fn scan_endpoint(scanner: &CanaryScanner, pid: u32) {
     }
     assert!(scanned_pages > 100, "scan covers actual application memory");
     assert!(mappings > 10, "scan covers heap, stacks and image mappings");
+}
+
+/// The confirming device's reveal session (`rtkd secret-confirm --reveal`): it hands out the
+/// key it generated, confirms the reveal proposal made for that key, and finally shows the value
+/// sealed to it. Its captures live in the confirming device's own directory, apart from the
+/// importing daemon's.
+pub struct RevealDevice {
+    process: Process,
+    stdin: std::process::ChildStdin,
+    lines: usize,
+}
+impl RevealDevice {
+    pub fn start(fixture: &Fixture) -> Self {
+        let mut command = Command::new(&fixture.binary);
+        command
+            .args(["secret-confirm", "--reveal", "--state-dir"])
+            .arg(fixture.second.path())
+            .env_clear();
+        let mut process = Process::spawn(
+            command,
+            &fixture.second.path().join("captures"),
+            "reveal-device",
+        );
+        let stdin = process.child.stdin.take().unwrap();
+        Self {
+            process,
+            stdin,
+            lines: 0,
+        }
+    }
+    /// The next JSON line the device printed.
+    pub fn line(&mut self) -> serde_json::Value {
+        let until = std::time::Instant::now() + WAIT;
+        loop {
+            let bytes = self.process.stdout();
+            let complete: Vec<_> = bytes.split(|byte| *byte == b'\n').collect();
+            if complete.len() > self.lines + 1 {
+                self.lines += 1;
+                return serde_json::from_slice(complete[self.lines - 1]).unwrap();
+            }
+            assert!(
+                self.process.child.try_wait().unwrap().is_none(),
+                "reveal device ended: {}",
+                String::from_utf8_lossy(&self.process.stderr())
+            );
+            assert!(std::time::Instant::now() < until, "reveal device deadline");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    pub fn reveal_key(&mut self) -> [u8; 32] {
+        let line = self.line();
+        data_encoding::HEXLOWER
+            .decode(line["reveal_key"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+    fn send<T: serde::Serialize>(&mut self, value: &T) {
+        let bytes = rtk_codec::to_vec(value).unwrap();
+        self.stdin
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        self.stdin.write_all(&bytes).unwrap();
+        self.stdin.flush().unwrap();
+    }
+    /// Show the device the proposal, play the human typing back the rendered code, and return
+    /// the confirmation request it produced with the rendering.
+    pub fn confirm(
+        &mut self,
+        proposal: &rtk_proto::Proposal,
+    ) -> (serde_json::Value, ConfirmRequest) {
+        self.send(proposal);
+        let rendered = self.line();
+        self.stdin
+            .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+            .unwrap();
+        self.stdin.flush().unwrap();
+        let request = serde_json::from_value(self.line()).unwrap();
+        (rendered, request)
+    }
+    /// Hand the device the sealed value; it opens and shows it on its own output.
+    pub fn show(mut self, sealed: &rtk_proto::SecretEnvelope) -> serde_json::Value {
+        self.send(sealed);
+        let shown = self.line();
+        assert!(self.process.child.wait().unwrap().success());
+        shown
+    }
 }

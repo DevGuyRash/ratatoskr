@@ -337,6 +337,37 @@ pub struct RelayCall {
     pub register: Option<Signed<RegisterWin>>,
 }
 
+/// A reveal (§7.11 `reveal`, §20.1): the creator's policy must permit it, and the recipient's
+/// separate device must have confirmed exactly this reveal to its ephemeral key. The custodian
+/// verifies that confirmation itself; the gate supplies the device key from KT and, for a
+/// `controller` reveal, the creator controller's grant with its evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealCall {
+    /// The secret.
+    pub handle: SecretHandleId,
+    /// Its `secret` message, held here for the reveal if it is not held already.
+    pub payload: SecretPayload,
+    /// The authenticated facts for holding it.
+    pub accept: AcceptFacts,
+    /// Whom it is revealed to.
+    pub recipient: PrincipalId,
+    /// The confirming device of that principal.
+    pub device: rtk_types::DeviceId,
+    /// The key that device generated for this reveal; the value is sealed to it.
+    pub reveal_key: X25519Public,
+    /// The current capability token for the policy, holder-bound to `holder`.
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+    /// The token holder key.
+    pub holder: [u8; 32],
+    /// The gate's facts, with the controller's reveal grant when the policy needs one.
+    pub facts: GateFacts,
+    /// The confirming device's signed confirmation of the reveal digest.
+    pub confirmation: Signed<CeremonyConfirmation>,
+    /// That device's key, from KT.
+    pub device_key: VerifyingKey,
+}
+
 /// The child policy a relay asks for and its token, attenuated by the relayer's endpoint
 /// through rtk-policy. The custodian checks the child is the parent intersected with the
 /// narrowing; it never widens.
@@ -390,6 +421,8 @@ pub enum GateCall {
     RecordGrant(Box<UseCall>),
     /// `secret.relay`.
     Relay(Box<RelayCall>),
+    /// A ceremony-confirmed reveal to the confirming device's key.
+    Reveal(Box<RevealCall>),
     /// Revoke a secret: no further uses here.
     Revoke {
         /// The secret.
@@ -447,6 +480,13 @@ pub enum GateAnswer {
         /// Uses transferred.
         transferred: u64,
         /// The ledger record of the relay.
+        ledger: Signed<UseLedgerEntry>,
+    },
+    /// A revealed value sealed to the confirming device's key, and the ledger record of it.
+    Revealed {
+        /// The value, sealed to the reveal key; only the confirming device can open it.
+        envelope: rtk_proto::SecretEnvelope,
+        /// The use-ledger record of the reveal.
         ledger: Signed<UseLedgerEntry>,
     },
     /// What `rtk explain secret` shows.

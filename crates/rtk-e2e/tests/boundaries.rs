@@ -492,6 +492,113 @@ async fn revoke_then_run(backend: common::Backend) {
     );
     fixture.stop().await;
 }
+/// §7.11 `reveal: controller`, §12.9, §20.1, §17.5: the creator's separate device generates a
+/// reveal key, confirms a reveal made for exactly that key with the controller's reveal grant,
+/// and is the only place the value is shown. The custodian seals it to that key, so the endpoint
+/// and the API caller relay ciphertext only.
+#[cfg(target_os = "linux")]
+async fn reveal_on_the_confirming_device(backend: common::Backend) {
+    use rtk_proto::{CeremonyChannel, CeremonyDecision};
+    use rtk_types::*;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["reveal"] = "controller".into()
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
+    let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
+    let request = SecretRevealRequest {
+        handle,
+        recipient: fixture.up.principal,
+        reveal_key,
+    };
+    let view = completed(fixture.daemon.call::<ops::SecretReveal>(&request).await);
+    assert!(
+        view.sealed.is_none(),
+        "nothing is sealed before the ceremony"
+    );
+    let proposal = view.proposal.decode().unwrap();
+    let (rendered, confirm) = tokio::task::block_in_place(|| device.confirm(&proposal));
+    assert!(
+        rendered["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("rotate the credential at its source")
+    );
+    // The custodian needs the creator controller's reveal grant for `reveal: controller`, even
+    // under a valid separate-device confirmation.
+    let digest = rtkd_core::ops::secret::render_reveal(&proposal, fixture.confirming, &[])
+        .unwrap()
+        .1;
+    let ungranted = secret::Fixture::crafted(
+        &proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        digest,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+        &[],
+    );
+    assert_eq!(
+        confirm_refusal(&fixture, &ungranted).await,
+        (Outcome::CeremonyRequired, Some("custodian reveal".into()))
+    );
+    let committed = completed(fixture.daemon.call::<ops::Confirm>(&confirm).await);
+    assert!(
+        committed.seq.0 > 0,
+        "the reveal is in the space's use ledger"
+    );
+    assert_eq!(
+        confirm_refusal(&fixture, &confirm).await,
+        (
+            Outcome::PolicyDenied,
+            Some("reveal already completed".into())
+        )
+    );
+    let view = completed(fixture.daemon.call::<ops::SecretReveal>(&request).await);
+    let sealed = view
+        .sealed
+        .expect("sealed after the ceremony")
+        .decode()
+        .unwrap();
+    assert_eq!(sealed.custodian_key.to_bytes(), reveal_key);
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    let shown = tokio::task::block_in_place(move || device.show(&sealed));
+    assert_eq!(
+        shown["value"].as_str().unwrap().as_bytes(),
+        canary.value(),
+        "the confirming device shows the value"
+    );
+    fixture.stop().await;
+    let mut files = 0;
+    scan_files(&scanner, fixture.daemon.state.path(), &mut files);
+    scan_files(&scanner, fixture.env.dir.path(), &mut files);
+    if let Some(pg) = &fixture.env.pg {
+        scan_files(&scanner, pg.cluster.primary().data_dir(), &mut files);
+    }
+    assert!(
+        files > 10,
+        "endpoint, custodian, broker and journal stores were scanned"
+    );
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_is_revealed_only_on_the_confirming_device_sqlite() {
+    reveal_on_the_confirming_device(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_is_revealed_only_on_the_confirming_device_postgres() {
+    reveal_on_the_confirming_device(common::Backend::Postgres).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_secret_stops_later_runs_sqlite() {

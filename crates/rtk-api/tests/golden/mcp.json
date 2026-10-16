@@ -15767,7 +15767,7 @@
   },
   {
     "name": "secret_reveal",
-    "description": "Propose a separated reveal; no value can be returned by this API.",
+    "description": "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.",
     "inputSchema": {
       "$defs": {
         "PrincipalId": {
@@ -15780,37 +15780,49 @@
         },
         "SecretRevealRequest": {
           "additionalProperties": false,
-          "description": "Propose a separated reveal; the result is a ceremony proposal, never JSON secret material.",
+          "description": "Propose a separated reveal to the confirming device's ephemeral key. The result is a ceremony\nproposal and, once that device confirmed it, the value sealed to that key: never JSON secret\nmaterial, and nothing the caller can open.",
           "properties": {
             "handle": {
               "$ref": "#/$defs/SecretHandleId"
             },
             "recipient": {
               "$ref": "#/$defs/PrincipalId"
+            },
+            "reveal_key": {
+              "description": "The X25519 public key the confirming device generated for this reveal, as lowercase hex.",
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
             }
           },
           "required": [
             "handle",
-            "recipient"
+            "recipient",
+            "reveal_key"
           ],
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.reveal/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.reveal/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Propose a separated reveal; the result is a ceremony proposal, never JSON secret material.",
+      "description": "Propose a separated reveal to the confirming device's ephemeral key. The result is a ceremony\nproposal and, once that device confirmed it, the value sealed to that key: never JSON secret\nmaterial, and nothing the caller can open.",
       "properties": {
         "handle": {
           "$ref": "#/$defs/SecretHandleId"
         },
         "recipient": {
           "$ref": "#/$defs/PrincipalId"
+        },
+        "reveal_key": {
+          "description": "The X25519 public key the confirming device generated for this reveal, as lowercase hex.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
         }
       },
       "required": [
         "handle",
-        "recipient"
+        "recipient",
+        "reveal_key"
       ],
       "type": "object"
     },

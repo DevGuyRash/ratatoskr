@@ -1,0 +1,239 @@
+//! `reveal` (§7.11, §12.9, §17.5): the one case where the custodian lets a value out, and only
+//! after a ceremony on a separate device of the recipient (§20.1). The creator's policy must
+//! permit it (`controller` with the creator controller's signed reveal grant, or
+//! `human-recipient` for a human); rtk-secrets decides. The value is HPKE-sealed to the
+//! ephemeral key the confirming device generated for this reveal, so the endpoint that relays it
+//! holds only ciphertext. The reveal makes the secret S3 (rotate at source) and is recorded in
+//! the use ledger.
+use crate::custodian::Custodian;
+use crate::envelope::{self, PolicyBundle};
+use crate::error::{Error, Result};
+use crate::protocol::RevealCall;
+use crate::state::{LedgerEvent, UseLedgerEntry};
+use rtk_crypto::X25519Public;
+use rtk_proto::{CeremonyChannel, CeremonyDecision, RenderedDigest, SecretEnvelope, Signed};
+use rtk_secrets::custody::{CarryMode, RecipientPath};
+use rtk_secrets::policy::{
+    ControllerEvidence, ControllerGrant, PolicyCredential, PolicyVerification, UsePolicy,
+    VerifiedControllerGrant,
+};
+use rtk_types::{DeviceId, EnforcementClass, Outcome, PrincipalId};
+use std::collections::BTreeMap;
+
+/// HPKE `info` for a revealed value; the AAD binds the handle, recipient and device.
+pub const REVEAL_INFO: &[u8] = b"ratatoskr.secret.reveal";
+
+/// What the confirming device renders and signs for a reveal: the creator's exact policy, the
+/// recipient, the confirming device and its reveal key, and the controller grants it signed.
+pub fn reveal_digest(
+    policy: &UsePolicy,
+    recipient: PrincipalId,
+    device: DeviceId,
+    reveal_key: &X25519Public,
+    grants: &[Signed<ControllerGrant>],
+) -> RenderedDigest {
+    RenderedDigest(
+        rtk_proto::tagged_digest(
+            "ratatoskr.secret.reveal",
+            &(policy, recipient, device, reveal_key, grants),
+        )
+        .unwrap_or([0; 32]),
+    )
+}
+
+/// The HPKE associated data of a revealed value.
+pub fn reveal_aad(policy: &UsePolicy, recipient: PrincipalId, device: DeviceId) -> Vec<u8> {
+    [
+        policy.handle.as_bytes().as_slice(),
+        recipient.as_bytes().as_slice(),
+        device.as_bytes().as_slice(),
+    ]
+    .concat()
+}
+
+impl Custodian {
+    /// Seal the value to the confirming device's reveal key after verifying, here, that device's
+    /// confirmation of exactly this reveal, and after rtk-secrets admits it under the creator's
+    /// policy. Returns the sealed value and the signed use-ledger record of the reveal.
+    pub async fn reveal(
+        &self,
+        call: RevealCall,
+    ) -> Result<(SecretEnvelope, Signed<UseLedgerEntry>)> {
+        let now = self.now();
+        let policy = PolicyBundle::decode(&call.payload.policy)?.policy;
+        if policy.handle != call.handle || call.payload.handle.id() != call.handle {
+            return Err(Error::malformed("reveal names another secret"));
+        }
+        let grants: Vec<_> = call
+            .facts
+            .grant
+            .iter()
+            .map(|facts| facts.grant.clone())
+            .collect();
+        let statement = call
+            .confirmation
+            .verify(&call.device_key)
+            .map_err(|_| Error::new(Outcome::CeremonyRequired, "reveal confirmation signature"))?;
+        if statement.decision != CeremonyDecision::Confirm
+            || statement.channel != CeremonyChannel::SeparateDevice
+            || statement.device != call.device
+            || statement.rendered
+                != reveal_digest(
+                    &policy,
+                    call.recipient,
+                    call.device,
+                    &call.reveal_key,
+                    &grants,
+                )
+        {
+            return Err(Error::new(
+                Outcome::CeremonyRequired,
+                "reveal confirmation binding",
+            ));
+        }
+        let held = self
+            .read(|state, _| Ok(state.handles.contains_key(&call.handle)))
+            .await?;
+        if !held {
+            self.accept_for_reveal(call.payload.clone(), call.accept.clone())
+                .await?;
+        }
+        let record = self
+            .read(|state, _| {
+                state
+                    .handles
+                    .get(&call.handle)
+                    .cloned()
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))
+            })
+            .await?;
+        // The confirmed digest names this generation's policy; the held one must be it.
+        if record.bundle.policy != policy {
+            return Err(Error::new(
+                Outcome::EpochStale,
+                "reveal of another generation",
+            ));
+        }
+        let sealed = record
+            .envelope
+            .clone()
+            .ok_or_else(|| Error::denied("secret burned here"))?;
+        let custody = self.custody();
+        let observed = self.observed_capabilities(&record.bundle.policy);
+        let keys = &self.inner.keys;
+        let ledger = self
+            .transact(|txn, _| {
+                let mut record = txn
+                    .handle(&call.handle)
+                    .cloned()
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                let signers: BTreeMap<_, _> = record
+                    .relay_signers
+                    .iter()
+                    .map(|(k, v)| (rtk_secrets::CustodianId::from(*k), *v))
+                    .collect();
+                let token = rtk_policy::CapabilityToken::from_bytes(call.token.clone())?;
+                let credential = match &record.bundle.root {
+                    Some(root) => PolicyCredential::from_relay(
+                        root.clone(),
+                        record.bundle.relays.clone(),
+                        token,
+                    )?,
+                    None => PolicyCredential::from_parts(record.bundle.policy.clone(), token),
+                };
+                let verified = credential.verify(
+                    record.creator_root,
+                    &PolicyVerification {
+                        caller_is_agent: call.facts.caller_is_agent,
+                        relay_signers: &signers,
+                        now,
+                        caller: call.recipient,
+                        holder: call.holder,
+                        space: record.space,
+                        relay: false,
+                        revoked: &call.facts.revoked,
+                        revocation_as_of: call.facts.revocation_as_of,
+                    },
+                )?;
+                let grant = call
+                    .facts
+                    .grant
+                    .as_ref()
+                    .map(|facts| {
+                        VerifiedControllerGrant::verify(
+                            &facts.grant,
+                            &ControllerEvidence {
+                                creator: record.bundle.policy.creator,
+                                key: facts.key,
+                                human: facts.human,
+                                separation: facts.separation,
+                                user_verified: facts.user_verified,
+                                ceremony_completed: facts.ceremony_completed,
+                            },
+                            now,
+                        )
+                    })
+                    .transpose()?;
+                let mut state = record.state.clone();
+                state.reveal(
+                    &verified,
+                    call.recipient,
+                    RecipientPath {
+                        mode: CarryMode::S3,
+                        agent: call.facts.caller_is_agent,
+                        enforcement: EnforcementClass::X1,
+                        custody,
+                        veiled: false,
+                        signed_same_host_ack: false,
+                        require_attested: false,
+                    },
+                    &observed,
+                    grant.as_ref(),
+                    now,
+                )?;
+                record.state = state;
+                txn.put_handle(call.handle, record);
+                txn.record(
+                    keys,
+                    UseLedgerEntry {
+                        seq: 0,
+                        use_class: None,
+                        handle: call.handle,
+                        event: LedgerEvent::Reveal {
+                            recipient: call.recipient,
+                            device: call.device,
+                        },
+                        use_name: "reveal".to_owned(),
+                        destination: call.device.to_string(),
+                        stamp: None,
+                        at: now,
+                        outcome: None,
+                        reveal_equivalent: true,
+                        echo_detected: false,
+                        attempt: None,
+                    },
+                )
+            })
+            .await?;
+        let policy = record.bundle.policy.clone();
+        let aad = reveal_aad(&policy, call.recipient, call.device);
+        let reveal_key = call.reveal_key;
+        let keys = self.inner.keys.clone();
+        // The value is opened and resealed inside one compute job; only ciphertext leaves it.
+        let envelope = self
+            .compute(move || {
+                let value = envelope::open(&keys, &sealed, &policy)?;
+                rtk_crypto::hpke_seal(&reveal_key, REVEAL_INFO, &aad, value.expose())
+                    .map_err(Error::from)
+            })
+            .await??;
+        Ok((
+            SecretEnvelope {
+                device: call.device,
+                custodian_key: call.reveal_key,
+                envelope,
+            },
+            ledger,
+        ))
+    }
+}

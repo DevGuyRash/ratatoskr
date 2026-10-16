@@ -761,7 +761,8 @@
   },
   "secret.reveal": {
     "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "reveal_key": "0000000000000000000000000000000000000000000000000000000000000000"
   },
   "secret.revoke": {
     "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"

@@ -757,9 +757,9 @@
   },
   "secret.reveal": {
     "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
-    "request": "30faa4dadd603fb0d687960dcc3de091b158b070bb11d7a9d12f35ed1759d5a6",
-    "response": "598078bfbc3430d2d1fbe07a4ae4e308dcbdf9f585600cb6d65c01f7c725b861",
-    "schema": "cli.json.secret.reveal/2"
+    "request": "3c2efeba202733be8cd64683ab9d68070542441617dbe65ff46b98389a23a504",
+    "response": "8e1a6c92ed917450bb485748d1859b85e3b6e45fea36fba5fa464ec7d77f8c26",
+    "schema": "cli.json.secret.reveal/3"
   },
   "secret.revoke": {
     "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",

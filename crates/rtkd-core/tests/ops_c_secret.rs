@@ -584,7 +584,14 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
     for recipient in [up.principal, PrincipalId::from_bytes([0; 16])] {
         let response = daemon
             .client
-            .call::<ops::SecretReveal>(&SecretRevealRequest { handle, recipient }, DEADLINE)
+            .call::<ops::SecretReveal>(
+                &SecretRevealRequest {
+                    handle,
+                    recipient,
+                    reveal_key: [68; 32],
+                },
+                DEADLINE,
+            )
             .await
             .unwrap();
         assert!(

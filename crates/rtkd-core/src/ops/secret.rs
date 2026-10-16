@@ -316,6 +316,7 @@ async fn prepare_put(
         activation: None,
         grants: Vec::new(),
         reveal: None,
+        revealed: None,
     };
     crate::secret_state::save(&context.state_dir, &record)?;
     drop(_write);
@@ -809,17 +810,18 @@ async fn ceremony_inner(
     if let Some(reveal) = &record.reveal
         && reveal.id == proposal
     {
-        return if matches!(request, Request::ProposalGet(_)) {
-            crate::api::completed(
+        return match request {
+            Request::Confirm(input) => confirm_reveal(operation, input, record, &context)
+                .await
+                .map(Some),
+            _ => crate::api::completed(
                 operation,
                 rtk_api::dto::ProposalView {
                     proposal: rtk_api::dto::Rce::new(reveal)
                         .map_err(|_| Error::malformed("secret reveal proposal"))?,
                 },
             )
-            .map(Some)
-        } else {
-            crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), Some("reveal needs a private, user-verified custodian channel on the confirming device")).map(Some)
+            .map(Some),
         };
     }
     if matches!(request, Request::ProposalGet(_)) {
@@ -985,8 +987,9 @@ async fn ceremony_inner(
         .await?;
     let payload = match answer {
         rtk_custodian::protocol::IngestAnswer::Sealed { payload, .. } => payload,
+        // A ceremony refusal keeps its proposal ID: the ceremony wrapper attaches it.
         rtk_custodian::protocol::IngestAnswer::Refused(outcome) => {
-            return crate::api::reported(operation, outcome, None, None).map(Some);
+            return Err(Error::refused(outcome, "custodian activation"));
         }
         rtk_custodian::protocol::IngestAnswer::NeedsPolicy { .. } => {
             return Err(Error::refused(
@@ -1107,6 +1110,67 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
     )
 }
 
+/// The typed decision of a reveal proposal, rendered by the confirming device: the creator's
+/// exact policy, the recipient, and the ephemeral key the confirming device generated.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RevealDecision {
+    pub policy: UsePolicy,
+    pub recipient: rtk_types::PrincipalId,
+    pub reveal_key: rtk_crypto::X25519Public,
+}
+
+/// The confirming device's rendering of a reveal from the proposal's typed fields, and the
+/// digest it signs: the custodian's reveal digest over the policy, recipient, this device, its
+/// reveal key and the controller grants it signed (§20.1 "what is shown is what is signed").
+pub fn render_reveal(
+    proposal: &rtk_proto::Proposal,
+    device: rtk_types::DeviceId,
+    grants: &[rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>],
+) -> Result<(String, rtk_proto::RenderedDigest)> {
+    let decision: RevealDecision = rtk_codec::from_slice(&proposal.decision)
+        .map_err(|_| Error::malformed("secret reveal decision"))?;
+    if proposal.class != rtk_proto::CeremonyClass::SecretReveal
+        || decision.recipient != proposal.principal
+    {
+        return Err(Error::malformed("secret reveal proposal"));
+    }
+    use std::fmt::Write;
+    let policy = &decision.policy;
+    let mut text = format!(
+        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3): rotate the credential at its source afterwards.\n",
+        policy.handle,
+        policy.generation.0,
+        policy.reveal,
+        decision.recipient,
+        device,
+        data_encoding::HEXLOWER.encode(&decision.reveal_key.to_bytes()),
+    );
+    for grant in grants {
+        let grant = &grant.statement;
+        let _ = writeln!(
+            text,
+            "Controller grant {:?} of {:?} to principal {} until {}: {}.",
+            grant.kind,
+            grant.use_name,
+            grant.recipient,
+            grant.expires.as_millis(),
+            grant.acknowledgment
+        );
+    }
+    Ok((
+        text,
+        rtk_custodian::reveal::reveal_digest(
+            policy,
+            decision.recipient,
+            device,
+            &decision.reveal_key,
+            grants,
+        ),
+    ))
+}
+
+/// `secret.reveal`: propose a reveal to the confirming device's key, or, once that device has
+/// confirmed it, return the value sealed to that key. The endpoint never holds the value.
 async fn reveal(
     input: rtk_api::dto::SecretRevealRequest,
     context: Arc<DispatchContext>,
@@ -1147,25 +1211,28 @@ async fn reveal(
             "secret reveal is expired or revoked",
         ));
     }
-    let proposal = match record
-        .reveal
-        .clone()
-        .filter(|proposal| proposal.expiry > now)
-    {
+    let reveal_key = rtk_crypto::X25519Public::from_bytes(input.reveal_key);
+    let current = record.reveal.clone().filter(|proposal| {
+        proposal.expiry > now
+            && rtk_codec::from_slice::<RevealDecision>(&proposal.decision).is_ok_and(|decision| {
+                decision.reveal_key == reveal_key && decision.recipient == input.recipient
+            })
+    });
+    let proposal = match current {
         Some(proposal) => proposal,
         None => {
             let mut id = [0; 16];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
+            record.revealed = None;
             rtk_proto::Proposal {
                 id: rtk_types::ProposalId::from_bytes(id),
                 class: rtk_proto::CeremonyClass::SecretReveal,
                 principal: endpoint.principal(),
-                decision: rtk_codec::to_vec(&(
-                    input.handle,
-                    input.recipient,
-                    record.policy.generation,
-                    record.policy.digest().map_err(domain)?,
-                ))
+                decision: rtk_codec::to_vec(&RevealDecision {
+                    policy: record.policy.clone(),
+                    recipient: input.recipient,
+                    reveal_key,
+                })
                 .map_err(domain)?,
                 created_at: now,
                 expiry: record
@@ -1179,9 +1246,221 @@ async fn reveal(
     crate::secret_state::save(&context.state_dir, &record)?;
     crate::api::completed(
         OperationId::SecretReveal,
-        rtk_api::dto::ProposalView {
+        rtk_api::dto::SecretRevealView {
             proposal: rtk_api::dto::Rce::new(&proposal)
                 .map_err(|_| Error::malformed("secret reveal proposal"))?,
+            sealed: record
+                .revealed
+                .as_ref()
+                .map(rtk_api::dto::Rce::new)
+                .transpose()
+                .map_err(|_| Error::malformed("sealed reveal"))?,
         },
     )
+}
+
+/// Complete a reveal with the confirming device's confirmation (§20.1): a separate, active
+/// device of the recipient confirmed this exact reveal to its key, with the creator
+/// controller's reveal grant where the policy needs one. The custodian verifies the same
+/// confirmation, decides under the creator's policy and returns only the value sealed to that
+/// device's key, which is kept for `secret.reveal` to hand back. The reveal is recorded in the
+/// space's use ledger.
+async fn confirm_reveal(
+    operation: OperationId,
+    input: &rtk_api::dto::ConfirmRequest,
+    mut record: crate::secret_state::Record,
+    context: &Arc<DispatchContext>,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    let Some(proposal) = record.reveal.clone() else {
+        return Err(Error::refused(Outcome::NotFound, "secret reveal proposal"));
+    };
+    let Some(confirmation) = &input.confirmation else {
+        return crate::api::reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal.id),
+            None,
+        );
+    };
+    let confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation> = confirmation
+        .decode()
+        .map_err(|_| Error::malformed("secret reveal confirmation"))?;
+    if input.secret_grants.len() > 1 {
+        return Err(Error::malformed("secret reveal grant bounds"));
+    }
+    let grants = input
+        .secret_grants
+        .iter()
+        .map(|grant| {
+            grant
+                .decode()
+                .map_err(|_| Error::malformed("secret reveal grant"))
+        })
+        .collect::<Result<Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>>()?;
+    let key = endpoint
+        .endpoint()
+        .secret_confirming_device(confirmation.statement.device)
+        .await
+        .map_err(domain)?;
+    let confirmed = confirmation.verify(&key).map_err(domain)?;
+    let now = endpoint.endpoint().now();
+    if confirmed.proposal != proposal.id
+        || confirmed.class != proposal.class
+        || confirmed.decision != rtk_proto::CeremonyDecision::Confirm
+        || confirmed.confirmed_at < proposal.created_at
+        || confirmed.confirmed_at >= proposal.expiry
+        || confirmed.confirmed_at > now
+        || now >= proposal.expiry
+    {
+        return Err(Error::refused(
+            Outcome::CeremonyRequired,
+            "secret reveal binding",
+        ));
+    }
+    let decision: RevealDecision = rtk_codec::from_slice(&proposal.decision)
+        .map_err(|_| Error::malformed("secret reveal decision"))?;
+    let (_, digest) = render_reveal(&proposal, confirmed.device, &grants)?;
+    let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
+        && confirmed.rendered == digest;
+    let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
+    let mut grant = None;
+    for signed in &grants {
+        let key = controllers
+            .keys()
+            .iter()
+            .find_map(|material| match material {
+                rtk_proto::KeyMaterial::Ed25519(key) if signed.verify(key).is_ok() => Some(*key),
+                _ => None,
+            })
+            .ok_or_else(|| Error::refused(Outcome::SignatureInvalid, "creator controller grant"))?;
+        let facts = grant_facts(signed, key, separated, context.classes.controller);
+        rtk_secrets::policy::VerifiedControllerGrant::verify(
+            &facts.grant,
+            &rtk_secrets::policy::ControllerEvidence {
+                creator: record.policy.creator,
+                key: facts.key,
+                human: facts.human,
+                separation: facts.separation,
+                user_verified: facts.user_verified,
+                ceremony_completed: facts.ceremony_completed,
+            },
+            now,
+        )
+        .map_err(|error| Error::refused(error.outcome(), "creator controller grant evidence"))?;
+        if signed.statement.kind != rtk_secrets::policy::ControllerGrantKind::Reveal {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "secret reveal grant binding",
+            ));
+        }
+        grant = Some(facts);
+    }
+    if !separated {
+        return Err(Error::refused(
+            Outcome::CeremonyRequired,
+            "secret reveal binding",
+        ));
+    }
+    if record.revealed.is_some() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "reveal already completed",
+        ));
+    }
+    let client = endpoint.sequencer().await?;
+    client.refresh_authority().await.map_err(domain)?;
+    let state = endpoint
+        .endpoint()
+        .secret_gate_state(record.space, "secret:use".into())
+        .await
+        .map_err(domain)?;
+    let Some(payload) = record.payload.clone() else {
+        return Err(Error::refused(
+            Outcome::CeremonyRequired,
+            "secret import activation",
+        ));
+    };
+    // The reveal credential is held by the confirming device the value is sealed to.
+    let holder = key.to_bytes();
+    let token = crate::secret_state::credential(&context.state_dir, &record, holder, now)?;
+    let answer = peer(context)?
+        .gate(rtk_custodian::protocol::GateCall::Reveal(Box::new(
+            rtk_custodian::protocol::RevealCall {
+                handle: record.policy.handle,
+                payload,
+                accept: rtk_custodian::protocol::AcceptFacts {
+                    creator_root: record.creator.root,
+                    space: record.space,
+                    sequencer: None,
+                    twin_of: None,
+                    origin: rtk_proto::IngestOrigin::Import,
+                    relay_signers: Vec::new(),
+                    activation: None,
+                },
+                recipient: decision.recipient,
+                device: confirmed.device,
+                reveal_key: decision.reveal_key,
+                token,
+                holder,
+                facts: rtk_custodian::protocol::GateFacts {
+                    model_reservation: None,
+                    caller_is_agent: state.caller_is_agent,
+                    enforcement: context.classes.enforcement,
+                    authority_allowed: true,
+                    approvals_satisfied: true,
+                    andon_clear: true,
+                    revoked: state.revoked,
+                    revocation_as_of: state.revocation_as_of,
+                    grant,
+                },
+                confirmation: confirmation.clone(),
+                device_key: key,
+            },
+        )))
+        .await?;
+    let (envelope, ledger) = match answer {
+        rtk_custodian::protocol::GateAnswer::Revealed { envelope, ledger } => (envelope, ledger),
+        // A ceremony refusal keeps its proposal ID: the ceremony wrapper attaches it.
+        rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
+            return Err(Error::refused(outcome, "custodian reveal"));
+        }
+        _ => return Err(Error::malformed("custodian reveal reply")),
+    };
+    record.revealed = Some(envelope);
+    crate::secret_state::save(&context.state_dir, &record)?;
+    let seq = post_ledger(endpoint.endpoint(), &client, record.space, &ledger).await?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: record.policy.generation,
+            seq,
+        },
+    )
+}
+
+/// Post a custodian-signed use-ledger record to the secret's space as the sealed control
+/// message its creator and recipients read (§7.11 "use ledger"), once it is sequenced.
+pub(crate) async fn post_ledger(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+) -> Result<rtk_types::Seq> {
+    let info = endpoint.space_info(space).await.map_err(domain)?;
+    let outbox = endpoint
+        .send(rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk.secret.use-ledger/1".into(),
+                body: rtk_codec::to_vec(ledger).map_err(domain)?,
+            }),
+        ))
+        .await
+        .map_err(domain)?;
+    client
+        .wait_accepted(outbox, std::time::Duration::from_secs(30))
+        .await
+        .map_err(domain)
 }

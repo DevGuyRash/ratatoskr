@@ -61,8 +61,30 @@ pub(crate) fn apply_policy_cap(
 impl Custodian {
     /// Accept a `secret` message sealed to this custodian, or a rotation of one it holds.
     pub async fn accept(&self, payload: SecretPayload, facts: AcceptFacts) -> Result<SecretHandle> {
-        self.accept_with_custody(payload, facts, self.custody())
-            .await
+        self.accept_with_custody(
+            payload,
+            facts,
+            self.custody(),
+            rtk_secrets::custody::CarryMode::S2Bound,
+        )
+        .await
+    }
+
+    /// Hold a secret sealed to this custodian only so it can be revealed (S3, §7.11): the
+    /// readable path's custody floor applies, not S2's. Holding it permits no S2 use here; every
+    /// use still checks this custodian's class on its path of use.
+    pub(crate) async fn accept_for_reveal(
+        &self,
+        payload: SecretPayload,
+        facts: AcceptFacts,
+    ) -> Result<SecretHandle> {
+        self.accept_with_custody(
+            payload,
+            facts,
+            self.custody(),
+            rtk_secrets::custody::CarryMode::S3,
+        )
+        .await
     }
 
     /// Delivery qualified only toward an execution cell the trusted launcher confined.
@@ -101,7 +123,13 @@ impl Custodian {
                 })
             })
             .await?;
-        self.accept_with_custody(payload, facts, custody).await
+        self.accept_with_custody(
+            payload,
+            facts,
+            custody,
+            rtk_secrets::custody::CarryMode::S2Bound,
+        )
+        .await
     }
 
     async fn accept_with_custody(
@@ -109,6 +137,7 @@ impl Custodian {
         payload: SecretPayload,
         facts: AcceptFacts,
         custody: rtk_secrets::custody::Custody,
+        mode: rtk_secrets::custody::CarryMode,
     ) -> Result<SecretHandle> {
         let now = self.now();
         let bundle = PolicyBundle::decode(&payload.policy)?;
@@ -175,7 +204,7 @@ impl Custodian {
         rtk_secrets::custody::check_recipient(
             &self.observed_capabilities(&policy),
             rtk_secrets::custody::RecipientPath {
-                mode: rtk_secrets::custody::CarryMode::S2Bound,
+                mode,
                 agent: recipient.agent,
                 enforcement: rtk_types::EnforcementClass::X1,
                 custody,

@@ -1065,3 +1065,146 @@ async fn dotted_bearers_estimate_only_the_secret_part() {
         );
     }
 }
+
+/// §7.11 `reveal`, §12.9, §20.1, §17.5: the custodian lets a value out only for a reveal the
+/// creator's policy permits, confirmed by the recipient's separate device over exactly this
+/// reveal, and only sealed to the key that device generated. `reveal: controller` also needs the
+/// creator controller's reveal grant. The reveal makes the secret S3 and is in the use ledger.
+#[tokio::test]
+async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
+    use rtk_custodian::protocol::{GrantFacts, RevealCall};
+    use rtk_proto::{CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision};
+    use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let now = env.now();
+    let mut policy = policy_for_token(&creator, key, now);
+    policy.reveal = Reveal::Controller;
+    let value = bearer();
+    let payload = import_payload(&custodian, &creator, &policy, &value, now).await;
+    let recipient = principal(AGENT);
+    let device = device_key();
+    let device_id = rtk_types::DeviceId::from_bytes([3; 16]);
+    let reveal_key = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let controller = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Controller);
+    let grant = rtk_proto::Signed::sign(
+        ControllerGrant {
+            kind: ControllerGrantKind::Reveal,
+            creator: creator.principal,
+            handle: policy.handle,
+            generation: policy.generation,
+            recipient,
+            destination: Destination::Executable {
+                digest: [0; 32],
+                arguments: Vec::new(),
+            },
+            use_name: "reveal".into(),
+            expires: policy.expires,
+            acknowledgment: "reveal".into(),
+        },
+        &controller,
+    )
+    .unwrap();
+    let facts = GrantFacts {
+        grant: grant.clone(),
+        key: controller.verifying_key(),
+        human: true,
+        separation: rtk_types::ControllerSeparation::Cc1,
+        user_verified: true,
+        ceremony_completed: true,
+    };
+    let holder = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
+    let call = |grant: Option<GrantFacts>, rendered: rtk_proto::RenderedDigest| RevealCall {
+        handle: policy.handle,
+        payload: payload.clone(),
+        accept: creator.facts(IngestOrigin::Import),
+        recipient,
+        device: device_id,
+        reveal_key: reveal_key.public_key(),
+        token: creator.token(&policy, &holder.verifying_key(), now),
+        holder: holder.verifying_key().to_bytes(),
+        facts: rtk_custodian::protocol::GateFacts {
+            grant,
+            ..gate_facts(now)
+        },
+        confirmation: rtk_proto::Signed::sign(
+            CeremonyConfirmation {
+                proposal: rtk_types::ProposalId::from_bytes(random16()),
+                class: CeremonyClass::SecretReveal,
+                decision: CeremonyDecision::Confirm,
+                rendered,
+                channel: CeremonyChannel::SeparateDevice,
+                device: device_id,
+                confirmed_at: now,
+            },
+            &device,
+        )
+        .unwrap(),
+        device_key: device.verifying_key(),
+    };
+    let digest = |grants: &[_]| {
+        rtk_custodian::reveal::reveal_digest(
+            &policy,
+            recipient,
+            device_id,
+            &reveal_key.public_key(),
+            grants,
+        )
+    };
+    // A confirmation of a reveal to another key, or without the controller's grant, opens
+    // nothing.
+    let other = rtk_crypto::X25519Secret::generate(&mut OsRng).public_key();
+    let elsewhere = rtk_custodian::reveal::reveal_digest(
+        &policy,
+        recipient,
+        device_id,
+        &other,
+        std::slice::from_ref(&grant),
+    );
+    assert_eq!(
+        custodian
+            .reveal(call(Some(facts.clone()), elsewhere))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CeremonyRequired
+    );
+    assert_eq!(
+        custodian
+            .reveal(call(None, digest(&[])))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CeremonyRequired
+    );
+    let (sealed, ledger) = custodian
+        .reveal(call(Some(facts), digest(std::slice::from_ref(&grant))))
+        .await
+        .unwrap();
+    assert_eq!(
+        (sealed.device, sealed.custodian_key),
+        (device_id, reveal_key.public_key())
+    );
+    let shown = rtk_crypto::hpke_open(
+        &reveal_key,
+        rtk_custodian::reveal::REVEAL_INFO,
+        &rtk_custodian::reveal::reveal_aad(&policy, recipient, device_id),
+        &sealed.envelope,
+    )
+    .unwrap();
+    assert_eq!(shown.as_slice(), value.as_slice());
+    assert!(matches!(
+        ledger.statement.event,
+        rtk_custodian::LedgerEvent::Reveal { device, .. } if device == device_id
+    ));
+    let explained = custodian.explain(policy.handle).await.unwrap();
+    assert!(
+        explained
+            .advice
+            .iter()
+            .any(|advice| advice.starts_with(rtk_custodian::lifecycle::ROTATE_AT_SOURCE)),
+        "a revealed secret is S3: rotate it at its source"
+    );
+}

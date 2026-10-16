@@ -14,11 +14,14 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Render and explicitly confirm an import on an independently enrolled device.
+    /// Render and explicitly confirm an import, or a reveal, on an independently enrolled device.
     #[cfg(unix)]
     SecretConfirm {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Generate this device's reveal key, confirm a reveal made for it and show the value.
+        #[arg(long)]
+        reveal: bool,
     },
     /// Mint or revoke an agent's private local API credential using the bootstrap seed on stdin.
     #[cfg(unix)]
@@ -115,9 +118,9 @@ fn entry() -> Result<()> {
     }
     match cli.command {
         #[cfg(unix)]
-        Command::SecretConfirm { state_dir } => {
-            runtime()?.block_on(rtkd_core::secret_confirmation::confirm_device(&state_dir))
-        }
+        Command::SecretConfirm { state_dir, reveal } => runtime()?.block_on(
+            rtkd_core::secret_confirmation::confirm_device(&state_dir, reveal),
+        ),
         #[cfg(unix)]
         Command::Token {
             state_dir,

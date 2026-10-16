@@ -3,13 +3,9 @@
 use crate::{Error, Result};
 use rtk_crypto::{HpkeEnvelope, KeyStore, OsRng, X25519Secret};
 use rtk_custodian::protocol::{CreatorContext, GrantFacts};
-use rtk_proto::{CeremonyConfirmation, Proposal, SecretPayload, Signed};
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-use rtk_secrets::policy::PolicyCredential;
-use rtk_secrets::policy::UsePolicy;
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-use rtk_types::Timestamp;
-use rtk_types::{Outcome, SecretHandleId};
+use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, Signed};
+use rtk_secrets::policy::{PolicyCredential, UsePolicy};
+use rtk_types::{Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::Path};
 
@@ -29,6 +25,9 @@ pub(crate) struct Record {
     pub grants: Vec<GrantFacts>,
     #[serde(default)]
     pub reveal: Option<Proposal>,
+    /// The value sealed to the confirming device's key once `reveal` was confirmed.
+    #[serde(default)]
+    pub revealed: Option<SecretEnvelope>,
 }
 
 pub(crate) fn load(state: &Path, handle: SecretHandleId) -> Result<Record> {
@@ -76,7 +75,6 @@ pub(crate) fn wrap(state: &Path, handle: SecretHandleId, seed: &[u8; 32]) -> Res
     rtk_crypto::hpke_seal(&key.public_key(), INFO, handle.as_bytes(), seed)
         .map_err(super::custody::domain)
 }
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) fn credential(
     state: &Path,
     record: &Record,

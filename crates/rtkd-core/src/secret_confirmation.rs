@@ -1,17 +1,72 @@
-//! Separate-device import confirmation (§7.11 CI-3′, §20.1). This role runs on an already
-//! enrolled confirming device. It renders first, waits for an explicit digest-matching human
-//! decision on that device's private channel, then returns signed metadata only.
+//! Separate-device secret ceremonies (§7.11 CI-3′ and `reveal`, §20.1). This role runs on an
+//! already enrolled confirming device. It renders first, waits for an explicit digest-matching
+//! human decision on that device's private channel, then returns signed metadata only. A reveal
+//! also generates the key the value is sealed to, and shows the value only here.
 use crate::{Error, Result};
-use rtk_crypto::KeyStore;
+use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
-use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, UsePolicy};
+use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal, UsePolicy};
 use rtk_types::{MraClass, Outcome, UseClass};
 use std::{
     io::{BufRead, Read, Write},
     path::Path,
 };
 
-pub async fn confirm_device(state: &Path) -> Result<()> {
+/// One length-prefixed RCE record from the device's input, at most 1 MiB.
+fn read_record<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(
+    input: &mut impl Read,
+    what: &'static str,
+) -> Result<T> {
+    let mut size = [0; 4];
+    input.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size > 1024 * 1024 {
+        return Err(Error::malformed(what));
+    }
+    let mut bytes = vec![0; size];
+    input.read_exact(&mut bytes)?;
+    rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+}
+
+/// The human types back the code this device rendered; anything else declines.
+fn confirmed_by_human(input: &mut impl BufRead, digest: &str) -> Result<()> {
+    let mut answer = String::new();
+    input.take(128).read_line(&mut answer)?;
+    if answer.trim_end() != format!("CONFIRM {digest}") {
+        return Err(Error::refused(
+            Outcome::CeremonyRequired,
+            "confirm the rendered digest on this device",
+        ));
+    }
+    Ok(())
+}
+
+/// This device's controller key, which must be in the principal's current controller set.
+async fn controller_key(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    keys: &dyn KeyStore,
+) -> Result<SigningKey> {
+    let controller = keys
+        .signing_key("daemon-working-controller")
+        .map_err(super::custody::domain)?
+        .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "confirming controller key"))?;
+    let controllers = endpoint
+        .endpoint()
+        .controller_set()
+        .await
+        .map_err(super::custody::domain)?;
+    if !controllers.keys().iter().any(|material| {
+        matches!(material, rtk_proto::KeyMaterial::Ed25519(key) if *key == controller.verifying_key())
+    }) {
+        return Err(Error::refused(
+            Outcome::SignatureInvalid,
+            "confirming controller is not in the current set",
+        ));
+    }
+    Ok(controller)
+}
+
+pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
     if !state.join("endpoint-bootstrap.rce").is_file() {
         return Err(Error::refused(
             Outcome::NotAdmitted,
@@ -30,17 +85,11 @@ pub async fn confirm_device(state: &Path) -> Result<()> {
             "confirming device key",
         ));
     }
-    let mut input = std::io::stdin().lock();
-    let mut size = [0; 4];
-    input.read_exact(&mut size)?;
-    let size = u32::from_be_bytes(size) as usize;
-    if size > 1024 * 1024 {
-        return Err(Error::malformed("secret confirmation proposal bounds"));
+    if reveal {
+        return confirm_reveal(&endpoint, keys.as_ref(), &key).await;
     }
-    let mut bytes = vec![0; size];
-    input.read_exact(&mut bytes)?;
-    let proposal: rtk_proto::Proposal = rtk_codec::from_slice(&bytes)
-        .map_err(|_| Error::malformed("secret confirmation proposal"))?;
+    let mut input = std::io::stdin().lock();
+    let proposal: rtk_proto::Proposal = read_record(&mut input, "secret confirmation proposal")?;
     if proposal.principal != endpoint.principal() || endpoint.endpoint().now() >= proposal.expiry {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -58,25 +107,7 @@ pub async fn confirm_device(state: &Path) -> Result<()> {
         .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
         .collect();
     if !pass_through.is_empty() {
-        let controller = keys
-            .signing_key("daemon-working-controller")
-            .map_err(super::custody::domain)?
-            .ok_or_else(|| {
-                Error::refused(Outcome::CeremonyRequired, "confirming controller key")
-            })?;
-        let controllers = endpoint
-            .endpoint()
-            .controller_set()
-            .await
-            .map_err(super::custody::domain)?;
-        if !controllers.keys().iter().any(|material| {
-            matches!(material, rtk_proto::KeyMaterial::Ed25519(key) if *key == controller.verifying_key())
-        }) {
-            return Err(Error::refused(
-                Outcome::SignatureInvalid,
-                "confirming controller is not in the current set",
-            ));
-        }
+        let controller = controller_key(&endpoint, keys.as_ref()).await?;
         for clause in pass_through {
             grants.push(
                 Signed::sign(
@@ -106,14 +137,7 @@ pub async fn confirm_device(state: &Path) -> Result<()> {
         serde_json::json!({ "rendered": text, "digest": digest_text, "device": endpoint.device() })
     )?;
     output.flush()?;
-    let mut answer = String::new();
-    input.by_ref().take(128).read_line(&mut answer)?;
-    if answer.trim_end() != format!("CONFIRM {digest_text}") {
-        return Err(Error::refused(
-            Outcome::CeremonyRequired,
-            "confirm the rendered digest on this device",
-        ));
-    }
+    confirmed_by_human(&mut input, &digest_text)?;
     let grants = grants
         .iter()
         .map(|grant| {
@@ -147,6 +171,140 @@ pub async fn confirm_device(state: &Path) -> Result<()> {
         serde_json::to_string(&request)
             .map_err(|_| Error::malformed("secret confirmation reply"))?
     )?;
+    output.flush()?;
+    Ok(())
+}
+
+/// A reveal (§7.11 `reveal`, §20.1): this device generates the key the value will be sealed
+/// to and hands out its public half, renders the proposal made for exactly that key, signs the
+/// controller's reveal grant where the policy needs one, and after the human confirms the
+/// rendered code, returns the confirmation. When the caller brings back the value sealed to
+/// this device's key, it is opened and shown here, and nowhere else.
+async fn confirm_reveal(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    keys: &dyn KeyStore,
+    key: &SigningKey,
+) -> Result<()> {
+    let reveal_key = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng);
+    let mut output = std::io::stdout().lock();
+    writeln!(
+        output,
+        "{}",
+        serde_json::json!({
+            "reveal_key": data_encoding::HEXLOWER.encode(&reveal_key.public_key().to_bytes()),
+            "device": endpoint.device(),
+        })
+    )?;
+    output.flush()?;
+    let mut input = std::io::stdin().lock();
+    let proposal: rtk_proto::Proposal = read_record(&mut input, "secret reveal proposal")?;
+    let decision: crate::ops::secret::RevealDecision = rtk_codec::from_slice(&proposal.decision)
+        .map_err(|_| Error::malformed("secret reveal decision"))?;
+    // A proposal for any other key would let whoever relayed it read the value.
+    if proposal.principal != endpoint.principal()
+        || endpoint.endpoint().now() >= proposal.expiry
+        || decision.reveal_key != reveal_key.public_key()
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "reveal principal, expiry or key",
+        ));
+    }
+    let policy = &decision.policy;
+    let mut grants = Vec::new();
+    if policy.reveal == Reveal::Controller {
+        let controller = controller_key(endpoint, keys).await?;
+        grants.push(
+            Signed::sign(
+                ControllerGrant {
+                    kind: ControllerGrantKind::Reveal,
+                    creator: policy.creator,
+                    handle: policy.handle,
+                    generation: policy.generation,
+                    recipient: decision.recipient,
+                    // A reveal has no use destination: the confirmed digest binds the device
+                    // and its reveal key instead.
+                    destination: Destination::Executable {
+                        digest: [0; 32],
+                        arguments: Vec::new(),
+                    },
+                    use_name: "reveal".into(),
+                    expires: proposal.expiry,
+                    acknowledgment: "reveal".into(),
+                },
+                &controller,
+            )
+            .map_err(super::custody::domain)?,
+        );
+    }
+    let (text, digest) = crate::ops::secret::render_reveal(&proposal, endpoint.device(), &grants)?;
+    let digest_text = data_encoding::HEXLOWER.encode(&digest.0);
+    writeln!(
+        output,
+        "{}",
+        serde_json::json!({ "rendered": text, "digest": digest_text, "device": endpoint.device() })
+    )?;
+    output.flush()?;
+    confirmed_by_human(&mut input, &digest_text)?;
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: digest,
+            channel: CeremonyChannel::SeparateDevice,
+            device: endpoint.device(),
+            confirmed_at: endpoint.endpoint().now(),
+        },
+        key,
+    )
+    .map_err(super::custody::domain)?;
+    let request = rtk_api::dto::ConfirmRequest {
+        proposal: proposal.id,
+        confirmation: Some(
+            rtk_api::dto::Rce::new(&confirmation)
+                .map_err(|_| Error::malformed("secret reveal confirmation"))?,
+        ),
+        secret_grants: grants
+            .iter()
+            .map(|grant| {
+                rtk_api::dto::Rce::new(grant).map_err(|_| Error::malformed("controller grant"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
+    writeln!(
+        output,
+        "{}",
+        serde_json::to_string(&request).map_err(|_| Error::malformed("secret reveal reply"))?
+    )?;
+    output.flush()?;
+    let sealed: rtk_proto::SecretEnvelope = read_record(&mut input, "sealed reveal")?;
+    if sealed.device != endpoint.device() || sealed.custodian_key != reveal_key.public_key() {
+        return Err(Error::refused(
+            Outcome::DecryptFailed,
+            "sealed for another device or key",
+        ));
+    }
+    let value = rtk_crypto::hpke_open(
+        &reveal_key,
+        rtk_custodian::reveal::REVEAL_INFO,
+        &rtk_custodian::reveal::reveal_aad(policy, decision.recipient, endpoint.device()),
+        &sealed.envelope,
+    )
+    .map_err(|_| Error::refused(Outcome::DecryptFailed, "sealed reveal"))?;
+    // Shown on this device's private channel: text as text, anything else as base64.
+    match std::str::from_utf8(&value) {
+        Ok(text) => {
+            output.write_all(b"{\"value\":")?;
+            serde_json::to_writer(&mut output, text)
+                .map_err(|_| Error::malformed("revealed value"))?;
+            output.write_all(b"}\n")?;
+        }
+        Err(_) => {
+            let encoded = zeroize::Zeroizing::new(data_encoding::BASE64.encode(&value));
+            writeln!(output, "{{\"value_base64\":\"{}\"}}", encoded.as_str())?;
+        }
+    }
     output.flush()?;
     Ok(())
 }
