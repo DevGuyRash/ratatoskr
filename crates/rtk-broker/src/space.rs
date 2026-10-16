@@ -2694,6 +2694,19 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
+                // The signed header carries the message's retention envelope (§6.3,
+                // §8.3). Refuse before journaling any suppression or publishing a notice.
+                let envelope = rtk_retention::policy::Envelope {
+                    retention: header.statement.retention_class,
+                    generation: header.statement.policy_generation,
+                };
+                if now
+                    < envelope
+                        .floor_at(record.accepted_at())
+                        .map_err(|error| BrokerError::from_outcome(&error))?
+                {
+                    return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
+                }
                 let tombstone = Signed::sign(
                     rtk_proto::Tombstone {
                         seq: target.seq,

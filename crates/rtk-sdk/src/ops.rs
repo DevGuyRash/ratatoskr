@@ -2164,6 +2164,13 @@ impl Endpoint {
             if held.sender != me && !record.policy.holds(me, "burn") {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
+            let mut envelope = record.policy.envelope()?;
+            let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
+            envelope.retention = held.header.statement.retention_class;
+            let message_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
+            if ctx.now < current_floor.max(message_floor) {
+                return Err(Outcome::BurnConflictsRetentionFloor.into());
+            }
             Ok(Signed::sign(
                 BurnRequest {
                     target: message,
