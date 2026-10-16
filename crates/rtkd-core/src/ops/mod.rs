@@ -7,6 +7,7 @@
 //! operations reuse the API server's change feed; a family performs one authorized read per SSE
 //! wake and never owns an unbounded producer task. Ceremony operations are routed by the same
 //! family module, where proposal creation and confirmation remain separate typed steps.
+//! Join polling assembles the SDK's durable §13.9 exchange with the current §17.5 broker session.
 #![cfg(unix)]
 
 use crate::api::ApiCaller;
@@ -39,7 +40,10 @@ pub mod thread;
 pub mod transfer;
 pub mod up;
 
-type JoinSession = (Arc<rtk_sdk::BrokerClient>, rtk_sdk::JoinDriver);
+type JoinSession = (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinSet<()>,
+);
 
 /// Shared state made available to every family module.
 #[derive(Clone)]
@@ -70,8 +74,9 @@ pub struct DispatchContext {
 impl DispatchContext {
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
-        for (_, (_, driver)) in drivers {
-            driver.close().await;
+        for (_, (stop, mut tasks)) in drivers {
+            stop.cancel();
+            while tasks.join_next().await.is_some() {}
         }
     }
     pub async fn resume_joins(&self) {
@@ -79,21 +84,34 @@ impl DispatchContext {
             return;
         };
         let mut drivers = self.join_driver.lock().await;
-        let client = endpoint.sequencer().await.ok();
-        if drivers.get(&endpoint.device()).is_some_and(|(bound, _)| {
-            client
-                .as_ref()
-                .is_some_and(|client| Arc::ptr_eq(bound, client))
-        }) {
+        if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
             return;
         }
-        if let Some((_, driver)) = drivers.remove(&endpoint.device()) {
-            driver.close().await;
-        }
-        if let Some(client) = client {
-            let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), client.clone());
-            drivers.insert(endpoint.device(), (client, driver));
-        }
+        let device = endpoint.device();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let cancel = stop.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tick.tick() => {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            result = async {
+                                let client = endpoint.sequencer().await?;
+                                endpoint.endpoint().drive_pending_joins(&client).await.map_err(domain)
+                            } => if let Err(error) = result {
+                                tracing::warn!(outcome = %error.outcome(), "join progress could not be stored");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        drivers.insert(device, (stop, tasks));
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;

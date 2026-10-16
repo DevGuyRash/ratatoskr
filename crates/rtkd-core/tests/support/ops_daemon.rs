@@ -27,12 +27,20 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start() -> Self {
+        Self::start_configured(None).await
+    }
+
+    pub async fn start_with_failpoints(failpoints: &str) -> Self {
+        Self::start_configured(Some(failpoints)).await
+    }
+
+    async fn start_configured(failpoints: Option<&str>) -> Self {
         let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))
             .await
             .unwrap();
         let state = tempfile::tempdir().unwrap();
         let (child, client, authorization, authorization_seed) =
-            Self::launch(&binary, state.path());
+            Self::launch(&binary, state.path(), failpoints);
         let mut fixture = Self {
             state,
             client,
@@ -48,6 +56,7 @@ impl Daemon {
     fn launch(
         binary: &std::path::Path,
         state: &std::path::Path,
+        failpoints: Option<&str>,
     ) -> (
         Child,
         rtk_api::LocalClient,
@@ -57,16 +66,19 @@ impl Daemon {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
-        let mut child = Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        if let Some(failpoints) = failpoints {
+            command.env(rtk_env::failpoints::ENV_VAR, failpoints);
+        }
+        let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(&*seed).unwrap();
         let mut client =
             rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
@@ -130,12 +142,39 @@ impl Daemon {
     pub async fn restart(&mut self) {
         self.stop();
         let (child, client, authorization, authorization_seed) =
-            Self::launch(&self.binary, self.state.path());
+            Self::launch(&self.binary, self.state.path(), None);
         self.child = Some(child);
         self.client = client;
         self.authorization = authorization;
         self.authorization_seed = authorization_seed;
         self.ready().await;
+    }
+
+    pub async fn expect_crash(&mut self, boundary: &str) {
+        use std::os::unix::process::ExitStatusExt;
+        let status = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("daemon reaches the crash boundary");
+        assert_eq!(status.signal(), Some(nix::libc::SIGABRT));
+        let mut child = self.child.take().unwrap();
+        let mut error = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut error)
+            .unwrap();
+        assert!(
+            error.contains(&format!("rtk failpoint {boundary}: crash")),
+            "{error}"
+        );
     }
 
     pub fn stop(&mut self) {
