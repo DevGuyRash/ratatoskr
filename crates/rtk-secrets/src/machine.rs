@@ -288,10 +288,10 @@ impl UseState {
         self.rotate_at_source
     }
     /// Admit the scrubbing of a pass-through session's tool output (§7.11 scrubbing), which
-    /// compares that output with the value. It is admitted only for a live contained MRA-4
-    /// clause and counts against that clause's per-custodian rate like a use, so a comparison is
-    /// never available outside the policy, for a revoked, burned or expired handle, or for a
-    /// secret that allows only bound uses.
+    /// compares that output with the value. It is admitted only for a live reveal-equivalent
+    /// (MRA-4) clause, pass-through or an unreviewed adapter's, and counts against that clause's
+    /// per-custodian rate like a use, so a comparison is never available outside the policy, for
+    /// a revoked, burned or expired handle, or against a use whose opacity it would weaken.
     pub fn admit_output_comparison(
         &mut self,
         policy: &UsePolicy,
@@ -301,10 +301,12 @@ impl UseState {
     ) -> Result<()> {
         self.live(policy, now, now)?;
         let clause = policy.clause(use_name)?;
-        if !matches!(clause.form, UseForm::Contained { .. })
+        if matches!(clause.form, UseForm::Veiled { .. })
             || clause.class != UseClass::Mediated(MraClass::Mra4)
         {
-            return Err(Error::denied("output scrubbing outside a pass-through use"));
+            return Err(Error::denied(
+                "output scrubbing outside a reveal-equivalent use",
+            ));
         }
         let rate = clause
             .rate
