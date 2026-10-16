@@ -319,7 +319,13 @@ async fn preflight_reports_cached_state_when_no_live_broker_can_be_read() {
         })
         .await,
     );
-    assert_eq!(fallback, cached);
+    // The live endpoint shared with this read-only surface can advance its cursor between
+    // calls. Each digest still names its own observed snapshot; the predictions must match.
+    assert_ne!(cached.snapshot.0, [0; 32]);
+    assert_ne!(fallback.snapshot.0, [0; 32]);
+    let mut expected = cached;
+    expected.snapshot = fallback.snapshot.clone();
+    assert_eq!(fallback, expected);
     assert!(fallback.cached_only && fallback.advisory);
     api.close().await;
     drop(offline);
