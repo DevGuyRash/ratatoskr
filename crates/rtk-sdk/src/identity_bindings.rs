@@ -345,8 +345,58 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
     Ok(())
 }
 
-/// Install the binding a `RoleBinding` statement authorized, once it took effect, from the
-/// evidence held for it.
+/// The binding record a `RoleBinding` statement installs, or the renewed record of the key's
+/// installed binding in the same role, when it takes effect at `at` under `set`: verified
+/// through the identity crate's constructors (both attestation directions, the controller set
+/// at its change threshold) or its renewal rules (re-signed before expiry, keeping the
+/// binding's ID, history and revocations).
+fn binding_record(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+    evidence: BindingEvidence,
+    set: ControllerSet,
+    at: Timestamp,
+) -> Result<([u8; 32], BindingRecord)> {
+    let principal = ctx.principal()?;
+    // A binding is live only at a fresh KT head; without one it is not installed (§4.11).
+    let kt_head_at = crate::facts::marks(ctx.tx)?
+        .kt_at
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let ControllerStatementBody::RoleBinding(requested) = &statement.statement.body else {
+        return Err(Outcome::Malformed.into());
+    };
+    if let Some((id, mut existing, current)) = find(ctx, requested.key.id()?)?
+        && current.role() == requested.role
+    {
+        existing.renewals.push(Renewal {
+            authorization: statement.clone(),
+            evidence,
+            set,
+            at,
+            kt_head_at,
+        });
+        let earlier: Vec<_> = live(ctx, principal)?
+            .into_iter()
+            .filter(|binding| binding.binding_id().ok() != Some(id))
+            .collect();
+        rebuild(principal, &existing, &earlier)?;
+        return Ok((id, existing));
+    }
+    let record = BindingRecord {
+        authorization: statement.clone(),
+        evidence,
+        set,
+        installed_at: at,
+        kt_head_at,
+        renewals: Vec::new(),
+        revocations: Vec::new(),
+    };
+    let binding = rebuild(principal, &record, &live(ctx, principal)?)?;
+    Ok((binding.binding_id()?, record))
+}
+
+/// Install (or renew) the binding a `RoleBinding` statement authorized, once it took effect,
+/// from the evidence held for it.
 pub(crate) fn install_authorized(
     ctx: &Ctx<'_>,
     statement: &SignedControllerStatement,
@@ -356,8 +406,7 @@ pub(crate) fn install_authorized(
         .tx
         .get(kind::BINDING_EVIDENCE, &digest)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let principal = ctx.principal()?;
-    let state = crate::identity_journal::state_of(ctx, principal)?;
+    let state = crate::identity_journal::state_of(ctx, ctx.principal()?)?;
     let applied_at = state
         .statements
         .iter()
@@ -374,48 +423,8 @@ pub(crate) fn install_authorized(
         .max_by_key(|version| version.sequenced_at)
         .map(|version| version.set.clone())
         .unwrap_or(state.controller_set);
-    // A binding is live only at a fresh KT head; without one it is not installed (§4.11).
-    let kt_head_at = crate::facts::marks(ctx.tx)?
-        .kt_at
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let installed_at = ctx.now.max(applied_at);
-    let ControllerStatementBody::RoleBinding(requested) = &statement.statement.body else {
-        return Err(Outcome::Malformed.into());
-    };
-    // A binding of the same key in the same role is renewed in place: both directions are
-    // re-signed before it expires and its ID, history and revocations stay (§4.5, §4.11).
-    if let Some((id, mut existing, current)) = find(ctx, requested.key.id()?)?
-        && current.role() == requested.role
-    {
-        existing.renewals.push(Renewal {
-            authorization: statement.clone(),
-            evidence,
-            set,
-            at: installed_at,
-            kt_head_at,
-        });
-        let earlier: Vec<_> = live(ctx, principal)?
-            .into_iter()
-            .filter(|binding| binding.binding_id().ok() != Some(id))
-            .collect();
-        rebuild(principal, &existing, &earlier)?;
-        ctx.tx.put(kind::BINDING, &id, &existing)?;
-        ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
-        tracing::info!(target: "rtk_sdk", "external-key role binding renewed");
-        return Ok(());
-    }
-    let record = BindingRecord {
-        authorization: statement.clone(),
-        evidence,
-        set,
-        installed_at,
-        kt_head_at,
-        renewals: Vec::new(),
-        revocations: Vec::new(),
-    };
-    let earlier = live(ctx, principal)?;
-    let binding = rebuild(principal, &record, &earlier)?;
-    ctx.tx.put(kind::BINDING, &binding.binding_id()?, &record)?;
+    let (id, record) = binding_record(ctx, statement, evidence, set, ctx.now.max(applied_at))?;
+    ctx.tx.put(kind::BINDING, &id, &record)?;
     ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
     tracing::info!(target: "rtk_sdk", "external-key role binding installed");
     Ok(())
@@ -469,17 +478,10 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            // The evidence must already form a well-shaped attestation; it is verified with the
-            // authorization when the statement takes effect.
-            IdentityAttestation::from_signatures(
-                held.statement.principal,
-                binding.key.clone(),
-                binding.validity_start,
-                binding.expiry,
-                evidence.controller_signature.clone(),
-                evidence.external_signature.clone(),
-                evidence.external_key_expiry,
-            )?;
+            // Both directions and the controller set's authorization must verify now: a
+            // binding signed in one direction is never journaled, so never shown as bound.
+            let set = crate::identity_journal::current_controller_set(ctx)?;
+            binding_record(ctx, &held, evidence.clone(), set, ctx.now)?;
             ctx.tx.put(kind::BINDING_EVIDENCE, &digest, &evidence)
         })
         .await?;
