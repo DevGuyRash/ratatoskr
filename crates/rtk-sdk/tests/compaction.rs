@@ -7,6 +7,100 @@ use rtk_sdk::{BrokerClient, Compose, SpaceKind};
 use rtk_types::{Generation, HasOutcome, Outcome};
 
 #[tokio::test]
+async fn ceiling_proofs_wait_for_missing_policy_but_impossible_generations_contradict() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19103, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let outbox = alice
+        .endpoint
+        .send_text(space, thread, "policy context must be authenticated".into())
+        .await
+        .unwrap();
+    client.wait_accepted(outbox, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(outbox).await.unwrap();
+    let delivered = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == target.seq)
+        .unwrap();
+    assert_eq!(delivered.header.statement.policy_generation, Generation(1));
+    for (generation, outcome, state) in [
+        (
+            Generation(2),
+            Outcome::PolicyInputStale,
+            rtk_sdk::SpaceState::Active,
+        ),
+        (
+            Generation(0),
+            Outcome::PolicyDenied,
+            rtk_sdk::SpaceState::Contradicted,
+        ),
+    ] {
+        let tombstone = rtk_proto::Signed::sign(
+            rtk_proto::Tombstone {
+                seq: target.seq,
+                signed_header: delivered.header.clone(),
+                burn_authorization: rtk_proto::BurnAuthorization::Ceiling {
+                    policy_generation: generation,
+                },
+                time: pki.now(),
+            },
+            &pki.broker,
+        )
+        .unwrap();
+        let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice().unwrap());
+        let entry = rtk_proto::JournalEntry::after(
+            &rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space)),
+            Generation(1),
+            event.dedup_key().unwrap(),
+            rtk_codec::to_vec(&event).unwrap(),
+        )
+        .unwrap();
+        let head = rtk_proto::Signed::sign(
+            rtk_retention::feed::BurnFeedHead {
+                space,
+                journal: rtk_proto::FeedHead {
+                    position: entry.position(),
+                    hash: entry.hash().0,
+                },
+                through: target.seq,
+                at: pki.now(),
+            },
+            &pki.broker,
+        )
+        .unwrap();
+        assert_eq!(
+            alice
+                .endpoint
+                .apply_burn_feed(
+                    space,
+                    vec![rtk_sdk::BurnFeedEntry {
+                        entry,
+                        tombstone: Some(tombstone),
+                        annotation: Some(delivered.annotation.clone()),
+                    }],
+                    head,
+                )
+                .await
+                .unwrap_err()
+                .outcome(),
+            outcome,
+        );
+        assert_eq!(alice.endpoint.space_info(space).await.unwrap().state, state);
+    }
+    client.close().await;
+}
+
+#[tokio::test]
 async fn compaction_requires_all_member_signatures_and_preserves_later_chain_verification() {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
         &rtk_env::SystemClock,

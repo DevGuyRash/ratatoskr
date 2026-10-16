@@ -724,6 +724,18 @@ pub(crate) fn verify_tombstone_with(
         )?;
         return Ok(Some(verified));
     }
+    if let rtk_proto::BurnAuthorization::Ceiling { policy_generation } =
+        &statement.burn_authorization
+        && *policy_generation >= statement.signed_header.statement.policy_generation
+        && *policy_generation != record.policy.generation
+    {
+        // The header cannot establish a later policy's envelope. Missing historical policy
+        // is a synchronization gap, not authenticated suppression. Already checked burns
+        // above retain their verified inputs across later holds (§8.3, §8.6, §7.7).
+        return Err(
+            rtk_retention::Error::Unverifiable("historical ceiling policy is unavailable").into(),
+        );
+    }
     let held = crate::receive::message(ctx.tx, space, statement.seq)?
         .filter(|held| held.header == statement.signed_header);
     let annotation = match (&held, annotation) {
