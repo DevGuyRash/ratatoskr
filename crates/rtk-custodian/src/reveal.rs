@@ -91,6 +91,13 @@ impl Custodian {
                 "reveal confirmation binding",
             ));
         }
+        // The gate's facts as the endpoint found them: the right, approvals and andon.
+        if !call.facts.authority_allowed
+            || !call.facts.approvals_satisfied
+            || !call.facts.andon_clear
+        {
+            return Err(Error::new(Outcome::PolicyDenied, "reveal gate facts"));
+        }
         let held = self
             .read(|state, _| Ok(state.handles.contains_key(&call.handle)))
             .await?;

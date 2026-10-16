@@ -161,6 +161,7 @@ async fn relay(input: rtk_api::dto::RelayInput, context: Arc<DispatchContext>) -
         .endpoint()
         .secret_gate_state(record.space, "secret:share".into())
         .await
+        .and_then(|state| state.require())
         .map_err(|error| Error::refused(error.outcome(), "secret:share"))?;
     if !record.policy.relayable_to(&input.to) {
         return Err(Error::refused(Outcome::PolicyDenied, "secret relay policy"));
@@ -192,6 +193,7 @@ async fn prepare_put(
         .endpoint()
         .secret_gate_state(input.metadata.space, "secret:create".into())
         .await
+        .and_then(|state| state.require())
         .map_err(|error| crate::endpoint::assembly(error, "secret creation authority"))?;
     if input.metadata.origin != IngestOrigin::Import {
         return Err(Error::refused(
@@ -1081,6 +1083,7 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         .endpoint()
         .secret_gate_state(record.space, "secret:create".into())
         .await
+        .and_then(|state| state.require())
         .map_err(domain)?;
     match peer(&context)?
         .gate(rtk_custodian::protocol::GateCall::Revoke { handle })
@@ -1197,6 +1200,7 @@ async fn reveal(
         .endpoint()
         .secret_gate_state(record.space, "secret:use".into())
         .await
+        .and_then(|state| state.require())
         .map_err(domain)?;
     let now = endpoint.endpoint().now();
     if now >= record.policy.expires
@@ -1407,9 +1411,9 @@ async fn confirm_reveal(
                     model_reservation: None,
                     caller_is_agent: state.caller_is_agent,
                     enforcement: context.classes.enforcement,
-                    authority_allowed: true,
-                    approvals_satisfied: true,
-                    andon_clear: true,
+                    authority_allowed: state.authority_allowed,
+                    approvals_satisfied: state.approvals_satisfied,
+                    andon_clear: state.andon_clear,
                     revoked: state.revoked,
                     revocation_as_of: state.revocation_as_of,
                     grant,

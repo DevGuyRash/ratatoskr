@@ -1288,6 +1288,13 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
             .outcome,
         Outcome::CeremonyRequired
     );
+    // An andon in force (or a missing right or approval) as the gate found it stops a reveal.
+    let mut paused = call(Some(facts.clone()), digest(std::slice::from_ref(&grant)));
+    paused.facts.andon_clear = false;
+    assert_eq!(
+        custodian.reveal(paused).await.unwrap_err().outcome,
+        Outcome::PolicyDenied
+    );
     let (sealed, ledger) = custodian
         .reveal(call(Some(facts), digest(std::slice::from_ref(&grant))))
         .await

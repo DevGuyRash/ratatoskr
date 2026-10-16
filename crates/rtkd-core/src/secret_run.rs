@@ -172,9 +172,9 @@ mod implementation {
                     model_reservation: None,
                     caller_is_agent: state.caller_is_agent,
                     enforcement: self.enforcement,
-                    authority_allowed: true,
-                    approvals_satisfied: true,
-                    andon_clear: true,
+                    authority_allowed: state.authority_allowed,
+                    approvals_satisfied: state.approvals_satisfied,
+                    andon_clear: state.andon_clear,
                     revoked: state.revoked,
                     revocation_as_of: state.revocation_as_of,
                     grant: self
@@ -333,6 +333,7 @@ mod implementation {
             .endpoint
             .secret_gate_state(binding.record.space, "secret:use".into())
             .await
+            .and_then(|state| state.require())
             .map_err(|error| Error::refused(error.outcome(), "secret effect authority"))?;
         let id = random_id();
         let info = binding
@@ -486,6 +487,7 @@ mod implementation {
             .endpoint()
             .secret_gate_state(record.space, "secret:use".into())
             .await
+            .and_then(|state| state.require())
             .map_err(domain)?;
         let client = endpoint.sequencer().await?;
         client.refresh_authority().await.map_err(domain)?;

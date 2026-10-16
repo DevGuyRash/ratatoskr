@@ -8,6 +8,35 @@ pub struct SecretGateState {
     pub caller_is_agent: bool,
     pub revoked: Vec<Vec<u8>>,
     pub revocation_as_of: Timestamp,
+    /// The caller holds the right in the space's current policy.
+    pub authority_allowed: bool,
+    /// No andon pauses dispatch or stops execution for the caller in the space (§14.5).
+    pub andon_clear: bool,
+    /// No core operation the right authorizes needs a named approval (§6.9). The gate holds no
+    /// approvals, so an operation whose registry entry needs one is never satisfied here.
+    pub approvals_satisfied: bool,
+}
+impl SecretGateState {
+    /// Refuse unless every gate fact holds, where a surface decides before asking the custodian.
+    pub fn require(&self) -> Result<()> {
+        if self.authority_allowed && self.andon_clear && self.approvals_satisfied {
+            Ok(())
+        } else {
+            Err(Outcome::PolicyDenied.into())
+        }
+    }
+}
+
+/// Whether every core operation that `right` authorizes runs without a named approval.
+fn approvals_satisfied(right: &str) -> bool {
+    let Ok(right) = rtk_policy::Right::new(right) else {
+        return false;
+    };
+    rtk_policy::OperationRegistry::core()
+        .descriptors()
+        .all(|operation| {
+            !operation.required_rights.contains(&right) || !operation.approval_required
+        })
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -27,7 +56,8 @@ impl crate::BrokerClient {
     ) -> Result<u64> {
         self.endpoint
             .secret_gate_state(space, "secret:create".into())
-            .await?;
+            .await?
+            .require()?;
         let key = [space.as_bytes().as_slice(), handle.as_bytes().as_slice()].concat();
         let storage_key = key.clone();
         let mut intent = self
@@ -86,6 +116,8 @@ impl Endpoint {
     }
     /// Reuse the endpoint's current authenticated rights, feed freshness, restore and andon
     /// gates; a surface may never substitute a fresh timestamp or an asserted allow boolean.
+    /// The rights, andon and approval facts are returned as found: the custodian decides on
+    /// them, and a surface that decides first calls [`SecretGateState::require`].
     pub async fn secret_gate_state(
         &self,
         space: SpaceId,
@@ -96,11 +128,8 @@ impl Endpoint {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let principal = ctx.principal()?;
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(principal, &right)
-                || crate::andon::in_force(ctx.tx, space, principal)?.engaged()
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
+            let authority_allowed = record.policy.holds(principal, &right);
+            let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
             let marks = crate::facts::marks(ctx.tx)?;
             let (_, revocation_as_of) = marks
                 .revocation
@@ -110,6 +139,9 @@ impl Endpoint {
                     == rtk_proto::PrincipalKind::Agent,
                 revoked: marks.revoked.into_iter().collect(),
                 revocation_as_of,
+                authority_allowed,
+                andon_clear,
+                approvals_satisfied: approvals_satisfied(&right),
             })
         })
         .await
