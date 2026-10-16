@@ -82,6 +82,10 @@ fn c_abi_refuses_invalid_wss_provisioning() {
         "ca":ca.cert_der().to_vec(),
         "addresses":["127.0.0.1"]
     });
+    let bytes = serde_json::to_vec(&valid).unwrap();
+    // SAFETY: `bytes` owns initialized immutable JSON bytes throughout the call.
+    let connector = success(unsafe { rtk_connector_wss(bytes.as_ptr(), bytes.len()) });
+    success(rtk_free(connector));
     for (field, invalid) in [
         ("endpoint", json!("https://127.0.0.1:443/v1/ws")),
         ("endpoint", json!("wss://127.0.0.1:443/other")),
