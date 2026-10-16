@@ -82,7 +82,9 @@ impl MachineId {
         Err(KeyStoreError::MachineIdUnavailable)
     }
 
-    fn binding(&self) -> [u8; 32] {
+    /// The public machine-binding record derived from this identity: what a key file or a
+    /// workspace identity (§4.4) records to recognize the machine it was bound on.
+    pub fn binding(&self) -> [u8; 32] {
         let mut input = Vec::with_capacity(BINDING_TAG.len() + self.0.len() + 4);
         rtk_codec::write_bytes(&mut input, BINDING_TAG);
         rtk_codec::write_bytes(&mut input, &self.0);
