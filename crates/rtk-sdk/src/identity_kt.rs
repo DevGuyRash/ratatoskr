@@ -48,7 +48,9 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let set = facts.device_set(ctx.now)?;
-            let devices = facts
+            // In device order, so devices that learned of additions in different orders
+            // publish the same entry.
+            let mut devices: Vec<_> = facts
                 .chain
                 .iter()
                 .map(|entry| entry.certificate.statement.clone())
@@ -57,6 +59,7 @@ impl Endpoint {
                         .is_some_and(|device| device.is_active())
                 })
                 .collect();
+            devices.sort_by_key(|certificate| certificate.device);
             let controller_set = match identity.credential.statement.controller_set {
                 Some(_) => Some(crate::identity_journal::settle(ctx)?.controller_set),
                 None => None,
