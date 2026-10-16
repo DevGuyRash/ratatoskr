@@ -4,7 +4,7 @@ mod common;
 use common::{Member, Pki, WAIT, introduce, join};
 use rtk_crypto::KeyStore;
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{Payload, PrincipalKind, Signed, TextPayload};
+use rtk_proto::{AndonControl, Payload, PrincipalKind, Signed, TextPayload};
 use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, Connector, SpaceKind};
 use rtk_types::{HasOutcome, Outcome};
 
@@ -174,21 +174,27 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
         bob.endpoint.send(short).await.is_err(),
         "incident evidence must respect its retention floor"
     );
-    let control = bob
-        .endpoint
-        .andon(
-            incident,
-            AndonScope::Space,
-            Andon {
-                pause_dispatch: true,
-                stop_execution: true,
-            },
-        )
-        .await
-        .unwrap();
-    b.wait_accepted(control, WAIT).await.unwrap();
+    // Each control is its own message; the second is issued before the first is applied, and
+    // both are in force at the other member once they are.
+    for control in [AndonControl::PauseDispatch, AndonControl::StopExecution] {
+        let sent = bob
+            .endpoint
+            .andon(incident, AndonScope::Space, control, true)
+            .await
+            .unwrap();
+        if control == AndonControl::StopExecution {
+            b.wait_accepted(sent, WAIT).await.unwrap();
+        }
+    }
     common::eventually(&alice.endpoint, || async {
-        !alice.endpoint.andons(incident).await.unwrap().is_empty()
+        alice.endpoint.andons(incident).await.unwrap()
+            == [(
+                AndonScope::Space,
+                Andon {
+                    pause_dispatch: true,
+                    stop_execution: true,
+                },
+            )]
     })
     .await;
 

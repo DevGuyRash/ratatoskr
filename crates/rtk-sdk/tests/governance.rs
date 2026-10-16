@@ -2,8 +2,8 @@ mod common;
 
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_policy::{Right, SpaceTemplate};
-use rtk_proto::PrincipalKind;
-use rtk_sdk::{BrokerClient, RoleMutation, SpaceKind};
+use rtk_proto::{AndonControl, PrincipalKind};
+use rtk_sdk::{Andon, AndonScope, BrokerClient, RoleMutation, SpaceKind};
 use rtk_types::{DurationMs, Generation, HasOutcome};
 use std::collections::BTreeSet;
 
@@ -468,6 +468,80 @@ async fn a_rejected_queued_role_never_becomes_a_phantom_document() {
             .version,
         Generation(2)
     );
+    a.close().await;
+    b.close().await;
+}
+
+/// Two holders raise different controls without either having applied the other's: the
+/// controls merge in sequence order at every member, whichever was composed first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn andon_controls_from_two_holders_merge_in_sequence_order() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9161, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9162, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    // `incident` pre-wires `andon` for every member.
+    let space = alice
+        .endpoint
+        .create_audited_space(pki.template(SpaceTemplate::Incident), bob.principal)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+
+    // Bob composes his stop while offline, so it cannot see Alice's pause.
+    b.close().await;
+    let stop = bob
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::StopExecution, true)
+        .await
+        .unwrap();
+    let pause = alice
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::PauseDispatch, true)
+        .await
+        .unwrap();
+    a.wait_accepted(pause, WAIT).await.unwrap();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.wait_accepted(stop, WAIT).await.unwrap();
+
+    let both = [(
+        AndonScope::Space,
+        Andon {
+            pause_dispatch: true,
+            stop_execution: true,
+        },
+    )];
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap() == both
+        })
+        .await;
+    }
+    // Clearing one control leaves the other in force at both.
+    let cleared = alice
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::PauseDispatch, false)
+        .await
+        .unwrap();
+    a.wait_accepted(cleared, WAIT).await.unwrap();
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap()
+                == [(
+                    AndonScope::Space,
+                    Andon {
+                        pause_dispatch: false,
+                        stop_execution: true,
+                    },
+                )]
+        })
+        .await;
+    }
     a.close().await;
     b.close().await;
 }
