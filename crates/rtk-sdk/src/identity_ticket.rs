@@ -10,19 +10,52 @@
 
 use rtk_crypto::{X25519Public, X25519Secret};
 use rtk_identity::{
-    EnrollmentMode, EnrollmentProof, EnrollmentTicket, EnrollmentToken, LinkApproval,
-    RecoverySignerBinding, TicketClaim, TicketGrant, TicketIssuer, TicketPresentation,
+    EnrollmentAuthentication, EnrollmentMode, EnrollmentProof, EnrollmentTicket,
+    EnrollmentTicketId, EnrollmentToken, FirstDeviceCeremony, LinkApproval, RecoverySignerBinding,
+    TicketClaim, TicketGrant, TicketIssuer, TicketPresentation,
 };
 use rtk_proto::{
-    Admitter, ControllerSet, DeviceCertificate, PrincipalCredential, PrincipalKind, Signed,
-    Statement,
+    Admitter, CeremonyConfirmation, ControllerSet, DeviceCertificate, PrincipalCredential,
+    PrincipalKind, Signed, Statement,
 };
-use rtk_types::{ClientClass, DurationMs, KeyCustody, Outcome, PrincipalId};
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
+use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
 use crate::facts::{ChainEntry, PrincipalFacts};
 use crate::store::kind;
-use crate::{Endpoint, Result, SdkError};
+use crate::{Endpoint, Result, SdkError, TypedDecision};
+
+/// How long a human has to confirm a first-device enrollment.
+const CEREMONY_LIFETIME: DurationMs = DurationMs::from_days(1);
+
+/// A human's first-device enrollment, as its ceremony shows it (§4.2, §20.1): the invitation it
+/// redeems, every key it creates, and the native client the recovery code is released to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstDeviceDecision {
+    /// The invitation.
+    pub ticket: EnrollmentTicketId,
+    /// The first device.
+    pub device: DeviceId,
+    /// Its key.
+    pub device_key: rtk_crypto::VerifyingKey,
+    /// The working and offline controller keys.
+    pub controllers: ControllerSet,
+    /// The recovery signer.
+    pub recovery_key: rtk_crypto::VerifyingKey,
+    /// The native client the recovery code is released to.
+    pub recipient: X25519Public,
+}
+
+/// What presenting a ticket produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TicketPresented {
+    /// A human's first-device enrollment waits for its ceremony: confirm this proposal on a
+    /// separated channel and authenticate, then present again.
+    Ceremony(ProposalId),
+    /// The presentation to carry, with the sealed bearer token, to the issuer.
+    Presentation(Box<TicketPresentation>),
+}
 
 /// The key store name of this endpoint's key for bearer tokens sealed back to it.
 const CLAIM_KEY: &str = "rtk-sdk.enrollment-claim";
@@ -94,13 +127,22 @@ impl Endpoint {
 
     /// On the enrolling device: present `ticket` with this device's locally generated key, as
     /// the first device of the principal the ticket names, with `controllers` as that
-    /// principal's controller set. Only an endpoint that belongs to no space can take on the
-    /// new identity, so only such an endpoint presents a ticket.
+    /// principal's controller set and the recovery signer this device generates for it. Only an
+    /// endpoint that belongs to no space can take on the new identity, so only such an endpoint
+    /// presents a ticket.
+    ///
+    /// A human's first device enrolls in a ceremony (§4.2, §20.1): the first call proposes it,
+    /// naming every key the enrollment creates and `recipient`, the native client the recovery
+    /// code will be released to; the presentation follows once the human confirmed exactly that
+    /// proposal on a separated channel and authenticated with an authenticator.
     pub async fn present_enrollment_ticket(
         &self,
         ticket: EnrollmentTicket,
         controllers: ControllerSet,
-    ) -> Result<TicketPresentation> {
+        recipient: Option<X25519Public>,
+        confirmation: Option<Signed<CeremonyConfirmation>>,
+        authentication: Option<EnrollmentAuthentication>,
+    ) -> Result<TicketPresented> {
         let device = self.device();
         self.run(move |ctx| {
             let principal = ticket
@@ -117,7 +159,44 @@ impl Endpoint {
             if !crate::space::all(ctx.tx)?.is_empty() {
                 return Err(Outcome::PolicyDenied.into());
             }
+            // The enrolling device generates the principal's recovery signer (§4.2, §4.6); its
+            // code is handed to the human through a ceremony.
+            let (recovery_key, _) = crate::recovery_handoff::generate(ctx, principal)?;
             let key = ctx.inner.keys.signing();
+            let ceremony = match ticket.mode {
+                EnrollmentMode::HumanFirstDevice => {
+                    let decision =
+                        TypedDecision::FirstDeviceEnrollment(Box::new(FirstDeviceDecision {
+                            ticket: ticket.id,
+                            device,
+                            device_key: key.verifying_key(),
+                            controllers: controllers.clone(),
+                            recovery_key,
+                            recipient: recipient.ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                        }));
+                    let proposal = crate::ceremony::proposal(
+                        principal,
+                        &decision,
+                        ctx.now,
+                        ticket.expiry.min(ctx.now.saturating_add(CEREMONY_LIFETIME)),
+                    )?;
+                    let proposal = match crate::ceremony::pending(ctx.tx, proposal.id)? {
+                        Some(held) if held.expiry > ctx.now => held,
+                        _ => {
+                            crate::ceremony::keep(ctx.tx, &proposal)?;
+                            proposal
+                        }
+                    };
+                    let (Some(confirmation), Some(_)) = (confirmation, &authentication) else {
+                        return Ok(TicketPresented::Ceremony(proposal.id));
+                    };
+                    Some(FirstDeviceCeremony {
+                        proposal,
+                        confirmation,
+                    })
+                }
+                _ => None,
+            };
             let certificate = Signed::sign(
                 DeviceCertificate {
                     device,
@@ -130,37 +209,30 @@ impl Endpoint {
                 },
                 key,
             )?;
-            // A human's first device generates the human's recovery signer during enrollment
-            // (§4.2, §4.6); its code is handed to the human once the identity is installed.
-            let recovery = match ticket.mode {
-                EnrollmentMode::HumanFirstDevice => {
-                    let (recovery, _) = crate::recovery_handoff::generate(ctx, principal)?;
-                    let binding = crate::RecoveryBinding {
-                        principal,
-                        key: recovery,
-                        bound_at: ctx.now,
-                    };
-                    let signature = key.sign(binding.statement_class(), &binding)?;
-                    Some(RecoverySignerBinding {
-                        key: recovery,
-                        bound_at: ctx.now,
-                        signature,
-                    })
-                }
-                _ => None,
+            let binding = crate::RecoveryBinding {
+                principal,
+                key: recovery_key,
+                bound_at: ctx.now,
+            };
+            let recovery = RecoverySignerBinding {
+                key: recovery_key,
+                bound_at: ctx.now,
+                signature: key.sign(binding.statement_class(), &binding)?,
             };
             let presentation = TicketPresentation {
                 certificate,
                 controllers,
-                recovery,
+                recovery: Some(recovery),
                 proof: EnrollmentProof::sign_ticket(ticket.id, device, key)?,
+                authentication: ceremony.as_ref().and(authentication),
+                ceremony,
             };
             ctx.tx.put(
                 kind::TICKET_PRESENTED,
                 &presentation.digest()?,
                 &presentation,
             )?;
-            Ok(presentation)
+            Ok(TicketPresented::Presentation(Box::new(presentation)))
         })
         .await
     }
@@ -207,7 +279,41 @@ impl Endpoint {
             )
             .map_err(|_| not_usable())?;
             let token = EnrollmentToken::from_bytes(&token)?;
-            let enrolled = ticket.redeem_presentation(&token, presentation, ctx.now)?;
+            // A human's first-device ceremony must name exactly the keys presented; the identity
+            // crate then checks its confirmation against this library's rendering.
+            let rendering = match &presentation.ceremony {
+                Some(ceremony) => {
+                    let TypedDecision::FirstDeviceEnrollment(decision) =
+                        crate::ceremony::decision(&ceremony.proposal)?
+                    else {
+                        return Err(Outcome::PolicyDenied.into());
+                    };
+                    if decision.ticket != id
+                        || decision.device != presentation.proof.device
+                        || decision.device_key != presentation.proof.device_key
+                        || decision.controllers != presentation.controllers
+                        || presentation
+                            .recovery
+                            .as_ref()
+                            .is_none_or(|recovery| recovery.key != decision.recovery_key)
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    Some(crate::ceremony::render(&ceremony.proposal)?.text)
+                }
+                None => None,
+            };
+            let verifier = ctx.inner.webauthn.get().map(|verifier| {
+                let verifier: &dyn rtk_identity::WebAuthnVerifier = verifier.as_ref();
+                verifier
+            });
+            let enrolled = ticket.redeem_presentation(
+                &token,
+                presentation,
+                rendering.as_deref(),
+                verifier,
+                ctx.now,
+            )?;
             let principal = ticket.principal.ok_or_else(not_usable)?;
             if crate::facts::load(ctx.tx, principal)?.is_some()
                 || crate::facts::principal_of(ctx.tx, enrolled.device).is_some()

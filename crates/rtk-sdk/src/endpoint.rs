@@ -107,6 +107,8 @@ pub(crate) struct Inner {
     pub effect_locks: crate::effect::EffectLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
+    pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
 }
 
 /// One endpoint. Cheap to clone; every clone shares the same database and keys.
@@ -432,8 +434,22 @@ impl Endpoint {
                 regressed: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                webauthn: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Supply the adopted WebAuthn verifier that checks passkey assertions (§4.11). Without
+    /// one, every decision that needs a passkey assertion verified is refused
+    /// `capability-absent`. A verifier is supplied once; a second is refused.
+    pub fn set_webauthn_verifier(
+        &self,
+        verifier: Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>,
+    ) -> Result<()> {
+        self.inner
+            .webauthn
+            .set(verifier)
+            .map_err(|_| SdkError::Outcome(Outcome::CasConflict))
     }
 
     /// Run `apply` in one endpoint transaction on the compute pool. Closure errors roll back;

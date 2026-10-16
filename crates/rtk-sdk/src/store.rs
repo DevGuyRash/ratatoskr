@@ -119,6 +119,8 @@ pub(crate) mod kind {
     pub const TICKET_PRESENTED: &str = "ticket-presented";
     /// Certificates a recovery signer issued for this device, by principal, not yet installed.
     pub const RECOVERY_REQUESTED: &str = "recovery-requested";
+    /// Recovery codes released to a native client, sealed to its key, by proposal.
+    pub const RECOVERY_HANDOFF: &str = "recovery-handoff";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
     /// Metadata for capabilities issued through the governance surface.

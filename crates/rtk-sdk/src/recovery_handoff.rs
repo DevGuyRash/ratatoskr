@@ -69,40 +69,73 @@ impl Endpoint {
                     key
                 }
             };
-            let proposal = crate::ceremony::proposal(
-                principal,
-                &TypedDecision::RecoverySetup { key },
-                ctx.now,
-                ctx.now.saturating_add(DurationMs::from_days(1)),
-            )?;
-            if crate::ceremony::pending(ctx.tx, proposal.id)?.is_none_or(|p| p.expiry <= ctx.now) {
-                crate::ceremony::keep(ctx.tx, &proposal)?;
-            }
-            Ok(proposal.id)
+            Ok(setup(ctx, principal, key, None)?.id)
         })
         .await
     }
 
-    /// [`take_recovery_handoff`](Self::take_recovery_handoff) for a native client reached
-    /// through an API that carries no secret: the code, sealed to `recipient`, the native
-    /// client's own key, bound to the proposal.
+    /// The recovery-setup proposal for releasing this principal's recovery code to the native
+    /// client whose key is `recipient` (§20.1): the key is part of what the human confirms, so
+    /// the code can be sealed to no other.
+    pub async fn prepare_recovery_handoff_to(&self, recipient: X25519Public) -> Result<ProposalId> {
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let key = ctx
+                .tx
+                .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if !ctx.tx.exists("recovery-code", principal.as_bytes())? {
+                return Err(Outcome::NotFound.into());
+            }
+            Ok(setup(ctx, principal, key, Some(recipient))?.id)
+        })
+        .await
+    }
+
+    /// Release the recovery code to the native client its confirmed proposal names: a
+    /// recovery-setup proposal or a human's first-device enrollment, either naming the native
+    /// client's key. The code is sealed to that key, bound to the proposal, and the sealed code
+    /// is kept, so a repeated request with a valid confirmation receives the same envelope and
+    /// no request can redirect it.
     pub async fn seal_recovery_handoff(
         &self,
         confirmation: Signed<CeremonyConfirmation>,
-        recipient: X25519Public,
     ) -> Result<HpkeEnvelope> {
-        let proposal = confirmation.statement.proposal;
-        let code = self.take_recovery_handoff(confirmation).await?;
-        Ok(rtk_crypto::hpke_seal(
-            &recipient,
-            RECOVERY_CODE_CONTEXT,
-            proposal.as_bytes(),
-            &code,
-        )?)
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let id = confirmation.statement.proposal;
+            let proposal = crate::ceremony::pending(ctx.tx, id)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let (key, recipient) = match crate::ceremony::decision(&proposal)? {
+                TypedDecision::RecoverySetup {
+                    key,
+                    recipient: Some(recipient),
+                } => (key, recipient),
+                TypedDecision::FirstDeviceEnrollment(decision) => {
+                    (decision.recovery_key, decision.recipient)
+                }
+                _ => return Err(Outcome::PolicyDenied.into()),
+            };
+            confirmed(ctx, principal, &proposal, &confirmation)?;
+            if let Some(sealed) = ctx
+                .tx
+                .get::<HpkeEnvelope>(kind::RECOVERY_HANDOFF, id.as_bytes())?
+            {
+                return Ok(sealed);
+            }
+            let code = take(ctx, principal, key)?;
+            let sealed =
+                rtk_crypto::hpke_seal(&recipient, RECOVERY_CODE_CONTEXT, id.as_bytes(), &code)?;
+            ctx.tx.put(kind::RECOVERY_HANDOFF, id.as_bytes(), &sealed)?;
+            Ok(sealed)
+        })
+        .await
     }
 
-    /// Native ceremony handoff, once only. The caller owns display/backup on the verified
-    /// separated device. Shared-shell or agent-driven confirmations cannot release the code.
+    /// Native ceremony handoff, once only, to the in-process native client that confirmed a
+    /// recovery-setup proposal naming no other client. The caller owns display/backup on the
+    /// verified separated device. Shared-shell or agent-driven confirmations cannot release
+    /// the code.
     pub async fn take_recovery_handoff(
         &self,
         confirmation: Signed<CeremonyConfirmation>,
@@ -111,35 +144,81 @@ impl Endpoint {
             let principal = ctx.principal()?;
             let proposal = crate::ceremony::pending(ctx.tx, confirmation.statement.proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let TypedDecision::RecoverySetup { key } = crate::ceremony::decision(&proposal)? else {
+            let TypedDecision::RecoverySetup {
+                key,
+                recipient: None,
+            } = crate::ceremony::decision(&proposal)?
+            else {
                 return Err(Outcome::PolicyDenied.into());
             };
-            let facts = crate::facts::load(ctx.tx, principal)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            crate::ceremony::complete(
-                &proposal,
-                &confirmation,
-                &facts.device_set(ctx.now)?,
-                crate::ceremony::Separation::Required,
-                ctx.now,
-            )?;
-            crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
-            let sealed: crate::SealedLocal = ctx
-                .tx
-                .get("recovery-code", principal.as_bytes())?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let bytes = crate::keys::open_local(
-                ctx.inner.keystore.as_ref(),
-                &sealed,
-                RECOVERY,
-                principal.as_bytes(),
-            )?;
-            if rtk_identity::RecoveryCode::from_bytes(&bytes)?.verifying_key() != key {
-                return Err(Outcome::SignatureInvalid.into());
-            }
-            ctx.tx.delete("recovery-code", principal.as_bytes())?;
-            Ok(bytes)
+            confirmed(ctx, principal, &proposal, &confirmation)?;
+            take(ctx, principal, key)
         })
         .await
     }
+}
+
+/// Keep the recovery-setup proposal for `key`, naming `recipient` when the code is released
+/// through an API.
+fn setup(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    key: VerifyingKey,
+    recipient: Option<X25519Public>,
+) -> Result<rtk_proto::Proposal> {
+    let proposal = crate::ceremony::proposal(
+        principal,
+        &TypedDecision::RecoverySetup { key, recipient },
+        ctx.now,
+        ctx.now.saturating_add(DurationMs::from_days(1)),
+    )?;
+    match crate::ceremony::pending(ctx.tx, proposal.id)? {
+        Some(held) if held.expiry > ctx.now => Ok(held),
+        _ => {
+            crate::ceremony::keep(ctx.tx, &proposal)?;
+            Ok(proposal)
+        }
+    }
+}
+
+/// The confirmation completes `proposal` on a separated device of this principal.
+fn confirmed(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    proposal: &rtk_proto::Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+) -> Result<()> {
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    crate::ceremony::complete(
+        proposal,
+        confirmation,
+        &facts.device_set(ctx.now)?,
+        crate::ceremony::Separation::Required,
+        ctx.now,
+    )?;
+    crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)
+}
+
+/// Open and consume the sealed recovery code of `key`.
+fn take(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    key: VerifyingKey,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let sealed: crate::SealedLocal = ctx
+        .tx
+        .get("recovery-code", principal.as_bytes())?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let bytes = crate::keys::open_local(
+        ctx.inner.keystore.as_ref(),
+        &sealed,
+        RECOVERY,
+        principal.as_bytes(),
+    )?;
+    if rtk_identity::RecoveryCode::from_bytes(&bytes)?.verifying_key() != key {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    ctx.tx.delete("recovery-code", principal.as_bytes())?;
+    Ok(bytes)
 }
