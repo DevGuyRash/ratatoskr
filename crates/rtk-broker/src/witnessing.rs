@@ -25,6 +25,41 @@ pub struct JournalWitnessing {
     pub network: WitnessNetwork,
 }
 
+/// Consume the external audit anchors before a restore or publication can replace them.
+pub(crate) fn verify_audit(
+    audit: &crate::audit::AuditStore,
+    configuration: Option<&JournalWitnessing>,
+    broker: rtk_crypto::VerifyingKey,
+    log_key: rtk_kt::TransparencyPublicKey,
+    now: rtk_types::Timestamp,
+) -> BrokerResult<()> {
+    let mut heads = Vec::new();
+    if let Some(configuration) = configuration {
+        let path = configuration.retained_heads.with_extension("audit.rce");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let retained: Vec<WitnessedJournalHead> = crate::wire::decode(&bytes)?;
+                for witnessed in retained {
+                    rtk_kt::check_journal_mirror(
+                        &witnessed,
+                        &witnessed.journal_head,
+                        &configuration.policy,
+                        &configuration.origin,
+                        &log_key,
+                        now,
+                    )?;
+                    heads.push(witnessed.journal_head);
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !configuration.retained_heads.exists() => {}
+            Err(_) => return Err(BrokerError::refused(Outcome::JournalUnavailable)),
+        }
+    }
+    audit.verify(&broker, &heads)
+}
+
 pub(crate) struct Publisher {
     config: JournalWitnessing,
     network: rtk_net::Network,
@@ -261,6 +296,20 @@ impl Publisher {
         if shared.journals.mode() != crate::ServingMode::Serving {
             return Err(BrokerError::refused(Outcome::JournalUnavailable));
         }
+        let audit = shared.audit.clone();
+        let configuration = self.config.clone();
+        let keys = shared.keys.clone();
+        let now = shared.now();
+        crate::space::run_compute(shared, move || {
+            verify_audit(
+                &audit,
+                Some(&configuration),
+                keys.verifying_key(),
+                keys.transparency_key(),
+                now,
+            )
+        })
+        .await?;
         crate::audit::collect(shared).await?;
         let mut inputs = Vec::new();
         for (kind, journal) in [
@@ -337,6 +386,17 @@ impl Publisher {
         }
         let path = self.config.retained_heads.clone();
         let bytes = rtk_codec::to_vec(&retained)?;
+        let audit_proofs: Vec<_> = audit_proofs
+            .into_iter()
+            .map(|(head, index, inclusion)| WitnessedJournalHead {
+                journal_head: head,
+                checkpoint: checkpoint.clone(),
+                kt_index: index,
+                inclusion_proof: inclusion,
+            })
+            .collect();
+        let audit_path = self.config.retained_heads.with_extension("audit.rce");
+        let audit_bytes = rtk_codec::to_vec(&audit_proofs)?;
         let candidate = retained.clone();
         let now = shared.now();
         crate::space::run_compute(shared, move || {
@@ -370,21 +430,12 @@ impl Publisher {
                     }
                 }
             }
+            // Publish the audit anchor first: a crash may leave it newer than the journal
+            // anchor, but can never make a published journal snapshot lose its audit anchor.
+            persist(&audit_path, &audit_bytes)?;
             persist(&path, &bytes)
         })
         .await?;
-        let audit_proofs: Vec<_> = audit_proofs
-            .into_iter()
-            .map(|(head, index, inclusion)| WitnessedJournalHead {
-                journal_head: head,
-                checkpoint: checkpoint.clone(),
-                kt_index: index,
-                inclusion_proof: inclusion,
-            })
-            .collect();
-        let path = self.config.retained_heads.with_extension("audit.rce");
-        let bytes = rtk_codec::to_vec(&audit_proofs)?;
-        crate::space::run_compute(shared, move || persist(&path, &bytes)).await?;
         if let Some(federation) = &shared.federation {
             federation.mirror_heads(&retained);
         }

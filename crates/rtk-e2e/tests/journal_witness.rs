@@ -191,6 +191,41 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     assert_eq!(restarted.mode, rtk_broker::ServingMode::Serving);
     restarted.stop().await;
     let retained = std::fs::read(&configuration.retained_heads).unwrap();
+    let audit_anchor =
+        std::fs::read(configuration.retained_heads.with_extension("audit.rce")).unwrap();
+    let audit_path = env.path("state/audit.db");
+    let db = rusqlite::Connection::open(&audit_path).unwrap();
+    let audit_records: Vec<(Vec<u8>, i64, Vec<u8>, Vec<u8>)> = db
+        .prepare("SELECT scope,position,source,record FROM audit_records")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!audit_records.is_empty());
+    db.execute("DELETE FROM audit_records", []).unwrap();
+    drop(db);
+    let refusal = env.try_start(start()).await;
+    assert!(
+        refusal.is_err(),
+        "a restore with a signed head but missing audit records must stop before serving"
+    );
+    assert_eq!(
+        std::fs::read(configuration.retained_heads.with_extension("audit.rce")).unwrap(),
+        audit_anchor
+    );
+    // Restore the original records to isolate the independent journal-rollback drill below.
+    let db = rusqlite::Connection::open(&audit_path).unwrap();
+    for (scope, position, source, record) in audit_records {
+        db.execute(
+            "INSERT INTO audit_records(scope,position,source,record) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![scope, position, source, record],
+        )
+        .unwrap();
+    }
+    drop(db);
     let scope = SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap());
     for (db, sql) in [
         (Db::Authority, "DELETE FROM journal_entries WHERE scope=$1"),

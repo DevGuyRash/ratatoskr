@@ -33,6 +33,7 @@ fn signed_audit_stream_restarts_without_repeating_or_rewriting_a_source_event() 
         event
     );
     assert_eq!(audit.heads().unwrap(), vec![chain.head()]);
+    audit.verify(&key.verifying_key(), &[chain.head()]).unwrap();
     let mut altered = records[0].clone();
     altered.statement.entry = rtk_proto::JournalEntry::after(
         &rtk_proto::JournalHead::genesis(scope),
@@ -46,4 +47,46 @@ fn signed_audit_stream_restarts_without_repeating_or_rewriting_a_source_event() 
             .apply(&altered, &key.verifying_key())
             .is_err()
     );
+}
+
+#[test]
+fn audit_verification_requires_records_and_the_exact_witnessed_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::generate(&mut SeededRng::from_seed([91; 32]), KeyClass::Broker);
+    let scope = Scope::Space(SpaceId::from_bytes([92; 16]));
+    let event = |at| AuditEvent {
+        kind: AuditKind::SpaceListed,
+        subject: AuditSubject::Space(SpaceId::from_bytes([92; 16])),
+        actor: None,
+        at: Timestamp::from_millis(at),
+    };
+    let path = dir.path().join("audit.db");
+    let audit = AuditStore::open(&path).unwrap();
+    audit
+        .append(scope, [1; 32], event(1), Generation(1), &key)
+        .unwrap();
+    let first = audit.heads().unwrap();
+    audit
+        .append(scope, [2; 32], event(2), Generation(1), &key)
+        .unwrap();
+    let second = audit.heads().unwrap();
+    audit.verify(&key.verifying_key(), &first).unwrap();
+    audit.verify(&key.verifying_key(), &second).unwrap();
+
+    // A correctly signed replacement history still conflicts with the independent anchor.
+    let fork = AuditStore::open(dir.path().join("fork.db")).unwrap();
+    fork.append(scope, [1; 32], event(1), Generation(1), &key)
+        .unwrap();
+    fork.append(scope, [2; 32], event(3), Generation(1), &key)
+        .unwrap();
+    assert!(fork.verify(&key.verifying_key(), &second).is_err());
+    let empty = AuditStore::open(dir.path().join("empty.db")).unwrap();
+    assert!(empty.verify(&key.verifying_key(), &second).is_err());
+
+    // Keeping the signed head while removing its records must also be detected.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM audit_records WHERE position=1", [])
+        .unwrap();
+    assert!(audit.verify(&key.verifying_key(), &second).is_err());
+    assert!(audit.verify(&key.verifying_key(), &[]).is_err());
 }

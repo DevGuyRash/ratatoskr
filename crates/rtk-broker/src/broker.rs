@@ -284,6 +284,24 @@ where
             self.keys.kt_vrf(),
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
+        let audit = crate::audit::AuditStore::open(self.state_dir.join("audit.db"))?;
+        let audit_check = audit.clone();
+        let audit_configuration = self.witnessing.clone();
+        let audit_key = self.keys.verifying_key();
+        let audit_log_key = self.keys.transparency_key();
+        let audit_now = self.clock.now();
+        journals
+            .compute()
+            .submit(move || {
+                crate::witnessing::verify_audit(
+                    &audit_check,
+                    audit_configuration.as_ref(),
+                    audit_key,
+                    audit_log_key,
+                    audit_now,
+                )
+            })?
+            .await??;
         let publisher = self
             .witnessing
             .map(|config| {
@@ -375,7 +393,7 @@ where
             kt: Arc::new(kt),
             publisher,
             mirror_directory: self.state_dir.join("peer-heads"),
-            audit: crate::audit::AuditStore::open(self.state_dir.join("audit.db"))?,
+            audit,
             blobs,
             federation,
             pools: crate::pool::Pools::new(

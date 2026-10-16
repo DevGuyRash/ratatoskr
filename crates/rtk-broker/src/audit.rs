@@ -57,6 +57,80 @@ impl AuditStore {
             Ok(heads)
         })?)
     }
+
+    /// Verify the complete stored chains and every independently retained prefix before
+    /// serving or publishing a new head (PRD §9.3). A signed current head alone cannot
+    /// establish that its records, or a previously witnessed prefix, still exist.
+    pub fn verify(
+        &self,
+        broker: &rtk_crypto::VerifyingKey,
+        witnessed: &[JournalHead],
+    ) -> BrokerResult<()> {
+        self.db.with_txn(|tx| {
+            let mut query = tx
+                .prepare("SELECT scope,value FROM audit_heads ORDER BY scope")
+                .map_err(sql)?;
+            let mut rows = query.query([]).map_err(sql)?;
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(row) = rows.next().map_err(sql)? {
+                let scope_bytes: Vec<u8> = row.get(0).map_err(sql)?;
+                let scope: Scope = rtk_codec::from_slice(&scope_bytes).map_err(sql)?;
+                let bytes: Vec<u8> = row.get(1).map_err(sql)?;
+                let signed: Signed<AuditHead> = rtk_codec::from_slice(&bytes).map_err(sql)?;
+                let claimed = signed.verify(broker).map_err(sql)?;
+                if claimed.broker != rtk_proto::BrokerId::from_key(broker)
+                    || claimed.head.scope != scope
+                {
+                    return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
+                }
+                let mut log = AuditLog::new(scope);
+                let anchors: Vec<_> = witnessed.iter().filter(|h| h.scope == scope).collect();
+                let mut matched = 0usize;
+                for anchor in &anchors {
+                    if anchor.position == 0 {
+                        log.check_witnessed_head(anchor, &[], broker)
+                            .map_err(|e| StoreError::Refused(e.outcome()))?;
+                        matched += 1;
+                    }
+                }
+                let mut records = tx
+                    .prepare("SELECT record FROM audit_records WHERE scope=?1 ORDER BY position")
+                    .map_err(sql)?;
+                let mut records = records.query([&scope_bytes]).map_err(sql)?;
+                while let Some(row) = records.next().map_err(sql)? {
+                    let bytes: Vec<u8> = row.get(0).map_err(sql)?;
+                    let record: Signed<AuditRecord> = rtk_codec::from_slice(&bytes).map_err(sql)?;
+                    log.apply(&record, broker)
+                        .map_err(|e| StoreError::Refused(e.outcome()))?;
+                    for anchor in &anchors {
+                        if anchor.position == log.head().position {
+                            log.check_witnessed_head(anchor, &[], broker)
+                                .map_err(|e| StoreError::Refused(e.outcome()))?;
+                            matched += 1;
+                        }
+                    }
+                }
+                if log.head() != claimed.head || matched != anchors.len() {
+                    return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
+                }
+                seen.insert(scope);
+            }
+            if witnessed.iter().any(|head| !seen.contains(&head.scope)) {
+                return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
+            }
+            // An orphaned record is also a removed head, even before its first witnessing.
+            let orphan: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_records r LEFT JOIN audit_heads h ON r.scope=h.scope WHERE h.scope IS NULL)",
+                [],
+                |row| row.get(0),
+            ).map_err(sql)?;
+            if orphan {
+                return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
     pub fn read(
         &self,
         scope: Scope,
