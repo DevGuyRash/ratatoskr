@@ -302,6 +302,263 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
     client.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_notice_retries_recover_inputs_and_bound_attempts_without_holding_the_cursor() {
+    let clock = rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(1_800_000_000_000));
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 177, rtk_proto::PrincipalKind::Human).await;
+    let requester = Member::enroll(&pki, 178, rtk_proto::PrincipalKind::Human).await;
+    let space = owner
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let client = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let receiver = owner
+        .endpoint
+        .publish_admission_receiver(space)
+        .await
+        .unwrap();
+    client.wait_accepted(receiver, WAIT).await.unwrap();
+    let rotation = owner.endpoint.rotate_admission_key(space).await.unwrap();
+    let mut seq = client.wait_accepted(rotation, WAIT).await.unwrap().0 + 1;
+    let key = owner.endpoint.admission_public_key(space).await.unwrap();
+    let request = RequestId::from_bytes([179; 16]);
+    let sealed = requester
+        .endpoint
+        .prepare_join_request_with_key(
+            space,
+            request,
+            key.clone(),
+            "retry after identity and freshness recover".into(),
+        )
+        .await
+        .unwrap();
+    owner
+        .endpoint
+        .apply_initial_broker_notice(
+            notice(
+                &pki,
+                space,
+                seq,
+                Notice::JoinRequest {
+                    requester: requester.principal,
+                    request,
+                    sealed,
+                },
+            )
+            .open()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        owner.endpoint.space_info(space).await.unwrap().cursor,
+        Seq(seq)
+    );
+    assert!(
+        owner
+            .endpoint
+            .join_requests(space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Identity recovery alone is insufficient once the five-minute revocation head lapses.
+    clock.advance(rtk_types::DurationMs::from_mins(6));
+    owner
+        .endpoint
+        .record_principal(requester.facts.clone())
+        .await
+        .unwrap();
+    assert!(
+        owner
+            .endpoint
+            .join_requests(space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    owner.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    assert_eq!(
+        owner
+            .endpoint
+            .join_request_info(request)
+            .await
+            .unwrap()
+            .note,
+        "retry after identity and freshness recover"
+    );
+    client.close().await;
+
+    let lapsed = RequestId::from_bytes([180; 16]);
+    let sealed = requester
+        .endpoint
+        .prepare_join_request_with_key(space, lapsed, key.clone(), "expired airlock request".into())
+        .await
+        .unwrap();
+    clock.advance(rtk_types::defaults::AIRLOCK_WINDOW);
+    owner.endpoint.apply_feeds(pki.feeds(3)).await.unwrap();
+    assert_eq!(
+        owner
+            .endpoint
+            .receive_join_request(sealed.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    seq += 1;
+    owner
+        .endpoint
+        .apply_initial_broker_notice(
+            notice(
+                &pki,
+                space,
+                seq,
+                Notice::JoinRequest {
+                    requester: requester.principal,
+                    request: lapsed,
+                    sealed,
+                },
+            )
+            .open()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        owner.endpoint.space_info(space).await.unwrap().cursor,
+        Seq(seq)
+    );
+    assert!(
+        owner
+            .endpoint
+            .join_requests(space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let valid = RequestId::from_bytes([181; 16]);
+    let sealed = requester
+        .endpoint
+        .prepare_join_request_with_key(
+            space,
+            valid,
+            key.clone(),
+            "valid after the lapsed notice".into(),
+        )
+        .await
+        .unwrap();
+    seq += 1;
+    owner
+        .endpoint
+        .apply_initial_broker_notice(
+            notice(
+                &pki,
+                space,
+                seq,
+                Notice::JoinRequest {
+                    requester: requester.principal,
+                    request: valid,
+                    sealed,
+                },
+            )
+            .open()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        owner
+            .endpoint
+            .join_request_info(valid)
+            .await
+            .unwrap()
+            .request,
+        valid
+    );
+
+    // Repeated refreshes cannot keep an unknown requester in the retry set indefinitely.
+    let unknown = Member::enroll(&pki, 179, rtk_proto::PrincipalKind::Human).await;
+    let exhausted = RequestId::from_bytes([182; 16]);
+    let sealed = unknown
+        .endpoint
+        .prepare_join_request_with_key(space, exhausted, key, "bounded transient failure".into())
+        .await
+        .unwrap();
+    seq += 1;
+    owner
+        .endpoint
+        .apply_initial_broker_notice(
+            notice(
+                &pki,
+                space,
+                seq,
+                Notice::JoinRequest {
+                    requester: unknown.principal,
+                    request: exhausted,
+                    sealed,
+                },
+            )
+            .open()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    for position in 4..14 {
+        owner
+            .endpoint
+            .apply_feeds(pki.feeds(position))
+            .await
+            .unwrap();
+    }
+    owner
+        .endpoint
+        .record_principal(unknown.facts)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner
+            .endpoint
+            .join_request_info(exhausted)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    assert_eq!(owner.endpoint.join_requests(space).await.unwrap().len(), 1);
+    seq += 1;
+    owner
+        .endpoint
+        .apply_initial_broker_notice(
+            notice(
+                &pki,
+                space,
+                seq,
+                Notice::BudgetSettled {
+                    request: RequestId::from_bytes([183; 16]),
+                    ledger: "after join retries".into(),
+                    settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+                },
+            )
+            .open()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        owner.endpoint.space_info(space).await.unwrap().cursor,
+        Seq(seq)
+    );
+}
+
 async fn check_burn_correlation(
     header_matches: bool,
     authorization_matches: bool,

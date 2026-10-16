@@ -7,6 +7,9 @@ use rtk_proto::{Frame, SendMessage};
 use rtk_types::{HasOutcome, Outcome};
 
 pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
+const JOIN_RETRY: &str = "native-broker-join-retry";
+const MAX_JOIN_RETRIES: u8 = 3;
+const MAX_PENDING_JOINS: usize = 64;
 
 pub(crate) async fn outbox_frame(
     endpoint: &Endpoint,
@@ -97,8 +100,8 @@ pub(crate) fn apply_notice(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    // A notice's sealed payload is untrusted airlock data. Roll back its effects and record
-    // item failures without blocking the authenticated log; storage/runtime failures retry.
+    // A notice's sealed payload is untrusted airlock data. Roll back item failures without
+    // blocking the authenticated log; retain transient join failures for bounded retry.
     ctx.tx.raw().execute_batch("SAVEPOINT rtk_notice")?;
     match apply_notice_payload(ctx, &notice) {
         Ok(()) => ctx.tx.raw().execute_batch("RELEASE rtk_notice")?,
@@ -113,12 +116,51 @@ pub(crate) fn apply_notice(
                 crate::space::contradict_with(ctx, annotation.space, reason)?;
             }
             let outcome = error.outcome();
-            tracing::warn!(target: "rtk_sdk", space = %annotation.space, seq = annotation.seq.0, %outcome, "broker notice rejected; continuing the session");
-            ctx.tx
-                .put("native-broker-notice-rejected", &key, &outcome)?;
+            if outcome == Outcome::PolicyInputStale
+                && matches!(notice.notice, rtk_broker::wire::Notice::JoinRequest { .. })
+                && ctx.tx.scan::<u8>(JOIN_RETRY, &[])?.len() < MAX_PENDING_JOINS
+            {
+                ctx.tx.put(JOIN_RETRY, &key, &0u8)?;
+            }
         }
     }
     ctx.tx.put("native-broker-notice", &key, &notice)
+}
+
+/// Retry transient admission failures when feeds or identity facts change (§5.1, §13.9).
+/// The original notice is already durable; at most 64 wait, each for three further attempts.
+pub(crate) fn retry_join_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
+    for (key, attempts) in ctx.tx.scan::<u8>(JOIN_RETRY, &[])? {
+        let Some(notice) = ctx
+            .tx
+            .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
+        else {
+            ctx.tx.delete(JOIN_RETRY, &key)?;
+            continue;
+        };
+        ctx.tx.raw().execute_batch("SAVEPOINT rtk_notice_retry")?;
+        match apply_notice_payload(ctx, &notice) {
+            Ok(()) => {
+                ctx.tx.raw().execute_batch("RELEASE rtk_notice_retry")?;
+                ctx.tx.delete(JOIN_RETRY, &key)?;
+            }
+            Err(error) => {
+                ctx.tx
+                    .raw()
+                    .execute_batch("ROLLBACK TO rtk_notice_retry; RELEASE rtk_notice_retry")?;
+                if !crate::receive::item_error(&error) {
+                    return Err(error);
+                }
+                let attempts = attempts.saturating_add(1);
+                if error.outcome() == Outcome::PolicyInputStale && attempts < MAX_JOIN_RETRIES {
+                    ctx.tx.put(JOIN_RETRY, &key, &attempts)?;
+                } else {
+                    ctx.tx.delete(JOIN_RETRY, &key)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_notice_payload(

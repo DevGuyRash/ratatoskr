@@ -839,7 +839,7 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
     for record in space::all(ctx.tx)? {
         drain(ctx, record.space, &mut Vec::new())?;
     }
-    Ok(())
+    crate::native_broker::retry_join_notices(ctx)
 }
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
