@@ -186,6 +186,17 @@ pub struct EnrollArgs {
     /// the step of the out-of-band device link.
     #[arg(long)]
     pub new_device: bool,
+    /// Issue a single-use enrollment ticket for a new agent and print it to hand over out of
+    /// band (§4.2); `--args` may give its `lifetime` in milliseconds.
+    #[arg(long, conflicts_with_all = ["new_device", "ticket"])]
+    pub issue_ticket: bool,
+    /// With `--issue-ticket`: the ticket enrolls a human's first device.
+    #[arg(long, requires = "issue_ticket")]
+    pub human: bool,
+    /// Present a handed-over enrollment ticket (`@FILE` reads it) as this device's new
+    /// identity, and print the claim to carry back to the issuing device.
+    #[arg(long, conflicts_with = "new_device")]
+    pub ticket: Option<String>,
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -403,21 +414,36 @@ fn generated_request_id() -> RequestId {
     RequestId::from_bytes(bytes)
 }
 
-/// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device.
+/// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
+/// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let bytes = json_arguments(args.args.as_deref())?;
-    if !args.new_device {
+    if !args.new_device && !args.issue_ticket && args.ticket.is_none() {
         return Ok(Invocation::new(OperationId::Enroll, bytes));
     }
     let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
-    value["new_device"] = Value::Bool(true);
-    if value.get("display_name").is_none() {
-        value["display_name"] = Value::String(String::new());
+    let object = value.as_object_mut().ok_or(SurfaceError::Malformed)?;
+    let mut pending = None;
+    if args.issue_ticket {
+        let (link, ticket) = crate::ticket::issue(args.human, object.remove("lifetime"));
+        object.insert("link".into(), link);
+        pending = Some(ticket);
+    } else if let Some(handoff) = &args.ticket {
+        let (link, ticket) =
+            crate::ticket::present(handoff).map_err(|_| SurfaceError::Malformed)?;
+        object.insert("link".into(), link);
+        pending = Some(ticket);
     }
-    Ok(Invocation::new(
+    object.insert("new_device".into(), Value::Bool(args.new_device));
+    object
+        .entry("display_name")
+        .or_insert_with(|| Value::String(String::new()));
+    let mut invocation = Invocation::new(
         OperationId::Enroll,
         serde_json::to_vec(&value).map_err(|_| SurfaceError::Malformed)?,
-    ))
+    );
+    invocation.ticket = pending;
+    Ok(invocation)
 }
 
 fn install_invocation(args: &InstallArgs) -> Result<Invocation, SurfaceError> {
@@ -2005,6 +2031,12 @@ where
                     value = reported(operation, error.outcome(), Some("custodian ingestion"))
                 }
             }
+        }
+        if value["reply"]["status"] == "completed"
+            && let Some(pending) = invocation.ticket.take()
+            && let Err(outcome) = crate::ticket::finish(pending, &mut value)
+        {
+            value = reported(operation, outcome, Some("enrollment ticket"));
         }
         if operation == OperationId::Enroll
             && value["reply"]["status"] == "completed"

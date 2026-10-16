@@ -81,6 +81,7 @@ pub(crate) struct NativeOpen {
 }
 
 pub mod command;
+mod ticket;
 pub mod workspace;
 
 /// Errors at the surface transport boundary. A response received from the daemon is never
@@ -582,6 +583,7 @@ pub struct Invocation {
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
     pub(crate) native_open: Option<NativeOpen>,
+    pub(crate) ticket: Option<ticket::Pending>,
 }
 
 impl Invocation {
@@ -592,6 +594,7 @@ impl Invocation {
             secret_value: None,
             generated_idempotency_key: None,
             native_open: None,
+            ticket: None,
         }
     }
 }
