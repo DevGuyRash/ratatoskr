@@ -44,6 +44,42 @@ pub enum AdmissionPolicy {
     HostedProviderOrg,
     HostOperatedAgent,
 }
+/// Sequenced label and egress policy (§3.4–3.5, §7.5). Host parties include parties
+/// controlled by the broker operator; member declarations cannot remove them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpaceLabelPolicy {
+    pub admission: AdmissionPolicy,
+    pub host_parties: BTreeSet<OperatingParty>,
+    pub host_enrollment_orgs: BTreeSet<rtk_types::OrgId>,
+    pub approved_destinations: Option<BTreeSet<crate::inventory::DestinationId>>,
+    pub egress_expansion: crate::inventory::ExpansionPolicy,
+}
+impl Default for SpaceLabelPolicy {
+    fn default() -> Self {
+        Self {
+            admission: AdmissionPolicy::HostIndependent,
+            host_parties: BTreeSet::new(),
+            host_enrollment_orgs: BTreeSet::new(),
+            approved_destinations: None,
+            egress_expansion: crate::inventory::ExpansionPolicy::Notify,
+        }
+    }
+}
+impl SpaceLabelPolicy {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.host_parties.len() > 64
+            || self.host_enrollment_orgs.len() > 64
+            || self
+                .approved_destinations
+                .as_ref()
+                .is_some_and(|v| v.len() > 4096)
+        {
+            return Err(Error::invalid("label policy collection limit"));
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinPath {
     pub approve_on_redeem: bool,
@@ -308,6 +344,22 @@ fn weakening_devices(input: &LabelInputs) -> BTreeSet<DeviceId> {
         .collect()
 }
 
+fn removal_requires_epoch(
+    previous: &HistoryRecord,
+    input: &LabelInputs,
+    decision: &LabelDecision,
+) -> bool {
+    previous.weakening_devices.iter().any(|device| {
+        !input
+            .roster
+            .iter()
+            .any(|member| member.certificate.device == *device)
+    }) || previous.decision.open_paths.iter().any(|path| {
+        path.path == Some(DisclosurePath::HostOperatedPlaintextService)
+            && !decision.open_paths.contains(path)
+    })
+}
+
 fn admitter_text(admitter: Admitter) -> String {
     match admitter {
         Admitter::Device(device) => format!("device {device}"),
@@ -369,6 +421,29 @@ impl LabelHistory {
     pub fn current_generation(&self) -> Option<Generation> {
         self.last_advance.map(|(_, generation, _)| generation)
     }
+    /// Latest observed position, including advances coalesced into an existing label range.
+    pub fn current_position(&self) -> Option<Position> {
+        self.last_advance.map(|(position, _, _)| position)
+    }
+    /// Import an inviter's declared history without granting it reconciliation authority (§3.5,
+    /// §7.10). Existing ranges and exposure records remain; new peer marks can only add exposure.
+    /// Retractions are accepted only by the driver's verified journal/reconciler path.
+    pub fn merge_declared_snapshot(&self, snapshot: &Self) -> Result<Self, Error> {
+        if !snapshot.ranges.starts_with(&self.ranges) {
+            return Err(Error::new(
+                Outcome::Fenced,
+                "label snapshot changes known history",
+            ));
+        }
+        let mut merged = snapshot.clone();
+        merged.exposures = self.exposures.clone();
+        for record in &snapshot.exposures {
+            if let ExposureRecord::Mark(mark) = record {
+                merged.mark(mark.clone());
+            }
+        }
+        Ok(merged)
+    }
     /// Apply an observed sequenced state. A driver cannot replace an earlier range through this API.
     pub fn advance(
         &mut self,
@@ -377,7 +452,21 @@ impl LabelHistory {
         input: &LabelInputs,
         now: Timestamp,
     ) -> Result<&HistoryRecord, Error> {
+        self.advance_with_combinations(from, generation, input, None, now)
+    }
+    /// Use the same observed combination projection as execution and presentation (§23.3).
+    pub fn advance_with_combinations(
+        &mut self,
+        from: Position,
+        generation: Generation,
+        input: &LabelInputs,
+        facts: Option<&crate::ConfigFacts>,
+        now: Timestamp,
+    ) -> Result<&HistoryRecord, Error> {
         let mut decision = evaluate(input, now);
+        if let Some(facts) = facts {
+            crate::combinations::apply_reductions(&mut decision, facts);
+        }
         let weakening_devices = weakening_devices(input);
         let mut regain_after_epoch = self.regain_after_epoch.filter(|epoch| from.epoch <= *epoch);
         if let Some((position, previous_generation, at)) = self.last_advance {
@@ -401,18 +490,7 @@ impl LabelHistory {
             {
                 return Err(Error::prohibited("PC-05"));
             }
-            let removed_weakening_device = previous.weakening_devices.iter().any(|device| {
-                !input
-                    .roster
-                    .iter()
-                    .any(|member| member.certificate.device == *device)
-            });
-            let removed_plaintext_path = previous.decision.open_paths.iter().any(|path| {
-                path.path == Some(DisclosurePath::HostOperatedPlaintextService)
-                    && !decision.open_paths.contains(path)
-            });
-            if (removed_weakening_device || removed_plaintext_path) && from.epoch == position.epoch
-            {
+            if removal_requires_epoch(previous, input, &decision) && from.epoch == position.epoch {
                 regain_after_epoch = Some(from.epoch);
             }
         }
@@ -446,6 +524,31 @@ impl LabelHistory {
         });
         self.current()
             .ok_or_else(|| Error::invalid("empty label history"))
+    }
+    /// Whether a sequenced removal is waiting for the MLS epoch to advance.
+    pub fn awaiting_epoch(&self, epoch: Epoch) -> bool {
+        self.regain_after_epoch
+            .is_some_and(|barrier| epoch <= barrier)
+    }
+    /// Apply the same epoch barrier to a current presentation before another message sequences.
+    /// Refreshing a service declaration cannot make the displayed claim stronger than execution.
+    pub fn qualify_current(&self, input: &LabelInputs, epoch: Epoch, decision: &mut LabelDecision) {
+        let pending = self
+            .regain_after_epoch
+            .is_some_and(|barrier| epoch <= barrier)
+            || self.last_advance.is_some_and(|(position, _, _)| {
+                epoch == position.epoch
+                    && self
+                        .current()
+                        .is_some_and(|previous| removal_requires_epoch(previous, input, decision))
+            });
+        if decision.label == ConfidentialityLabel::HostConfidential && pending {
+            decision.label = ConfidentialityLabel::Sealed;
+            decision.open_paths.push(OpenPath {
+                path: None,
+                description: "MLS epoch must advance after removal of the weakening cause".into(),
+            });
+        }
     }
     /// Check immediately before an external disclosure, under the driver's current policy generation.
     pub fn check_disclosure(

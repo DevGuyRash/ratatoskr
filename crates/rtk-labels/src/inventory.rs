@@ -271,6 +271,8 @@ impl Statement for EgressDeclaration {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgEgressAttestation {
+    /// The org attests that it manages the endpoint's egress policy (§7.5).
+    pub org_managed_policy: bool,
     pub org: OrgId,
     pub declaration_digest: [u8; 32],
 }
@@ -373,6 +375,7 @@ impl SequencedDeclaration {
                     || a.declaration_digest != digest
                     || class != EnforcementClass::X2
                     || !org_managed
+                    || !a.org_managed_policy
                 {
                     return Err(Error::new(
                         Outcome::PolicyDenied,
@@ -391,6 +394,10 @@ impl SequencedDeclaration {
     }
     pub fn declaration(&self) -> &EgressDeclaration {
         &self.declaration.statement
+    }
+    /// Authenticated member statement for the plaintext inventory's public inspection surface.
+    pub fn signed_declaration(&self) -> &Signed<EgressDeclaration> {
+        &self.declaration
     }
     pub fn sequence(&self) -> Seq {
         self.sequence
@@ -527,7 +534,9 @@ impl PlaintextInventory {
             .members
             .iter()
             .filter(|m| m.freshness != DeclarationFreshness::Current)
-            .count();
+            .map(|m| m.member)
+            .collect::<BTreeSet<_>>()
+            .len();
         if missing > 0 {
             text.push_str(&format!(
                 " {missing} member{} ha{} no current declaration.",

@@ -1388,8 +1388,24 @@ fn evidence_gates_interpreter_replacement_and_vetting() {
         open_findings: vec![],
         update_policy: "patch window".into(),
     };
-    rtk_labels::VettingRecord::require("wasmi", "1", &Default::default(), Timestamp::UNIX_EPOCH, Some(&record)).unwrap();
-    assert!(rtk_labels::VettingRecord::require("wasmtime", "1", &Default::default(), Timestamp::UNIX_EPOCH, Some(&record)).is_err());
+    rtk_labels::VettingRecord::require(
+        "wasmi",
+        "1",
+        &Default::default(),
+        Timestamp::UNIX_EPOCH,
+        Some(&record),
+    )
+    .unwrap();
+    assert!(
+        rtk_labels::VettingRecord::require(
+            "wasmtime",
+            "1",
+            &Default::default(),
+            Timestamp::UNIX_EPOCH,
+            Some(&record)
+        )
+        .is_err()
+    );
     assert!(rtk_labels::require_capability("call.sframe", None).is_err());
     assert!(rtk_labels::require_capability("unlisted-capability", None).is_err());
     let mut manifest = EvidenceManifest::new([8; 32], "sqlite");
@@ -4212,4 +4228,61 @@ fn sealed_render_names_the_encryption_endpoints() {
     let rendered = decision.render();
     assert!(rendered.contains("sender's and recipients' devices"));
     assert!(!rendered.contains("Encrypted end to end"));
+}
+
+#[test]
+fn current_presentation_keeps_the_same_epoch_barrier_as_sequenced_history() {
+    let mut input = base_input();
+    input
+        .standing_host_readable_paths
+        .push("host-operated proxy".into());
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: rtk_types::Seq(1),
+            },
+            rtk_types::Generation(1),
+            &input,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    input.standing_host_readable_paths.clear();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: rtk_types::Seq(2),
+            },
+            rtk_types::Generation(1),
+            &input,
+            Timestamp::from_millis(2),
+        )
+        .unwrap();
+    let mut shown = labels::evaluate(&input, Timestamp::from_millis(2));
+    history.qualify_current(&input, Epoch(1), &mut shown);
+    assert_eq!(shown.label, rtk_types::ConfidentialityLabel::Sealed);
+    assert!(history.awaiting_epoch(Epoch(1)));
+    history
+        .advance(
+            Position {
+                epoch: Epoch(2),
+                seq: rtk_types::Seq(3),
+            },
+            rtk_types::Generation(1),
+            &input,
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
+    let mut shown = labels::evaluate(&input, Timestamp::from_millis(3));
+    history.qualify_current(&input, Epoch(2), &mut shown);
+    assert_eq!(
+        shown.label,
+        rtk_types::ConfidentialityLabel::HostConfidential
+    );
+    assert_eq!(
+        history.ranges()[0].decision.label,
+        rtk_types::ConfidentialityLabel::Sealed
+    );
 }

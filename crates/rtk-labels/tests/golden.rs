@@ -63,6 +63,7 @@ fn owned_signed_wire_records_match_golden_vectors() {
     };
     let attestation = Signed::sign(
         OrgEgressAttestation {
+            org_managed_policy: true,
             org: OrgId::from_bytes([4; 16]),
             declaration_digest: rtk_proto::tagged_digest(
                 "ratatoskr.egress-declaration",

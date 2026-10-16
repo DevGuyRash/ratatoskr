@@ -72,6 +72,7 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
     let org = OrgId::from_bytes([5; 16]);
     let attestation = Signed::sign(
         OrgEgressAttestation {
+            org_managed_policy: true,
             org,
             declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", &d)
                 .unwrap(),
@@ -94,6 +95,31 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
     )
     .unwrap();
     assert_eq!(verified.assurance(), EgressAssurance::LocallyEnforced);
+    let unmanaged = Signed::sign(
+        OrgEgressAttestation {
+            org_managed_policy: false,
+            ..attestation.statement.clone()
+        },
+        &org_key,
+    )
+    .unwrap();
+    assert_eq!(
+        SequencedDeclaration::verify(
+            signed.clone(),
+            &key.verifying_key(),
+            Seq(1),
+            Some((
+                &unmanaged,
+                &org_key.verifying_key(),
+                EnforcementClass::X2,
+                true,
+                &org
+            ))
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
     for (class, managed, managing_org) in [
         (EnforcementClass::X1, true, org),
         (EnforcementClass::X2, false, org),
@@ -164,6 +190,7 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
         }
     }
     let now = Timestamp::from_millis(3_600_001);
+    // These two devices belong to one principal; room indicators count members (§7.5).
     let roster = vec![first, second];
     let inventory = plaintext_inventory(d.space, &roster, &[verified], &generations, now);
     assert_eq!(inventory.members[0].freshness, DeclarationFreshness::Stale);
@@ -174,7 +201,7 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
     assert!(
         inventory
             .render()
-            .contains("2 members have no current declaration")
+            .contains("1 member has no current declaration")
     );
     assert!(inventory.render().contains("Slack workspace"));
     let input = LabelInputs {
@@ -273,6 +300,7 @@ fn declaration_assurance_is_rendered_and_unapproved_destinations_are_refused() {
     let signed = Signed::sign(d.clone(), &key).unwrap();
     let attestation = Signed::sign(
         OrgEgressAttestation {
+            org_managed_policy: true,
             org,
             declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", &d)
                 .unwrap(),
