@@ -303,6 +303,50 @@ async fn global_burn_erases_both_daemons_and_later_delivery_survives_restart() {
         })
         .await;
     }
+    // The owner's post-burn MLS update precedes this message in its outbox. Receiving
+    // it proves the recipient merged the update before its durable state is restarted.
+    let barrier = "owner delivery after the burn update";
+    let queued = owner
+        .call::<ops::MessageSend>(&MessageSendRequest {
+            space: f.space,
+            thread: Some(info.main_thread),
+            text: barrier.into(),
+            idempotency_key: RequestId::from_bytes([188; 16]),
+            reply_to: None,
+            quote: None,
+            mentions: vec![],
+            refs: vec![],
+            attachments: vec![],
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: vec![],
+            retention: None,
+            burn: None,
+            derivative_policy: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            queued.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{queued:?}"
+    );
+    until(async || {
+        !api::completed(
+            recipient
+                .call::<ops::MessageSearch>(&SearchRequest {
+                    query: barrier.into(),
+                    ..search.clone()
+                })
+                .await,
+        )
+        .items
+        .is_empty()
+    })
+    .await;
     recipient.restart().await;
     api::completed(recipient.call::<ops::Up>(&up).await);
     let reread = recipient
