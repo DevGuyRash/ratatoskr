@@ -330,3 +330,54 @@ async fn invalid_acme_configuration_and_state_report_the_failed_condition() {
     ca.shutdown().await;
 }
 
+async fn attempt_stopped(address: std::net::SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(listener) = tokio::net::TcpListener::bind(address).await {
+                drop(listener);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_attempts_back_off_exponentially_up_to_one_hour() {
+    let pki = Ca::new();
+    let state = tempfile::tempdir().unwrap();
+    let reserved = listener().await;
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut ca = acme_ca::AcmeCa::start(&pki, address, acme_ca::FAIL).await;
+    let config = acme_ca::config(&ca, state.path(), address, &pki);
+    let owner = CertificateRenewal::new(config, None, None, pki.clock.clone()).unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(owner.run(stop.clone()));
+    ca.event("failed").await;
+    for delay in [60, 120, 240, 480, 960, 1920, 3600, 3600] {
+        attempt_stopped(address).await;
+        let before = ca.orders.load(Ordering::SeqCst);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(delay - 1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(ca.orders.load(Ordering::SeqCst), before, "backoff {delay}");
+        // A failed attempt must not bind its listener during the backoff either.
+        drop(tokio::net::TcpListener::bind(address).await.unwrap());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        ca.event("failed").await;
+        assert_eq!(ca.orders.load(Ordering::SeqCst), before + 1);
+    }
+    stop.cancel();
+    task.await.unwrap();
+    ca.shutdown().await;
+}
+

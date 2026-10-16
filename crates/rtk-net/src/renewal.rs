@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 
 const ATTEMPT_BUDGET: Duration = Duration::from_secs(120);
 const RETRY_DELAY: Duration = Duration::from_secs(60);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
 const MAX_STATE: usize = 1024 * 1024;
 
 /// Public settings only. Account credentials and certificate keys live in encrypted state.
@@ -138,6 +139,7 @@ impl CertificateRenewal {
     /// The caller owns this future in its task tracker/JoinSet. Cancellation drops all ACME
     /// I/O and joins every challenge connection; no detached retry or timer survives it.
     pub async fn run(mut self, stop: CancellationToken) {
+        let mut retry_delay = RETRY_DELAY;
         loop {
             if stop.is_cancelled() {
                 return;
@@ -166,18 +168,26 @@ impl CertificateRenewal {
                     }
                     result.unwrap_or(Ok(()))
                 };
-                if let Err(error) = attempt.await {
-                    let alert = self.lifecycle.renewal_failed();
-                    tracing::error!(kind = ?error.kind, serving_current_until = ?alert.serving_current_until, "certificate renewal failed");
-                    eprintln!(
-                        "certificate renewal failed; serving current until {:?}",
-                        alert.serving_current_until
-                    );
-                }
+                let delay = match attempt.await {
+                    Err(error) => {
+                        let alert = self.lifecycle.renewal_failed();
+                        eprintln!(
+                            "certificate renewal failed ({:?}); serving current until {:?}",
+                            error.kind, alert.serving_current_until
+                        );
+                        let delay = retry_delay;
+                        retry_delay = retry_delay.saturating_mul(2).min(MAX_RETRY_DELAY);
+                        delay
+                    }
+                    Ok(()) => {
+                        retry_delay = RETRY_DELAY;
+                        RETRY_DELAY
+                    }
+                };
                 if stop.is_cancelled() {
                     return;
                 }
-                tokio::select! { () = stop.cancelled() => return, () = tokio::time::sleep(RETRY_DELAY) => {} }
+                tokio::select! { () = stop.cancelled() => return, () = tokio::time::sleep(delay) => {} }
             } else {
                 tokio::select! { () = stop.cancelled() => return, () = tokio::time::sleep(self.lifecycle.next_check()) => {} }
             }
