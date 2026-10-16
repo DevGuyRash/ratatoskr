@@ -1,3 +1,4 @@
+//! Native link opening and pinned trust inputs (PRD §§7.6, 13.4 and 13.7).
 #![cfg(unix)]
 
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
@@ -15,6 +16,7 @@ use rtk_proto::{Admitter, DeviceCertificate};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
 use std::{
+    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -158,6 +160,8 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
         (3, LinkLevel::L1),
         (4, LinkLevel::L1),
         (5, LinkLevel::L1),
+        (6, LinkLevel::L1),
+        (7, LinkLevel::L2),
     ] {
         let fragment = Fragment::generate(origin.clone());
         let public = PublicLinkUrl::new(origin.clone(), LinkId::from_bytes([n; 16])).unwrap();
@@ -242,6 +246,10 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
                 (200, note.as_bytes().to_vec(), None)
             } else {
                 let (n, cipher) = boxes.get(&target).unwrap();
+                assert!(
+                    bytes.starts_with(if *n == 6 { b"POST " } else { b"GET " }),
+                    "only explicit redemption consumes the once-mode box (PRD §13.4)"
+                );
                 if *n == 4 {
                     (302, Vec::new(), Some("https://other.invalid/l/never"))
                 } else {
@@ -261,6 +269,39 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
             stream.shutdown().await.unwrap();
         }
     });
+    let missing_trust = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(missing_trust.path())
+        .args(["open", links[0].as_str()])
+        .output()
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reply"]["outcome"], "policy-input-stale");
+    assert_eq!(output.status.code(), Some(8));
+
+    // The private deployment restriction is explicit in the README: an unrelated origin
+    // cannot inherit this broker's private CA or its internal-address grant.
+    let foreign_origin = rtk_net::Origin::parse("https://other.example").unwrap();
+    let foreign_public =
+        PublicLinkUrl::new(foreign_origin.clone(), LinkId::from_bytes([8; 16])).unwrap();
+    let foreign = Fragment::generate(foreign_origin)
+        .share(foreign_public.as_str())
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(state.path())
+        .args(["open", &foreign])
+        .output()
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reply"]["outcome"], "policy-denied");
+    assert_eq!(output.status.code(), Some(3));
+
     for (index, url) in links.iter().enumerate() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
         command
@@ -271,13 +312,29 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
         if index == 1 {
             command.arg("--passphrase-file").arg(&pass_path);
         }
-        let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+        if index == 5 {
+            command.arg("--redeem");
+        }
+        if index == 6 {
+            command.arg("--passphrase-stdin").stdin(Stdio::piped());
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        if index == 6 {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"reader local factor\n").await.unwrap();
+        }
+        let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
             .await
             .unwrap()
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         match index {
-            0 | 1 => {
+            0 | 1 | 5 | 6 => {
                 assert!(output.status.success(), "{value}");
                 assert_eq!(value["schema"], "cli.json.native-link-box/1");
                 assert_eq!(
@@ -288,12 +345,22 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
                     value["reply"]["result"]["provenance"]["statement"]["creator"],
                     cert.principal.to_string()
                 );
+                assert_eq!(
+                    value["operation"],
+                    if index == 5 {
+                        "link.redeem"
+                    } else {
+                        "link.open"
+                    }
+                );
             }
             2 => assert_eq!(value["reply"]["outcome"], "signature-invalid"),
-            3 => assert!(
-                !output.status.success(),
-                "a pinned-origin redirect is refused: {value}"
-            ),
+            3 => {
+                // rtk-net's public contract reports redirects after a written request as
+                // uncertain; the native surface must retain that exact typed refusal.
+                assert_eq!(value["reply"]["outcome"], "outcome-unknown");
+                assert_eq!(output.status.code(), Some(6));
+            }
             // §3.9 is a cost floor; the independent crypto contract maps a cost above its
             // safety ceiling to failed, before the passphrase is requested or any hashing runs.
             4 => assert_eq!(value["reply"]["outcome"], "failed"),
@@ -305,7 +372,7 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
     let captures = captured.lock().unwrap();
     assert_eq!(
         captures.len(),
-        11,
+        17,
         "verified and forged boxes fetch actual KT evidence; redirects and hostile work stop before KT"
     );
     for bytes in captures.iter() {
