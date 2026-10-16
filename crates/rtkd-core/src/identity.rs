@@ -10,7 +10,10 @@ use crate::api::{completed, reported};
 use crate::{Error, Result, endpoint::EndpointRuntime, ops::domain};
 use rtk_api::OperationId;
 use rtk_api::dto::{EnrollLink, EnrollmentResult, Rce, TicketPrincipal};
-use rtk_broker::wire::{KtCurrent, KtPublication, KtPublish, KtPublished, KtRead, kt_entry_digest};
+use rtk_broker::wire::{
+    AuthorityAccess, IdentityAuthorityAccess, KtCurrent, KtPublication, KtPublish, KtPublished,
+    KtRead, kt_entry_digest,
+};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::Signed;
 use rtk_sdk::{
@@ -63,6 +66,12 @@ pub async fn maintain_with(
     // it does, its high-risk rights stay withheld, so a refusal here only delays them; the next
     // round tries again.
     let _ = endpoint.announce_recovery(client).await;
+    // The device-set changes this device made go to the principal's journal, where every other
+    // device of the principal and the org's identity authority read them.
+    endpoint
+        .submit_device_set_changes(client)
+        .await
+        .map_err(domain)?;
     endpoint.sync_identity(client).await.map_err(domain)?;
     let Some(authority) = authority else {
         return Ok(None);
@@ -82,28 +91,65 @@ pub async fn maintain_with(
         .map(kt_entry_digest)
         .transpose()
         .map_err(domain)?;
-    let Some(entry) = endpoint
+    let published = match endpoint
         .kt_entry(current.entry, current.size)
         .await
         .map_err(domain)?
-    else {
-        return Ok(None);
+    {
+        None => None,
+        Some(entry) => {
+            let publication = Signed::sign(
+                KtPublication {
+                    org: identity.credential.statement.org,
+                    entry,
+                    previous,
+                    journal: endpoint.identity_journal_through().await.map_err(domain)?,
+                    issued_at: endpoint.now(),
+                },
+                authority,
+            )
+            .map_err(domain)?;
+            Some(
+                client
+                    .request(&KtPublish { publication }, REQUEST_TIMEOUT)
+                    .await
+                    .map_err(domain)?,
+            )
+        }
     };
-    let publication = Signed::sign(
-        KtPublication {
-            org: identity.credential.statement.org,
-            entry,
-            previous,
-            issued_at: endpoint.now(),
-        },
-        authority,
-    )
-    .map_err(domain)?;
-    let published = client
-        .request(&KtPublish { publication }, REQUEST_TIMEOUT)
+    // As the org's identity authority, publish what the other principals it certified have
+    // journaled since: a device one of them linked or removed has no authority key of its own.
+    // One that cannot be read or published now is tried again next round.
+    for other in endpoint
+        .certified_principals(authority.verifying_key())
         .await
-        .map_err(domain)?;
-    Ok(Some(published))
+        .map_err(domain)?
+    {
+        let _ = publish_principal(endpoint, client, authority, other).await;
+    }
+    Ok(published)
+}
+
+/// This org identity authority's access to `principal`'s identity journal, signed now with
+/// `authority`, the key that certifies this daemon's own credential.
+async fn authority_access(
+    endpoint: &Endpoint,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<AuthorityAccess> {
+    let identity = endpoint.identity().await.map_err(domain)?;
+    Ok(AuthorityAccess {
+        access: Signed::sign(
+            IdentityAuthorityAccess {
+                org: identity.credential.statement.org,
+                principal,
+                issued_at: endpoint.now(),
+            },
+            authority,
+        )
+        .map_err(domain)?,
+        authority: identity.authority,
+    })
 }
 
 /// Run [`maintain`] shortly after the daemon starts, so a recovered identity announces itself
@@ -207,27 +253,38 @@ fn controller_set(runtime: &EndpointRuntime) -> Result<rtk_proto::ControllerSet>
 }
 
 /// As the org identity authority of `principal`, another principal than this daemon's own,
-/// publish in KT the device set this daemon recorded for it: a principal enrolled by a ticket
-/// it redeemed, or one a recovery signer recovered through it, so the new device can
+/// publish in KT the device set this daemon recorded for it (a principal enrolled by a ticket
+/// it redeemed, one a recovery signer recovered through it) with every change the principal's
+/// devices journaled since, read under this authority's access, so a new device can
 /// authenticate as it. Returns the publication, if the log did not already say this.
 async fn publish_principal(
-    runtime: &EndpointRuntime,
+    endpoint: &Endpoint,
+    client: &BrokerClient,
     authority: &SigningKey,
     principal: rtk_types::PrincipalId,
 ) -> Result<Option<KtPublished>> {
-    let client = runtime.sequencer().await?;
     let current: KtCurrent = client
         .request(&KtRead { principal }, REQUEST_TIMEOUT)
         .await
         .map_err(domain)?;
+    // A principal the log does not name yet has no device that could have journaled anything.
+    let journal = match &current.entry {
+        None => 0,
+        Some(_) => endpoint
+            .authority_sync(
+                client,
+                authority_access(endpoint, authority, principal).await?,
+            )
+            .await
+            .map_err(domain)?,
+    };
     let previous = current
         .entry
         .as_ref()
         .map(kt_entry_digest)
         .transpose()
         .map_err(domain)?;
-    let Some(entry) = runtime
-        .endpoint()
+    let Some(entry) = endpoint
         .principal_kt_entry(principal, current.entry)
         .await
         .map_err(domain)?
@@ -236,8 +293,7 @@ async fn publish_principal(
     };
     let publication = Signed::sign(
         KtPublication {
-            org: runtime
-                .endpoint()
+            org: endpoint
                 .identity()
                 .await
                 .map_err(domain)?
@@ -246,7 +302,8 @@ async fn publish_principal(
                 .org,
             entry,
             previous,
-            issued_at: runtime.endpoint().now(),
+            journal,
+            issued_at: endpoint.now(),
         },
         authority,
     )
@@ -404,7 +461,8 @@ pub(crate) async fn enroll_link(
                 .await
                 .map_err(domain)?;
             publish_principal(
-                runtime,
+                endpoint,
+                runtime.sequencer().await?.as_ref(),
                 &authority,
                 approval.credential.statement.principal_id,
             )
@@ -449,7 +507,13 @@ pub(crate) async fn enroll_link(
                 .admit_recovered_device(admission, authority.verifying_key())
                 .await
                 .map_err(domain)?;
-            publish_principal(runtime, &authority, principal).await?;
+            publish_principal(
+                endpoint,
+                runtime.sequencer().await?.as_ref(),
+                &authority,
+                principal,
+            )
+            .await?;
             completed(
                 operation,
                 EnrollmentResult {

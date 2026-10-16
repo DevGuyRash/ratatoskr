@@ -1744,3 +1744,82 @@ async fn a_linked_device_holds_and_keeps_publishing_a_binding_another_device_mad
     drop(d_runtime);
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    // Two more devices of the principal: one that will be lost, and a linked device that learned
+    // of it before it was removed.
+    let (lost_dir, lost_runtime) = new_device(&f).await;
+    let lost = api::Api::start(lost_dir.path(), lost_runtime.clone()).await;
+    let lost_device = approve_link(&f, &a, &lost)
+        .await
+        .decode()
+        .unwrap()
+        .certificate
+        .statement
+        .device;
+    lost.close().await;
+    drop(lost_runtime);
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    let listed = async || {
+        let kt: KtCurrent = f.members[0]
+            .sequencer()
+            .await
+            .unwrap()
+            .request(&KtRead { principal }, REQUEST)
+            .await
+            .unwrap();
+        kt.entry
+            .unwrap()
+            .devices
+            .iter()
+            .any(|certificate| certificate.device == lost_device)
+    };
+    assert!(listed().await);
+
+    // The first device removes the lost one (§4.6, first loss case) and publishes the shrunk set.
+    let proposal = proposed(
+        a.call::<ops::Recover>(&RecoverRequest {
+            principal,
+            lost_devices: vec![lost_device],
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(!listed().await);
+
+    // The linked device's maintenance learns the removal from the principal's journal before it
+    // publishes: the removed device never comes back.
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    assert!(!listed().await);
+    assert!(
+        !d_runtime
+            .endpoint()
+            .identity_devices(principal)
+            .await
+            .unwrap()
+            .iter()
+            .any(|certificate| certificate.statement.device == lost_device)
+    );
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}

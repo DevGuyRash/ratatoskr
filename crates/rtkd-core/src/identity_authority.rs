@@ -352,6 +352,12 @@ pub(crate) async fn revoke(
         .apply_device_removal(removal, record)
         .await
         .map_err(domain)?;
+    // The removal goes to the principal's journal, where its other devices read it.
+    runtime
+        .endpoint()
+        .submit_device_set_changes(&client)
+        .await
+        .map_err(domain)?;
     let mut seq = rtk_types::Seq(position);
     for space in spaces {
         let outbox = runtime
