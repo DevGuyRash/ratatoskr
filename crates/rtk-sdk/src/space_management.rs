@@ -706,6 +706,19 @@ pub(crate) fn thread_envelope(
     Ok(envelope)
 }
 
+/// A sent object's stricter class stays anchored to its own sequencing timestamp. Later
+/// legal holds are resolved by the same retention rule used at the broker (§8.2–§8.3).
+pub(crate) fn message_envelope(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_retention::policy::Envelope> {
+    let mut envelope = thread_envelope(tx, record, header.thread)?;
+    envelope.retention =
+        rtk_retention::policy::live_retention(envelope.retention, header.retention_class)?;
+    Ok(envelope)
+}
+
 pub(crate) fn apply_thread(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,

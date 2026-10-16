@@ -472,11 +472,15 @@ pub(crate) fn retention_gate(
     message: MessageRef,
 ) -> Result<std::result::Result<(), Outcome>> {
     let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
-        return Ok(Err(match facts::burn_notice(ctx.tx, message.space, message.seq)? {
-            Some(notice) if notice.header_digest == message.header_digest => Outcome::TargetBurned,
-            Some(_) => Outcome::TargetMismatch,
-            None => Outcome::NotVisible,
-        }));
+        return Ok(Err(
+            match facts::burn_notice(ctx.tx, message.space, message.seq)? {
+                Some(notice) if notice.header_digest == message.header_digest => {
+                    Outcome::TargetBurned
+                }
+                Some(_) => Outcome::TargetMismatch,
+                None => Outcome::NotVisible,
+            },
+        ));
     };
     if held.reference() != message {
         return Ok(Err(Outcome::TargetMismatch));
@@ -500,7 +504,7 @@ pub(crate) fn retention_gate(
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
     let decision = copy.evaluate(
-        &crate::space_management::thread_envelope(ctx.tx, &record, held.header.statement.thread)?,
+        &crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?,
         &held.header.statement.burn_class,
         ctx.now,
         TriggerFacts::default(),
@@ -627,7 +631,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, annotation.delivered_at));
-    let envelope = crate::space_management::thread_envelope(ctx.tx, &record, header.thread)?;
+    let envelope = crate::space_management::message_envelope(ctx.tx, &record, &header)?;
     let decision = copy.deliver(
         &envelope,
         &header.burn_class,

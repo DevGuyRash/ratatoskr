@@ -122,3 +122,42 @@ async fn compaction_requires_all_member_signatures_and_preserves_later_chain_ver
     client.close().await;
 }
 
+#[tokio::test]
+async fn a_message_override_expires_while_the_endpoint_is_disconnected() {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19102, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "one second lifetime".into(),
+            supersedes: None,
+        }),
+    );
+    compose.retention = rtk_types::RetentionClass::new(
+        rtk_types::DurationMs::ZERO,
+        Some(rtk_types::DurationMs::from_secs(1)),
+    );
+    let outbox = alice.endpoint.send(compose).await.unwrap();
+    client.wait_accepted(outbox, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(outbox).await.unwrap();
+    assert!(alice.endpoint.body(target).await.is_ok());
+    client.close().await;
+    clock.advance(rtk_types::DurationMs::from_secs(1));
+    assert_eq!(
+        alice.endpoint.body(target).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+}
