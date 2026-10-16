@@ -278,6 +278,43 @@ impl DeviceSet {
         self.recovery_key
     }
 
+    /// The signing keys of the devices that were members of the set at `at`: certified by then
+    /// and not yet removed, each with the key it held then. A decision about something signed at
+    /// `at` (a veto in an objection window) is made against these, so a later removal or key
+    /// rotation never takes back what a member signed while it was one.
+    pub fn active_device_keys_at(&self, at: Timestamp) -> impl Iterator<Item = VerifyingKey> + '_ {
+        self.devices.keys().filter_map(move |device| {
+            let removed = self.entries.iter().any(|entry| match &entry.kind {
+                DeviceSetEntryKind::Removal(removal) => {
+                    removal.statement.device == *device && removal.statement.removed_at <= at
+                }
+                DeviceSetEntryKind::RecoveryRemoval(removal) => {
+                    removal.statement.device == *device && removal.statement.removed_at <= at
+                }
+                _ => false,
+            });
+            if removed {
+                None
+            } else {
+                self.device_key_at(*device, at)
+            }
+        })
+    }
+
+    /// The recovery signer's key in force at `at`: the enrolled key, replaced by each rotation
+    /// from its rotation time.
+    pub fn recovery_key_at(&self, at: Timestamp) -> Option<VerifyingKey> {
+        let mut key = self.initial_recovery_key;
+        for entry in &self.entries {
+            if let DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } = &entry.kind
+                && recovery.statement.rotated_at <= at
+            {
+                key = Some(recovery.statement.new_key);
+            }
+        }
+        key
+    }
+
     /// Returns a device record when it is present in the authenticated chain.
     pub fn device(&self, id: DeviceId) -> Option<&Device> {
         self.devices.get(&id)

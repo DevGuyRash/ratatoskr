@@ -645,8 +645,9 @@ fn has_authority_veto(
 }
 
 /// Whether any of `vetoes` is a device veto of `change_digest`, sequenced inside `window` and
-/// signed by a device that is active in the authenticated set. Every candidate is checked, so a
-/// forged or late veto never masks a valid one.
+/// signed by a device that was a member of the authenticated set when the veto was sequenced.
+/// Every candidate is checked, so a forged or late veto never masks a valid one, and a later
+/// removal of the vetoing device never takes the veto back.
 pub(crate) fn has_device_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
@@ -661,13 +662,13 @@ pub(crate) fn has_device_veto(
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
             && device_set
-                .active_device_keys()
+                .active_device_keys_at(*veto_at)
                 .any(|key| signed.verify(&key).is_ok())
     })
 }
 
-/// Whether any of `vetoes` is a veto of `change_digest` by the enrolled recovery signer,
-/// sequenced inside `window`.
+/// Whether any of `vetoes` is a veto of `change_digest` by the recovery signer in force when the
+/// veto was sequenced, inside `window`; a later rotation of the signer never takes it back.
 pub(crate) fn has_recovery_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
@@ -682,7 +683,7 @@ pub(crate) fn has_recovery_veto(
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
             && device_set
-                .recovery_key()
+                .recovery_key_at(*veto_at)
                 .is_some_and(|key| signed.verify(&key).is_ok())
     })
 }
