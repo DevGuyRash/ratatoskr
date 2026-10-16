@@ -2753,6 +2753,11 @@ fn queue_request(
     if spec.deadline <= ctx.now {
         return Err(SdkError::Outcome(Outcome::TimedOut));
     }
+    // Spending is a high-risk right, withheld during a recovery window (§4.6). No threshold is
+    // configured, so every claimed amount is above it.
+    if budget.is_some() {
+        crate::identity_journal::require_high_risk(ctx)?;
+    }
     let request_id = requested_id
         .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
         .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));

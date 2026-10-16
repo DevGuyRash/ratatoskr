@@ -2286,7 +2286,7 @@ pub(crate) fn check_admission(
     }
     // A committer whose principal is inside a recovery window, or whose recovered device was
     // vetoed, holds no `invite` or `admit` until the window closes (§4.6).
-    if crate::identity_journal::others_withhold_high_risk(
+    if crate::identity_journal::withheld_from(
         tx,
         trust,
         now,

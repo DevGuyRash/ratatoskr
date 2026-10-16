@@ -100,6 +100,7 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
+            crate::identity_journal::require_right(ctx, &right)?;
             let marks = crate::facts::marks(ctx.tx)?;
             let (_, revocation_as_of) = marks
                 .revocation

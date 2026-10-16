@@ -299,3 +299,179 @@ async fn swarm_on_postgresql() {
     };
     swarm(&pki, &broker).await;
 }
+
+/// §4.6: spending is a high-risk right. A member refuses a request that spends for a principal
+/// whose recovery or re-issuance window it has seen open, even one its sender queued before it
+/// learned of the window and that the ledger reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 6711, PrincipalKind::Agent).await;
+    let bob = Member::enroll(&pki, 6712, PrincipalKind::Agent).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Swarm), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    for member in [&alice, &bob] {
+        member
+            .endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap();
+    }
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    a.close().await;
+
+    // The org's identity authority re-issued Alice's identity; her device broadcasts the
+    // journaled event and, right after it, a request that spends.
+    let now = pki.now();
+    let event = rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Recovery {
+        announcement: Signed::sign(
+            rtk_identity::RecoveryAnnouncement {
+                principal: alice.principal,
+                kind: rtk_identity::RecoveryEventKind::IdentityReissued,
+                signer: rtk_identity::AnnouncementSigner::Authority,
+                device: Some(alice.device),
+                approving_device: None,
+                removed_device: None,
+                org: Some(pki.org),
+                controller_set: None,
+                proposed_at: now,
+            },
+            &pki.authority,
+        )
+        .unwrap(),
+        authority: Some(pki.authority_cert.clone()),
+        certificate: None,
+    })
+    .to_authority()
+    .unwrap();
+    let notice = rtk_sdk::IdentityNotice {
+        receipt: Signed::sign(
+            rtk_broker::wire::IdentitySequenced {
+                principal: alice.principal,
+                position: 1,
+                event: event.dedup_key().unwrap().0,
+                sequenced_at: now,
+            },
+            &pki.broker,
+        )
+        .unwrap(),
+        event,
+    };
+    alice
+        .endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.identity".into(),
+                body: rtk_codec::to_vec(&notice).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            [Right::new("send").unwrap()].into_iter().collect(),
+            DurationMs::from_mins(10),
+        )
+        .await
+        .unwrap();
+    let (id, request) = alice
+        .endpoint
+        .request_with_budget(
+            RequestSpec {
+                space,
+                thread,
+                op: "summary".into(),
+                args: rtk_codec::to_vec(&"bounded work").unwrap(),
+                capability,
+                deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+                parent: None,
+                audience: Audience::Principals([bob.principal].into_iter().collect()),
+                wake: WakeLevel::Normal,
+                wake_targets: [bob.principal].into_iter().collect(),
+            },
+            Some(rtk_proto::BudgetClaim {
+                ledger: "tokens".into(),
+                amount: 1,
+            }),
+        )
+        .await
+        .unwrap();
+    let mut commitment = None;
+    for file in alice
+        .endpoint
+        .export_bundle(space, rtk_types::Seq(u64::MAX), 4 * 1024 * 1024, 128)
+        .await
+        .unwrap()
+    {
+        let bundle = UnverifiedBundle::decode(&file)
+            .unwrap()
+            .verify(&alice.endpoint.device_key())
+            .unwrap();
+        for item in bundle.items() {
+            if let BundleItem::Outbound(send) = item
+                && send.header.statement.request_id == request
+            {
+                commitment = Some(send.header.statement.content_commitment);
+            }
+        }
+    }
+    let reservation = BudgetReservation {
+        space,
+        request,
+        ledger: "tokens".into(),
+        maximum: 1,
+        commitment: commitment.unwrap(),
+        policy_generation: bob
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation,
+        reserved_at: pki.now(),
+        expires: pki.now().saturating_add(DurationMs::from_mins(10)),
+    };
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let reference = alice.endpoint.sent_ref(id).await.unwrap();
+    bob.endpoint
+        .record_budget_reservation(Signed::sign(reservation, &pki.broker).unwrap())
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .high_risk_withheld(alice.principal, alice.device)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        bob.endpoint
+            .refusal(reference)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    a.close().await;
+    b.close().await;
+}

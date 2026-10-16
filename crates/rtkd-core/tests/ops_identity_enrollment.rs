@@ -722,7 +722,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     assert!(
         n_runtime
             .endpoint()
-            .high_risk_withheld(principal)
+            .high_risk_withheld(principal, n_runtime.device())
             .await
             .unwrap()
     );
@@ -738,7 +738,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     assert!(
         n_runtime
             .endpoint()
-            .high_risk_withheld(principal)
+            .high_risk_withheld(principal, n_runtime.device())
             .await
             .unwrap()
     );

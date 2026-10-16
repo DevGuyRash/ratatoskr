@@ -141,9 +141,12 @@ pub(crate) fn state_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Identity
     replay(ctx, principal, own, None)
 }
 
-/// Whether another principal's high-risk rights are withheld here, from the broadcast notices
-/// this endpoint holds: a member checking a commit has only those, not the principal's journal.
-pub(crate) fn others_withhold_high_risk(
+/// Whether `principal`'s high-risk rights (`invite`, `admit`, `declassify`, `secret:share`,
+/// spending) are withheld from its `device` at `now` (§4.6): a recovery or re-issuance window
+/// of the principal is open, or the recovery that admitted `device` was vetoed. Decided from the
+/// journal entries held here (this endpoint's own journal for its own principal, the broadcast
+/// notices for any other) for every principal, whether or not it has a controller set.
+pub(crate) fn withheld_from(
     tx: &Tx<'_>,
     trust: &crate::endpoint::TrustAnchors,
     now: Timestamp,
@@ -153,34 +156,28 @@ pub(crate) fn others_withhold_high_risk(
     let Some(facts) = crate::facts::load(tx, principal)? else {
         return Ok(false);
     };
-    let Some(initial) = facts.credential.statement.controller_set.clone() else {
-        return Ok(false);
-    };
-    let entries = entries(tx, principal, false)?;
-    if entries.is_empty() {
+    let mut held = entries(tx, principal, true)?;
+    if held.is_empty() {
+        held = entries(tx, principal, false)?;
+    }
+    if held.is_empty() {
         return Ok(false);
     }
     let device_set = facts.device_set(now)?;
     let root = crate::trust::root_in(tx, trust, facts.credential.statement.org).ok();
-    let cx = IdentityContext {
-        owner: principal,
-        initial_set: &initial,
-        device_set: &device_set,
-        root: root.as_ref(),
-        bindings: &[],
-        kt_head_at: crate::facts::marks(tx)?
-            .kt_at
-            .unwrap_or(Timestamp::from_millis(0)),
-        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        suspect: &[],
-        verifier: None,
-    };
-    let state = rtk_identity::replay_identity(&entries, &cx, now)?;
-    Ok(state.high_risk_withheld_until().is_some()
-        || state
-            .vetoed_recovery_devices()
-            .any(|vetoed| vetoed == device))
+    let recoveries = rtk_identity::replay_recoveries(
+        &held,
+        principal,
+        &device_set,
+        root.as_ref(),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        now,
+    )?;
+    Ok(recoveries.iter().any(|record| match record.state {
+        RecoveryState::WindowOpen { .. } => true,
+        RecoveryState::Vetoed => record.announcement.statement.device == Some(device),
+        RecoveryState::Applied { .. } | RecoveryState::Refused(_) => false,
+    }))
 }
 
 /// This principal's identity state, with the local effect of every statement that took effect
@@ -214,34 +211,38 @@ pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<rtk_proto::Control
     Ok(settle(ctx)?.controller_set)
 }
 
-/// Whether `principal`'s high-risk rights (`invite`, `admit`, `declassify`, `secret:share`,
-/// spending) are withheld: a recovery or re-issuance window is open, or a recovery that admitted
-/// `device` was vetoed (§4.6).
+/// Whether `principal`'s high-risk rights are withheld from its `device` here (§4.6).
 pub(crate) fn withholds_high_risk(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
-    device: Option<rtk_types::DeviceId>,
+    device: rtk_types::DeviceId,
 ) -> Result<bool> {
     // A recovered identity whose announcement has not reached the sequencer has opened no
     // window yet.
     if ctx.principal().ok() == Some(principal) && crate::identity_recovery::unannounced(ctx)? {
         return Ok(true);
     }
-    let state = match state_of(ctx, principal) {
-        Ok(state) => state,
-        // A principal without a controller set, or one this endpoint holds no facts for, has
-        // no journal here to withhold anything by.
-        Err(SdkError::Outcome(Outcome::NotFound | Outcome::NotAdmitted)) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    Ok(state.high_risk_withheld_until().is_some()
-        || device.is_some_and(|device| state.vetoed_recovery_devices().any(|d| d == device)))
+    withheld_from(ctx.tx, &ctx.inner.trust, ctx.now, principal, device)
 }
 
-/// Refuse a high-risk action by this endpoint while its principal's recovery window is open.
+/// Refuse a high-risk action by this endpoint while its principal's recovery window is open,
+/// or after the recovery that admitted this device was vetoed.
 pub(crate) fn require_high_risk(ctx: &Ctx<'_>) -> Result<()> {
-    if withholds_high_risk(ctx, ctx.principal()?, Some(ctx.inner.device))? {
+    if withholds_high_risk(ctx, ctx.principal()?, ctx.inner.device)? {
         return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// Refuse `right` while it is one of the high-risk rights §4.6 withholds from this device:
+/// `invite`, `admit`, `declassify`, `secret:share` and spending (`spend`, `spend:<ledger>`).
+pub(crate) fn require_right(ctx: &Ctx<'_>, right: &str) -> Result<()> {
+    if matches!(
+        right,
+        "invite" | "admit" | "declassify" | "secret:share" | "spend"
+    ) || right.starts_with("spend:")
+    {
+        require_high_risk(ctx)?;
     }
     Ok(())
 }
@@ -600,9 +601,15 @@ impl Endpoint {
         self.run(move |ctx| state_of(ctx, principal)).await
     }
 
-    /// Whether `principal`'s high-risk rights are withheld here for an open or vetoed recovery.
-    pub async fn high_risk_withheld(&self, principal: PrincipalId) -> Result<bool> {
-        self.run(move |ctx| withholds_high_risk(ctx, principal, None))
+    /// Whether `principal`'s high-risk rights are withheld here from its acting `device`: a
+    /// recovery or re-issuance window of the principal is open, or the recovery that admitted
+    /// `device` was vetoed (§4.6).
+    pub async fn high_risk_withheld(
+        &self,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Result<bool> {
+        self.run(move |ctx| withholds_high_risk(ctx, principal, device))
             .await
     }
 }

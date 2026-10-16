@@ -15,7 +15,7 @@ use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
 use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
 use rtk_proto::{ControllerSetChange, ControllerStatementBody, KeyMaterial, Signed};
-use rtk_types::{DurationMs, Outcome, PrincipalId};
+use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId};
 use rtkd_core::endpoint::EndpointRuntime;
 use std::{sync::Arc, time::Duration};
 use support::{Fixture, WAIT, until};
@@ -510,6 +510,39 @@ async fn a_surviving_device_replaces_a_lost_one_in_an_objection_window() {
     let f = Fixture::new().await;
     let principal = f.members[0].principal();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    // The principal holds `secret:share` and `spend` in its space.
+    let endpoint = f.members[0].endpoint();
+    let mut rights = endpoint
+        .authority_view(f.space, principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.extend(["secret:share", "spend"].map(|right| rtk_policy::Right::new(right).unwrap()));
+    let published = endpoint
+        .publish_authority(
+            f.space,
+            principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(published, WAIT)
+        .await
+        .unwrap();
+    until(async || {
+        endpoint
+            .secret_gate_state(f.space, "secret:share".into())
+            .await
+            .is_ok()
+    })
+    .await;
     // Two more devices of the principal: one that will be lost, and its replacement.
     let (lost_dir, lost_runtime) = new_device(&f).await;
     let lost = api::Api::start(lost_dir.path(), lost_runtime.clone()).await;
@@ -572,15 +605,57 @@ async fn a_surviving_device_replaces_a_lost_one_in_an_objection_window() {
     assert_eq!(event.approving_device, Some(f.members[0].device()));
 
     // High-risk rights are withheld at the principal's own device and at the members of its
-    // spaces until the window closes.
+    // spaces until the window closes: `invite`, `secret:share` and spending among them.
     reported(
         a.call::<ops::SpaceInvite>(&invite(&f)).await,
         Outcome::PolicyDenied,
     );
+    assert_eq!(
+        endpoint
+            .secret_gate_state(f.space, "secret:share".into())
+            .await
+            .err()
+            .map(|error| error.outcome()),
+        Some(Outcome::PolicyDenied)
+    );
+    let spend = async || {
+        let capability = endpoint
+            .grant_capability(
+                f.space,
+                endpoint.device_key(),
+                [rtk_policy::Right::new("send").unwrap()].into(),
+                DurationMs::from_mins(10),
+            )
+            .await
+            .unwrap();
+        endpoint
+            .request_with_budget(
+                rtk_sdk::RequestSpec {
+                    space: f.space,
+                    thread: endpoint.space_info(f.space).await.unwrap().main_thread,
+                    op: "summary".into(),
+                    args: rtk_codec::to_vec(&"bounded work").unwrap(),
+                    capability,
+                    deadline: endpoint.now().saturating_add(DurationMs::from_mins(10)),
+                    parent: None,
+                    audience: rtk_proto::Audience::Principals(
+                        [f.members[1].principal()].into(),
+                    ),
+                    wake: rtk_types::WakeLevel::Normal,
+                    wake_targets: [f.members[1].principal()].into(),
+                },
+                Some(rtk_proto::BudgetClaim {
+                    ledger: "tokens".into(),
+                    amount: 1,
+                }),
+            )
+            .await
+    };
+    assert_eq!(spend().await.unwrap_err().outcome(), Outcome::PolicyDenied);
     until(async || {
         f.members[1]
             .endpoint()
-            .high_risk_withheld(principal)
+            .high_risk_withheld(principal, f.members[0].device())
             .await
             .unwrap()
     })
@@ -610,19 +685,46 @@ async fn a_surviving_device_replaces_a_lost_one_in_an_objection_window() {
         state.recoveries.last().unwrap().state,
         rtk_identity::RecoveryState::Vetoed
     );
-    // The vetoed replacement holds no high-risk right; the approving device does again.
+    // The vetoed replacement holds no high-risk right, here, on itself and at the members of
+    // the principal's spaces; the approving device does again.
     assert!(
         state
             .vetoed_recovery_devices()
             .any(|device| device == replacement)
     );
     assert!(
-        !f.members[0]
-            .endpoint()
-            .high_risk_withheld(principal)
+        endpoint
+            .high_risk_withheld(principal, replacement)
             .await
             .unwrap()
     );
+    until(async || {
+        d_runtime
+            .endpoint()
+            .high_risk_withheld(principal, replacement)
+            .await
+            .unwrap()
+    })
+    .await;
+    until(async || {
+        f.members[1]
+            .endpoint()
+            .high_risk_withheld(principal, replacement)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(
+        !endpoint
+            .high_risk_withheld(principal, f.members[0].device())
+            .await
+            .unwrap()
+    );
+    endpoint
+        .secret_gate_state(f.space, "secret:share".into())
+        .await
+        .unwrap();
+    spend().await.unwrap();
     d.close().await;
     a.close().await;
     drop(d_runtime);
