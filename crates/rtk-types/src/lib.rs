@@ -41,6 +41,8 @@ pub(crate) mod macros;
 pub mod capabilities;
 mod classes;
 pub mod defaults;
+pub mod operational;
+pub use operational::{OperationalDefaults, RateLimit};
 mod error;
 mod ids;
 mod model;
