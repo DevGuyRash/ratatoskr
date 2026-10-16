@@ -2,11 +2,10 @@
 //! Sources pass their ordinary read, retention and author-derivative gates before the summary is sealed. The broker receives only the ordinary encrypted message.
 use crate::endpoint::Endpoint;
 use crate::{Compose, OutboxId, Result, SdkError};
-use rtk_delivery::{SummaryMembership, SummaryProducer, TaintLineage, TrustFloor};
+use rtk_delivery::{SummaryMembership, SummaryProducer, TaintLineage};
 use rtk_proto::{ControlPayload, HeaderBurnClass, Payload, SealedBody};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 pub(crate) const CONTROL: &str = "rtk-sdk.summary";
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,20 +51,11 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 crate::derivation::author_summary_consent(ctx, source, held.sender, &body)?;
-                let prior = match &body.payload {
-                    Payload::Control(ControlPayload::Domain { name, body }) if name == CONTROL => {
-                        rtk_codec::from_slice::<SummaryContent>(body)?.lineage
-                    }
-                    _ => TaintLineage {
-                        derived_from: BTreeSet::new(),
-                        trust_floor: if matches!(body.payload, Payload::External(_)) {
-                            TrustFloor::External
-                        } else {
-                            TrustFloor::MemberVerified
-                        },
-                        retention: held.header.statement.retention_class,
-                        burn: held.header.statement.burn_class.triggers.clone(),
-                    },
+                let prior = TaintLineage {
+                    derived_from: body.lineage.derived_from.clone(),
+                    trust_floor: body.lineage.trust_floor,
+                    retention: held.header.statement.retention_class,
+                    burn: held.header.statement.burn_class.triggers.clone(),
                 };
                 lineage.push((source, prior));
                 classes.push(rtk_retention::derivatives::SourceClass {
