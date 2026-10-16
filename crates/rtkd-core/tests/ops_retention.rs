@@ -296,8 +296,7 @@ async fn sent(daemon: &Daemon, input: &MessageSendRequest) -> rtk_types::Message
 async fn native_quotes_check_source_membership_and_keep_the_sources_absolute_expiry() {
     let mut daemon = Daemon::start().await;
     let space = daemon.up().await.solo.space;
-    let mut source = text_request(space, 125, "quote source has actual words");
-    source.retention = RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(10)));
+    let source = text_request(space, 125, "quote source has actual words");
     let source_ref = sent(&daemon, &source).await;
     let source_at = completed(
         daemon
@@ -307,6 +306,24 @@ async fn native_quotes_check_source_membership_and_keep_the_sources_absolute_exp
             .await,
     )
     .at;
+    let generation =
+        completed(daemon.call::<ops::SpaceGet>(&SpaceRequest { space }).await).policy_generation;
+    completed(
+        daemon
+            .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                space,
+                if_generation: generation,
+                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(15)))
+                    .unwrap(),
+                allowed_triggers: vec![BurnTriggerKind::AtTime],
+                default_burn: None,
+                compact_tombstones: false,
+                force_mls_update: false,
+                reporting: true,
+                auditor: None,
+            })
+            .await,
+    );
     let mut reply = text_request(space, 126, "a reply whose lifetime cannot restart");
     reply.reply_to = Some(source_ref);
     reply.quote = Some(QuoteInput {
@@ -331,7 +348,7 @@ async fn native_quotes_check_source_membership_and_keep_the_sources_absolute_exp
     );
     daemon.restart().await;
     daemon.up().await;
-    let expires = source_at.saturating_add(DurationMs::from_secs(10));
+    let expires = source_at.saturating_add(DurationMs::from_secs(15));
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if rtk_env::Clock::now(&rtk_env::SystemClock) >= expires {

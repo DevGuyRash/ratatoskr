@@ -508,6 +508,103 @@ async fn a_fabricated_quote_is_refused_before_queueing() {
     p.close().await;
 }
 
+/// PRD §8.8: a stricter current parent ceiling applies to an older source, and an
+/// offline outbox cannot renew it at the reply's later sequencing time.
+#[tokio::test]
+async fn quotes_keep_the_current_source_deadline_across_an_offline_outbox_wait() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19041, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let source = alice
+        .endpoint
+        .send_text(space, thread, "source words".into())
+        .await
+        .unwrap();
+    client.wait_accepted(source, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(source).await.unwrap();
+    let source_at = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == source.seq)
+        .unwrap()
+        .annotation
+        .statement
+        .delivered_at;
+    let (change, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                retention: rtk_types::RetentionClass::new(
+                    DurationMs::ZERO,
+                    Some(DurationMs::from_secs(20)),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(change, WAIT).await.unwrap();
+    client.close().await;
+    let reply = alice
+        .endpoint
+        .reply(
+            source,
+            thread,
+            "delayed reply".into(),
+            Some("source words".into()),
+        )
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(5));
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.wait_accepted(reply, WAIT).await.unwrap();
+    let reply = alice.endpoint.sent_ref(reply).await.unwrap();
+    let record = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == reply.seq)
+        .unwrap();
+    let expires = source_at.checked_add(DurationMs::from_secs(20)).unwrap();
+    assert!(
+        record
+            .header
+            .statement
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&rtk_types::BurnTrigger::AtTime { at: expires })
+    );
+    alice
+        .endpoint
+        .apply_burn_feed(space, vec![], pki.burn_head(space, reply.seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.endpoint.reply_state(reply).await.unwrap(),
+        ReplyState::Resolved(Some(Quoted::Verified("source words".into())))
+    );
+    clock.advance(DurationMs::from_secs(15));
+    assert_eq!(
+        alice.endpoint.body(reply).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    client.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replies_resolve_at_the_recipient_with_checked_quotes_and_the_replied_to_flag() {
     let p = Pair::direct(181).await;

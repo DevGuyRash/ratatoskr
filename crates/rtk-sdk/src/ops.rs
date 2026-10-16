@@ -864,12 +864,16 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
         return Err(Outcome::QuoteNotInTarget.into());
     }
     crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
+    let policy = space::load(ctx.tx, compose.space)?;
+    let source_retention =
+        crate::space_management::message_envelope(ctx.tx, &policy, &held.header.statement)?
+            .retention;
     let (triggers, retention) = rtk_retention::derivatives::inherit(
         &[rtk_retention::derivatives::SourceClass {
             source: target,
             sequenced_at: held.annotation.statement.delivered_at,
             burn: held.header.statement.burn_class,
-            retention: held.header.statement.retention_class,
+            retention: source_retention,
         }],
         ctx.now,
     )?;
@@ -883,7 +887,6 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
         triggers: rtk_types::BurnClass::new(triggers),
         hide_until_floor: false,
     };
-    let policy = space::load(ctx.tx, compose.space)?;
     let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
     compose.retention = Some(rtk_retention::policy::tighten_retention(

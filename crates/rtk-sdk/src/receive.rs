@@ -673,13 +673,23 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
         source: opened.annotation().statement.message_ref(),
         sequenced_at: opened.annotation().statement.delivered_at,
         burn: opened.header().statement.burn_class.clone(),
-        retention: opened.header().statement.retention_class,
+        retention: crate::space_management::message_envelope(
+            ctx.tx,
+            record,
+            &opened.header().statement,
+        )?
+        .retention,
     };
     let target_class = rtk_retention::derivatives::SourceClass {
         source: held.reference(),
         sequenced_at: held.annotation.statement.delivered_at,
         burn: held.header.statement.burn_class.clone(),
-        retention: held.header.statement.retention_class,
+        retention: crate::space_management::message_envelope(
+            ctx.tx,
+            record,
+            &held.header.statement,
+        )?
+        .retention,
     };
     let envelope = record.policy.envelope()?;
     Ok(matches!(
