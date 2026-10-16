@@ -571,17 +571,26 @@ fn attribution_key(
 ) -> Result<Vec<u8>> {
     Ok(rtk_codec::to_vec(&(space, device, message))?)
 }
+/// The attribution a gateway recorded for `message`, if any; an error is this endpoint's own
+/// storage failing, never a verdict about the message.
+pub(crate) fn recorded_attribution(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    device: rtk_types::DeviceId,
+    message: IdempotencyKey,
+) -> Result<Option<DelegateAttribution>> {
+    let key = attribution_key(space, device, message)?;
+    Ok(tx
+        .get::<Signed<DelegateAttribution>>(ATTRIBUTION, &key)?
+        .map(|s| s.statement))
+}
 pub(crate) fn attribution(
     tx: &Tx<'_>,
     space: SpaceId,
     device: rtk_types::DeviceId,
     message: IdempotencyKey,
 ) -> std::result::Result<Option<DelegateAttribution>, Outcome> {
-    let key = attribution_key(space, device, message).map_err(|e| e.outcome())?;
-    Ok(tx
-        .get::<Signed<DelegateAttribution>>(ATTRIBUTION, &key)
-        .map_err(|e| e.outcome())?
-        .map(|s| s.statement))
+    recorded_attribution(tx, space, device, message).map_err(|e| e.outcome())
 }
 pub(crate) fn receive(
     ctx: &Ctx<'_>,
@@ -607,14 +616,17 @@ pub(crate) fn receive(
     }
     ctx.tx.put(ATTRIBUTION, &key, &signed)
 }
+/// Step 4 for a message a gateway delegated: `attribution` is what the gateway recorded for it,
+/// read by the caller (none for an ordinary message).
 pub(crate) fn check_received(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
     header: &rtk_proto::PublicHeader,
     sender: &rtk_proto::DeviceCertificate,
     payload: &Payload,
+    attribution: Option<DelegateAttribution>,
 ) -> std::result::Result<(), Outcome> {
-    let Some(a) = attribution(ctx.tx, record.space, sender.device, header.idempotency_key)? else {
+    let Some(a) = attribution else {
         return Ok(());
     };
     let token = header

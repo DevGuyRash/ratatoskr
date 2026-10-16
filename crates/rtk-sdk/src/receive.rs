@@ -5,7 +5,10 @@
 //!
 //! MLS processing runs inside a savepoint of the endpoint transaction: a refused message rolls
 //! back every MLS state write it caused (rtk-mls reloads its group from storage on each call),
-//! while the denial and the cursor are still recorded in the same transaction.
+//! while the denial and the cursor are still recorded in the same transaction. A failure of the
+//! endpoint's own storage or runtime is not a refusal of the message: nothing is denied or
+//! contradicted, the whole delivery rolls back with the cursor where it was, and the item comes
+//! again.
 
 use rtk_mls::Group;
 use rtk_policy::{Boundary, CapabilityToken, ConsentResult, OperationRequest, verify_capability};
@@ -184,7 +187,37 @@ pub(crate) fn validate_opened(
     opened: Opened,
     sender: &DeviceCertificate,
 ) -> std::result::Result<ValidatedMessage, Outcome> {
-    validate_steps(ctx, record, opened, sender).map_err(|(_, outcome)| outcome)
+    validate_steps(ctx, record, opened, sender).map_err(|rejection| match rejection {
+        Rejection::Step(_, outcome) => outcome,
+        Rejection::Local(error) => error.outcome(),
+    })
+}
+
+/// Why steps 2–5 did not validate a message.
+enum Rejection {
+    /// The message failed this step with this outcome.
+    Step(u8, Outcome),
+    /// This endpoint's own storage or runtime failed during the check, so nothing is known about
+    /// the message: the delivery rolls back instead of being denied.
+    Local(SdkError),
+}
+
+impl From<(u8, Outcome)> for Rejection {
+    fn from((step, outcome): (u8, Outcome)) -> Self {
+        Rejection::Step(step, outcome)
+    }
+}
+
+/// The rejection of `step` for an error of its check: the error's outcome, unless the error is
+/// this endpoint's own fault.
+fn at_step(step: u8) -> impl Fn(SdkError) -> Rejection {
+    move |error| {
+        if item_error(&error) {
+            Rejection::Step(step, error.outcome())
+        } else {
+            Rejection::Local(error)
+        }
+    }
 }
 
 /// Steps 2–5 for an opened message (§6.4), naming the step that refused. Each step's evidence
@@ -194,11 +227,15 @@ fn validate_steps(
     record: &SpaceRecord,
     opened: Opened,
     sender: &DeviceCertificate,
-) -> std::result::Result<ValidatedMessage, (u8, Outcome)> {
+) -> std::result::Result<ValidatedMessage, Rejection> {
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
-    facts::check_certificate(ctx.tx, ctx.now, &ctx.inner.trust, sender)
-        .map_err(|_| (2, Outcome::NotAdmitted))?;
+    facts::check_certificate(ctx.tx, ctx.now, &ctx.inner.trust, sender).map_err(
+        |error| match error {
+            rtk_mls::Error::Storage(_) => Rejection::Local(error.into()),
+            _ => Rejection::Step(2, Outcome::NotAdmitted),
+        },
+    )?;
     let admission = AdmissionChecked::attest(&opened);
     // Step 3: header honesty, including the quote rules: a quote names a target in this space
     // and carries its excerpt's own digest, and never weakens the target's class.
@@ -214,7 +251,7 @@ fn validate_steps(
         }
         _ => None,
     };
-    let weakens = quote_weakens_target(ctx, record, &opened).map_err(|e| (3, e.outcome()))?;
+    let weakens = quote_weakens_target(ctx, record, &opened).map_err(at_step(3))?;
     let honesty = HeaderHonest::check(&opened, registry, weakens).map_err(|e| (3, e.outcome()))?;
     // Step 4: the sender's right to post this kind in the space; for a request, the capability
     // token, ancestry and hop limit, and the budget; for a result, its lineage and the claim's
@@ -222,23 +259,36 @@ fn validate_steps(
     if let Some(right) = space::post_right(&header.kind)
         && !record.policy.holds(sender.principal, right)
     {
-        return Err((4, Outcome::PolicyDenied));
+        return Err(Rejection::Step(4, Outcome::PolicyDenied));
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
         && name == crate::authority::CONTROL
     {
-        crate::authority::check_update(ctx, record, body).map_err(|e| (4, e.outcome()))?;
+        crate::authority::check_update(ctx, record, body).map_err(at_step(4))?;
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
         && name == space::ADMISSION_CONTROL
     {
-        space::check_admission_data(ctx, record.space, sender.device, body)
-            .map_err(|e| (4, e.outcome()))?;
+        space::check_admission_data(ctx, record.space, sender.device, body).map_err(at_step(4))?;
     }
-    crate::delegate::check_received(ctx, record, &header, sender, &opened.body().payload)
-        .map_err(|o| (4, o))?;
+    let attribution = crate::delegate::recorded_attribution(
+        ctx.tx,
+        record.space,
+        sender.device,
+        header.idempotency_key,
+    )
+    .map_err(at_step(4))?;
+    crate::delegate::check_received(
+        ctx,
+        record,
+        &header,
+        sender,
+        &opened.body().payload,
+        attribution,
+    )
+    .map_err(|o| (4, o))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
             check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;
@@ -261,14 +311,13 @@ fn validate_steps(
     match &opened.body().payload {
         Payload::Request(payload) => {
             let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
-                .map_err(|e| (5, e.outcome()))?;
+                .map_err(at_step(5))?;
             if !result.is_allow() {
-                return Err((5, Outcome::DeclinedByRecipientPolicy));
+                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
             }
         }
         Payload::Secret(secret) => {
-            crate::handoff::check_secret_constraints(ctx, record, secret)
-                .map_err(|e| (5, e.outcome()))?;
+            crate::handoff::check_secret_constraints(ctx, record, secret).map_err(at_step(5))?;
             let result = crate::consent::decide(
                 ctx,
                 rtk_proto::ConsentAction::Secrets,
@@ -276,16 +325,16 @@ fn validate_steps(
                 sender.principal,
                 Some(header.thread),
             )
-            .map_err(|e| (5, e.outcome()))?;
+            .map_err(at_step(5))?;
             if !result.is_allow() {
-                return Err((5, Outcome::DeclinedByRecipientPolicy));
+                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
             }
         }
         _ => {}
     }
     let consent = ConsentApplied::attest(&opened);
     ValidatedMessage::new(opened, admission, honesty, request, consent)
-        .map_err(|e| (5, e.outcome()))
+        .map_err(|e| Rejection::Step(5, e.outcome()))
 }
 
 /// Step 3's quote shape (§6.7): a quote rides on a reply to a message of the same space, and its
@@ -843,11 +892,13 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
 }
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
-/// endpoint's storage or runtime (the transaction rolls back and the item comes again).
+/// endpoint's storage or runtime (the transaction rolls back and the item comes again). An MLS
+/// state that cannot be read or written is the endpoint's, whatever the message was.
 pub(crate) fn item_error(error: &SdkError) -> bool {
     !matches!(
         error,
         SdkError::Store(_)
+            | SdkError::Mls(rtk_mls::Error::Storage(_))
             | SdkError::Pool(_)
             | SdkError::KeyStore(_)
             | SdkError::Failpoint(_)
@@ -1319,6 +1370,10 @@ fn foreign_delivery(
                 denial: None,
             }));
         }
+        // The endpoint's own storage or runtime failed while the message was processed: nothing
+        // is known about the message, so it is neither denied nor does it contradict the space.
+        // The delivery rolls back whole and the item comes again.
+        Err(error) if !item_error(&error) => return Err(error),
         Err(error) => {
             let outcome = error.outcome();
             let commit = is_commit.unwrap_or(labeled_commit);
@@ -1384,8 +1439,11 @@ fn foreign_delivery(
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender) {
         Ok(validated) => validated,
-        Err((4, Outcome::PolicyInputStale)) if waiting_control => return Ok(Processed::Wait),
-        Err((4, Outcome::PolicyInputStale))
+        Err(Rejection::Local(error)) => return Err(error),
+        Err(Rejection::Step(4, Outcome::PolicyInputStale)) if waiting_control => {
+            return Ok(Processed::Wait);
+        }
+        Err(Rejection::Step(4, Outcome::PolicyInputStale))
             if header.statement.kind == rtk_types::Kind::Request
                 && header.statement.budget_claim.is_some()
                 && header.statement.policy_generation
@@ -1397,7 +1455,7 @@ fn foreign_delivery(
         {
             return Ok(Processed::Wait);
         }
-        Err((step, outcome)) => {
+        Err(Rejection::Step(step, outcome)) => {
             return Ok(Processed::Done(deny(
                 ctx,
                 &annotation,
@@ -1758,5 +1816,42 @@ impl Endpoint {
             )
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fault of this endpoint's own storage or runtime is never a verdict about a message, in
+    /// any step; a refusal or a malformed message is, with the outcome it carries.
+    #[test]
+    fn faults_of_this_endpoint_are_told_from_verdicts_about_the_message() {
+        let faults = [
+            SdkError::Store(rtk_store::StoreError::Backend("medium".into())),
+            SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Unavailable)),
+            SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt)),
+            SdkError::Pool(rtk_crypto::PoolError::Saturated),
+            SdkError::Failpoint("endpoint.apply_delivery".into()),
+        ];
+        for fault in faults {
+            assert!(!item_error(&fault), "{fault}");
+            assert!(matches!(at_step(3)(fault), Rejection::Local(_)));
+        }
+        let verdicts = [
+            (
+                SdkError::Outcome(Outcome::PolicyDenied),
+                Outcome::PolicyDenied,
+            ),
+            (SdkError::Mls(rtk_mls::Error::Malformed), Outcome::Malformed),
+            (
+                SdkError::Mls(rtk_mls::Error::Authentication),
+                Outcome::DecryptFailed,
+            ),
+        ];
+        for (error, outcome) in verdicts {
+            assert!(item_error(&error));
+            assert!(matches!(at_step(4)(error), Rejection::Step(4, got) if got == outcome));
+        }
     }
 }

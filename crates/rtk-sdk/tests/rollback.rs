@@ -4,6 +4,10 @@
 //! exactly once on retry, and a refused (tampered) ciphertext does not disturb the ratchet for
 //! the messages after it.
 //!
+//! A failed write to the endpoint's own storage is a fault of this endpoint, not a verdict on the
+//! message it was applying: the delivery rolls back whole, nothing is denied or contradicted, and
+//! the item processes cleanly when it comes again.
+//!
 //! Failpoints are process-wide, so the tests in this binary take one lock.
 
 mod common;
@@ -12,7 +16,7 @@ use common::{Member, Pki, WAIT, introduce, join};
 use rtk_env::failpoints::{self, Action};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Deliver, DispatchPayload, Payload, PrincipalKind};
-use rtk_sdk::{BrokerClient, ClientStatus, HistoryStatus, SpaceKind};
+use rtk_sdk::{BrokerClient, ClientStatus, HistoryStatus, SpaceKind, SpaceState};
 use rtk_types::{MessageRef, Seq, SpaceId};
 use std::time::Duration;
 
@@ -232,6 +236,223 @@ async fn a_commit_rolled_back_mid_merge_advances_the_epoch_exactly_once_on_retry
         bob.endpoint.process_delivery(item).await.unwrap();
     }
     assert_eq!(text_of(&bob, message).await, "new epoch");
+    a.close().await;
+    c.close().await;
+}
+
+/// Make every write to Bob's MLS state fail inside his database, as a full disk or a failing
+/// medium would, until the returned handle lifts it.
+struct RefuseMlsWrites(rusqlite::Connection);
+impl RefuseMlsWrites {
+    fn on(member: &Member) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database.busy_timeout(Duration::from_secs(5)).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER refuse_mls_insert BEFORE INSERT ON mls_kv
+                    BEGIN SELECT RAISE(ABORT, 'medium failure'); END;
+                 CREATE TRIGGER refuse_mls_update BEFORE UPDATE ON mls_kv
+                    BEGIN SELECT RAISE(ABORT, 'medium failure'); END;
+                 CREATE TRIGGER refuse_mls_delete BEFORE DELETE ON mls_kv
+                    BEGIN SELECT RAISE(ABORT, 'medium failure'); END;",
+            )
+            .unwrap();
+        Self(database)
+    }
+    fn lift(self) {
+        self.0
+            .execute_batch(
+                "DROP TRIGGER refuse_mls_insert;
+                 DROP TRIGGER refuse_mls_update;
+                 DROP TRIGGER refuse_mls_delete;",
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_mls_write_is_not_a_denial_of_the_message() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(93).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "survives a failed MLS write".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, cursor).await.remove(0);
+
+    // Decrypting the message writes Bob's ratchet; the write fails. The message is not at fault:
+    // nothing is recorded about it, the cursor stays before it, and no denial goes to Alice.
+    let failure = RefuseMlsWrites::on(&bob);
+    let failed = bob.endpoint.process_delivery(delivery.clone()).await;
+    assert!(failed.is_err(), "the delivery reports the endpoint's fault");
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
+    failure.lift();
+
+    // It comes again, and the medium works: the message is Bob's, undenied.
+    let reports = bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].denial.is_none());
+    assert_eq!(text_of(&bob, message).await, "survives a failed MLS write");
+    a.close().await;
+}
+
+/// The same fault in a live session: the item is not denied, the session starts over from the
+/// cursor, and once the medium works the message arrives like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_session_recovers_from_a_failed_mls_write() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(101).await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+
+    let failure = RefuseMlsWrites::on(&bob);
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "arrives after the medium recovers".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
+    failure.lift();
+
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+    assert_eq!(
+        text_of(&bob, message).await,
+        "arrives after the medium recovers"
+    );
+    a.close().await;
+    b.close().await;
+}
+
+/// Stored facts about the sender that cannot be read are the endpoint's fault, not stale input
+/// and not a reason to deny the sender's message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_facts_about_the_sender_do_not_deny_its_message() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(103).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "read when the facts are".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, cursor).await.remove(0);
+
+    let database = rusqlite::Connection::open(&bob.db).unwrap();
+    database.busy_timeout(Duration::from_secs(5)).unwrap();
+    let key = alice.principal.as_bytes().to_vec();
+    let facts: Vec<u8> = database
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind='peer' AND key=?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let write = |value: &[u8]| {
+        database
+            .execute(
+                "UPDATE sdk_records SET value=?2 WHERE kind='peer' AND key=?1",
+                rusqlite::params![key, value],
+            )
+            .unwrap();
+    };
+    write(&[0xff; 4]);
+    assert!(
+        bob.endpoint
+            .process_delivery(delivery.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
+    write(&facts);
+
+    let reports = bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert!(reports[0].denial.is_none());
+    assert_eq!(text_of(&bob, message).await, "read when the facts are");
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_mls_write_merging_a_commit_does_not_contradict_the_space() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        pki,
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+    } = pair(95).await;
+    let carol = Member::enroll(&pki, 97, PrincipalKind::Human).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let before = bob.endpoint.space_info(space).await.unwrap().epoch;
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&pki, &alice, &a, &carol, space).await;
+
+    let items = items_after(&broker, space, cursor).await;
+    let at = items
+        .iter()
+        .position(|item| item.header.statement.op_class == rtk_types::OpClass::Membership)
+        .expect("the Add commit");
+    for item in items[..at].iter().cloned() {
+        bob.endpoint.process_delivery(item).await.unwrap();
+    }
+    let commit = items[at].clone();
+
+    // The merge writes Bob's group state; the write fails. A commit that cannot be merged here
+    // because this endpoint's storage failed is not an invalid commit: the space is not
+    // contradicted, the epoch stays, and the commit is not skipped.
+    let failure = RefuseMlsWrites::on(&bob);
+    assert!(bob.endpoint.process_delivery(commit.clone()).await.is_err());
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!((info.state, info.epoch), (SpaceState::Active, before));
+    failure.lift();
+
+    let reports = bob.endpoint.process_delivery(commit).await.unwrap();
+    assert!(reports.iter().all(|report| report.denial.is_none()));
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!((info.state, info.epoch), (SpaceState::Active, before + 1));
+    assert!(info.members.contains(&carol.principal));
     a.close().await;
     c.close().await;
 }

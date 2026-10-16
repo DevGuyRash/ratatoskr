@@ -466,8 +466,11 @@ pub(crate) fn check_certificate(
     _trust: &TrustAnchors,
     cert: &DeviceCertificate,
 ) -> std::result::Result<(), rtk_mls::Error> {
-    let Ok(Some(facts)) = load(tx, cert.principal) else {
-        return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
+    let facts = match load(tx, cert.principal) {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale)),
+        // Facts that cannot be read are this endpoint's fault, not input that is stale.
+        Err(_) => return Err(rtk_mls::Error::Storage(rtk_mls::KvError::Unavailable)),
     };
     let set = facts
         .device_set(now)
