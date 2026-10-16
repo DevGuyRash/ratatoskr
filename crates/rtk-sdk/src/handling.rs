@@ -57,10 +57,8 @@ fn checks(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<Deliver
     let authority = crate::dispatch::revalidate(ctx, &record, held.message()).map(|_| ());
     let burn = crate::dispatch::retention_gate(ctx, held.message())?;
     let effect = if held.header.statement.effect_class != Some(EffectClass::E1)
-        && ctx.tx.exists(
-            kind::ATTEMPT,
-            &crate::request::key(held.space, held.request_id()),
-        )? {
+        && !crate::effect::unresolved_attempts(ctx, held.space, held.request_id())?.is_empty()
+    {
         Err(Outcome::OutcomeUnknown { reason: None })
     } else {
         classification(ctx, held).map_err(|e| e.outcome())
@@ -219,6 +217,11 @@ impl Endpoint {
                 queue.dead_letter(message, Outcome::Failed, ctx.now)?;
             }
             queue.redrive(message, RedriveMode::Manual, &checks(ctx, &held)?, ctx.now)?;
+            let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
+            if lifecycle.state() != rtk_delivery::RequestState::Submitted {
+                lifecycle.redrive(ctx.now)?;
+                crate::request_lifecycle::store(ctx, space, &lifecycle)?;
+            }
             save(ctx, &queue, message)?;
             if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
                 inbox.state = crate::InboxState::Pending;
