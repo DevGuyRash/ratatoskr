@@ -985,6 +985,8 @@ struct LiveSession {
     collector: rtk_custodian::sidecar::OutputCollector,
     /// Requests the session handed its gate.
     emitted: Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, the gate refuses every request it is handed.
+    refusing: Arc<std::sync::atomic::AtomicBool>,
     tasks: tokio::task::JoinSet<()>,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -1027,11 +1029,19 @@ impl LiveSession {
         let (clock, p, clause) = (env.clock.clone(), p.clone(), clause.clone());
         let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = emitted.clone();
+        let refusing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refuse = refusing.clone();
         tasks.spawn(async move {
             use rtk_env::Clock;
             let creator = Creator::new(creator);
             while let Some(job) = pending.recv().await {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = job
+                        .authorize
+                        .send(Err(rtk_custodian::Error::from(Outcome::PolicyDenied)));
+                    continue;
+                }
                 let mut arguments = job.parameters.unwrap_or_else(|| fixed_parameters.clone());
                 if let Some(digest) = &job.content_digest {
                     arguments.insert(
@@ -1063,9 +1073,16 @@ impl LiveSession {
             info,
             collector,
             emitted,
+            refusing,
             tasks,
             _stop: stop,
         }
+    }
+    /// One tool request to `origin` through the session; the status and body the tool saw.
+    async fn request_full(&mut self, origin: &str, path: &str) -> (u16, Vec<u8>) {
+        let mut client = proxy_client(&self.info, origin, &mut self.tasks).await;
+        let (status, _, body) = proxy_get(&mut client, origin, path, &self.info.placeholder).await;
+        (status, body)
     }
     /// One typed `secret.use` the tool sends to its session's own address: the status and body
     /// the tool saw.
@@ -1376,10 +1393,11 @@ async fn a_typed_session_performs_typed_uses_and_keeps_the_value_in_custody() {
     assert!(collected.echo.is_some());
 }
 
-/// The request guard (§7.11 scrubbing, §17.5) refuses what the tool sent when it carries the
-/// value, and only that: a short value that is also the pinned origin's port, or that a random
-/// placeholder could contain, never makes the session refuse a request without it. No session
-/// mints a placeholder that carries the value.
+/// A short value that is also the pinned origin's port, or that a random placeholder could
+/// contain, never makes the session refuse a request without it. Such a value is Tier L, so its
+/// credential requests are not compared with it at all (§7.11 Tier L: every comparison would
+/// count against N_try): one carrying it reaches the pinned origin, which holds the credential,
+/// and the gate only as a digest. No session mints a placeholder that carries the value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_short_value_refuses_only_requests_that_carry_it() {
     let env = Env::new();
@@ -1397,8 +1415,8 @@ async fn a_short_value_refuses_only_requests_that_carry_it() {
         LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
     assert_eq!(session.request(&fake.origin, "/resource").await, 200);
     let leaked = format!("/resource?pin={port}");
-    assert_eq!(session.request(&fake.origin, &leaked).await, 403);
-    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(session.request(&fake.origin, &leaked).await, 200);
+    assert_eq!(fake.seen().len(), 2);
     // A two-character value a 32-digit hexadecimal placeholder would often contain.
     let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
     import(&custodian, &creator, &p, b"7f", env.now()).await;
@@ -1412,6 +1430,70 @@ async fn a_short_value_refuses_only_requests_that_carry_it() {
             .unwrap();
         assert!(!proxy.info().placeholder.contains("7f"));
     }
+}
+
+/// R2 (§7.11 Tier L): before a use or an admitted, counted comparison, nothing a session does
+/// depends on whether a request carries the value. Against a four-digit Tier L value at one use
+/// a minute, with a gate refusing every request: twelve wrong candidates and the right one, sent
+/// to the pinned origin, all reach the gate and come back alike; sent to another origin, they
+/// are all refused alike before any comparison, N_try admitting none; no echo is reported, and
+/// no use or destination call happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn candidate_requests_show_nothing_before_an_admitted_comparison() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let other = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[&fake.origin, &other.origin],
+        env.clock.clone(),
+    ));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 1, env.now());
+    import(&custodian, &creator, &p, b"4271", env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut session =
+        LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
+    session
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let candidates: Vec<String> = (0..12)
+        .map(|n| format!("{:04}", 1000 + n))
+        .chain(["4271".to_owned()])
+        .collect();
+    for origin in [&fake.origin, &other.origin] {
+        let before = session.emitted.load(std::sync::atomic::Ordering::SeqCst);
+        let mut outcomes = BTreeSet::new();
+        for candidate in &candidates {
+            let path = format!("/resource?pin={candidate}");
+            outcomes.insert(session.request_full(origin, &path).await);
+        }
+        assert_eq!(outcomes.len(), 1, "{origin}: {outcomes:?}");
+        let (status, _) = outcomes.into_iter().next().unwrap();
+        assert_eq!(status, 403);
+        let emitted = session.emitted.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(
+            emitted,
+            if origin == &fake.origin { 13 } else { 0 },
+            "{origin}"
+        );
+    }
+    let collected = session.collector.collect(&b""[..]).await.unwrap();
+    assert!(collected.echo.is_none(), "no comparison result shows");
+    assert_eq!(fake.seen().len() + other.seen().len(), 0);
+    assert_eq!(
+        custodian
+            .explain(p.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(5)
+    );
+    session.tasks.shutdown().await;
 }
 
 /// §7.11 Tier L: scrubbing compares the tool's output with the whole value at every place it

@@ -290,13 +290,14 @@ impl UseState {
     pub fn rotate_at_source(&self) -> bool {
         self.rotate_at_source
     }
-    /// Admit the scrubbing of the tool output an already admitted reveal-equivalent (MRA-4) use
-    /// returns (§7.11 step 7), which compares that output, `candidates` whole-value comparisons
-    /// in all, with the value. The use's own admission already charged its rate, so a Tier H or
-    /// M value is charged nothing more. Against a Tier L value each candidate comparison counts
+    /// Admit `candidates` whole-value comparisons of agent-supplied bytes with the value under
+    /// a live reveal-equivalent (MRA-4) clause: the scrubbing of a confined tool's output, or
+    /// the check that a request it sends does not carry the value (§7.11 scrubbing). Only an
+    /// admitted comparison's result may become visible. A Tier H or M value is charged nothing
+    /// (a use's own admission charges its rate). Against a Tier L value each candidate counts
     /// against N_try and the rate (§7.11 Tier L), and a refusal changes nothing. It is never
     /// available for a revoked, burned or expired handle, or for a use with any opacity.
-    pub fn admit_output_comparison(
+    pub fn admit_comparisons(
         &mut self,
         policy: &UsePolicy,
         custodian: CustodianId,
@@ -311,11 +312,11 @@ impl UseState {
             || clause.class != UseClass::Mediated(MraClass::Mra4)
         {
             return Err(Error::denied(
-                "output scrubbing outside a reveal-equivalent use",
+                "value comparison outside a reveal-equivalent use",
             ));
         }
         if ledger.id() != policy.lineage {
-            return Err(Error::denied("wrong output-comparison lineage"));
+            return Err(Error::denied("wrong value-comparison lineage"));
         }
         if ledger.tier() != crate::ledger::Tier::L || candidates == 0 {
             return Ok(());

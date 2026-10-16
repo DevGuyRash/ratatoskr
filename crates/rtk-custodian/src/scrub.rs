@@ -14,7 +14,15 @@ const MIN_PATTERN: usize = 1;
 
 pub(crate) struct Scrubber {
     patterns: Vec<Zeroizing<Vec<u8>>>,
+    /// The whole values matched: the value and each structured component added to it.
+    #[cfg(feature = "egress-proxy")]
+    values: u64,
 }
+
+/// The most patterns one whole value contributes: raw, lower and upper hexadecimal, base64 and
+/// base64url at three alignments each, and upper and lower percent-encoding.
+#[cfg(feature = "egress-proxy")]
+const ENCODINGS: u64 = 11;
 
 fn base64_windows(
     value: &[u8],
@@ -50,6 +58,10 @@ fn percent_encode(value: &[u8]) -> Zeroizing<Vec<u8>> {
 impl Scrubber {
     /// Add a component of a structured credential (for example an AWS session token).
     pub(crate) fn extend(&mut self, value: &[u8]) {
+        #[cfg(feature = "egress-proxy")]
+        {
+            self.values += 1;
+        }
         self.patterns.extend(Self::new(value).patterns);
         self.patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
         self.patterns.dedup_by(|a, b| a.as_slice() == b.as_slice());
@@ -92,18 +104,21 @@ impl Scrubber {
         patterns.retain(|p| p.len() >= MIN_PATTERN);
         patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
         patterns.dedup_by(|a, b| a.as_slice() == b.as_slice());
-        Self { patterns }
+        Self {
+            patterns,
+            #[cfg(feature = "egress-proxy")]
+            values: 1,
+        }
     }
 
-    /// The whole-value comparisons scrubbing `len` bytes makes: one for each place each of the
-    /// value's encodings fits.
+    /// The whole-value comparisons scrubbing `len` bytes may make, counted from public facts
+    /// only: one for each position and each encoding of each whole value this scrubber holds.
+    /// The value's length plays no part, so whether a count is admitted reveals nothing of it.
     #[cfg(feature = "egress-proxy")]
-    pub(crate) fn comparisons(&self, len: usize) -> u64 {
-        self.patterns
-            .iter()
-            .filter(|pattern| pattern.len() <= len)
-            .map(|pattern| (len - pattern.len() + 1) as u64)
-            .sum()
+    pub(crate) fn candidates(&self, len: usize) -> u64 {
+        (len as u64)
+            .saturating_mul(ENCODINGS)
+            .saturating_mul(self.values)
     }
 
     /// Replace every match with `replacement`; `true` when anything matched.

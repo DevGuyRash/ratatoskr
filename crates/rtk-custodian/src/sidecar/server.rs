@@ -98,7 +98,11 @@ struct Session {
     /// The value, its components and their common encodings, without the placeholder: what
     /// no tool-originated byte leaving custody may contain.
     output_scrubber: crate::scrub::Scrubber,
-    /// The tool sent the value, a component or an encoding in a request: recorded as an echo.
+    /// The value is Tier L (§7.11): every comparison of bytes the tool supplied with it is a
+    /// candidate check that N_try and the rate must admit first.
+    tier_l: bool,
+    /// An admitted comparison found the value, a component or an encoding in a request the
+    /// tool sent: recorded as an echo.
     echoed: std::sync::atomic::AtomicBool,
     /// Credential uses the custodian admitted and performed in this session. The tool's output
     /// is returned only as part of such a use (§7.11 step 7).
@@ -119,7 +123,8 @@ pub struct ToolOutput {
 /// scrubbing, §17.5: the endpoint never receives a value). The output is returned, scrubbed, only
 /// as part of a credential use the custodian admitted in this session, under its live
 /// reveal-equivalent clause; against a Tier L value every whole-value comparison the scrubbing
-/// makes counts against N_try and the rate, so the collector is no comparison service.
+/// makes counts against N_try and the rate, so the collector is no comparison service. An echo
+/// record for empty output reports only what an admitted request comparison already found.
 #[derive(Clone)]
 pub struct OutputCollector(Arc<Session>);
 impl OutputCollector {
@@ -170,10 +175,10 @@ impl OutputCollector {
         }
         session
             .custodian
-            .admit_output_comparison(
+            .admit_comparisons(
                 session.handle,
                 &session.use_name,
-                session.output_scrubber.comparisons(captured.len()),
+                session.output_scrubber.candidates(captured.len()),
             )
             .await?;
         let (output, echo) = session
@@ -197,9 +202,10 @@ impl OutputCollector {
 }
 
 impl Custodian {
-    /// Admit the comparisons a session's output scrubbing makes: rtk-secrets decides them for
-    /// a live reveal-equivalent clause, charging a Tier L value's N_try and rate per candidate.
-    async fn admit_output_comparison(
+    /// Admit the comparisons of agent-supplied bytes with a session's value before any result
+    /// of them can show: rtk-secrets decides them for a live reveal-equivalent clause, charging
+    /// a Tier L value's N_try and rate per candidate. Nothing is written for a free admission.
+    async fn admit_comparisons(
         &self,
         handle: SecretHandleId,
         use_name: &str,
@@ -219,18 +225,16 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::denied("lineage ledger missing"))?;
             let policy = record.bundle.policy.clone();
-            record.state.admit_output_comparison(
-                &policy,
-                me,
-                use_name,
-                now,
-                candidates,
-                &mut ledger,
-            )?;
-            txn.registry_mut()
-                .ledgers_mut()
-                .insert(record.lineage, ledger);
-            txn.put_handle(handle, record);
+            let counted = ledger.tier() == rtk_secrets::ledger::Tier::L && candidates > 0;
+            record
+                .state
+                .admit_comparisons(&policy, me, use_name, now, candidates, &mut ledger)?;
+            if counted {
+                txn.registry_mut()
+                    .ledgers_mut()
+                    .insert(record.lineage, ledger);
+                txn.put_handle(handle, record);
+            }
             Ok(())
         })
         .await
@@ -292,7 +296,7 @@ impl EgressProxy {
         authorize: mpsc::Sender<PendingUse>,
     ) -> Result<Self> {
         let now = custodian.now();
-        let (origin, record, route) = custodian
+        let (origin, record, route, tier_l) = custodian
             .read(|state, _| {
                 let record = state
                     .handles
@@ -341,7 +345,14 @@ impl EgressProxy {
                     }
                     _ => return Err(crate::adapter::schema::outside()),
                 };
-                Ok((origin, record.clone(), route))
+                let tier_l = state
+                    .registry
+                    .ledgers()
+                    .get(&record.lineage)
+                    .ok_or_else(|| Error::denied("lineage ledger missing"))?
+                    .tier()
+                    == rtk_secrets::ledger::Tier::L;
+                Ok((origin, record.clone(), route, tier_l))
             })
             .await?;
         let mut intercept: std::collections::BTreeSet<_> = origin.iter().cloned().collect();
@@ -452,6 +463,7 @@ impl EgressProxy {
                 intercept,
                 scrubber,
                 output_scrubber,
+                tier_l,
                 echoed: std::sync::atomic::AtomicBool::new(false),
                 admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
@@ -671,27 +683,23 @@ async fn request_use(
         body,
         placeholder: session.placeholder.clone(),
     };
+    let credential_required = origin == session.origin;
     // A request whose method, path, headers or body carries the value, a component of it or an
     // encoding of either is refused here, before any part of it leaves custody, and recorded as
-    // an echo (§7.11 scrubbing). The origin and the placeholder are the session's own.
-    let carries = |bytes: &[u8]| session.output_scrubber.scrub(bytes, b"").1;
-    if carries(request.method.as_bytes())
-        || carries(request.path.as_bytes())
-        || request
-            .headers
-            .iter()
-            .any(|(name, value)| carries(name.as_bytes()) || carries(value.as_bytes()))
-        || carries(&request.body)
-    {
-        session
-            .echoed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        return Err(Error::new(
-            Outcome::SecretUseDenied { reason: None },
-            "the request carries the secret value",
-        ));
+    // an echo (§7.11 scrubbing). The origin and the placeholder are the session's own. Checking
+    // is comparing the tool's bytes with the value, so it is admitted and counted first (Tier L:
+    // per candidate, against N_try and the rate), and nothing of its result shows before. A Tier
+    // L value's credential request is not checked: its content reaches only the pinned origin,
+    // which receives the credential itself, and the gate only as a digest, while checking it
+    // would spend N_try on every position of every request.
+    if !(credential_required && session.tier_l) {
+        let mut fields: Vec<&[u8]> = vec![request.method.as_bytes(), request.path.as_bytes()];
+        for (name, value) in &request.headers {
+            fields.extend([name.as_bytes(), value.as_bytes()]);
+        }
+        fields.push(&request.body);
+        refuse_carried(&session, &fields).await?;
     }
-    let credential_required = origin == session.origin;
     let resigned = credential_required && session.route != Route::Substitute;
     let content = if resigned {
         adapter_request(&request)?
@@ -780,6 +788,33 @@ async fn request_use(
         .body(Full::new(Bytes::from(output.body)))
         .map_err(|_| Error::malformed("proxy output headers"))
 }
+/// Refuse what the tool sent if any of `fields` carries the value, a component of it or an
+/// encoding of either, recording the echo. The comparisons are admitted and counted before they
+/// are made (§7.11 Tier L), so their result shows only within N_try and the rate.
+async fn refuse_carried(session: &Session, fields: &[&[u8]]) -> Result<()> {
+    let candidates = fields
+        .iter()
+        .map(|field| session.output_scrubber.candidates(field.len()))
+        .fold(0u64, u64::saturating_add);
+    session
+        .custodian
+        .admit_comparisons(session.handle, &session.use_name, candidates)
+        .await?;
+    if fields
+        .iter()
+        .any(|field| session.output_scrubber.scrub(field, b"").1)
+    {
+        session
+            .echoed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(Error::new(
+            Outcome::SecretUseDenied { reason: None },
+            "the request carries the secret value",
+        ));
+    }
+    Ok(())
+}
+
 /// A request body, at most [`MAX_HTTP_BYTES`].
 async fn read_body(mut incoming: Incoming) -> Result<Vec<u8>> {
     let mut body = Vec::new();
@@ -823,15 +858,7 @@ async fn typed_use(
         return Err(Outcome::PolicyInputStale.into());
     }
     let body = read_body(request.into_body()).await?;
-    if session.output_scrubber.scrub(&body, b"").1 {
-        session
-            .echoed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        return Err(Error::new(
-            Outcome::SecretUseDenied { reason: None },
-            "the request carries the secret value",
-        ));
-    }
+    refuse_carried(&session, &[&body]).await?;
     let typed: TypedUse =
         serde_json::from_slice(&body).map_err(|_| Error::malformed("typed secret use"))?;
     if typed.use_name != session.use_name {
