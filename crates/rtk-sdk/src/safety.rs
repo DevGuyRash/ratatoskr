@@ -41,21 +41,11 @@ pub(crate) fn record_request(ctx: &Ctx<'_>, held: &crate::request::RequestRecord
         None => InheritedConstraints::default(),
     };
     let mut effective = parent.attenuate(own.as_set().iter().cloned());
-    if let Some(certificate) = crate::receive::message(ctx.tx, held.space, held.message().seq)?
-        .and_then(|m| m.sender_certificate)
-    {
-        let args = crate::request::args(ctx.tx, held.space, held.request_id())?
-            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-        crate::receive::authority(
-            ctx,
-            &record,
-            &held.header.statement,
-            &certificate,
-            &held.op,
-            &args,
-            rtk_policy::Boundary::Dispatch,
-        )
-        .map_err(SdkError::Outcome)?;
+    if let Some(capability) = &held.header.statement.capability_ref {
+        let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
+        let restrictions =
+            rtk_policy::capability_constraints(&token, record.policy.capability_root)?;
+        effective = effective.attenuate(restrictions);
     }
     if let Some(verified) = ctx
         .tx
