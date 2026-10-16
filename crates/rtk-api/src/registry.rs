@@ -603,7 +603,7 @@ catalogue! {
     Inbox: "inbox", 2, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
     InboxWatch: "inbox.watch", 2, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
     Ack: "ack", 2, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
-    RequestSubmit: "request.submit", 2, RequestSubmitRequest => RequestView, Request, false, "Submit a typed domain request with a required deadline.";
+    RequestSubmit: "request.submit", 3, RequestSubmitRequest => RequestView, Request, false, "Submit a typed domain request with a required deadline.";
     RequestGet: "request.get", 2, RequestRef => RequestView, Read, false, "Read operational, acceptance and dispute state.";
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
     RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
@@ -621,7 +621,7 @@ catalogue! {
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 4, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    Preflight: "preflight", 11, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Preflight: "preflight", 12, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 2, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 2, RoleRequest => RoleView, Read, false, "Read a role and version.";

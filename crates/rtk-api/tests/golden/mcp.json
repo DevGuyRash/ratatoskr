@@ -5543,6 +5543,11 @@
             "idempotency_key": {
               "$ref": "#/$defs/RequestId"
             },
+            "independently_reproducible_evidence": {
+              "default": false,
+              "description": "Require evidence to remain independently reproducible through dispute closure (§8.4).",
+              "type": "boolean"
+            },
             "operation": {
               "type": "string"
             },
@@ -5612,7 +5617,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.submit/2:request",
+      "$id": "urn:ratatoskr:cli.json.request.submit/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a named domain operation; args are checked by the domain registry, including extension schemas.",
@@ -5634,6 +5639,11 @@
         },
         "idempotency_key": {
           "$ref": "#/$defs/RequestId"
+        },
+        "independently_reproducible_evidence": {
+          "default": false,
+          "description": "Require evidence to remain independently reproducible through dispute closure (§8.4).",
+          "type": "boolean"
         },
         "operation": {
           "type": "string"
@@ -9140,6 +9150,11 @@
             "idempotency_key": {
               "$ref": "#/$defs/RequestId"
             },
+            "independently_reproducible_evidence": {
+              "default": false,
+              "description": "Require evidence to remain independently reproducible through dispute closure (§8.4).",
+              "type": "boolean"
+            },
             "operation": {
               "type": "string"
             },
@@ -10291,7 +10306,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/11:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/12:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
