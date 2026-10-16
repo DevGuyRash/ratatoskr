@@ -5,37 +5,22 @@
 //! and is published through KT.
 #[path = "support/ops_l_api.rs"]
 mod api;
+#[path = "support/identity.rs"]
+mod identity;
 #[path = "support/governance.rs"]
 mod support;
 
+use identity::{confirmation, enroll, install, new_device, proposed, reported};
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
 use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
 use rtk_proto::{ControllerSetChange, ControllerStatementBody, KeyMaterial, Signed};
-use rtk_types::{DurationMs, Outcome, PrincipalId, ProposalId};
-use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
+use rtk_types::{DurationMs, Outcome, PrincipalId};
+use rtkd_core::endpoint::EndpointRuntime;
 use std::{sync::Arc, time::Duration};
 use support::{Fixture, WAIT, until};
 
 const REQUEST: Duration = Duration::from_secs(20);
-
-fn proposed<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) -> ProposalId {
-    match response.reply {
-        Reply::Reported {
-            outcome,
-            proposal_id: Some(proposal),
-            ..
-        } if outcome == expected => proposal,
-        reply => panic!("expected {expected} with a proposal: {reply:?}"),
-    }
-}
-
-fn reported<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
-    assert!(
-        matches!(response.reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
-        "expected {expected}, got {response:?}"
-    );
-}
 
 /// A path-2 controller change: one key of the set signs, so an objection window opens.
 fn one_key_change(
@@ -66,77 +51,6 @@ fn new_controller(seed: u64) -> KeyMaterial {
     KeyMaterial::Ed25519(
         SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Controller).verifying_key(),
     )
-}
-
-/// A daemon state directory provisioned for the fixture's org and broker, as a new device of
-/// an existing principal starts out: it holds the org's public trust and no space.
-async fn new_device(f: &Fixture) -> (tempfile::TempDir, Arc<EndpointRuntime>) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = support::keys(dir.path());
-    for (name, key) in &f.shared_keys {
-        store.put_signing_key(name, key).unwrap();
-    }
-    drop(store);
-    let anchor = f.members[0].broker_anchor().await.unwrap();
-    std::fs::write(dir.path().join("daemon.org"), anchor.org.as_bytes()).unwrap();
-    let broker = f.dirs[0].path().join("broker");
-    std::fs::write(
-        dir.path().join("remote-broker.rce"),
-        rtk_codec::to_vec(&RemoteBrokerProvision {
-            endpoint: f.address.clone(),
-            ca: std::fs::read(broker.join("tls.der")).unwrap(),
-            broker: rtk_sdk::local_broker::key(&broker).unwrap(),
-            anchor,
-            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
-    (dir, runtime)
-}
-
-/// A ceremony confirmation of `proposal`, signed on the approving device over exactly the
-/// rendering this library produces.
-async fn confirmation(
-    a: &api::Api,
-    endpoint: &rtk_sdk::Endpoint,
-    device: &SigningKey,
-    proposal: ProposalId,
-) -> Rce<Signed<rtk_proto::CeremonyConfirmation>> {
-    let view = api::completed(
-        a.call::<ops::ProposalGet>(&ProposalRequest { proposal })
-            .await,
-    );
-    let rendered = endpoint
-        .render_proposal(&view.proposal.decode().unwrap())
-        .unwrap();
-    Rce::new(
-        &Signed::sign(
-            rtk_proto::CeremonyConfirmation {
-                proposal,
-                class: rendered.proposal.class,
-                decision: rtk_proto::CeremonyDecision::Confirm,
-                rendered: rendered.digest,
-                channel: rtk_proto::CeremonyChannel::SeparateDevice,
-                device: endpoint.device(),
-                confirmed_at: endpoint.now(),
-            },
-            device,
-        )
-        .unwrap(),
-    )
-    .unwrap()
-}
-
-fn enroll(link: EnrollLink) -> EnrollRequest {
-    EnrollRequest {
-        new_device: false,
-        principal: None,
-        display_name: String::new(),
-        org: None,
-        link: Some(link),
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -582,27 +496,6 @@ async fn approve_link(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identi
     api::completed(a.call::<ops::Enroll>(&approve).await)
         .approval
         .unwrap()
-}
-
-/// Install `approval` on the new device and restart its daemon on the linked identity,
-/// connected to the fixture's broker.
-async fn install(
-    f: &Fixture,
-    dir: &tempfile::TempDir,
-    d: api::Api,
-    runtime: Arc<EndpointRuntime>,
-    approval: Rce<rtk_identity::LinkApproval>,
-) -> (Arc<EndpointRuntime>, api::Api) {
-    api::completed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::Install { approval }))
-            .await,
-    );
-    d.close().await;
-    drop(runtime);
-    let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
-    runtime.start_remote_broker(&f.address).await.unwrap();
-    let d = api::Api::start(dir.path(), runtime.clone()).await;
-    (runtime, d)
 }
 
 fn invite(f: &Fixture) -> MemberRequest {

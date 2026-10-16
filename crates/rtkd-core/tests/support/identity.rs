@@ -1,0 +1,136 @@
+#![allow(dead_code)]
+//! Shared steps of the identity lifecycle tests: new devices of the fixture's org, ceremony
+//! confirmations, `enroll` steps and the outcomes they report.
+use crate::api;
+use crate::support::{self, Fixture};
+use rtk_api::{dto::*, ops};
+use rtk_crypto::{KeyStore, SigningKey};
+use rtk_proto::Signed;
+use rtk_types::{Outcome, ProposalId};
+use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
+use std::sync::Arc;
+
+pub fn proposed<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) -> ProposalId {
+    match response.reply {
+        Reply::Reported {
+            outcome,
+            proposal_id: Some(proposal),
+            ..
+        } if outcome == expected => proposal,
+        reply => panic!("expected {expected} with a proposal: {reply:?}"),
+    }
+}
+
+pub fn reported<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
+    assert!(
+        matches!(response.reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
+        "expected {expected}, got {response:?}"
+    );
+}
+
+/// A daemon state directory provisioned for the fixture's org and broker, as a new device of
+/// an existing principal starts out: it holds the org's public trust and no space.
+pub async fn new_device(f: &Fixture) -> (tempfile::TempDir, Arc<EndpointRuntime>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = support::keys(dir.path());
+    for (name, key) in &f.shared_keys {
+        store.put_signing_key(name, key).unwrap();
+    }
+    drop(store);
+    let anchor = f.members[0].broker_anchor().await.unwrap();
+    std::fs::write(dir.path().join("daemon.org"), anchor.org.as_bytes()).unwrap();
+    let broker = f.dirs[0].path().join("broker");
+    std::fs::write(
+        dir.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&RemoteBrokerProvision {
+            endpoint: f.address.clone(),
+            ca: std::fs::read(broker.join("tls.der")).unwrap(),
+            broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+            anchor,
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
+    (dir, runtime)
+}
+
+/// [`new_device`], with the device key the new daemon generated, for confirming ceremonies on
+/// it as its separated channel would.
+pub async fn new_device_with_key(
+    f: &Fixture,
+) -> (tempfile::TempDir, Arc<EndpointRuntime>, SigningKey) {
+    let (dir, runtime) = new_device(f).await;
+    drop(runtime);
+    let key = support::keys(dir.path())
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
+    (dir, runtime, key)
+}
+
+/// A ceremony confirmation of `proposal`, signed on the approving device over exactly the
+/// rendering this library produces.
+pub async fn confirmation(
+    a: &api::Api,
+    endpoint: &rtk_sdk::Endpoint,
+    device: &SigningKey,
+    proposal: ProposalId,
+) -> Rce<Signed<rtk_proto::CeremonyConfirmation>> {
+    let view = api::completed(
+        a.call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
+    let rendered = endpoint
+        .render_proposal(&view.proposal.decode().unwrap())
+        .unwrap();
+    Rce::new(
+        &Signed::sign(
+            rtk_proto::CeremonyConfirmation {
+                proposal,
+                class: rendered.proposal.class,
+                decision: rtk_proto::CeremonyDecision::Confirm,
+                rendered: rendered.digest,
+                channel: rtk_proto::CeremonyChannel::SeparateDevice,
+                device: endpoint.device(),
+                confirmed_at: endpoint.now(),
+            },
+            device,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+pub fn enroll(link: EnrollLink) -> EnrollRequest {
+    EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(link),
+    }
+}
+
+/// Install `approval` on the new device and restart its daemon on the identity it admits,
+/// connected to the fixture's broker.
+pub async fn install(
+    f: &Fixture,
+    dir: &tempfile::TempDir,
+    d: api::Api,
+    runtime: Arc<EndpointRuntime>,
+    approval: Rce<rtk_identity::LinkApproval>,
+) -> (Arc<EndpointRuntime>, api::Api) {
+    api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Install { approval }))
+            .await,
+    );
+    d.close().await;
+    drop(runtime);
+    let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
+    runtime.start_remote_broker(&f.address).await.unwrap();
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    (runtime, d)
+}
