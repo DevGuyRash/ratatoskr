@@ -61,6 +61,16 @@ enum Command {
         platform: String,
     },
     ExtHost,
+    /// Refresh the installer-pinned release channel and install a verified native artifact.
+    #[cfg(unix)]
+    ReleaseUpdate {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        channel: PathBuf,
+        #[arg(long)]
+        install: PathBuf,
+    },
     Authority,
     #[cfg(unix)]
     WitnessKey {
@@ -132,6 +142,17 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(unix)]
+        Command::ReleaseUpdate {
+            state_dir,
+            channel,
+            install,
+        } => {
+            let accepted =
+                runtime()?.block_on(rtkd_core::release::refresh(&state_dir, &channel, &install))?;
+            serde_json::to_writer(std::io::stdout().lock(), &accepted)
+                .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
+        }
         #[cfg(unix)]
         Command::Witness {
             state_dir: Some(state_dir),

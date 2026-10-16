@@ -29,6 +29,8 @@ pub mod platform;
 pub mod process;
 #[cfg(unix)]
 pub mod roles;
+#[cfg(unix)]
+pub mod release;
 pub mod sandbox;
 #[cfg(unix)]
 pub mod secret_confirmation;

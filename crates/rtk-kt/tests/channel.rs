@@ -1,0 +1,184 @@
+//! Native release acceptance and record-log persistence (PRD §7.8, §19).
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_kt::*;
+use rtk_types::{DurationMs, Timestamp};
+fn signer(seed: u8, class: KeyClass) -> SigningKey {
+    SigningKey::generate(&mut SeededRng::from_seed([seed; 32]), class)
+}
+fn note_key(seed: u8, role: NoteRole) -> TransparencySigningKey {
+    TransparencySigningKey::from_seed(format!("party-{seed}"), role, &[seed; 32]).unwrap()
+}
+fn declaration(seed: u8) -> WitnessRecord {
+    let key = signer(seed, KeyClass::Witness);
+    WitnessRecord {
+        name: format!("party-{seed}"),
+        public_key: note_key(seed, NoteRole::Witness).public_key(),
+        declared_operator: format!("operator-{seed}"),
+        declared_infrastructure: format!("infra-{seed}"),
+        cosigning_endpoint: format!("https://w{seed}.example"),
+        independence: IndependenceStatement {
+            controlling_entity: format!("operator-{seed}"),
+            administrators: vec![format!("admin-{seed}")],
+            hosting_account: format!("account-{seed}"),
+            state_backend: format!("state-{seed}"),
+            infrastructure: vec![format!("infra-{seed}")],
+        },
+        declaration_key: key.verifying_key(),
+        declaration_signature: None,
+    }
+    .sign_declaration(&key)
+    .unwrap()
+}
+fn trust() -> ReleaseTrust {
+    ReleaseTrust {
+        signers: ReleaseSignerSet::new(
+            vec![
+                signer(10, KeyClass::ReleaseSigner).verifying_key(),
+                signer(11, KeyClass::ReleaseSigner).verifying_key(),
+            ],
+            2,
+        )
+        .unwrap(),
+        witnesses: WitnessPolicy::new(
+            2,
+            vec![declaration(1), declaration(2)],
+            declaration(3).independence,
+        )
+        .unwrap(),
+        origin: "release.example/log".into(),
+        log_key: note_key(20, NoteRole::Log).public_key(),
+        max_staleness: DurationMs::from_hours(1),
+    }
+}
+fn update(
+    log: &mut RecordLog<MemoryStore>,
+    version: u64,
+    bytes: &[u8],
+    previous: Option<&LogHead>,
+    now: Timestamp,
+) -> ReleaseUpdate {
+    let artifact = ReleaseArtifact {
+        version,
+        digest: rtk_crypto::sha256(bytes),
+    };
+    let leaf = ReleaseLogLeaf {
+        artifact: artifact.clone(),
+        logged_at: now,
+    }
+    .encode()
+    .unwrap();
+    let index = log.append(leaf.clone()).unwrap();
+    let mut checkpoint = log.checkpoint(&note_key(20, NoteRole::Log)).unwrap();
+    for seed in [1, 2] {
+        let key = note_key(seed, NoteRole::Witness);
+        let sig = Cosignature::sign(&key, &checkpoint, now)
+            .unwrap()
+            .to_note_signature(&key.public_key());
+        checkpoint = checkpoint.with_signature(sig).unwrap();
+    }
+    ReleaseUpdate {
+        signatures: vec![
+            sign_release(&signer(10, KeyClass::ReleaseSigner), &artifact).unwrap(),
+            sign_release(&signer(11, KeyClass::ReleaseSigner), &artifact).unwrap(),
+        ],
+        artifact,
+        log_leaf: leaf,
+        log_index: index,
+        inclusion_proof: log.inclusion(index).unwrap(),
+        checkpoint,
+        consistency_proof: previous.map_or_else(Vec::new, |old| log.consistency(old).unwrap()),
+        downgrade: None,
+    }
+}
+#[test]
+fn release_acceptance_persists_exact_artifact_and_never_allows_an_unsigned_rollback() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release.db");
+    let now = Timestamp::from_millis(1_000_000);
+    let mut log = RecordLog::open(trust().origin.clone(), MemoryStore::new()).unwrap();
+    let mut channel = ReleaseChannel::open(&path, trust()).unwrap();
+    let first = update(&mut log, 2, b"version two", None, now);
+    assert_eq!(
+        channel.accept(&first, b"substituted bytes", now),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    assert_eq!(channel.accepted().unwrap(), None);
+    let mut lacking = first.clone();
+    lacking.signatures.pop();
+    assert_eq!(
+        channel.accept(&lacking, b"version two", now),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    channel.accept(&first, b"version two", now).unwrap();
+    drop(channel);
+    let mut channel = ReleaseChannel::open(&path, trust()).unwrap();
+    assert_eq!(channel.accepted().unwrap(), Some(first.artifact.clone()));
+    let mut old = update(
+        &mut log,
+        1,
+        b"version one",
+        Some(first.checkpoint.head()),
+        now,
+    );
+    assert_eq!(
+        channel.accept(&old, b"version one", now),
+        Err(KtError::ReleaseRollbackRefused)
+    );
+    assert_eq!(channel.accepted().unwrap(), Some(first.artifact.clone()));
+    old.downgrade = Some(DowngradeStatement {
+        from_version: 2,
+        to_version: 1,
+        digest: old.artifact.digest,
+        signatures: vec![
+            sign_downgrade(&signer(10, KeyClass::ReleaseSigner), 2, &old.artifact).unwrap(),
+            sign_downgrade(&signer(11, KeyClass::ReleaseSigner), 2, &old.artifact).unwrap(),
+        ],
+    });
+    channel.accept(&old, b"version one", now).unwrap();
+    drop(channel);
+    assert_eq!(
+        ReleaseChannel::open(&path, trust())
+            .unwrap()
+            .accepted()
+            .unwrap(),
+        Some(old.artifact)
+    );
+    let mut other = trust();
+    other.origin = "untrusted.example/log".into();
+    assert!(ReleaseChannel::open(&path, other).is_err());
+}
+#[test]
+fn record_log_rebuilds_adopted_roots_and_cannot_overwrite_another_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("records.db");
+    let mut log = RecordLog::open(
+        "records.example/log".into(),
+        SqliteStore::open(&path).unwrap(),
+    )
+    .unwrap();
+    let mut stale = RecordLog::open(
+        "records.example/log".into(),
+        SqliteStore::open(&path).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(log.append(b"a".to_vec()).unwrap(), 0);
+    // RFC 6962's independently specified leaf domain is 0x00.
+    assert_eq!(log.head().root, rtk_crypto::sha256(&[0, b'a']));
+    assert_eq!(stale.append(b"x".to_vec()), Err(KtError::StorageConflict));
+    let old = log.head();
+    log.append(b"b".to_vec()).unwrap();
+    let head = log.head();
+    verify_consistency(&old, &head, &log.consistency(&old).unwrap()).unwrap();
+    verify_inclusion(&head, 0, b"a", &log.inclusion(0).unwrap()).unwrap();
+    assert!(verify_inclusion(&head, 0, b"x", &log.inclusion(0).unwrap()).is_err());
+    drop(log);
+    assert_eq!(
+        RecordLog::open(
+            "records.example/log".into(),
+            SqliteStore::open(path).unwrap()
+        )
+        .unwrap()
+        .head(),
+        head
+    );
+}

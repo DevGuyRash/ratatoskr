@@ -15,6 +15,11 @@
 //! path.
 #![forbid(unsafe_code)]
 
+pub mod channel;
+pub mod records;
+pub use channel::{ReleaseChannel, ReleaseTrust};
+pub use records::RecordLog;
+
 mod crypto;
 mod error;
 mod handles;
