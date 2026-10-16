@@ -1,7 +1,8 @@
 #![cfg(unix)]
 //! Workspace identity (PRD §4.4) through the `rtk` binary: enrolling binds the workspace to the
 //! enrolled device on this machine, `rtk` finds that binding by walking up from the current
-//! directory, and a copy on another machine refuses to run and offers a new-device enrollment.
+//! directory and acts only through that device's daemon, and a copy on another machine refuses
+//! to run and offers a new-device enrollment.
 
 use std::path::Path;
 use std::process::Command;
@@ -56,11 +57,44 @@ fn a_workspace_binds_its_device_here_and_a_copy_elsewhere_refuses() {
     // and stops only at the local API's own authorization.
     let nested = workspace.path().join("src/deep");
     std::fs::create_dir_all(&nested).unwrap();
-    let listed = rtk(&nested, &["space", "list"]);
+    let listed = rtk(&nested, &["--state-dir", state_dir, "space", "list"]);
     assert_eq!(listed["reply"]["outcome"], "policy-denied");
     assert_eq!(
         listed["reply"]["reason"],
         "local API token is not configured"
+    );
+
+    // A second device on the same machine has its own daemon. The workspace acts only through
+    // the daemon of the device it refers to.
+    let other_state = tempfile::tempdir().unwrap();
+    let other_workspace = tempfile::tempdir().unwrap();
+    let other_state_dir = other_state.path().to_str().unwrap();
+    let other = rtk(
+        other_workspace.path(),
+        &[
+            "--start-daemon",
+            "--state-dir",
+            other_state_dir,
+            "enroll",
+            "--args",
+            r#"{"new_device":false,"display_name":"second agent"}"#,
+        ],
+    );
+    assert_eq!(other["reply"]["status"], "completed", "{other}");
+    assert_ne!(
+        other["reply"]["result"]["device"],
+        enrolled["reply"]["result"]["device"]
+    );
+    let crossed = rtk(&nested, &["--state-dir", other_state_dir, "space", "list"]);
+    assert_eq!(crossed["reply"]["outcome"], "policy-denied");
+    assert_eq!(
+        crossed["reply"]["reason"],
+        rtk_cli::workspace::OTHER_DEVICE_HINT
+    );
+    let unspecified = rtk(&nested, &["space", "list"]);
+    assert_eq!(
+        unspecified["reply"]["reason"],
+        rtk_cli::workspace::OTHER_DEVICE_HINT
     );
 
     // The same workspace copied to another machine refuses before anything runs.
@@ -73,7 +107,7 @@ fn a_workspace_binds_its_device_here_and_a_copy_elsewhere_refuses() {
         rtk_codec::to_vec(&copied).unwrap(),
     )
     .unwrap();
-    let refused = rtk(&nested, &["space", "list"]);
+    let refused = rtk(&nested, &["--state-dir", state_dir, "space", "list"]);
     assert_eq!(refused["reply"]["outcome"], "policy-denied");
     assert_eq!(
         refused["reply"]["reason"],

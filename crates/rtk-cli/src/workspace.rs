@@ -18,6 +18,9 @@ const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 /// What a refused workspace says to do.
 pub const NEW_DEVICE_HINT: &str = "this workspace identity is bound to another machine; enroll this workspace as a new device with `rtk enroll --new-device`";
 
+/// What a workspace says when the daemon `rtk` would use is not the device it refers to.
+pub const OTHER_DEVICE_HINT: &str = "this workspace identity refers to another device than this daemon's; run `rtk` with that device's state directory";
+
 fn location(directory: &Path) -> PathBuf {
     directory.join(".ratatoskr").join("identity")
 }
@@ -53,6 +56,14 @@ pub fn load(path: &Path) -> Result<DeviceId, Outcome> {
         .load(machine_binding()?, identity.state_counter)
         .map(|loaded| loaded.device)
         .map_err(|error| error.outcome())
+}
+
+/// The device of the daemon whose state directory is `state`, from the public bootstrap
+/// record the daemon writes there; none before the daemon has an identity.
+pub fn daemon_device(state: &Path) -> Option<DeviceId> {
+    let bytes = std::fs::read(state.join("endpoint-bootstrap.rce")).ok()?;
+    let bootstrap: rtkd_core::endpoint::PublicBootstrap = rtk_codec::from_slice(&bytes).ok()?;
+    Some(bootstrap.identity.certificate.statement.device)
 }
 
 /// Bind the workspace at or above `cwd` to `device` on this machine: the nearest workspace

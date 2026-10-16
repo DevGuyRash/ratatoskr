@@ -1834,15 +1834,37 @@ where
         }
     };
     let operation = invocation.operation;
+    let socket = cli
+        .socket
+        .clone()
+        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
     // §4.4: the workspace identity is checked before anything else runs. Only enrolling the
-    // workspace as a new device proceeds on a machine it is not bound to.
+    // workspace as a new device proceeds on a machine it is not bound to, and the workspace
+    // acts only through the daemon of the device it refers to.
     let cwd = std::env::current_dir().ok();
     if let Some(path) = cwd.as_deref().and_then(crate::workspace::find) {
         let new_device = operation == OperationId::Enroll
             && serde_json::from_slice::<Value>(&invocation.arguments)
                 .is_ok_and(|value| value["new_device"] == true);
-        if !new_device && let Err(outcome) = crate::workspace::load(&path) {
-            let value = reported(operation, outcome, Some(crate::workspace::NEW_DEVICE_HINT));
+        let refused = if new_device {
+            None
+        } else {
+            match crate::workspace::load(&path) {
+                Err(outcome) => Some((outcome, crate::workspace::NEW_DEVICE_HINT)),
+                Ok(device) => {
+                    let explicit_socket =
+                        cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
+                    let daemon =
+                        daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket)
+                            .ok()
+                            .and_then(|state| crate::workspace::daemon_device(&state));
+                    (daemon != Some(device))
+                        .then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
+                }
+            }
+        };
+        if let Some((outcome, reason)) = refused {
+            let value = reported(operation, outcome, Some(reason));
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
@@ -1860,10 +1882,6 @@ where
             }
         };
     }
-    let socket = cli
-        .socket
-        .clone()
-        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
     let authorization = if cli.api_token_stdin {
         match auth_from_stdin() {
             Ok(value) => Some(value),
