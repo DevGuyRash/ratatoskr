@@ -222,6 +222,11 @@ pub(crate) fn withholds_high_risk(
     principal: PrincipalId,
     device: Option<rtk_types::DeviceId>,
 ) -> Result<bool> {
+    // A recovered identity whose announcement has not reached the sequencer has opened no
+    // window yet.
+    if ctx.principal().ok() == Some(principal) && crate::identity_recovery::unannounced(ctx)? {
+        return Ok(true);
+    }
     let state = match state_of(ctx, principal) {
         Ok(state) => state,
         // A principal without a controller set, or one this endpoint holds no facts for, has
@@ -272,6 +277,7 @@ fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
     }
     let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
     if new {
+        crate::identity_recovery::learn(ctx, &notice.event)?;
         broadcast(ctx, IDENTITY_CONTROL, &rtk_codec::to_vec(notice)?)?;
     }
     Ok(new)
@@ -287,11 +293,14 @@ pub(crate) fn receive(ctx: &mut Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> R
     }
     if sender == ctx.principal()? {
         if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
+            crate::identity_recovery::learn(ctx, &notice.event)?;
             settle(ctx)?;
         }
         return Ok(());
     }
-    record(ctx.tx, kind::IDENTITY_NOTICE, &notice)?;
+    if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
+        crate::identity_recovery::learn(ctx, &notice.event)?;
+    }
     Ok(())
 }
 

@@ -117,6 +117,8 @@ pub(crate) mod kind {
     pub const TICKET_REDEEMED: &str = "ticket-redeemed";
     /// Ticket presentations this device made and has not installed, by ticket ID.
     pub const TICKET_PRESENTED: &str = "ticket-presented";
+    /// Certificates a recovery signer issued for this device, by principal, not yet installed.
+    pub const RECOVERY_REQUESTED: &str = "recovery-requested";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
     /// Metadata for capabilities issued through the governance surface.

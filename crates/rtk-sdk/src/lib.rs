@@ -110,6 +110,7 @@ mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
 mod identity_link;
+mod identity_recovery;
 mod identity_ticket;
 mod introduction;
 mod join;
