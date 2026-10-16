@@ -738,3 +738,121 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     drop((n_runtime, d_runtime));
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+
+    // An agent enrolled by ticket through its org's identity authority.
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let principal = grant.ticket.principal.unwrap();
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &open(&native, &grant), presentation),
+        }))
+        .await,
+    )
+    .approval
+    .unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+
+    // §4.6, third loss case: the identity authority's re-identification procedure re-issues the
+    // principal as a new one. It journals the re-issuance for the principal under its own
+    // access (the principal's devices are presumed lost) and hands its operator the ticket the
+    // new principal enrolls with.
+    let operator = native_key();
+    let reissued = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        }))
+        .await,
+    );
+    let proposal = reissued.proposal.unwrap();
+    let ticket = reissued.ticket.unwrap().decode().unwrap();
+    assert_ne!(ticket.ticket.principal, Some(principal));
+
+    // A device that in fact survived reads it from its principal's journal, as members see it,
+    // and its high-risk rights are withheld.
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let state = d_runtime.endpoint().identity_state().await.unwrap();
+    let record = state
+        .recoveries
+        .iter()
+        .find(|record| {
+            record
+                .event
+                .as_ref()
+                .is_some_and(|event| rtk_sdk::proposal_id(&event.digest().unwrap()) == proposal)
+        })
+        .unwrap();
+    assert!(matches!(record.state, RecoveryState::WindowOpen { .. }));
+    let event = record.event.clone().unwrap();
+    assert_eq!(
+        rtk_identity::member_visible_text_named(&event, "Agent", Some("Acme")),
+        "Agent's identity was re-issued by Acme. There is no cryptographic continuity."
+    );
+    assert_eq!(
+        event.principal_marking().unwrap().text(),
+        "reissued — no continuity"
+    );
+    assert!(
+        d_runtime
+            .endpoint()
+            .high_risk_withheld(principal, d_runtime.device())
+            .await
+            .unwrap()
+    );
+
+    // While its window is open, the new principal's ticket does not redeem.
+    let token = open(&operator, &ticket);
+    let presented = other_presentation(&ticket.ticket, 92, f.members[0].endpoint().now());
+    let redeem = || {
+        enroll(EnrollLink::RedeemTicket {
+            claim: claim(&ticket, &token, presented.clone()),
+        })
+    };
+    reported(
+        a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::PolicyDenied,
+    );
+
+    // The surviving device vetoes the re-issuance: it never takes effect.
+    reported(
+        d.call::<ops::IdentityVeto>(&IdentityVetoRequest {
+            proposal,
+            recovery: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::PolicyDenied,
+    );
+    assert!(!kt_devices(&f, principal).await.is_empty());
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}

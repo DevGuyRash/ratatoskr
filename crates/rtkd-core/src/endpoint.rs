@@ -311,6 +311,12 @@ impl EndpointRuntime {
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
+    /// This runtime holding `keys`, the daemon's identity keys, for an embedding that opened its
+    /// SDK endpoint itself.
+    pub fn with_identity_keys(mut self, keys: Arc<FileKeyStore>) -> Self {
+        self.keystore = Some(keys);
+        self
+    }
     pub(super) fn identity_keys(&self) -> Result<Arc<FileKeyStore>> {
         self.keystore.clone().ok_or_else(|| {
             Error::refused(

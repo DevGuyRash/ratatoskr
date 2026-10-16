@@ -265,6 +265,11 @@ struct Clocked {
     clock: Arc<rtk_env::ManualClock>,
     authority: SigningKey,
     working: SigningKey,
+    recovery: SigningKey,
+    /// What another endpoint of the same deployment is configured with.
+    registry: Signed<rtk_mls::ProfileRegistry>,
+    release: rtk_crypto::VerifyingKey,
+    trust: rtk_sdk::TrustAnchors,
 }
 
 impl Clocked {
@@ -277,10 +282,11 @@ impl Clocked {
         drop(first);
         let keys = support::keys(dir.path());
         let key = |name: &str| keys.signing_key(name).unwrap().unwrap();
-        let (release, authority, working) = (
+        let (release, authority, working, recovery) = (
             key("daemon-release-signer"),
             key("daemon-identity-authority"),
             key("daemon-working-controller"),
+            key("daemon-recovery-controller"),
         );
         let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
         let directory = dir.path().join("broker");
@@ -305,25 +311,33 @@ impl Clocked {
         )
         .await
         .unwrap();
+        let registry = Signed::sign(
+            rtk_mls::ProfileRegistry {
+                generation: rtk_types::Generation(1),
+                suites: vec![rtk_mls::SuiteApproval {
+                    suite: 1,
+                    published_specification: "RFC 9420".into(),
+                    independent_interop: "test fixture".into(),
+                    review_record: "test fixture".into(),
+                }],
+            },
+            &release,
+        )
+        .unwrap();
         let profiles = rtk_mls::ApprovedProfiles::verify(
-            &[Signed::sign(
-                rtk_mls::ProfileRegistry {
-                    generation: rtk_types::Generation(1),
-                    suites: vec![rtk_mls::SuiteApproval {
-                        suite: 1,
-                        published_specification: "RFC 9420".into(),
-                        independent_interop: "test fixture".into(),
-                        review_record: "test fixture".into(),
-                    }],
-                },
-                &release,
-            )
-            .unwrap()],
+            std::slice::from_ref(&registry),
             &[release.verifying_key()],
             1,
             None,
         )
         .unwrap();
+        let release_key = release.verifying_key();
+        let trust = rtk_sdk::TrustAnchors {
+            kt: rtkd_core::endpoint::local_kt_trust(),
+            org_roots: vec![rtk_identity::OrgRoot::new(anchor.org, anchor.root)],
+            broker: rtk_sdk::local_broker::key(&directory).unwrap(),
+            release_signers: vec![release.verifying_key()],
+        };
         let endpoint = rtk_sdk::Endpoint::open(
             rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap(),
             rtk_sdk::EndpointConfig {
@@ -335,12 +349,7 @@ impl Clocked {
                         .unwrap(),
                 ),
                 profiles,
-                trust: rtk_sdk::TrustAnchors {
-                    kt: rtkd_core::endpoint::local_kt_trust(),
-                    org_roots: vec![rtk_identity::OrgRoot::new(anchor.org, anchor.root)],
-                    broker: rtk_sdk::local_broker::key(&directory).unwrap(),
-                    release_signers: vec![release.verifying_key()],
-                },
+                trust: trust.clone(),
                 operations: rtk_policy::OperationRegistry::core(),
                 wake: Default::default(),
             },
@@ -362,7 +371,8 @@ impl Clocked {
                 Some(client.clone()),
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .with_identity_keys(keys.clone()),
         );
         Self {
             dir,
@@ -372,7 +382,41 @@ impl Clocked {
             clock,
             authority,
             working,
+            recovery,
+            registry,
+            release: release_key,
+            trust,
         }
+    }
+
+    /// Another endpoint of this deployment on the same clock, with no identity yet.
+    async fn device(&self, seed: u64) -> (tempfile::TempDir, rtk_sdk::Endpoint) {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = rtk_sdk::Endpoint::create(
+            rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap(),
+            rtk_sdk::EndpointConfig {
+                keystore: Arc::new(rtk_crypto::MemoryKeyStore::new()),
+                clock: self.clock.clone(),
+                rng: Box::new(SeededRng::from_u64(seed)),
+                pool: Arc::new(
+                    rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap())
+                        .unwrap(),
+                ),
+                profiles: rtk_mls::ApprovedProfiles::verify(
+                    std::slice::from_ref(&self.registry),
+                    &[self.release],
+                    1,
+                    None,
+                )
+                .unwrap(),
+                trust: self.trust.clone(),
+                operations: rtk_policy::OperationRegistry::core(),
+                wake: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        (dir, endpoint)
     }
 }
 
@@ -1822,4 +1866,489 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     a.close().await;
     drop(d_runtime);
     f.close().await;
+}
+
+/// A controller statement of the fixture principal with `body`, signed by `signers`.
+fn signed_statement(
+    principal: PrincipalId,
+    body: ControllerStatementBody,
+    signers: &[&SigningKey],
+    now: rtk_types::Timestamp,
+) -> ControllerStatementRequest {
+    ControllerStatementRequest {
+        statement: Rce::new(
+            &rtk_proto::SignedControllerStatement::sign_ed25519(
+                rtk_proto::ControllerStatement {
+                    principal,
+                    body,
+                    signed_at: now,
+                },
+                signers,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_identity_authority_vetoes_a_one_key_sets_change() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let now = f.members[0].endpoint().now();
+    // The principal's set becomes one key: both keys lower the change threshold, then remove
+    // the offline key.
+    let both = [&f.working, &f.recovery];
+    reported(
+        a.call::<ops::ControllerChange>(&signed_statement(
+            principal,
+            ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                change: ControllerSetChange::SetThresholds {
+                    use_threshold: 1,
+                    change_threshold: 1,
+                },
+                proposed_at: now,
+            },
+            &both,
+            now,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::ControllerChange>(&signed_statement(
+            principal,
+            ControllerStatementBody::ControllerChange {
+                base_version: 2,
+                change: ControllerSetChange::RemoveKey(
+                    KeyMaterial::Ed25519(f.recovery.verifying_key())
+                        .id()
+                        .unwrap(),
+                ),
+                proposed_at: now,
+            },
+            &both,
+            now,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let set = f.members[0].endpoint().controller_set().await.unwrap();
+    assert_eq!(set.keys().len(), 1);
+
+    // Its one key proposes a change; no device can veto it (§12.9).
+    let pending = proposed(
+        a.call::<ops::ControllerChange>(&signed_statement(
+            principal,
+            ControllerStatementBody::ControllerChange {
+                base_version: 3,
+                change: ControllerSetChange::AddKey(new_controller(81)),
+                proposed_at: now,
+            },
+            &[&f.working],
+            now,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::IdentityVeto>(&IdentityVetoRequest {
+            proposal: pending,
+            recovery: None,
+        })
+        .await,
+        Outcome::PolicyDenied,
+    );
+    // The org's identity authority vetoes it.
+    api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::AuthorityVeto {
+            principal,
+            proposal: pending,
+        }))
+        .await,
+    );
+    let view = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
+    assert!(view.pending.is_empty());
+    assert_eq!(view.controller_set.decode().unwrap(), set);
+    a.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_identity_authority_re_establishes_a_contested_controller_set() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let now = f.members[0].endpoint().now();
+    let replacement =
+        |version| rtk_proto::ControllerSet::new(version, vec![new_controller(83)], 1, 1).unwrap();
+    // Nothing is contested yet: there is nothing to re-establish.
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reestablish {
+            principal,
+            controller_set: Rce::new(&replacement(2)).unwrap(),
+        }))
+        .await,
+        Outcome::PolicyDenied,
+    );
+
+    // A thief holding one controller key and the holder of the other each propose a change and
+    // veto the other's (§12.9 contested changes).
+    let thief = one_key_change(
+        principal,
+        &f.working,
+        ControllerSetChange::AddKey(new_controller(84)),
+        now,
+    );
+    let holder = one_key_change(
+        principal,
+        &f.recovery,
+        ControllerSetChange::AddKey(new_controller(85)),
+        now,
+    );
+    let digest = |request: &ControllerStatementRequest| {
+        request.statement.decode().unwrap().digest().unwrap()
+    };
+    for change in [&thief, &holder] {
+        proposed(
+            a.call::<ops::ControllerChange>(change).await,
+            Outcome::DurablyQueued,
+        );
+    }
+    for (change, signer) in [(&thief, &f.recovery), (&holder, &f.working)] {
+        reported(
+            a.call::<ops::ControllerVeto>(&signed_statement(
+                principal,
+                ControllerStatementBody::Veto {
+                    change: digest(change),
+                },
+                &[signer],
+                now,
+            ))
+            .await,
+            Outcome::DurablyQueued,
+        );
+    }
+    let state = f.members[0].endpoint().identity_state().await.unwrap();
+    assert!(state.contested());
+
+    // Only the identity authority re-establishes it, to a later version, in an objection window
+    // the principal's members see.
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reestablish {
+            principal,
+            controller_set: Rce::new(&replacement(1)).unwrap(),
+        }))
+        .await,
+        Outcome::Malformed,
+    );
+    let reestablished = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reestablish {
+            principal,
+            controller_set: Rce::new(&replacement(2)).unwrap(),
+        }))
+        .await,
+    );
+    let state = f.members[0].endpoint().identity_state().await.unwrap();
+    let record = state.recoveries.last().unwrap();
+    assert_eq!(
+        reestablished.proposal,
+        Some(rtk_sdk::proposal_id(
+            &record.event.as_ref().unwrap().digest().unwrap()
+        ))
+    );
+    assert!(matches!(
+        record.state,
+        rtk_identity::RecoveryState::WindowOpen { .. }
+    ));
+    assert_eq!(
+        rtk_identity::member_visible_text_named(
+            record.event.as_ref().unwrap(),
+            "Alice",
+            Some("Acme")
+        ),
+        "Alice's controller set was re-established by Acme after a contested change."
+    );
+    assert!(state.contested(), "it takes effect only after its window");
+    until(async || {
+        f.members[1]
+            .endpoint()
+            .identity_events(principal)
+            .await
+            .is_ok_and(|state| {
+                state.recoveries.iter().any(|record| {
+                    record.announcement.statement.kind
+                        == rtk_identity::RecoveryEventKind::ControllerSetReestablished
+                })
+            })
+    })
+    .await;
+    a.close().await;
+    f.close().await;
+}
+
+/// Call `request` on `api` until the daemon's sequencer session, outlived by a clock that
+/// jumped, is back and the call completes.
+async fn completes<O: rtk_api::Operation>(api: &api::Api, request: &O::Request) -> O::Result
+where
+    O::Result: std::fmt::Debug,
+{
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let response = api.call::<O>(request).await;
+            if let Reply::Completed { .. } = &response.reply {
+                return api::completed(response);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_established_controller_set_takes_effect_after_its_window_and_reaches_kt() {
+    let daemon = Clocked::start().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let now = daemon.runtime.endpoint().now();
+    // Two changes, each signed by one key, veto each other: the set is contested.
+    let thief = one_key_change(
+        principal,
+        &daemon.working,
+        ControllerSetChange::AddKey(new_controller(86)),
+        now,
+    );
+    let holder = one_key_change(
+        principal,
+        &daemon.recovery,
+        ControllerSetChange::AddKey(new_controller(87)),
+        now,
+    );
+    for change in [&thief, &holder] {
+        proposed(
+            a.call::<ops::ControllerChange>(change).await,
+            Outcome::DurablyQueued,
+        );
+    }
+    for (change, signer) in [(&thief, &daemon.recovery), (&holder, &daemon.working)] {
+        reported(
+            a.call::<ops::ControllerVeto>(&signed_statement(
+                principal,
+                ControllerStatementBody::Veto {
+                    change: change.statement.decode().unwrap().digest().unwrap(),
+                },
+                &[signer],
+                now,
+            ))
+            .await,
+            Outcome::DurablyQueued,
+        );
+    }
+    assert!(
+        daemon
+            .runtime
+            .endpoint()
+            .identity_state()
+            .await
+            .unwrap()
+            .contested()
+    );
+
+    // The org's identity authority re-establishes it; its window passes unvetoed.
+    let set = rtk_proto::ControllerSet::new(2, vec![new_controller(88)], 1, 1).unwrap();
+    api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reestablish {
+            principal,
+            controller_set: Rce::new(&set).unwrap(),
+        }))
+        .await,
+    );
+    daemon.clock.advance(DurationMs::from_hours(72));
+    daemon.clock.advance(DurationMs::from_mins(1));
+    tokio::time::timeout(WAIT, async {
+        while rtkd_core::identity::maintain_with(
+            daemon.runtime.endpoint(),
+            &daemon.client,
+            Some(&daemon.authority),
+        )
+        .await
+        .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = daemon.runtime.endpoint().identity_state().await.unwrap();
+    assert!(!state.contested());
+    assert_eq!(state.controller_set, set);
+    let kt: KtCurrent = daemon
+        .client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    assert_eq!(kt.entry.unwrap().controller_set, Some(set));
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continuity() {
+    use rtk_crypto::X25519Secret;
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let controllers = |seed| {
+        rtk_proto::ControllerSet::new(
+            1,
+            vec![new_controller(seed), new_controller(seed + 1)],
+            1,
+            2,
+        )
+        .unwrap()
+    };
+    // Enroll `endpoint` with a ticket this daemon, the org's identity authority, issued.
+    let enroll_with = async |endpoint: &rtk_sdk::Endpoint,
+                             grant: &rtk_identity::TicketGrant,
+                             native: &X25519Secret,
+                             seed| {
+        let token = rtk_crypto::hpke_open(
+            native,
+            rtk_identity::TICKET_GRANT_CONTEXT,
+            &grant.ticket.id.0,
+            &grant.sealed_token,
+        )
+        .unwrap();
+        let rtk_sdk::TicketPresented::Presentation(presentation) = endpoint
+            .present_enrollment_ticket(
+                rtk_codec::from_slice(&rtk_codec::to_vec(&grant.ticket).unwrap()).unwrap(),
+                controllers(seed),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("an agent's ticket presents at once")
+        };
+        let claim = rtk_identity::TicketClaim {
+            sealed_token: rtk_crypto::hpke_seal(
+                &grant.claim_key,
+                rtk_identity::TICKET_CLAIM_CONTEXT,
+                &presentation.digest().unwrap(),
+                &token,
+            )
+            .unwrap(),
+            presentation: *presentation,
+        };
+        enroll(EnrollLink::RedeemTicket {
+            claim: Rce::new(&claim).unwrap(),
+        })
+    };
+
+    // An agent enrolled by ticket; then every device of it is lost.
+    let native = X25519Secret::generate(&mut rand_core::OsRng);
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::IssueTicket {
+            recipient: native.public_key().to_bytes(),
+            principal: TicketPrincipal::Agent,
+            lifetime: None,
+        }))
+        .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let previous = grant.ticket.principal.unwrap();
+    let (old_dir, old) = daemon.device(93).await;
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll_with(&old, &grant, &native, 101).await)
+            .await,
+    )
+    .approval
+    .unwrap()
+    .decode()
+    .unwrap();
+    old.install_link(approval).await.unwrap();
+    drop((old, old_dir));
+
+    // The authority's re-identification procedure re-issues it: the new principal's ticket
+    // redeems only once the re-issuance stood unvetoed through its window.
+    let operator = X25519Secret::generate(&mut rand_core::OsRng);
+    let reissued = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal: previous,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        }))
+        .await,
+    );
+    let grant = reissued.ticket.unwrap().decode().unwrap();
+    let principal = grant.ticket.principal.unwrap();
+    let (_new_dir, new) = daemon.device(94).await;
+    let redeem = enroll_with(&new, &grant, &operator, 103).await;
+    reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
+    daemon.clock.advance(DurationMs::from_hours(72));
+    daemon.clock.advance(DurationMs::from_mins(1));
+    let approval = completes::<ops::Enroll>(&a, &redeem)
+        .await
+        .approval
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(approval.credential.statement.principal_id, principal);
+    assert_ne!(principal, previous);
+
+    // The replaced identity has ended: no device authenticates as it any more.
+    let kt: KtCurrent = daemon
+        .client
+        .request(
+            &KtRead {
+                principal: previous,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    assert!(kt.entry.unwrap().devices.is_empty());
+    // The new principal carries the re-issuance, without continuity, in an objection window of
+    // its own that withholds its high-risk rights.
+    let state = daemon
+        .runtime
+        .endpoint()
+        .identity_events(principal)
+        .await
+        .unwrap();
+    let record = state.recoveries.last().unwrap();
+    assert!(matches!(
+        record.state,
+        rtk_identity::RecoveryState::WindowOpen { .. }
+    ));
+    let event = record.event.as_ref().unwrap();
+    assert_eq!(event.device, Some(new.device()));
+    assert_eq!(
+        event.principal_marking().unwrap().text(),
+        "reissued — no continuity"
+    );
+    new.install_link(approval).await.unwrap();
+    assert_eq!(
+        new.identity()
+            .await
+            .unwrap()
+            .credential
+            .statement
+            .principal_id,
+        principal
+    );
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
 }
