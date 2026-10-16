@@ -305,9 +305,10 @@ pub(crate) fn retain_manifest(ctx: &Ctx<'_>, manifest: &ConsentManifest) -> Resu
     )
 }
 
-/// Return the consent manifest to the version in force when a compromised key's suspect range
+/// Revert the consent manifest to the version in force when a compromised key's suspect range
 /// began, if a statement in that range loosened or replaced it (§4.11): a loosening in the
-/// range has no effect, and the manifest only narrows back.
+/// range has no effect, the manifest only narrows (P11), so every restriction made since stands,
+/// and its version advances, so no earlier version becomes current again.
 pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()> {
     let mut since: Option<Timestamp> = None;
     for record in &state.statements {
@@ -339,8 +340,17 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
         .min_by_key(|version| version.replaced_at);
     if let Some(version) = first {
         tracing::warn!(target: "rtk_sdk", "consent manifest returned to its version before a suspect range");
+        let reverted = match ctx
+            .tx
+            .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
+        {
+            Some(current) => {
+                rtk_policy::revert_consent_to_floor(&current, &version.manifest, ctx.now)?
+            }
+            None => version.manifest,
+        };
         ctx.tx
-            .put(kind::SINGLETON, b"consent-manifest", &version.manifest)?;
+            .put(kind::SINGLETON, b"consent-manifest", &reverted)?;
     }
     Ok(())
 }

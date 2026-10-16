@@ -980,11 +980,24 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
         .unwrap()
         .unwrap()
         .statement;
+    let observation = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Observation,
+        rtk_proto::ConsentDecision::Allow,
+        None,
+        rtk_proto::ConsentScope::Global,
+        Some(now.saturating_add(DurationMs::from_days(30))),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
     let statement = rtk_proto::ControllerStatement {
         principal,
         body: ControllerStatementBody::ConsentLoosen(rtk_proto::ConsentManifest {
             version: old.version + 1,
             base_version: Some(old.version),
+            rules: [old.rules.clone(), vec![observation.clone()]].concat(),
             ..old.clone()
         }),
         signed_at: endpoint.now(),
@@ -1020,9 +1033,37 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
             .version
     };
     assert_eq!(version().await, old.version + 1);
+    // A device of the principal then narrows the manifest with a deny of its own.
+    let deny = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Principal(f.members[2].principal()),
+        rtk_proto::ConsentAction::Contact,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    reported(
+        a.call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+            base_version: old.version + 1,
+            changes: vec![ConsentNarrowChange::AddDeny {
+                subject: rtk_proto::ConsentSubject::Principal(f.members[2].principal()),
+                action: rtk_proto::ConsentAction::Contact,
+                scope: rtk_proto::ConsentScope::Global,
+                bridge: None,
+            }],
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert_eq!(version().await, old.version + 2);
 
     // The controller set revokes the binding, declaring the key compromised since before the
-    // loosening: the loosening is suspect and the manifest returns to its earlier version.
+    // loosening: the loosening is suspect and is undone, while the later deny stands and the
+    // manifest's version moves on (§4.11, P11).
     let id = endpoint.external_bindings().await.unwrap()[0]
         .binding_id()
         .unwrap();
@@ -1054,7 +1095,18 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
         Outcome::CeremonyRequired,
     ))
     .await;
-    assert_eq!(version().await, old.version);
+    let reverted = endpoint
+        .consent_manifest(principal)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    assert_eq!(reverted.version, old.version + 3);
+    assert!(reverted.rules.contains(&deny), "the later deny stands");
+    assert!(
+        !reverted.rules.contains(&observation),
+        "the suspect loosening is undone"
+    );
     // After its revocation, the key's statements are rejected.
     let statement = rtk_proto::ControllerStatement {
         principal,
@@ -1086,7 +1138,7 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
         .await,
         Outcome::PolicyDenied,
     );
-    assert_eq!(version().await, old.version);
+    assert_eq!(version().await, old.version + 3);
 
     // `explain` names the suspect range and what happened inside it.
     let explained = api::completed(
