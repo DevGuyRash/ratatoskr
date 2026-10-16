@@ -792,10 +792,67 @@ impl Replay<'_, '_> {
                 }
                 Ok(Evaluated::Pending(change)) => StatementState::Pending(change),
                 Ok(Evaluated::Vetoed) => StatementState::Vetoed,
-                Ok(Evaluated::Deadlocked) => StatementState::Deadlocked,
+                Ok(Evaluated::Deadlocked) => {
+                    let record = &self.statements[item.index];
+                    let change = PendingChange {
+                        principal: self.cx.owner,
+                        digest: record.digest,
+                        base_version: base_version(&record.statement, &self.set),
+                        proposed_at: record.sequenced_at,
+                        window_ends: item.ends,
+                        signers: valid_controller_signers(
+                            &self.set,
+                            &record.statement,
+                            self.cx.bindings,
+                            self.now,
+                            record.sequenced_at,
+                            self.cx.kt_head_at,
+                            self.cx.kt_max_staleness,
+                            self.cx.verifier,
+                        )
+                        .unwrap_or_default(),
+                    };
+                    self.deadlock_competitors(&change, &item.snapshot);
+                    StatementState::Deadlocked
+                }
                 Err(error) => StatementState::Refused(error),
             };
             self.statements[item.index].state = state;
+        }
+    }
+
+    /// A change that deadlocked against the changes open when it was proposed deadlocks them
+    /// too: each vetoed the other, so neither takes effect and only re-identification resolves
+    /// the set (§12.9). The competitor is re-run through the evaluator with `change` open.
+    fn deadlock_competitors(&mut self, change: &PendingChange, competitors: &[PendingChange]) {
+        for competitor in competitors {
+            let Some(index) = self
+                .statements
+                .iter()
+                .position(|record| record.digest == competitor.digest)
+            else {
+                continue;
+            };
+            let record = &self.statements[index];
+            if !matches!(
+                record.state,
+                StatementState::Vetoed | StatementState::Pending(_)
+            ) {
+                continue;
+            }
+            if let Ok(Evaluated::Deadlocked) = evaluate(
+                self.cx,
+                &self.set,
+                &record.statement,
+                record.sequenced_at,
+                &self.vetoes,
+                std::slice::from_ref(change),
+                self.now,
+            ) {
+                self.statements[index].state = StatementState::Deadlocked;
+                self.open
+                    .retain(|item| item.reestablishment || item.index != index);
+            }
         }
     }
 
@@ -855,6 +912,15 @@ impl Replay<'_, '_> {
         let snapshot = self.open_at(sequenced_at)?;
         let immediate =
             effective_without_window(&self.set, &statement.statement.body, signers.len());
+        let ends = objection_window_end(sequenced_at, self.cx.window)?;
+        let change = PendingChange {
+            principal: self.cx.owner,
+            digest,
+            base_version: base_version(statement, &self.set),
+            proposed_at: sequenced_at,
+            window_ends: ends,
+            signers,
+        };
         let state = match evaluate(
             self.cx,
             &self.set,
@@ -872,31 +938,33 @@ impl Replay<'_, '_> {
                         set: self.set.clone(),
                     });
                 }
-                StatementState::Applied { at: sequenced_at }
+                self.statements[index].state = StatementState::Applied { at: sequenced_at };
+                return Ok(());
             }
+            // Path 2: the effect, if any, lands at the window's end, in order with every other
+            // open item.
             Ok(Evaluated::Applied(_) | Evaluated::Pending(_)) => {
-                // Path 2: the effect, if any, lands at the window's end, in order with every
-                // other open item.
-                let ends = objection_window_end(sequenced_at, self.cx.window)?;
-                self.open.push(Open {
-                    index,
-                    reestablishment: false,
-                    ends,
-                    snapshot,
-                });
-                StatementState::Pending(PendingChange {
-                    principal: self.cx.owner,
-                    digest,
-                    base_version: base_version(statement, &self.set),
-                    proposed_at: sequenced_at,
-                    window_ends: ends,
-                    signers,
-                })
+                StatementState::Pending(change.clone())
             }
             Ok(Evaluated::Vetoed) => StatementState::Vetoed,
-            Ok(Evaluated::Deadlocked) => StatementState::Deadlocked,
-            Err(error) => StatementState::Refused(error),
+            Ok(Evaluated::Deadlocked) => {
+                self.deadlock_competitors(&change, &snapshot);
+                StatementState::Deadlocked
+            }
+            Err(error) => {
+                self.statements[index].state = StatementState::Refused(error);
+                return Ok(());
+            }
         };
+        // The statement opened an objection window when it was journaled: until a veto stops
+        // it, it is open to every change proposed in the meantime, even one a later veto
+        // stops, so mutual vetoes deadlock both.
+        self.open.push(Open {
+            index,
+            reestablishment: false,
+            ends,
+            snapshot,
+        });
         self.statements[index].state = state;
         Ok(())
     }
