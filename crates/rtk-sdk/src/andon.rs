@@ -7,6 +7,12 @@
 //! the sender, so a control issued before the sender has applied the previous one (by one holder
 //! or by several) never overwrites it. `incident` pre-wires the right for every member.
 //!
+//! The first version of the message carried the sender's whole record for a scope under the name
+//! `LEGACY_ANDON_CONTROL`. Such messages are still queued in outboxes, sequenced in logs and
+//! carried in bundles, and they are mandatory restrictions as signed (§14.5): they keep their
+//! meaning, the whole record replaces the held one at their place in sequence order, and new
+//! controls are sent under their own version, `ANDON_CONTROL`.
+//!
 //! At this endpoint an andon in force for its principal (the space's, or its own) means: no
 //! message starts automated work (`next_dispatch` passes the space by, an agent's explicit
 //! dispatch is refused, nothing is consumed), no effect starts or continues, and under
@@ -47,7 +53,10 @@ impl Andon {
     }
 }
 
-pub(crate) const ANDON_CONTROL: &str = "rtk-sdk.andon";
+/// The control that raises or clears one andon control: `(scope, control, raised)`.
+pub(crate) const ANDON_CONTROL: &str = "rtk-sdk.andon/2";
+/// The first version of the control: `(scope, andon)`, the sender's whole record for the scope.
+pub(crate) const LEGACY_ANDON_CONTROL: &str = "rtk-sdk.andon";
 
 fn key(space: SpaceId, scope: AndonScope) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
@@ -61,27 +70,36 @@ fn key(space: SpaceId, scope: AndonScope) -> Vec<u8> {
     key
 }
 
-/// Apply a sequenced andon control from `sender` to the controls this endpoint holds: only a
-/// holder of `andon` raises or clears one; anything else is ignored. The change is merged into
-/// the held record here, in sequence order, never carried as a whole record from the sender's
-/// view of it.
+/// Apply a sequenced andon control `name` from `sender`: only a holder of `andon` raises or
+/// clears one; anything else is ignored. A current control is merged into the record this
+/// endpoint holds, here and in sequence order, never carried as a whole record from the sender's
+/// view of it; a legacy control replaces the held record, as it always did.
 pub(crate) fn apply(
     tx: &Tx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,
+    name: &str,
     body: &[u8],
 ) -> Result<()> {
     if !record.policy.holds(sender, "andon") {
         tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
         return Ok(());
     }
-    let (scope, control, raised): (AndonScope, AndonControl, bool) = rtk_codec::from_slice(body)?;
+    let (scope, andon) = if name == LEGACY_ANDON_CONTROL {
+        rtk_codec::from_slice::<(AndonScope, Andon)>(body)?
+    } else {
+        let (scope, control, raised): (AndonScope, AndonControl, bool) =
+            rtk_codec::from_slice(body)?;
+        let mut andon: Andon = tx
+            .get(kind::ANDON, &key(record.space, scope))?
+            .unwrap_or_default();
+        match control {
+            AndonControl::PauseDispatch => andon.pause_dispatch = raised,
+            AndonControl::StopExecution => andon.stop_execution = raised,
+        }
+        (scope, andon)
+    };
     let key = key(record.space, scope);
-    let mut andon: Andon = tx.get(kind::ANDON, &key)?.unwrap_or_default();
-    match control {
-        AndonControl::PauseDispatch => andon.pause_dispatch = raised,
-        AndonControl::StopExecution => andon.stop_execution = raised,
-    }
     if andon.engaged() {
         tx.put(kind::ANDON, &key, &andon)
     } else {

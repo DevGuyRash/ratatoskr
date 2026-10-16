@@ -449,8 +449,8 @@ pub(crate) fn apply_sequenced(
                 let rotation = record.policy.holds(sender, "space:admin");
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
             }
-            crate::andon::ANDON_CONTROL if !history_only => {
-                crate::andon::apply(ctx.tx, record, sender, bytes)?;
+            crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL if !history_only => {
+                crate::andon::apply(ctx.tx, record, sender, name, bytes)?;
             }
             crate::approval::CEREMONY_CONTROL if !history_only => {
                 crate::approval::record_ceremony(
