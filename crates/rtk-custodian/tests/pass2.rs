@@ -1376,6 +1376,44 @@ async fn a_typed_session_performs_typed_uses_and_keeps_the_value_in_custody() {
     assert!(collected.echo.is_some());
 }
 
+/// The request guard (§7.11 scrubbing, §17.5) refuses what the tool sent when it carries the
+/// value, and only that: a short value that is also the pinned origin's port, or that a random
+/// placeholder could contain, never makes the session refuse a request without it. No session
+/// mints a placeholder that carries the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_value_refuses_only_requests_that_carry_it() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    let port = fake.origin.rsplit(':').next().unwrap().to_owned();
+    import(&custodian, &creator, &p, port.as_bytes(), env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut session =
+        LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    let leaked = format!("/resource?pin={port}");
+    assert_eq!(session.request(&fake.origin, &leaked).await, 403);
+    assert_eq!(fake.seen().len(), 1);
+    // A two-character value a 32-digit hexadecimal placeholder would often contain.
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    import(&custodian, &creator, &p, b"7f", env.now()).await;
+    let key = Cell::register(&custodian, env.now())
+        .await
+        .key
+        .verifying_key();
+    for _ in 0..60 {
+        let proxy = output_session(&custodian, p.handle, &clause.name, key, p.expires)
+            .await
+            .unwrap();
+        assert!(!proxy.info().placeholder.contains("7f"));
+    }
+}
+
 /// §7.11 Tier L: scrubbing compares the tool's output with the whole value at every place it
 /// could appear, so against a low-entropy value each of those comparisons counts against N_try
 /// and the rate. A candidate list in the tool's output is refused within N_try, with nothing

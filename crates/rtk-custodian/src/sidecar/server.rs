@@ -410,10 +410,6 @@ impl EgressProxy {
                     .map_err(|_| Error::failed("proxy CA certificate"))
             })
             .await??;
-        let placeholder = format!(
-            "rtk-placeholder-{}",
-            data_encoding::HEXLOWER.encode(&custodian.random::<16>())
-        );
         let value = custodian
             .open_envelope(
                 record
@@ -425,6 +421,17 @@ impl EgressProxy {
         let kind = record.bundle.policy.evidence.kind;
         let mut scrubber = credential_scrubber(&value, kind, route)?;
         let output_scrubber = credential_scrubber(&value, kind, route)?;
+        // The tool's requests carry the placeholder, and a request carrying the value is
+        // refused: the placeholder itself never carries it.
+        let placeholder = (0..16)
+            .map(|_| {
+                format!(
+                    "rtk-placeholder-{}",
+                    data_encoding::HEXLOWER.encode(&custodian.random::<16>())
+                )
+            })
+            .find(|placeholder| !output_scrubber.scrub(placeholder.as_bytes(), b"").1)
+            .ok_or_else(|| Error::denied("no placeholder distinct from the value"))?;
         scrubber.extend(placeholder.as_bytes());
         let info = ProxyInfo {
             address: listener
@@ -664,9 +671,18 @@ async fn request_use(
         body,
         placeholder: session.placeholder.clone(),
     };
-    // A request that carries the value, a component of it or an encoding of either is refused
-    // here, before any part of it leaves custody, and recorded as an echo (§7.11 scrubbing).
-    if session.output_scrubber.scrub(&request.encode()?, b"").1 {
+    // A request whose method, path, headers or body carries the value, a component of it or an
+    // encoding of either is refused here, before any part of it leaves custody, and recorded as
+    // an echo (§7.11 scrubbing). The origin and the placeholder are the session's own.
+    let carries = |bytes: &[u8]| session.output_scrubber.scrub(bytes, b"").1;
+    if carries(request.method.as_bytes())
+        || carries(request.path.as_bytes())
+        || request
+            .headers
+            .iter()
+            .any(|(name, value)| carries(name.as_bytes()) || carries(value.as_bytes()))
+        || carries(&request.body)
+    {
         session
             .echoed
             .store(true, std::sync::atomic::Ordering::SeqCst);
