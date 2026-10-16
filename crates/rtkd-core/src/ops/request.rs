@@ -23,21 +23,26 @@ pub async fn dispatch(
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
             // The preferred request ID is selected on the first submission; it is not a
             // different logical intent when a retry supplies a fresh ID (§10.1, §10.3).
-            let intent = super::message::intent_digest(
-                operation,
-                &(
-                    input.space,
-                    input.thread,
-                    &input.operation,
-                    &input.args,
-                    &input.capability_ref,
-                    input.parent_request,
-                    input.deadline,
-                    input.wake,
-                    &input.targets,
-                    input.independently_reproducible_evidence,
-                ),
-            )?;
+            let fields = (
+                input.space,
+                input.thread,
+                &input.operation,
+                &input.args,
+                &input.capability_ref,
+                input.parent_request,
+                input.deadline,
+                input.wake,
+                &input.targets,
+            );
+            let intent = if input.independently_reproducible_evidence {
+                super::message::intent_digest(
+                    operation,
+                    &(fields, "independently-reproducible-evidence"),
+                )?
+            } else {
+                // Existing clients and persisted retry keys retain their original intent.
+                super::message::intent_digest(operation, &fields)?
+            };
             let previous = endpoint
                 .endpoint()
                 .request_submission(input.space, input.idempotency_key, intent)
