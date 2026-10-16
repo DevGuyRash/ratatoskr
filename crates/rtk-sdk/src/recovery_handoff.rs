@@ -3,7 +3,7 @@
 //! that confirmed it, sealed to that client's key: never serialized into an agent's API answer.
 use crate::endpoint::Ctx;
 use crate::store::kind;
-use crate::{Endpoint, Result, SdkError, TypedDecision};
+use crate::{Endpoint, RecoverySetupDecision, Result, SdkError, TypedDecision};
 use rtk_crypto::{HpkeEnvelope, VerifyingKey, X25519Public};
 use rtk_proto::{CeremonyConfirmation, Signed};
 use rtk_types::{DurationMs, Outcome, PrincipalId, ProposalId};
@@ -107,10 +107,10 @@ impl Endpoint {
             let proposal = crate::ceremony::pending(ctx.tx, id)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let (key, recipient) = match crate::ceremony::decision(&proposal)? {
-                TypedDecision::RecoverySetup {
+                TypedDecision::RecoverySetup(RecoverySetupDecision {
                     key,
                     recipient: Some(recipient),
-                } => (key, recipient),
+                }) => (key, recipient),
                 TypedDecision::FirstDeviceEnrollment(decision) => {
                     (decision.recovery_key, decision.recipient)
                 }
@@ -144,10 +144,10 @@ impl Endpoint {
             let principal = ctx.principal()?;
             let proposal = crate::ceremony::pending(ctx.tx, confirmation.statement.proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let TypedDecision::RecoverySetup {
+            let TypedDecision::RecoverySetup(RecoverySetupDecision {
                 key,
                 recipient: None,
-            } = crate::ceremony::decision(&proposal)?
+            }) = crate::ceremony::decision(&proposal)?
             else {
                 return Err(Outcome::PolicyDenied.into());
             };
@@ -168,7 +168,7 @@ fn setup(
 ) -> Result<rtk_proto::Proposal> {
     let proposal = crate::ceremony::proposal(
         principal,
-        &TypedDecision::RecoverySetup { key, recipient },
+        &TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }),
         ctx.now,
         ctx.now.saturating_add(DurationMs::from_days(1)),
     )?;

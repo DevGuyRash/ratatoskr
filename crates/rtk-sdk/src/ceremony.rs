@@ -69,12 +69,42 @@ pub enum TypedDecision {
     AcknowledgeEvidenceGap(EvidenceGapDecision),
     /// Local enrollment recovery handoff. Only the public recovery verifier and, when the code
     /// is released through an API, the key of the native client it is sealed to are rendered.
-    RecoverySetup {
-        key: rtk_crypto::VerifyingKey,
-        recipient: Option<rtk_crypto::X25519Public>,
-    },
+    RecoverySetup(RecoverySetupDecision),
     /// A human's first-device enrollment (§4.2, §20.1).
     FirstDeviceEnrollment(Box<crate::identity_ticket::FirstDeviceDecision>),
+}
+
+/// What a recovery-setup proposal releases: the code of the recovery signer `key` and, when the
+/// code is released through an API, the native client `recipient` it is sealed to. A proposal
+/// naming no client keeps the shape proposed before clients were named, with the same encoding
+/// and so the same proposal ID; both shapes are read (`rtk_broker::wire::compat`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecoverySetupDecision {
+    /// The recovery signer's public key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// The native client the code is sealed to, when it is released through an API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<rtk_crypto::X25519Public>,
+}
+
+impl<'de> Deserialize<'de> for RecoverySetupDecision {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            key: rtk_crypto::VerifyingKey,
+            #[serde(default)]
+            recipient: compat::Newer<Option<rtk_crypto::X25519Public>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(RecoverySetupDecision {
+            key: fields.key,
+            recipient: fields.recipient.0,
+        })
+    }
 }
 
 impl TypedDecision {
@@ -83,7 +113,7 @@ impl TypedDecision {
             TypedDecision::OutgoingInvitation { .. } => CeremonyClass::AirlockAsk,
             TypedDecision::SpaceFork { .. } => CeremonyClass::HumanApproval,
             TypedDecision::Identity(decision) => decision.class(),
-            TypedDecision::RecoverySetup { .. } | TypedDecision::FirstDeviceEnrollment(_) => {
+            TypedDecision::RecoverySetup(_) | TypedDecision::FirstDeviceEnrollment(_) => {
                 CeremonyClass::FirstDeviceEnrollment
             }
             TypedDecision::MentionPull { .. } => CeremonyClass::ConsentLoosening,
@@ -238,7 +268,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
         }
         TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
-        TypedDecision::RecoverySetup { key, recipient } => {
+        TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
             text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered. The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes())));
             text.push_str(&match recipient {
                 Some(recipient) => format!("It is released once, only to the native client whose key is {}, sealed to that key, and never through an agent's API answer.\n", hex(&recipient.to_bytes())),
