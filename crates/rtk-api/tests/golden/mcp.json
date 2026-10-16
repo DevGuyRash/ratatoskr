@@ -7023,7 +7023,7 @@
   },
   {
     "name": "confirm",
-    "description": "Verify a signed ceremony confirmation on an authenticated ceremony path.",
+    "description": "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.",
     "inputSchema": {
       "$defs": {
         "ConfirmRequest": {
@@ -7069,7 +7069,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.confirm/3:request",
+      "$id": "urn:ratatoskr:cli.json.confirm/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",

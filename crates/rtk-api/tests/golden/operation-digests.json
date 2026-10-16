@@ -180,10 +180,10 @@
     "schema": "cli.json.config.set/1"
   },
   "confirm": {
-    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
-    "request": "129fdaf7398a6e44503addd9d652398c2fa5eef42541690619cbc860c5591243",
-    "response": "a9fbdb780ea010b403cc73d9dcb8ecc2a63757764f7dcaf9563378138fd8e652",
-    "schema": "cli.json.confirm/3"
+    "outcomes": "93c0a6a74697f2dd5e0974c3cf1adcb6b9fd867487e1a894fa4561edf7bba420",
+    "request": "98e16a95a8b8478cfefa07048d1319f3d5cb522eb0d5733ba4cbb9e73b881fa4",
+    "response": "fc053ab9050cef65f5b632273ee2a961880d4121a8d5252840ae806ccb2b7ffc",
+    "schema": "cli.json.confirm/4"
   },
   "consent.answer": {
     "outcomes": "93c0a6a74697f2dd5e0974c3cf1adcb6b9fd867487e1a894fa4561edf7bba420",

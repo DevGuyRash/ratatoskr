@@ -418,7 +418,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.confirm/3"
+    "schema": "cli.json.confirm/4"
   },
   "consent.answer": {
     "operation": "consent.answer",

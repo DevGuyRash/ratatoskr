@@ -264,6 +264,7 @@ impl OperationSpec {
                 | ControllerVeto
                 | ControllerRevert
                 | IdentityVeto
+                | Confirm
         ) {
             result.push(F::DurablyQueued);
         }
@@ -616,7 +617,7 @@ catalogue! {
     Result: "result", 2, ResultRequest => RequestView, Request, false, "Return a typed result under the current claim.";
     Accept: "accept", 2, AcceptRequest => RequestView, Request, false, "Accept a result with signed, referenced evidence.";
     Approve: "approve", 2, ApproveRequest => ProposalView, Write, false, "Propose or submit an approval; absent ceremony returns a proposal ID.";
-    Confirm: "confirm", 3, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path.";
+    Confirm: "confirm", 4, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.";
     ProposalGet: "proposal.get", 2, ProposalRequest => ProposalView, Read, false, "Fetch typed fields for local ceremony rendering.";
     Reconcile: "reconcile", 4, ReconcileRequest => Committed, Request, false, "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.";
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
