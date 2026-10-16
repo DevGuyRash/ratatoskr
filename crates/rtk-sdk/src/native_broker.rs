@@ -27,6 +27,7 @@ pub(crate) async fn outbox_frame(
                 adds: Vec::new(),
                 removes: Vec::new(),
                 welcome: Vec::new(),
+                rotation: None,
             };
             match *purpose {
                 crate::space::CommitPurpose::Add {
@@ -55,6 +56,7 @@ pub(crate) async fn outbox_frame(
                 }
                 crate::space::CommitPurpose::Remove { device } => commit.removes.push(device),
                 crate::space::CommitPurpose::Update => {}
+                crate::space::CommitPurpose::Rotate(rotation) => commit.rotation = Some(rotation),
             }
             Frame::wrap(corr, &commit).map_err(SdkError::from)
         })

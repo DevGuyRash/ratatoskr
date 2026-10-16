@@ -202,7 +202,7 @@ impl Endpoint {
                     device: ctx.inner.device,
                     public: key.public_key(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -268,7 +268,7 @@ impl Endpoint {
                     issuer: ctx.inner.device,
                     shares,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -388,7 +388,7 @@ pub(crate) fn seal_join_request_ctx(
             note,
             expires: ctx.now.saturating_add(DurationMs::from_days(14)),
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     let aad = rtk_codec::to_vec(&(key.clone(), requester, device))?;
     let envelope = rtk_crypto::hpke_seal(

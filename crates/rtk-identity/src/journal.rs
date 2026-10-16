@@ -311,6 +311,14 @@ pub enum DeviceSetChange {
         /// The key that signed it.
         signer: rtk_crypto::VerifyingKey,
     },
+    /// A device rotated its key, the new one signed by the old (§4.5): continuity of the
+    /// holder, shown to members as a low-key event.
+    KeyRotated {
+        /// The principal.
+        principal: PrincipalId,
+        /// The rotation, signed by the device's previous key.
+        rotation: crate::rotation::DeviceKeyRotation,
+    },
     /// The recovery signer rotated, with its previous key and an active device's approval.
     RecoveryRotated {
         /// The rotation, signed by the previous recovery signer.
@@ -328,6 +336,7 @@ impl DeviceSetChange {
         match self {
             Self::Admitted { certificate, .. } => certificate.statement.principal,
             Self::Removed { removal, .. } => removal.statement.principal,
+            Self::KeyRotated { principal, .. } => *principal,
             Self::RecoveryRotated { rotation, .. } => rotation.statement.principal,
         }
     }

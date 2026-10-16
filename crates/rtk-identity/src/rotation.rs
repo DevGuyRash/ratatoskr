@@ -85,6 +85,15 @@ impl DeviceKeyRotation {
     }
 }
 
+/// What members see of a device-key rotation (§4.5): a low-key event, never a silent one. The
+/// old key's signature proves the same holder, not that the rotation is legitimate.
+pub fn rotation_text(principal_name: &str, rotation: &DeviceKeyRotation) -> String {
+    format!(
+        "{principal_name} rotated the key of device {}; its previous key signed the new one.",
+        rotation.device
+    )
+}
+
 /// Custodian-key rotation authorization. Slice counters move with the envelope. Both certificates
 /// are verified under the device certificate before counters are released to the custodian.
 #[derive(Clone, Debug, PartialEq, Eq)]

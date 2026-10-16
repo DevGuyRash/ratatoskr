@@ -186,6 +186,7 @@ impl Fixture {
                 recovery_binding: None,
                 recovery_changes: vec![],
                 removals: vec![],
+                rotations: Vec::new(),
                 kt: vec![rtk_sdk::KtProof {
                     checkpoint,
                     lookup: *lookup,

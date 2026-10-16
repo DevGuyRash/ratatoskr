@@ -14,9 +14,9 @@ pub enum IdentityDecision {
         invitation: rtk_identity::LinkInvitation,
         offer: Signed<rtk_identity::LinkOffer>,
     },
-    RotateDevice {
-        device: DeviceId,
-    },
+    /// Rotate the key of this device (§4.5): only the device holding the key signs over its
+    /// replacement.
+    RotateDevice { device: DeviceId },
     /// Replace lost devices of this principal with a device this device admitted (§4.6, first
     /// loss case): the lost devices are removed and the replacement is announced in an
     /// objection window.
@@ -53,7 +53,7 @@ impl IdentityDecision {
                 rtk_identity::link_comparison(invitation, &offer.statement),
             ),
             Self::RotateDevice { device } => format!(
-                "Replace the key of device {device} for principal {owner}. The replacement must be admitted to the authenticated device set and each space before receiving new content.\n"
+                "Rotate the key of device {device} of principal {owner}. Its current key signs the new one, which replaces it in every space the device belongs to and in key transparency. Members see the rotation: the old key's signature proves the same holder, not that the rotation is legitimate.\n"
             ),
             Self::Recover {
                 principal,
@@ -185,7 +185,7 @@ impl Endpoint {
                     device,
                     removed_at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             ctx.tx
                 .put("pending-device-removal", device.as_bytes(), &removal)?;
@@ -210,7 +210,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             rtk_identity::revocation_effects(&record)?;
-            removal.verify(&ctx.inner.keys.verifying_key())?;
+            removal.verify(&ctx.inner.keys().verifying_key())?;
             let mut facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
             if !facts
                 .removals
@@ -220,7 +220,7 @@ impl Endpoint {
                 facts.removals.push(crate::facts::DeviceRemoval {
                     after_certificates: facts.chain.len(),
                     removal: removal.clone(),
-                    signer: ctx.inner.keys.verifying_key(),
+                    signer: ctx.inner.keys().verifying_key(),
                 });
                 facts.device_set(ctx.now)?;
                 ctx.tx
@@ -229,7 +229,7 @@ impl Endpoint {
                     ctx,
                     rtk_identity::DeviceSetChange::Removed {
                         removal,
-                        signer: ctx.inner.keys.verifying_key(),
+                        signer: ctx.inner.keys().verifying_key(),
                     },
                 )?;
             }
@@ -440,7 +440,8 @@ impl Endpoint {
                         })
                 }
                 IdentityDecision::RotateDevice { device } => {
-                    crate::facts::principal_of(ctx.tx, *device) == Some(principal)
+                    *device == ctx.inner.device
+                        && crate::facts::principal_of(ctx.tx, *device) == Some(principal)
                 }
                 IdentityDecision::BindKey { statement, .. } => {
                     statement.statement.principal == principal

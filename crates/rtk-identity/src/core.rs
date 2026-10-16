@@ -118,6 +118,20 @@ impl Device {
         self.current_key
     }
 
+    /// The certificate as it stands after every authenticated continuity rotation (§4.5): the
+    /// admitted certificate until the device rotates its key; then the same certificate naming
+    /// the current key, admitted by the device itself, whose previous key signed the rotation.
+    pub fn current_certificate(&self) -> DeviceCertificate {
+        if self.current_key == self.certificate.device_key {
+            return self.certificate.clone();
+        }
+        DeviceCertificate {
+            device_key: self.current_key,
+            admitted_by: Admitter::Device(self.certificate.device),
+            ..self.certificate.clone()
+        }
+    }
+
     /// The endpoint's registered monotonic generation.
     pub fn generation(&self) -> Generation {
         self.generation

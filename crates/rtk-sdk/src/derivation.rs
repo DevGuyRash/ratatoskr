@@ -254,7 +254,7 @@ pub(crate) fn seed_fork(
                             .map(|ceiling| ctx.now.saturating_add(ceiling))
                     },
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::effect::record_disclosure(ctx.tx, &intent)?;
             let main = crate::space::load(ctx.tx, source)?.main_thread;
@@ -279,7 +279,7 @@ pub(crate) fn seed_fork(
         )?;
         let burn = manifest.burn.clone();
         let content = DerivedContent {
-            manifest: Signed::sign(manifest, ctx.inner.keys.signing())?,
+            manifest: Signed::sign(manifest, ctx.inner.keys().signing())?,
             payloads,
         };
         let mut compose = Compose::new(
@@ -549,7 +549,7 @@ impl ExternalSystem for ExportSystem {
                 let retained = manifest.retention;
                 let burn = manifest.burn.clone();
                 let content = DerivedContent {
-                    manifest: Signed::sign(manifest, ctx.inner.keys.signing())?,
+                    manifest: Signed::sign(manifest, ctx.inner.keys().signing())?,
                     payloads,
                 };
                 let mut compose = Compose::new(

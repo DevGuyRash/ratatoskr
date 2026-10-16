@@ -152,7 +152,7 @@ pub(crate) fn checkpoint(
             epoch_authenticator,
             signer: ctx.inner.device,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?)
 }
 

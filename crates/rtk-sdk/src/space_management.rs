@@ -204,7 +204,7 @@ fn plan_named(
             creator_device: ctx.inner.device,
             digest: space::policy_digest(&planned.policy)?,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     Ok(planned)
 }
@@ -238,7 +238,7 @@ impl Endpoint {
             if invitation.statement.inviter != ctx.principal()? {
                 return Err(Outcome::PolicyDenied.into());
             }
-            invitation.verify(&ctx.inner.keys.verifying_key())?;
+            invitation.verify(&ctx.inner.keys().verifying_key())?;
             let proposal = crate::ceremony::proposal(
                 invitation.statement.invitee,
                 &crate::TypedDecision::OutgoingInvitation {
@@ -482,7 +482,7 @@ impl Endpoint {
                     creator_device: ctx.inner.device,
                     digest: space::policy_digest(&next)?,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             let change = Change {
                 base,
@@ -505,7 +505,8 @@ impl Endpoint {
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
                 let header = crate::outbox::commit_header(ctx, &mut record)?;
-                let signer = ctx.inner.keys.mls();
+                let keys = ctx.inner.keys();
+                let signer = keys.mls();
                 let commit = with_mls(ctx, |p, v| {
                     Ok(Group::from_space(space).update_policy(p, signer, &header, &group, v)?)
                 })?;
@@ -869,9 +870,14 @@ impl Endpoint {
                 let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                     return Err(Outcome::PolicyDenied.into());
                 };
+                let mut rotation = None;
                 let (adds, removes, welcome) = match *purpose {
                     space::CommitPurpose::Remove { device } => (vec![], vec![device], vec![]),
                     space::CommitPurpose::Update => (vec![], vec![], vec![]),
+                    space::CommitPurpose::Rotate(ref rotated) => {
+                        rotation = Some(rotated.clone());
+                        (vec![], vec![], vec![])
+                    }
                     space::CommitPurpose::Add {
                         ref consent,
                         ref welcome,
@@ -901,6 +907,7 @@ impl Endpoint {
                     adds,
                     removes,
                     welcome,
+                    rotation,
                 }))
             })
             .await?;
@@ -1170,6 +1177,7 @@ pub(crate) async fn self_remove_frame(
                     adds: vec![],
                     removes: vec![device],
                     welcome: vec![],
+                    rotation: None,
                 },
             )
             .map_err(SdkError::from)

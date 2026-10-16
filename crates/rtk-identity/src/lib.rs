@@ -109,7 +109,7 @@ pub use recovery::{
 pub use rotation::{
     CustodianKeyRotation, DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind,
     RevocationEffects, RevocationRecord, RevocationTarget, StatementStatus, classify_statement,
-    require_role, revocation_effects, role_allowed, verify_openpgp_binding_evidence,
+    require_role, revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
 };
 pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};

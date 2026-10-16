@@ -216,7 +216,8 @@ impl Endpoint {
             // The enrolling device generates the principal's recovery signer (§4.2, §4.6); its
             // code is handed to the human through a ceremony.
             let (recovery_key, _) = crate::recovery_handoff::generate(ctx, principal)?;
-            let key = ctx.inner.keys.signing();
+            let keys = ctx.inner.keys();
+            let key = keys.signing();
             let ceremony = match ticket.mode {
                 EnrollmentMode::HumanFirstDevice => {
                     let decision =
@@ -435,6 +436,7 @@ impl Endpoint {
                 recovery_changes: Vec::new(),
                 kt: Vec::new(),
                 removals: Vec::new(),
+                rotations: Vec::new(),
             };
             crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
             let approval = LinkApproval {

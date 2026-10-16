@@ -76,6 +76,7 @@ impl RawDevice {
             recovery_changes: Vec::new(),
             kt: vec![pki.kt(certificate.statement.clone())],
             removals: Vec::new(),
+            rotations: Vec::new(),
         };
         let mut supported: BTreeSet<CapabilityId> = rtk_proto::mandatory()
             .map(|def| def.capability_id())

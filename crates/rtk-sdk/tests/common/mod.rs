@@ -483,6 +483,7 @@ impl Member {
             recovery_changes: Vec::new(),
             kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
             removals: Vec::new(),
+            rotations: Vec::new(),
         };
         endpoint.record_principal(facts.clone()).await.unwrap();
         pki.install_posture(&endpoint).await;

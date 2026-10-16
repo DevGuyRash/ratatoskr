@@ -576,7 +576,7 @@ impl Endpoint {
                     device,
                     confirmed_at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await

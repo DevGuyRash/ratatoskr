@@ -106,7 +106,7 @@ impl Endpoint {
                     retention,
                     expires,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await

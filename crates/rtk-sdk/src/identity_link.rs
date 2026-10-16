@@ -71,7 +71,7 @@ pub(crate) fn complete_link(
 ) -> Result<LinkApproval> {
     let identity = ctx.identity()?;
     let principal = identity.certificate.statement.principal;
-    let own_key = ctx.inner.keys.verifying_key();
+    let own_key = ctx.inner.keys().verifying_key();
     if invitation.principal != principal
         || invitation.approving_device != ctx.inner.device
         || invitation.approving_key != own_key
@@ -106,7 +106,7 @@ pub(crate) fn complete_link(
             admitted_by: Admitter::Device(ctx.inner.device),
             issued_at: ctx.now,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     set.admit_certificate_linked(certificate.clone(), &own_key, &approved, ctx.now)?;
     let entry = ChainEntry {
@@ -168,7 +168,7 @@ impl Endpoint {
                 principal: identity.certificate.statement.principal,
                 org: identity.credential.statement.org,
                 approving_device: ctx.inner.device,
-                approving_key: ctx.inner.keys.verifying_key(),
+                approving_key: ctx.inner.keys().verifying_key(),
                 nonce: ctx.random::<32>(),
                 expires: ctx.now.saturating_add(INVITATION_LIFETIME),
             };
@@ -195,10 +195,10 @@ impl Endpoint {
                 LinkOffer {
                     invitation: invitation.digest()?,
                     device: ctx.inner.device,
-                    device_key: ctx.inner.keys.verifying_key(),
+                    device_key: ctx.inner.keys().verifying_key(),
                     nonce: ctx.random::<32>(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             let code = rtk_identity::link_comparison(&invitation, &offer.statement);
             ctx.tx

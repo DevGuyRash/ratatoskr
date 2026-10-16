@@ -180,6 +180,31 @@ fn entries(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<Journal
     Ok(entries)
 }
 
+/// `facts` with only the device-key rotations its principal's identity journal holds here
+/// (this endpoint's own journal for its own principal, the entries read or received for any
+/// other): what KT publishes follows the journal, so a rotation members learned in a space ahead
+/// of it is published once it is journaled, after every space carries the new key (§4.5).
+pub(crate) fn journaled_rotations(
+    tx: &Tx<'_>,
+    mut facts: crate::PrincipalFacts,
+    own: bool,
+) -> Result<crate::PrincipalFacts> {
+    let journaled: Vec<rtk_identity::DeviceKeyRotation> = entries(tx, facts.principal(), own)?
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+                rotation,
+                ..
+            })) => Some(rotation),
+            _ => None,
+        })
+        .collect();
+    facts
+        .rotations
+        .retain(|record| journaled.contains(&record.rotation));
+    Ok(facts)
+}
+
 /// Replay `principal`'s identity journal at `ctx.now`: this endpoint's own journal for its own
 /// principal, the notices it received for any other principal it shares a space with.
 pub(crate) fn state_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<IdentityState> {
@@ -465,6 +490,19 @@ pub(crate) fn apply_device_set(ctx: &Ctx<'_>, change: &DeviceSetChange) -> Resul
                 after_certificates: facts.chain.len(),
                 removal: removal.clone(),
                 signer: *signer,
+            });
+        }
+        DeviceSetChange::KeyRotated { rotation, .. } => {
+            if facts
+                .rotations
+                .iter()
+                .any(|held| held.rotation == *rotation)
+            {
+                return Ok(());
+            }
+            facts.rotations.push(crate::facts::KeyRotationRecord {
+                after_certificates: facts.chain.len(),
+                rotation: rotation.clone(),
             });
         }
         DeviceSetChange::RecoveryRotated {
@@ -769,7 +807,7 @@ impl Endpoint {
                         principal: ctx.principal()?,
                         change: target,
                     },
-                    ctx.inner.keys.signing(),
+                    ctx.inner.keys().signing(),
                 )?;
                 Ok((IdentityRecord::DeviceVeto(veto), target))
             })

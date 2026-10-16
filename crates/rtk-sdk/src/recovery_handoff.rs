@@ -62,7 +62,7 @@ impl Endpoint {
                             key,
                             bound_at: ctx.now,
                         },
-                        ctx.inner.keys.signing(),
+                        ctx.inner.keys().signing(),
                     )?);
                     facts.device_set(ctx.now)?;
                     ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;

@@ -35,8 +35,9 @@ fn attribute(
     })
 }
 
-/// The principal's active device certificates in device order, so devices that learned of
-/// additions in different orders publish the same entry. A device the log lists that this
+/// The principal's active device certificates in device order, each naming the key its
+/// journaled rotations moved it to (§4.5), so devices that learned of additions in different
+/// orders publish the same entry. A device the log lists that this
 /// endpoint has not learned of yet (another device linked it, a recovery admitted it) stays
 /// listed: only a removal this endpoint verified takes a device out.
 fn active_devices(
@@ -48,10 +49,10 @@ fn active_devices(
     let mut devices: Vec<_> = facts
         .chain
         .iter()
-        .map(|entry| entry.certificate.statement.clone())
-        .filter(|certificate| {
-            set.device(certificate.device)
-                .is_some_and(|device| device.is_active())
+        .filter_map(|entry| {
+            set.device(entry.certificate.statement.device)
+                .filter(|device| device.is_active())
+                .map(rtk_identity::Device::current_certificate)
         })
         .collect();
     devices.extend(
@@ -129,6 +130,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let facts = crate::identity_journal::journaled_rotations(ctx.tx, facts, false)?;
             let entry = KtEntry {
                 principal,
                 devices: active_devices(&facts, current.as_ref(), ctx.now)?,
@@ -171,6 +173,7 @@ impl Endpoint {
             let principal = identity.certificate.statement.principal;
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let facts = crate::identity_journal::journaled_rotations(ctx.tx, facts, true)?;
             let devices = active_devices(&facts, current.as_ref(), ctx.now)?;
             let controller_set = match identity.credential.statement.controller_set {
                 Some(_) => later_set(

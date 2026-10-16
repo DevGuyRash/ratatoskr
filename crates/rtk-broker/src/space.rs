@@ -921,7 +921,7 @@ where
                 }
             }
             Command::Member { caller, reply } => {
-                let _ = reply.send(self.member(&caller).map(|entry| Recipient {
+                let _ = reply.send(self.reader(&caller).map(|entry| Recipient {
                     device: caller.device,
                     principal: entry.principal,
                     joined_at: entry.joined_at,
@@ -1093,6 +1093,23 @@ where
             .members
             .get(&caller.device)
             .filter(|entry| entry.principal == caller.principal && entry.key() == caller.key)
+            .ok_or_else(BrokerError::not_found)
+    }
+
+    /// The caller's roster entry for reading the space: a member, or a device whose sequenced
+    /// rotation moved it off the key its session still authenticates (§4.5), which learns from
+    /// the space that its rotation landed. Nothing else is open to the previous key.
+    fn reader(&self, caller: &Caller) -> BrokerResult<&RosterEntry> {
+        if !self.exists() {
+            return Err(BrokerError::not_found());
+        }
+        self.roster
+            .members
+            .get(&caller.device)
+            .filter(|entry| {
+                entry.principal == caller.principal
+                    && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
+            })
             .ok_or_else(BrokerError::not_found)
     }
 
@@ -1273,6 +1290,7 @@ where
                     principal: caller.principal,
                     certificate: caller.certificate.clone(),
                     joined_at: Seq(0),
+                    rotated_from: None,
                 },
             );
             state.roster_version = state.roster_version.saturating_add(1);
@@ -2267,6 +2285,31 @@ where
         } else if !commit.welcome.is_empty() {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
+        // A rotation commit installs the committer's new key in its own leaf, and nothing else:
+        // its previous key signed the rotation, and the certificate naming the new key is the
+        // committer's certificate with that key, admitted by the device itself and signed by
+        // the new key (§4.5).
+        if let Some(rotated) = &commit.rotation {
+            let entry = self.member(&caller)?;
+            let rotation = &rotated.rotation;
+            let expected = rtk_proto::DeviceCertificate {
+                device_key: rotation.new_key,
+                admitted_by: rtk_proto::Admitter::Device(caller.device),
+                ..entry.certificate.statement.clone()
+            };
+            if !commit.adds.is_empty()
+                || !commit.removes.is_empty()
+                || rotation.device != caller.device
+                || rotation.old_key != entry.key()
+                || rotated.certificate.statement != expected
+            {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            rotation
+                .verify()
+                .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
+            rotated.certificate.verify(&rotation.new_key)?;
+        }
         let mut removed = BTreeSet::new();
         for device in &commit.removes {
             let Some(entry) = self.roster.members.get(device) else {
@@ -2308,6 +2351,7 @@ where
                 return Err(BrokerError::Overloaded { retry_after });
             }
         };
+        let rotated = commit.rotation.map(|rotated| rotated.certificate);
         let record = LogRecord::Commit(CommitRecord {
             header: commit.header,
             mls: commit.mls,
@@ -2332,12 +2376,19 @@ where
                         principal: cert.statement.principal,
                         certificate: cert.clone(),
                         joined_at: acceptance.seq,
+                        rotated_from: None,
                     },
                 );
             }
             for device in &c.removes {
                 roster.members.remove(device);
             }
+        }
+        if let Some(certificate) = rotated
+            && let Some(entry) = roster.members.get_mut(&caller.device)
+        {
+            entry.rotated_from = Some(entry.key());
+            entry.certificate = certificate;
         }
         roster.epoch = envelope.epoch.saturating_add(1);
         let mut next = state;
@@ -2376,7 +2427,7 @@ where
         caller: Caller,
         subscriber: Subscriber,
     ) -> BrokerResult<Subscribed> {
-        let entry = self.member(&caller)?;
+        let entry = self.reader(&caller)?;
         let recipient = Recipient {
             device: caller.device,
             principal: entry.principal,

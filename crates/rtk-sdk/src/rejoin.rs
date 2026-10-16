@@ -371,7 +371,8 @@ impl Endpoint {
             if record.state != SpaceState::Rejoining {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            let signer = ctx.inner.keys.mls();
+            let keys = ctx.inner.keys();
+            let signer = keys.mls();
             let cert = identity.certificate.statement.clone();
             let (key_package, reference) = with_mls(ctx, |p, v| {
                 let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
@@ -384,7 +385,7 @@ impl Endpoint {
                     inviter_principal: readmitter,
                     expiry: ctx.now.saturating_add(DurationMs::from_hours(1)),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             ctx.tx.put(
                 kind::JOIN,

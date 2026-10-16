@@ -2352,3 +2352,336 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }
+
+/// Send `text` in `space` through a daemon's local API.
+async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
+    reported(
+        api.call::<ops::MessageSend>(&MessageSendRequest {
+            space,
+            thread: None,
+            text: text.into(),
+            idempotency_key: rtk_types::RequestId::from_bytes([key; 16]),
+            reply_to: None,
+            quote: None,
+            mentions: vec![],
+            refs: vec![],
+            attachments: vec![],
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: vec![],
+            retention: None,
+            burn: None,
+            derivative_policy: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+}
+
+/// Wait until a daemon finds `text` in `space`.
+async fn heard(api: &api::Api, space: rtk_types::SpaceId, text: &str) {
+    let search = SearchRequest {
+        space: Some(space),
+        query: text.into(),
+        page: PageRequest {
+            space: Some(space),
+            cursor: None,
+            limit: 10,
+        },
+    };
+    until(async || {
+        !api::completed(api.call::<ops::MessageSearch>(&search).await)
+            .items
+            .is_empty()
+    })
+    .await;
+}
+
+/// §4.5: a device rotates its key. Its current key signs the new one; every space it belongs to
+/// takes the new key into the device's leaf, and members are shown the rotation as a low-key
+/// event; the rotation is journaled and KT lists the device's certificate with the new key, no
+/// longer the old one. The device goes on with the new key, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_rotates_its_key_through_its_spaces_and_kt() {
+    let mut f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let device = f.members[0].device();
+    let old = f.devices[0].verifying_key();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    say(&a, f.space, "said before the rotation", 1).await;
+    heard(&b, f.space, "said before the rotation").await;
+
+    // Only the device that holds a key rotates it.
+    reported(
+        b.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::PolicyDenied,
+    );
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let new = f.members[0].endpoint().device_key();
+    assert_ne!(new, old, "the device acts with its new key");
+
+    // KT lists the device's certificate naming the new key, which the old key does not match.
+    let client = f.members[1].sequencer().await.unwrap();
+    let current: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    let listed: Vec<_> = current
+        .entry
+        .unwrap()
+        .devices
+        .into_iter()
+        .filter(|certificate| certificate.device == device)
+        .collect();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].device_key, new);
+
+    // The member was shown the rotation: the old key signed the new one.
+    let rotations = f.members[1]
+        .endpoint()
+        .device_rotations(principal)
+        .await
+        .unwrap();
+    assert_eq!(rotations.len(), 1);
+    let rotation = &rotations[0];
+    assert_eq!(
+        (rotation.device, rotation.old_key, rotation.new_key),
+        (device, old, new)
+    );
+    rotation.verify().unwrap();
+    let shown = rtk_identity::rotation_text(&principal.to_string(), rotation);
+    let mut seen = false;
+    for entry in f.members[1].endpoint().history(f.space).await.unwrap() {
+        if entry.sender == principal
+            && entry.kind == rtk_types::Kind::Control
+            && let Reply::Completed { result } = b
+                .call::<ops::MessageRead>(&MessageRequest {
+                    message: entry.message,
+                })
+                .await
+                .reply
+        {
+            seen |= result.text.as_deref() == Some(shown.as_str());
+        }
+    }
+    assert!(seen, "the space shows the rotation as an event");
+
+    // Both sides go on in the space: the rotated device's message and the member's.
+    say(&a, f.space, "said with the new key", 2).await;
+    heard(&b, f.space, "said with the new key").await;
+    say(&b, f.space, "said to the rotated device", 3).await;
+    heard(&a, f.space, "said to the rotated device").await;
+
+    // Restarted, the device opens with its new key and goes on with it.
+    a.close().await;
+    let placeholder = f.members[2].clone();
+    drop(std::mem::replace(&mut f.members[0], placeholder));
+    let runtime = Arc::new(
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match EndpointRuntime::open(f.dirs[0].path()).await {
+                    Ok(runtime) => break runtime,
+                    // The stopped daemon's broker session lets go of the key store as its task
+                    // winds down.
+                    Err(error) if error.outcome() == Outcome::Failed => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) => panic!("reopening the rotated device: {error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!(runtime.endpoint().device_key(), new);
+    support::synchronize(
+        runtime.endpoint(),
+        &f.broker_signer,
+        &f.feeds,
+        &f.dirs[0].path().join("broker").join("evidence.db"),
+    )
+    .await;
+    runtime.start_remote_broker(&f.address).await.unwrap();
+    f.members[0] = runtime.clone();
+    let a = api::Api::start(f.dirs[0].path(), runtime).await;
+    say(&a, f.space, "said after a restart", 4).await;
+    heard(&b, f.space, "said after a restart").await;
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+/// §4.5 with §4.1: a device another device of its principal admitted rotates its key. The device
+/// holds no identity-authority key: the principal's identity authority (the first device's
+/// daemon here) reads the rotation from the principal's journal and publishes the certificate
+/// naming the new key in KT, through which the broker then authenticates the device; KT no
+/// longer lists the old key. A member of the device's space is shown the rotation and reads what
+/// the device says with its new key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_linked_device_rotates_its_key_and_authenticates_with_it_through_kt() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    let device = d_runtime.device();
+    let controllers = f.members[0].endpoint().controller_set().await.unwrap();
+    let now = d_runtime.endpoint().now();
+    let third = f.members[2].principal();
+    d_runtime
+        .endpoint()
+        .record_principal(f.members[0].endpoint().identity_facts(third).await.unwrap())
+        .await
+        .unwrap();
+    f.members[2]
+        .endpoint()
+        .record_principal(
+            d_runtime
+                .endpoint()
+                .identity_facts(principal)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    for (endpoint, device) in [
+        (d_runtime.endpoint(), device),
+        (f.members[2].endpoint(), device),
+    ] {
+        endpoint
+            .record_posture(posture(&f, principal, device, &controllers, now))
+            .await
+            .unwrap();
+    }
+    support::synchronize(
+        d_runtime.endpoint(),
+        &f.broker_signer,
+        &f.feeds,
+        &f.dirs[0].path().join("broker").join("evidence.db"),
+    )
+    .await;
+    let space = d_runtime
+        .endpoint()
+        .create_space(
+            d_runtime
+                .release_template(rtk_policy::SpaceTemplate::Team)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    d_runtime.publish_space(space).await.unwrap();
+    admit(&d_runtime, &f.members[2], space, third).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+
+    let proposal = proposed(
+        d.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&d, d_runtime.endpoint(), &d_key, proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    // Until KT lists the new certificate the device goes on with its old key.
+    assert_eq!(d_runtime.endpoint().device_key(), d_key.verifying_key());
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let new = d_runtime.endpoint().device_key();
+    assert_ne!(new, d_key.verifying_key());
+    let client = f.members[2].sequencer().await.unwrap();
+    let current: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    let devices = current.entry.unwrap().devices;
+    assert!(
+        devices
+            .iter()
+            .any(|certificate| certificate.device == device && certificate.device_key == new)
+    );
+    assert!(
+        !devices
+            .iter()
+            .any(|certificate| certificate.device_key == d_key.verifying_key())
+    );
+
+    say(&d, space, "said by the linked device with its new key", 5).await;
+    heard(&c, space, "said by the linked device with its new key").await;
+    let rotations = f.members[2]
+        .endpoint()
+        .device_rotations(principal)
+        .await
+        .unwrap();
+    assert!(rotations.iter().any(|rotation| rotation.device == device
+        && rotation.old_key == d_key.verifying_key()
+        && rotation.new_key == new));
+    c.close().await;
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+/// §4.5: what KT publishes follows the principal's journal. A rotation a member learned in a
+/// space ahead of it (while the device's other spaces still take the new key, the broker must
+/// keep authenticating the old one) is not published by the identity authority until it is
+/// journaled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kt_lists_a_rotated_key_only_once_the_rotation_is_journaled() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let device = f.members[0].device();
+    let member = f.members[1].endpoint();
+    let next = SigningKey::generate(&mut SeededRng::from_u64(83), KeyClass::Device);
+    let mut facts = member.identity_facts(principal).await.unwrap();
+    facts.rotations.push(rtk_sdk::KeyRotationRecord {
+        after_certificates: facts.chain.len(),
+        rotation: rtk_identity::DeviceKeyRotation::sign(
+            device,
+            &f.devices[0],
+            next.verifying_key(),
+            member.now(),
+        )
+        .unwrap(),
+    });
+    member.record_principal(facts).await.unwrap();
+    assert_eq!(
+        member.device_rotations(principal).await.unwrap().len(),
+        1,
+        "the member holds the rotation"
+    );
+    let entry = member
+        .principal_kt_entry(principal, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let listed: Vec<_> = entry
+        .devices
+        .iter()
+        .filter(|certificate| certificate.device == device)
+        .collect();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].device_key, f.devices[0].verifying_key());
+    f.close().await;
+}

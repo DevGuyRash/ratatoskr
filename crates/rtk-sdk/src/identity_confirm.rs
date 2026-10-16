@@ -4,7 +4,8 @@
 //! confirmation over exactly its rendering, signed on a separated channel by an active device
 //! of the principal. Completion then performs the decision: a link admits the new device; a
 //! recovery removes the lost devices journal-first and announces the replacement in an
-//! objection window; a key binding or revocation goes to the principal's identity journal.
+//! objection window; a key binding or revocation goes to the principal's identity journal; a
+//! device-key rotation goes to every space of the device and to the journal.
 
 use rtk_identity::{
     AnnouncementSigner, IdentityRecord, LinkApproval, RecoveryAnnouncement, RecoveryEventKind,
@@ -36,6 +37,10 @@ pub enum IdentityOutcome {
     Bound(ControllerWrite),
     /// The binding was revoked.
     Revoked,
+    /// This device's new key is in its leaf in every space it is active in and its rotation is
+    /// in the principal's identity journal; the device takes the new key into use once KT
+    /// lists the certificate naming it.
+    Rotated,
 }
 
 /// A confirmed decision whose remaining steps need the sequencer.
@@ -59,6 +64,8 @@ enum Action {
         rtk_proto::ControllerKeyId,
         rtk_identity::BindingRevocationProof,
     ),
+    /// Carry this device's started key rotation through its spaces and into the journal.
+    Rotate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,12 +143,13 @@ impl Endpoint {
                     IdentityDecision::RevokeKey { key, proof, .. } => {
                         Confirmed::Pending(Action::Revoke(key, proof))
                     }
-                    // Replacing a device's key in place needs the endpoint's signing key, its
-                    // broker session certificate and its MLS leaf in every space to change
-                    // together, which this build cannot do.
-                    IdentityDecision::RotateDevice { .. } => {
-                        return Err(Outcome::CapabilityAbsent.into());
+                    // The new key is generated and signed over by the current one now; the
+                    // spaces, the journal and KT take it on in the steps that follow (§4.5).
+                    IdentityDecision::RotateDevice { device } if authorized.is_none() => {
+                        crate::device_rotation::start(ctx, device)?;
+                        Confirmed::Pending(Action::Rotate)
                     }
+                    IdentityDecision::RotateDevice { .. } => Confirmed::Pending(Action::Rotate),
                 };
                 match confirmed {
                     Confirmed::Done(_) => {
@@ -183,6 +191,10 @@ impl Endpoint {
             Action::Revoke(key, proof) => {
                 self.revoke_external_key(client, key, proof).await?;
                 IdentityOutcome::Revoked
+            }
+            Action::Rotate => {
+                self.rotate_device_key(client).await?;
+                IdentityOutcome::Rotated
             }
         };
         // The sequencer has the result: the authorized steps are complete and the decision is
@@ -264,7 +276,7 @@ impl Endpoint {
                         // The confirmation's time, so a retried announcement is the same event.
                         proposed_at,
                     },
-                    ctx.inner.keys.signing(),
+                    ctx.inner.keys().signing(),
                 )?)
             })
             .await?;

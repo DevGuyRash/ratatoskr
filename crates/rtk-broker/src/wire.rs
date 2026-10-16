@@ -173,6 +173,21 @@ pub struct MembershipCommit {
     /// The Welcome for the added devices (required exactly when devices are added).
     #[serde(with = "serde_bytes")]
     pub welcome: Vec<u8>,
+    /// The committer's rotation of its own key, when the commit installs the new key in its
+    /// leaf (§4.5).
+    #[serde(default)]
+    pub rotation: Option<Box<KeyRotation>>,
+}
+
+/// A device's rotation of its own key in a commit (§4.5): the rotation its previous key signed,
+/// and its certificate naming the new key, admitted by the device itself and signed by the new
+/// key. The space's roster takes the new key on once the commit is sequenced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRotation {
+    /// The rotation.
+    pub rotation: rtk_identity::DeviceKeyRotation,
+    /// The certificate naming the new key.
+    pub certificate: Signed<DeviceCertificate>,
 }
 
 /// An MLS Welcome delivered to an added device, with the commit's annotation and header.
@@ -1017,6 +1032,11 @@ pub struct RosterEntry {
     pub certificate: Signed<DeviceCertificate>,
     /// The commit (or creation) position it joined at.
     pub joined_at: Seq,
+    /// The key the device rotated away from in its latest rotation here (§4.5). A session the
+    /// device still authenticates with that key (KT lists it until the rotation is published)
+    /// reads the space, and does nothing else in it, so it learns that its rotation landed.
+    #[serde(default)]
+    pub rotated_from: Option<rtk_crypto::VerifyingKey>,
 }
 
 impl RosterEntry {

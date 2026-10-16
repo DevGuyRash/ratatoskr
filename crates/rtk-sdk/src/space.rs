@@ -369,6 +369,9 @@ pub(crate) enum CommitPurpose {
     /// A self-update that advances the epoch, so the keys of a burned message's epoch are
     /// erased (§8.1, §7.4).
     Update,
+    /// A self-update that installs this device's rotated key in its leaf: the rotation its
+    /// previous key signed and the certificate naming the new key (§4.5).
+    Rotate(Box<rtk_broker::wire::KeyRotation>),
 }
 
 /// The creator's signed statement of a space's policy (§6.1, §6.15): every member holds the
@@ -1516,7 +1519,7 @@ pub(crate) fn plan_space(
             creator_device: ctx.inner.device,
             digest: policy_digest(&policy)?,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     Ok(ProposedSpace {
         space,
@@ -1531,7 +1534,8 @@ pub(crate) fn plan_space(
 /// Create a planned space's MLS group and store its record: the space is live from here.
 pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<SpaceId> {
     let identity = ctx.identity()?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let cert = identity.certificate.statement.clone();
     let group_policy = planned.group.clone();
     let space = planned.space;
@@ -1816,7 +1820,7 @@ fn invite_with_intent(
         broker_generation: broker_generation(ctx.tx, space)?,
         join_intent,
     };
-    Ok(Signed::sign(invitation, ctx.inner.keys.signing())?)
+    Ok(Signed::sign(invitation, ctx.inner.keys().signing())?)
 }
 
 /// Propose a direct space to `peer` (§6.11): plan it and sign the invitation, but create no
@@ -1848,7 +1852,7 @@ fn propose_direct(
         .put(kind::DIRECT_PROPOSAL, planned.space.as_bytes(), &planned)?;
     Ok((
         planned.space,
-        Signed::sign(invitation, ctx.inner.keys.signing())?,
+        Signed::sign(invitation, ctx.inner.keys().signing())?,
     ))
 }
 
@@ -2082,7 +2086,8 @@ fn join_offer(
     accepted_in_ceremony: bool,
 ) -> Result<JoinDecision> {
     let identity = ctx.identity()?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let cert = identity.certificate.statement.clone();
     let key_package = with_mls(ctx, |p, v| {
         let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
@@ -2094,7 +2099,7 @@ fn join_offer(
         inviter_principal: invitation.statement.inviter,
         expiry: ctx.now.saturating_add(DurationMs::from_hours(1)),
     };
-    let consent = rtk_identity::sign_join_consent(consent, ctx.inner.keys.signing())?;
+    let consent = rtk_identity::sign_join_consent(consent, ctx.inner.keys().signing())?;
     let pending = PendingJoin {
         invitation: Some(invitation.clone()),
         consent: consent.clone(),
@@ -2393,7 +2398,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
             .tx
             .get::<ProposedSpace>(kind::DIRECT_PROPOSAL, space.as_bytes())?
     {
-        offer.invitation.verify(&ctx.inner.keys.verifying_key())?;
+        offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
         ctx.tx.delete(kind::DIRECT_PROPOSAL, space.as_bytes())?;
         materialize(ctx, planned)?;
     }
@@ -2407,7 +2412,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
     {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
-    offer.invitation.verify(&ctx.inner.keys.verifying_key())?;
+    offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
     let admission_right = if record.policy.holds(me.principal, "invite") {
         rtk_identity::AdmissionRight::Invite
     } else {
@@ -2446,7 +2451,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
                 key_package_ref: offer.consent.statement.key_package_ref,
                 policy_generation: record.policy.generation.0,
             },
-            ctx.inner.keys.signing(),
+            ctx.inner.keys().signing(),
         )?,
     };
     facts::record_committer_admission(ctx, admission.committer.clone())?;
@@ -2471,7 +2476,8 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
     outbox::prepare_membership(ctx, space, Some(admission_data))?;
     record = load(ctx.tx, space)?;
     let header = outbox::commit_header(ctx, &mut record)?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let tx = ctx.tx;
     let now = ctx.now;
     let inner = ctx.inner;
@@ -2561,7 +2567,8 @@ pub(crate) fn remove_device(
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let header = outbox::commit_header(ctx, &mut record)?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let commit = with_mls(ctx, |p, v| {
         Ok(Group::from_space(space).remove_member(p, signer, &header, device, v)?)
     })?;
@@ -2613,7 +2620,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     let (decision, _) = admission_consent(ctx, &statement)?;
     let consented = decision == rtk_proto::ConsentDecision::Allow
         || (decision == rtk_proto::ConsentDecision::Ask && pending.accepted_in_ceremony);
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let expected = statement.group.clone();
     let space = statement.space;
     let joined = with_mls(ctx, |p, v| {
@@ -2728,9 +2736,12 @@ pub(crate) fn commit_accepted(
     let me = identity.certificate.statement.clone();
     let consents: Vec<Signed<JoinConsent>> = match &**purpose {
         CommitPurpose::Add { consent, .. } => vec![(**consent).clone()],
-        CommitPurpose::Remove { .. } | CommitPurpose::Update => Vec::new(),
+        CommitPurpose::Remove { .. } | CommitPurpose::Update | CommitPurpose::Rotate(_) => {
+            Vec::new()
+        }
     };
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let space = entry.space;
     let before = roster_devices(ctx, space)?;
     let held_growth = record.membership_generation > record.acknowledged_generation;
@@ -2807,6 +2818,7 @@ pub(crate) fn commit_accepted(
             }
         }
         CommitPurpose::Update => {}
+        CommitPurpose::Rotate(_) => crate::device_rotation::rotated(ctx.tx, space)?,
     }
     let actual_group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.policy))?;
     crate::space_management::commit_applied(ctx, &mut record, me.device, &actual_group)?;
@@ -3137,7 +3149,7 @@ pub(crate) fn create_reinitialized(
             creator_device: ctx.inner.device,
             digest: policy_digest(&plan.policy)?,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     materialize(ctx, plan)
 }

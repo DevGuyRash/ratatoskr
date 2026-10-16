@@ -119,7 +119,7 @@ impl crate::Endpoint {
                         device: ctx.inner.device,
                         at: ctx.now,
                     },
-                    ctx.inner.keys.signing(),
+                    ctx.inner.keys().signing(),
                 )?;
                 let body = rtk_codec::to_vec(&revocation)?;
                 let id = crate::outbox::queue(

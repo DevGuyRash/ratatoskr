@@ -185,7 +185,7 @@ impl Endpoint {
                 expires,
                 mutation,
             };
-            let signed = rtk_proto::Signed::sign(update, ctx.inner.keys.signing())?;
+            let signed = rtk_proto::Signed::sign(update, ctx.inner.keys().signing())?;
             crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
@@ -308,7 +308,7 @@ impl Endpoint {
                     issuer: ctx.inner.device,
                     ids,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -519,7 +519,7 @@ pub(crate) fn redistribute_grant_revocations(ctx: &mut Ctx<'_>, space: SpaceId) 
                 issuer: ctx.inner.device,
                 ids: ids.to_vec(),
             },
-            ctx.inner.keys.signing(),
+            ctx.inner.keys().signing(),
         )?;
         crate::outbox::queue(
             ctx,
@@ -832,7 +832,7 @@ fn publish_narrowing(
                 rules,
                 ..manifest.clone()
             },
-            ctx.inner.keys.signing(),
+            ctx.inner.keys().signing(),
         )?;
         ctx.tx.put(
             NARROWING_PROJECTION,

@@ -304,7 +304,7 @@ impl Endpoint {
                     at: ctx.now,
                     rules,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,

@@ -273,7 +273,7 @@ impl DelegatedEndpoint {
                     id,
                     attempt,
                     &effect_key,
-                    ctx.inner.keys.signing(),
+                    ctx.inner.keys().signing(),
                 )
                 .map_err(|e| SdkError::from(e.outcome()))?;
                 let intent = event
@@ -371,7 +371,7 @@ fn record(
             time: ctx.now,
             expiry,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     let disclosure = GatewayDisclosure {
         intent,

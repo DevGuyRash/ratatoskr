@@ -72,7 +72,7 @@ pub(crate) fn installed(ctx: &Ctx<'_>, approval: &LinkApproval) -> Result<()> {
                 controller_set: None,
                 proposed_at: ctx.now,
             },
-            ctx.inner.keys.signing(),
+            ctx.inner.keys().signing(),
         )?;
         ctx.tx.put(
             kind::SINGLETON,
@@ -184,7 +184,7 @@ impl Endpoint {
             }
             let device_signature = ctx
                 .inner
-                .keys
+                .keys()
                 .signing()
                 .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation.statement)?;
             ctx.tx

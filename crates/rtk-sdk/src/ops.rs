@@ -435,6 +435,11 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
                 }
             }
+            crate::device_rotation::DEVICE_ROTATION_CONTROL if !history_only && !own => {
+                if let Err(error) = crate::device_rotation::receive(ctx, sender, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-key rotation");
+                }
+            }
             crate::trust::ORG_ROOT_CONTROL if !history_only && !own => {
                 if let Err(error) = crate::trust::receive(ctx, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
@@ -1611,7 +1616,7 @@ impl Endpoint {
                     expiry.saturating_since(ctx.now),
                 )?));
             }
-            let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
+            let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             Ok(Ok(outbox::queue(
                 ctx,
                 Compose::new(request.space, request.thread, Payload::Approval(signed)),
@@ -1706,7 +1711,7 @@ impl Endpoint {
             )?;
             let space = approval.space_id;
             let thread = space::load(ctx.tx, space)?.main_thread;
-            let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
+            let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             let evidence = crate::approval::CeremonyEvidence {
                 approval: signed.digest()?,
                 signed_approval: signed.clone(),
@@ -2187,7 +2192,7 @@ impl Endpoint {
                     requester: ctx.inner.device,
                     requested_at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await

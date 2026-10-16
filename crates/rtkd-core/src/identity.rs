@@ -56,8 +56,19 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
 
 /// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.
 /// A key that does not certify the principal's credential publishes nothing: another org's
-/// identity authority publishes that principal.
+/// identity authority publishes that principal. A rotated device key is taken into use once KT
+/// lists it (§4.5); a rotation this round cannot finish goes on at the next.
 pub async fn maintain_with(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: Option<&SigningKey>,
+) -> Result<Option<KtPublished>> {
+    let published = publish_with(endpoint, client, authority).await;
+    let _ = endpoint.finish_device_rotation(client).await;
+    published
+}
+
+async fn publish_with(
     endpoint: &Endpoint,
     client: &BrokerClient,
     authority: Option<&SigningKey>,
@@ -344,7 +355,8 @@ pub(crate) async fn confirm(
         IdentityOutcome::Linked(_)
         | IdentityOutcome::Recovered { .. }
         | IdentityOutcome::Bound(ControllerWrite::Applied)
-        | IdentityOutcome::Revoked => {
+        | IdentityOutcome::Revoked
+        | IdentityOutcome::Rotated => {
             reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
         }
     }

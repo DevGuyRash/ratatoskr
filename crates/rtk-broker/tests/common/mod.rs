@@ -2036,6 +2036,7 @@ pub fn commit(
         } else {
             mls_welcome()
         },
+        rotation: None,
     }
 }
 

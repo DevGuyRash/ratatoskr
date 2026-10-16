@@ -89,6 +89,8 @@ mod conformance;
 mod consent;
 mod delegate;
 mod derivation;
+mod device_rotation;
+pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
 pub use diagnostics::MessageTrace;
 mod dispatch;
@@ -181,8 +183,8 @@ pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
 pub use evidence::EvidenceHead;
 pub use facts::{
-    AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
-    RecoveryBinding, RecoveryChange,
+    AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KeyRotationRecord, KtProof, KtTrust,
+    PrincipalFacts, RecoveryBinding, RecoveryChange,
 };
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};

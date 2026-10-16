@@ -102,7 +102,7 @@ impl Endpoint {
                         })
                         .unwrap_or_default(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             let inventory = Signed::sign(
                 GatewayInventory {
@@ -111,7 +111,7 @@ impl Endpoint {
                         .map(|inventory| inventory.statement.host_parties)
                         .unwrap_or_default(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -161,13 +161,13 @@ impl Endpoint {
                     ],
                     unknown_paths: Vec::new(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             SequencedDeclaration::verify(
-                declaration.clone(), &ctx.inner.keys.verifying_key(), Seq(0), None,
+                declaration.clone(), &ctx.inner.keys().verifying_key(), Seq(0), None,
             ).map_err(|e| SdkError::from(e.outcome()))?;
             let inventory = Signed::sign(
-                GatewayInventory { declaration, host_parties }, ctx.inner.keys.signing(),
+                GatewayInventory { declaration, host_parties }, ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(ctx, Compose::new(
                 space,

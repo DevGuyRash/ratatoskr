@@ -1371,7 +1371,7 @@ impl EffectRunner {
                 next_attempt_epoch: (resolution == Resolution::ConfirmedNotDone)
                     .then_some(epoch.saturating_add(1)),
             },
-            self.endpoint.signing_key(),
+            self.endpoint.keys().signing(),
         )?;
         // The machine checks the record against the effect it resolves.
         let descriptor = self.endpoint.inner.registry.resolve(&held.op);
@@ -1646,9 +1646,9 @@ impl<S: ExternalSystem> Run<'_, S> {
             disclosure_ref: disclosure.as_ref().map(|d| d.ledger_id),
             args_commitment,
         };
-        let signed = Signed::sign(record, self.endpoint().signing_key())?;
+        let signed = Signed::sign(record, self.endpoint().keys().signing())?;
         let disclosure = disclosure
-            .map(|intent| Signed::sign(intent, self.endpoint().signing_key()))
+            .map(|intent| Signed::sign(intent, self.endpoint().keys().signing()))
             .transpose()?;
         // The machine validates the event before anything is logged: a refused attempt leaves
         // no record behind.
@@ -1938,7 +1938,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         outcome: OutcomeRecord,
         response: ExternalResponse,
     ) -> Result<RunStep> {
-        let signed = Signed::sign(outcome, self.endpoint().signing_key())?;
+        let signed = Signed::sign(outcome, self.endpoint().keys().signing())?;
         let checks = self.runner.checks(&self.held, &log).await?;
         let event = machine.record_outcome(
             signed.clone(),

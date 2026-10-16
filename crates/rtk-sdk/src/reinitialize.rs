@@ -180,7 +180,7 @@ impl Endpoint {
                     device: ctx.inner.device,
                     expires: proposal.expiry,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?))
         })
         .await?

@@ -118,7 +118,7 @@ impl Endpoint {
                     generation: ctx.local()?.generation,
                     epochs,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await

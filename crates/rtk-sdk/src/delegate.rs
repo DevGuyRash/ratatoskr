@@ -276,7 +276,7 @@ pub(crate) fn authority_registry(ctx: &Ctx<'_>, op: &str) -> Result<rtk_policy::
 
 pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
     let delegate = ctx.delegate.as_ref().ok_or(Outcome::PolicyDenied)?;
-    if delegate.bearer && delegate.holder != ctx.inner.keys.verifying_key() {
+    if delegate.bearer && delegate.holder != ctx.inner.keys().verifying_key() {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
@@ -534,7 +534,7 @@ pub(crate) fn record(
             &delegate.principal,
         )?;
     }
-    let signed = Signed::sign(attribution.clone(), ctx.inner.keys.signing())?;
+    let signed = Signed::sign(attribution.clone(), ctx.inner.keys().signing())?;
     ctx.tx.put(
         ATTRIBUTION,
         &attribution_key(attribution.space, attribution.device, attribution.message)?,

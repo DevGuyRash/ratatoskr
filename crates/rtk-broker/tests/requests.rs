@@ -41,6 +41,7 @@ on_both! {
     push_providers_come_from_the_configuration => push_configured;
     the_broker_enforces_header_claims_only => header_only;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
+    a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
 }
 
 fn right(name: &str) -> Right {
@@ -1024,6 +1025,7 @@ async fn delivery_service(env: Env) {
         adds: Vec::new(),
         removes: Vec::new(),
         welcome: Vec::new(),
+        rotation: None,
     };
     assert_eq!(
         refused(&alice.call(&framed_as_app).await),
@@ -1259,5 +1261,114 @@ async fn expired_consent(env: Env) {
     );
     owner.close().await;
     member.close().await;
+    broker.stop().await;
+}
+
+/// §4.5: a member rotates its device key in a space with a commit carrying the rotation its
+/// roster key signed over the new key, and its certificate naming the new key, signed by it.
+/// A rotation another key signed, one of another device, and a certificate that changes more
+/// than the key are refused; a valid rotation moves the member to the new key in the roster, so
+/// the previous key no longer writes in the space and still reads it, to learn that its rotation
+/// landed.
+async fn key_rotation(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let next =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let certificate = |statement: rtk_proto::DeviceCertificate| {
+        rtk_proto::Signed::sign(statement, &next).unwrap()
+    };
+    let named = rtk_proto::DeviceCertificate {
+        device_key: next.verifying_key(),
+        admitted_by: rtk_proto::Admitter::Device(alice_id.device),
+        ..alice_id.certificate.statement.clone()
+    };
+    let rotating =
+        |rotation: rtk_identity::DeviceKeyRotation,
+         certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>| {
+            let mut rotating = commit(&alice_id, space, 1, Generation(1), &[], &[]);
+            rotating.rotation = Some(Box::new(rtk_broker::wire::KeyRotation {
+                rotation,
+                certificate,
+            }));
+            rotating
+        };
+    let sign = |device, old: &rtk_crypto::SigningKey| {
+        rtk_identity::DeviceKeyRotation::sign(device, old, next.verifying_key(), now()).unwrap()
+    };
+    let own = sign(alice_id.device, &alice_id.key);
+    for (rotation, certificate, refusal) in [
+        (
+            sign(alice_id.device, &bob_id.key),
+            certificate(named.clone()),
+            Outcome::Malformed,
+        ),
+        (
+            sign(bob_id.device, &alice_id.key),
+            certificate(named.clone()),
+            Outcome::Malformed,
+        ),
+        (
+            own.clone(),
+            certificate(rtk_proto::DeviceCertificate {
+                client_class: rtk_types::ClientClass::HostTrusting,
+                ..named.clone()
+            }),
+            Outcome::Malformed,
+        ),
+        (
+            own.clone(),
+            rtk_proto::Signed::sign(named.clone(), &alice_id.key).unwrap(),
+            Outcome::SignatureInvalid,
+        ),
+    ] {
+        assert_eq!(
+            refused(&alice.call(&rotating(rotation, certificate)).await),
+            refusal
+        );
+    }
+    let rotated = open_or_refusal::<SendAccepted>(
+        &alice.call(&rotating(own, certificate(named.clone()))).await,
+    )
+    .unwrap()
+    .annotation
+    .statement
+    .seq
+    .0;
+    assert_eq!(
+        items_through(&mut bob, rotated, WAIT)
+            .await
+            .last()
+            .map(Item::seq),
+        Some(rotated)
+    );
+    assert_eq!(
+        refused(
+            &alice
+                .call(&message(
+                    &alice_id,
+                    space,
+                    2,
+                    &Spec::text(),
+                    b"with the old key"
+                ))
+                .await
+        ),
+        Outcome::NotFound
+    );
+    resume(&mut alice, space, added).await;
+    assert_eq!(
+        items_through(&mut alice, rotated, WAIT)
+            .await
+            .last()
+            .map(Item::seq),
+        Some(rotated)
+    );
+    alice.close().await;
+    bob.close().await;
     broker.stop().await;
 }
