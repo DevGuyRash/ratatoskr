@@ -1377,3 +1377,216 @@ async fn a_confirmed_decision_whose_step_failed_completes_when_retried() {
     drop(d_runtime);
     f.close().await;
 }
+
+/// Admit `principal`'s device behind `joiner` into `space`, created by `owner`, through the
+/// ordinary consent-gated join: an invitation, the joiner's offer, the commit and its Welcome.
+async fn admit(
+    owner: &EndpointRuntime,
+    joiner: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    principal: PrincipalId,
+) {
+    let invitation = owner.endpoint().invite(space, principal).await.unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = joiner
+        .endpoint()
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("the invitee's manifest allows the join")
+    };
+    let pending = owner.endpoint().admit(*offer).await.unwrap();
+    owner
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    joiner
+        .endpoint()
+        .accept_welcome(owner.endpoint().welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    until(async || joiner.endpoint().create_space_locator(space).await.is_ok()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_carries_a_proposal_it_received_in_one_space_into_its_others() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    let now = d_runtime.endpoint().now();
+    let controllers = f.members[0].endpoint().controller_set().await.unwrap();
+    // Each device holds the other's posture as the org's classifier declared it.
+    for (endpoint, device) in [
+        (d_runtime.endpoint(), d_runtime.device()),
+        (d_runtime.endpoint(), f.members[0].device()),
+        (f.members[0].endpoint(), d_runtime.device()),
+    ] {
+        endpoint
+            .record_posture(posture(&f, principal, device, &controllers, now))
+            .await
+            .unwrap();
+    }
+    // The linked device finishes the startup gates every restarted daemon does before it admits
+    // anyone: fresh authority feeds and its spaces' evidence.
+    support::synchronize(
+        d_runtime.endpoint(),
+        &f.broker_signer,
+        &f.feeds,
+        &f.dirs[0].path().join("broker").join("evidence.db"),
+    )
+    .await;
+
+    // The linked device shares a space with the first device only; the first device also
+    // belongs to the fixture's space, where the linked device does not.
+    let shared = d_runtime
+        .endpoint()
+        .create_space(
+            d_runtime
+                .release_template(rtk_policy::SpaceTemplate::Team)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    d_runtime.publish_space(shared).await.unwrap();
+    admit(&d_runtime, &f.members[0], shared, principal).await;
+    assert!(
+        !d_runtime
+            .endpoint()
+            .spaces()
+            .await
+            .unwrap()
+            .contains(&f.space)
+    );
+
+    // The linked device proposes a change; it is journaled and sealed into its space, where the
+    // first device receives it. The first device carries it on at once into the fixture's
+    // space, so its other member sees the proposal without the first device reading the
+    // journal itself.
+    let change = one_key_change(
+        principal,
+        &f.working,
+        ControllerSetChange::AddKey(new_controller(78)),
+        d_runtime.endpoint().now(),
+    );
+    let pending = proposed(
+        d.call::<ops::ControllerChange>(&change).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || {
+        f.members[1]
+            .endpoint()
+            .identity_events(principal)
+            .await
+            .is_ok_and(|state| {
+                state
+                    .pending()
+                    .any(|record| rtk_sdk::proposal_id(&record.digest) == pending)
+            })
+    })
+    .await;
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_carries_an_open_proposal_into_a_space_it_joins_later() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    let controllers = f.members[0].endpoint().controller_set().await.unwrap();
+    let now = d_runtime.endpoint().now();
+    // The linked device and the third member hold each other's authenticated facts.
+    let third = f.members[2].principal();
+    d_runtime
+        .endpoint()
+        .record_principal(f.members[0].endpoint().identity_facts(third).await.unwrap())
+        .await
+        .unwrap();
+    f.members[2]
+        .endpoint()
+        .record_principal(
+            d_runtime
+                .endpoint()
+                .identity_facts(principal)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    for (endpoint, device) in [
+        (d_runtime.endpoint(), d_runtime.device()),
+        (f.members[2].endpoint(), d_runtime.device()),
+    ] {
+        endpoint
+            .record_posture(posture(&f, principal, device, &controllers, now))
+            .await
+            .unwrap();
+    }
+    support::synchronize(
+        d_runtime.endpoint(),
+        &f.broker_signer,
+        &f.feeds,
+        &f.dirs[0].path().join("broker").join("evidence.db"),
+    )
+    .await;
+
+    // The linked device proposes a change while it shares no space with the third member.
+    let change = one_key_change(
+        principal,
+        &f.working,
+        ControllerSetChange::AddKey(new_controller(79)),
+        d_runtime.endpoint().now(),
+    );
+    let pending = proposed(
+        d.call::<ops::ControllerChange>(&change).await,
+        Outcome::DurablyQueued,
+    );
+    // The device has read its journal past the proposal.
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+
+    // While its window is open, the device opens a space with the third member. The proposal
+    // reaches that space with the device's next journal round, so the new member sees it.
+    let space = d_runtime
+        .endpoint()
+        .create_space(
+            d_runtime
+                .release_template(rtk_policy::SpaceTemplate::Team)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    d_runtime.publish_space(space).await.unwrap();
+    admit(&d_runtime, &f.members[2], space, third).await;
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    until(async || {
+        f.members[2]
+            .endpoint()
+            .identity_events(principal)
+            .await
+            .is_ok_and(|state| {
+                state
+                    .pending()
+                    .any(|record| rtk_sdk::proposal_id(&record.digest) == pending)
+            })
+    })
+    .await;
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}

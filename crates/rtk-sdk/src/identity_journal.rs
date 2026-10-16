@@ -11,8 +11,10 @@
 //! sequencer's times.
 //!
 //! A proposal is broadcast when it is proposed: the proposing device seals a notice into every
-//! space the principal belongs to, and every device of the principal reads it from the
-//! principal's journal and seals it into its own spaces. Members of those spaces record the
+//! space the principal belongs to, and every device of the principal, as soon as it holds the
+//! event (from the principal's journal or from a notice in a shared space), seals it into each of
+//! its own spaces it has not reached from there, once per space. A device that joins a space
+//! while an event's window is open carries the event there. Members of those spaces record the
 //! notices of other principals, so they see the event and, for a recovery, withhold the
 //! recovered principal's high-risk rights until its window closes.
 
@@ -25,7 +27,7 @@ use rtk_proto::{
     AuthorityEvent, ControlPayload, ControllerStatementBody, Payload, Signed,
     SignedControllerStatement,
 };
-use rtk_types::{Outcome, PrincipalId, ProposalId, Timestamp};
+use rtk_types::{Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -270,6 +272,70 @@ pub(crate) fn broadcast(ctx: &mut Ctx<'_>, name: &str, body: &[u8]) -> Result<()
     Ok(())
 }
 
+/// Seal one of this principal's journaled events into every operational space of this device
+/// it has not reached from here yet, once per space: an event is broadcast to every space the
+/// principal belongs to when it is proposed (§12.9), whichever path brought it to this device.
+/// The space it arrived in already holds it.
+fn deliver(ctx: &mut Ctx<'_>, notice: &IdentityNotice, arrived_in: Option<SpaceId>) -> Result<()> {
+    let event = position_key(
+        notice.receipt.statement.principal,
+        notice.receipt.statement.position,
+    );
+    let mut body = None;
+    for record in crate::space::all(ctx.tx)? {
+        if !record.is_operational() {
+            continue;
+        }
+        let key = [event.as_slice(), record.space.as_bytes()].concat();
+        if ctx.tx.exists(kind::IDENTITY_DELIVERED, &key)? {
+            continue;
+        }
+        if arrived_in != Some(record.space) {
+            let body = match &body {
+                Some(body) => body,
+                None => body.insert(rtk_codec::to_vec(notice)?),
+            };
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    record.space,
+                    record.main_thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: IDENTITY_CONTROL.into(),
+                        body: body.clone(),
+                    }),
+                ),
+            )?;
+        }
+        ctx.tx.put(kind::IDENTITY_DELIVERED, &key, &())?;
+    }
+    Ok(())
+}
+
+/// Seal every event of this principal whose window is still open into the spaces of this
+/// device it has not reached yet: a device that joins a space later (a device recovered after
+/// every other was lost, readmitted to its principal's spaces) carries the events members there
+/// must still see. Closed events are not relayed.
+fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
+    let principal = ctx.principal()?;
+    let open = state
+        .pending()
+        .map(|record| record.position)
+        .chain(state.recoveries.iter().filter_map(|record| {
+            matches!(record.state, RecoveryState::WindowOpen { .. }).then_some(record.position)
+        }))
+        .collect::<Vec<_>>();
+    for position in open {
+        if let Some(notice) = ctx
+            .tx
+            .get::<IdentityNotice>(kind::IDENTITY_JOURNAL, &position_key(principal, position))?
+        {
+            deliver(ctx, &notice, None)?;
+        }
+    }
+    Ok(())
+}
+
 /// Record and broadcast one of this principal's journaled events.
 fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
     verify(ctx, notice)?;
@@ -279,13 +345,18 @@ fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
     let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
     if new {
         crate::identity_recovery::learn(ctx, &notice.event)?;
-        broadcast(ctx, IDENTITY_CONTROL, &rtk_codec::to_vec(notice)?)?;
     }
+    deliver(ctx, notice, None)?;
     Ok(new)
 }
 
 /// A sealed identity notice delivered in `space` by a device of `sender`.
-pub(crate) fn receive(ctx: &mut Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Result<()> {
+pub(crate) fn receive(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
     let notice: IdentityNotice = rtk_codec::from_slice_with_limits(bytes, NOTICE_LIMITS)?;
     verify(ctx, &notice)?;
     // Only a principal's own devices broadcast its identity events.
@@ -297,7 +368,9 @@ pub(crate) fn receive(ctx: &mut Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> R
             crate::identity_recovery::learn(ctx, &notice.event)?;
             settle(ctx)?;
         }
-        return Ok(());
+        // This device carries it on into its other spaces at once, without waiting to read
+        // the journal itself.
+        return deliver(ctx, &notice, Some(space));
     }
     if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
         crate::identity_recovery::learn(ctx, &notice.event)?;
@@ -586,7 +659,12 @@ impl Endpoint {
                 break;
             }
         }
-        self.run_changed(|ctx| settle(ctx)).await
+        self.run_changed(|ctx| {
+            let state = settle(ctx)?;
+            relay_open(ctx, &state)?;
+            Ok(state)
+        })
+        .await
     }
 
     /// This principal's identity state now: the controller set in force, every journaled

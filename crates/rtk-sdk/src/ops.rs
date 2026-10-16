@@ -424,7 +424,9 @@ pub(crate) fn apply_sequenced(
                 }
             }
             crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
-                if let Err(error) = crate::identity_journal::receive(ctx, sender, bytes) {
+                if let Err(error) =
+                    crate::identity_journal::receive(ctx, record.space, sender, bytes)
+                {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
                 }
             }

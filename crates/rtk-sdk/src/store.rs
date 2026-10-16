@@ -95,6 +95,9 @@ pub(crate) mod kind {
     pub const IDENTITY_NOTICE: &str = "identity-notice";
     /// Statements whose local effect was applied, by digest, with the refusal if it failed.
     pub const IDENTITY_EFFECT: &str = "identity-effect";
+    /// The spaces each of this principal's identity events reached from this device, by
+    /// `principal ‖ position ‖ space`.
+    pub const IDENTITY_DELIVERED: &str = "identity-delivered";
     /// Live pinned org roots, by org.
     pub const ORG_ROOT: &str = "org-root";
     /// Installed external-key role bindings, by binding ID.
