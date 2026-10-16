@@ -27,18 +27,21 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start() -> Self {
-        Self::start_configured(None).await
+        Self::start_in(tempfile::tempdir().unwrap()).await
+    }
+
+    pub async fn start_in(state: tempfile::TempDir) -> Self {
+        Self::start_configured(state, None).await
     }
 
     pub async fn start_with_failpoints(failpoints: &str) -> Self {
-        Self::start_configured(Some(failpoints)).await
+        Self::start_configured(tempfile::tempdir().unwrap(), Some(failpoints)).await
     }
 
-    async fn start_configured(failpoints: Option<&str>) -> Self {
+    async fn start_configured(state: tempfile::TempDir, failpoints: Option<&str>) -> Self {
         let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))
             .await
             .unwrap();
-        let state = tempfile::tempdir().unwrap();
         let (child, client, authorization, authorization_seed) =
             Self::launch(&binary, state.path(), failpoints);
         let mut fixture = Self {
