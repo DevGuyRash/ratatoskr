@@ -173,6 +173,8 @@ fn apply_notice_payload(
             policy
                 .validate(annotation.space)
                 .map_err(|_| SdkError::from(Outcome::Malformed))?;
+            // Policy changes require a new generation (§12.2); one generation cannot
+            // authenticate two different policies (§7.7).
             if let Some(old) = ctx.tx.get::<rtk_broker::SpacePolicy>(
                 "native-broker-policy",
                 annotation.space.as_bytes(),
@@ -185,6 +187,7 @@ fn apply_notice_payload(
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
         }
         rtk_broker::wire::Notice::Burn(burn) => {
+            // The burned message must precede its notice in the ordered log (§8.5).
             if burn.space != annotation.space || burn.seq >= annotation.seq {
                 return Err(Outcome::Malformed.into());
             }

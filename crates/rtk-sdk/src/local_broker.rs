@@ -207,7 +207,8 @@ pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<W
 
 impl Endpoint {
     /// Apply an authenticated broker notice through the ordered receive pipeline (§5, §8.5,
-    /// §13.9). Kept under its original name for callers that bootstrap a local broker.
+    /// §13.9). A notice past a gap is held until earlier positions arrive; `Ok` also covers
+    /// that durable buffering. Kept under its original name for bootstrap callers.
     pub async fn apply_initial_broker_notice(
         &self,
         delivery: rtk_broker::wire::NoticeDeliver,

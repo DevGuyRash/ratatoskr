@@ -421,7 +421,7 @@ impl BrokerClient {
 
     /// Submit a signed burn request, then wait for its independently authenticated sequence
     /// annotation. The broker returns an authority-journal acknowledgment, not `Accepted`.
-    /// Applying the global notice erases every endpoint's controlled copy. This call reports
+    /// Applying a verified global notice erases the receiving endpoint's controlled copy. This call reports
     /// completion only after both observations correlate to the request.
     pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_proto::SignedAnnotation> {
         let target = request.statement.target;
@@ -443,7 +443,6 @@ impl BrokerClient {
                         )? && let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
                             && burn.space == target.space
                             && burn.seq == target.seq
-                            && burn.header_digest == target.header_digest
                             && (ack.deduplicated || burn.authorization_ref == authorization)
                         {
                             return Ok(Some(notice.annotation));
