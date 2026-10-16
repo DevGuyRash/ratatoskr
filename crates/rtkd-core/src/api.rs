@@ -122,7 +122,6 @@ impl AgentDirectory {
                     .filter(|id| id.to_string() == name)
             });
             let Some(_id) = id else {
-                eprintln!("ignoring an unexpected entry in the agent identity directory");
                 continue;
             };
             if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
