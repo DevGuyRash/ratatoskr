@@ -12,8 +12,8 @@ mod identity;
 mod support;
 
 use identity::{
-    confirmation, enroll, install, new_device, new_device_with_key, new_device_with_keys, posture,
-    proposed, reported,
+    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, confirmation, enroll, install, new_device,
+    new_device_with_key, new_device_with_keys, posture, proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -123,68 +123,7 @@ fn present(
     })
 }
 
-/// The WebAuthn relying party the org's identity authority is configured with.
-const RP_ID: &str = "example.org";
-const ORIGIN: &str = "https://example.org";
-/// Authenticator-data flags: user present, user verified.
-const PRESENT: u8 = 0x01;
-const VERIFIED: u8 = 0x04;
-
-/// A passkey on a software authenticator: an ES256 key, as a platform authenticator holds it.
-struct Passkey {
-    key: rcgen::KeyPair,
-    credential_id: Vec<u8>,
-}
-
 impl Passkey {
-    fn new() -> Self {
-        Passkey {
-            key: rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
-            credential_id: vec![0x5a; 32],
-        }
-    }
-
-    /// Its public key in the COSE encoding the authenticator reports (CTAP2 canonical CBOR).
-    fn cose_key(&self) -> Vec<u8> {
-        let point = self.key.public_key_raw();
-        [
-            &[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20][..],
-            &point[1..33],
-            &[0x22, 0x58, 0x20],
-            &point[33..65],
-        ]
-        .concat()
-    }
-
-    /// Its assertion over `challenge`, made at `origin` with authenticator-data `flags`.
-    fn assert(&self, origin: &str, challenge: &[u8], flags: u8) -> rtk_proto::ControllerSignature {
-        let authenticator_data = [
-            rtk_crypto::sha256(RP_ID.as_bytes()).as_slice(),
-            &[flags],
-            &7u32.to_be_bytes(),
-        ]
-        .concat();
-        let client_data_json = format!(
-            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{origin}","crossOrigin":false}}"#,
-            data_encoding::BASE64URL_NOPAD.encode(challenge)
-        )
-        .into_bytes();
-        let signature = rcgen::SigningKey::sign(
-            &self.key,
-            &[
-                authenticator_data.as_slice(),
-                &rtk_crypto::sha256(&client_data_json),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        rtk_proto::ControllerSignature::WebAuthn {
-            authenticator_data,
-            client_data_json,
-            signature,
-        }
-    }
-
     /// The human's assertion over the first-device enrollment `proposal` shows, made at
     /// `origin` with authenticator-data `flags`.
     fn authenticate(

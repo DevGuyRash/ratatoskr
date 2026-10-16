@@ -777,7 +777,7 @@ fn replay(
         kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
         window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
         suspect: &suspect,
-        verifier: None,
+        verifier: ctx.inner.webauthn(),
     };
     Ok(rtk_identity::replay_identity(&entries, &cx, ctx.now)?)
 }

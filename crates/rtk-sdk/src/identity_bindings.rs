@@ -110,10 +110,14 @@ fn openpgp_certificate(evidence: &BindingEvidence) -> Result<Option<rtk_identity
     }
 }
 
+/// The binding `record` holds, rebuilt through the identity crate's constructors from its
+/// evidence and inputs; a passkey's with the adopted WebAuthn `verifier`, without which it is
+/// refused as `capability-absent`.
 fn rebuild(
     principal: PrincipalId,
     record: &BindingRecord,
     earlier: &[ExternalRoleBinding],
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
 ) -> Result<ExternalRoleBinding> {
     let evidence = &record.evidence;
     let (binding, attestation) = binding_attestation(principal, &record.authorization, evidence)?;
@@ -160,15 +164,36 @@ fn rebuild(
             }
             built
         }
-        // Passkey bindings need the adopted WebAuthn verifier, which this build's endpoint
-        // does not carry; native keys are controller keys directly and are never bound.
-        KeyMaterial::Passkey { .. } => return Err(Outcome::CapabilityAbsent.into()),
+        KeyMaterial::Passkey { .. } => ExternalRoleBinding::new_verified_passkey(
+            attestation,
+            &record.set,
+            earlier,
+            &record.authorization,
+            verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
+            record.installed_at,
+            record.kt_head_at,
+            staleness,
+        )?,
+        // Native keys are controller keys directly and are never bound.
         KeyMaterial::Ed25519(_) => return Err(Outcome::PolicyDenied.into()),
     };
     // Renewals took effect before any revocation: a revoked binding renews no more.
     for renewal in &record.renewals {
         let (next, attestation) =
             binding_attestation(principal, &renewal.authorization, &renewal.evidence)?;
+        if let KeyMaterial::Passkey { .. } = &next.key {
+            built.renew_passkey(
+                attestation,
+                &renewal.set,
+                earlier,
+                &renewal.authorization,
+                verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
+                renewal.at,
+                renewal.kt_head_at,
+                staleness,
+            )?;
+            continue;
+        }
         let certificate = openpgp_certificate(&renewal.evidence)?;
         let openpgp = match (&certificate, &next.key) {
             (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {
@@ -227,7 +252,7 @@ fn records(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<BindingRecord>> 
 pub(crate) fn live(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<ExternalRoleBinding>> {
     let mut built = Vec::new();
     for record in records(ctx, principal)? {
-        match rebuild(principal, &record, &built) {
+        match rebuild(principal, &record, &built, ctx.inner.webauthn()) {
             Ok(binding) => built.push(binding),
             Err(error) => {
                 tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding no longer verifies");
@@ -400,7 +425,7 @@ fn binding_record(
             .into_iter()
             .filter(|binding| binding.binding_id().ok() != Some(id))
             .collect();
-        rebuild(principal, &existing, &earlier)?;
+        rebuild(principal, &existing, &earlier, ctx.inner.webauthn())?;
         return Ok((id, existing));
     }
     let record = BindingRecord {
@@ -412,7 +437,12 @@ fn binding_record(
         renewals: Vec::new(),
         revocations: Vec::new(),
     };
-    let binding = rebuild(principal, &record, &live(ctx, principal)?)?;
+    let binding = rebuild(
+        principal,
+        &record,
+        &live(ctx, principal)?,
+        ctx.inner.webauthn(),
+    )?;
     Ok((binding.binding_id()?, record))
 }
 
@@ -527,7 +557,7 @@ pub(crate) fn apply_journaled_revocations(
             .into_iter()
             .filter(|binding| binding.binding_id().ok() != Some(revocation.binding))
             .collect();
-        if let Err(error) = rebuild(principal, &installed, &earlier) {
+        if let Err(error) = rebuild(principal, &installed, &earlier, ctx.inner.webauthn()) {
             tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a journaled binding revocation does not apply");
             continue;
         }
@@ -551,7 +581,7 @@ fn find(
     let (store, prefix) = store_of(ctx, principal)?;
     let mut earlier = Vec::new();
     for (id, record) in ctx.tx.scan::<BindingRecord>(store, &prefix)? {
-        let binding = rebuild(principal, &record, &earlier)?;
+        let binding = rebuild(principal, &record, &earlier, ctx.inner.webauthn())?;
         if binding.key().id()? == key {
             let id: [u8; 32] = id
                 .get(prefix.len()..)
@@ -641,7 +671,7 @@ impl Endpoint {
                                 ctx.now.max(requested_at),
                                 requested_at,
                                 rtk_types::defaults::KT_MAX_STALENESS,
-                                None,
+                                ctx.inner.webauthn(),
                             )?;
                             statement.clone()
                         }

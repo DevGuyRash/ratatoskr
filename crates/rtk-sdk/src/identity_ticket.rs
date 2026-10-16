@@ -380,15 +380,11 @@ impl Endpoint {
                 }
                 None => None,
             };
-            let verifier = ctx.inner.webauthn.get().map(|verifier| {
-                let verifier: &dyn rtk_identity::WebAuthnVerifier = verifier.as_ref();
-                verifier
-            });
             let enrolled = ticket.redeem_presentation(
                 &token,
                 presentation,
                 rendering.as_deref(),
-                verifier,
+                ctx.inner.webauthn(),
                 ctx.now,
             )?;
             let principal = ticket.principal.ok_or_else(not_usable)?;

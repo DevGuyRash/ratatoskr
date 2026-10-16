@@ -1095,6 +1095,192 @@ async fn an_external_key_is_bound_published_and_revoked_through_ceremonies() {
     f.close().await;
 }
 
+/// §4.11: a passkey plays the controller role only through a role binding the adopted WebAuthn
+/// verifier checks: both directions of its attestation when it is bound, and each statement it
+/// signs, over the digest of the domain-separated statement, counted through the live binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    rtkd_core::identity::install_webauthn(
+        f.members[0].endpoint(),
+        rtk_crypto::WebAuthnRelyingParty::new(identity::RP_ID, identity::ORIGIN).unwrap(),
+    )
+    .unwrap();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let confirm = async |proposal| {
+        reported(
+            a.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(
+                    confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+                ),
+                proposal,
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+    };
+    let passkey = identity::Passkey::new();
+    let material = passkey.material();
+    let key_id = material.id().unwrap();
+    let now = f.members[0].endpoint().now();
+    let expiry = now.saturating_add(DurationMs::from_days(1));
+    // The working controller signs "this passkey belongs to me", and the passkey asserts "I
+    // belong to this principal", each over the canonical attestation (§4.11).
+    #[derive(Clone, serde::Serialize)]
+    struct Attestation {
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: rtk_types::Timestamp,
+        expiry: rtk_types::Timestamp,
+        direction: &'static str,
+    }
+    let class = rtk_crypto::StatementClass::new(
+        "ratatoskr.identity.identity-attestation",
+        KeyClass::Controller,
+    );
+    let controller_direction = Attestation {
+        principal,
+        key: material.clone(),
+        validity_start: now,
+        expiry,
+        direction: "controller-to-external",
+    };
+    let attestation = rtk_identity::IdentityAttestation::from_signatures(
+        principal,
+        material.clone(),
+        now,
+        expiry,
+        rtk_identity::AttestationSignature::Ed25519(
+            f.working.sign(class, &controller_direction).unwrap(),
+        ),
+        rtk_identity::AttestationSignature::WebAuthn(passkey.sign(
+            class,
+            &Attestation {
+                direction: "external-to-controller",
+                ..controller_direction.clone()
+            },
+        )),
+        None,
+    )
+    .unwrap();
+    let binding = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: material.clone(),
+                validity_start: now,
+                expiry,
+                status_sources: vec![],
+            }),
+            signed_at: now,
+        },
+        &[&f.working, &f.recovery],
+    )
+    .unwrap();
+    confirm(proposed(
+        a.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&binding).unwrap(),
+            evidence: Rce::new(&attestation.evidence(None, None)).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    let installed = f.members[0].endpoint().external_bindings().await.unwrap();
+    assert!(matches!(
+        installed.as_slice(),
+        [bound] if bound.key() == &material && bound.role() == rtk_proto::BindingRole::Controller
+    ));
+    let client = f.members[0].sequencer().await.unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let kt: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    assert!(
+        kt.entry
+            .unwrap()
+            .attributes
+            .iter()
+            .any(|attribute| matches!(
+                attribute,
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint == key_id.as_bytes().to_vec()
+                        && binding.role == "controller"
+                        && binding.revoked_at.is_none()
+            ))
+    );
+
+    // The passkey joins the controller set, then signs a change with the working key at the
+    // change threshold: its assertion counts through the binding, so the change applies at once.
+    let change = |base_version, change, passkey_signs: bool| {
+        let now = f.members[0].endpoint().now();
+        let statement = rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version,
+                change,
+                proposed_at: now,
+            },
+            signed_at: now,
+        };
+        let signers: &[&SigningKey] = if passkey_signs {
+            &[&f.working]
+        } else {
+            &[&f.working, &f.recovery]
+        };
+        let mut signed =
+            rtk_proto::SignedControllerStatement::sign_ed25519(statement.clone(), signers).unwrap();
+        if passkey_signs {
+            signed.signatures.push((
+                key_id,
+                passkey.sign(
+                    rtk_proto::Statement::statement_class(&statement),
+                    &statement,
+                ),
+            ));
+        }
+        ControllerStatementRequest {
+            statement: Rce::new(&signed).unwrap(),
+        }
+    };
+    reported(
+        a.call::<ops::ControllerChange>(&change(
+            1,
+            ControllerSetChange::AddKey(material.clone()),
+            false,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let version = async || {
+        f.members[0]
+            .endpoint()
+            .identity_state()
+            .await
+            .unwrap()
+            .controller_set
+            .unwrap()
+            .version()
+    };
+    assert_eq!(version().await, 2);
+    reported(
+        a.call::<ops::ControllerChange>(&change(
+            2,
+            ControllerSetChange::AddKey(new_controller(83)),
+            true,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert_eq!(version().await, 3);
+    a.close().await;
+    f.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compromised_keys_loosening_is_reverted_and_explained() {
     let f = Fixture::new().await;

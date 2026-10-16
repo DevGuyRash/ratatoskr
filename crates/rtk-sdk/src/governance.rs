@@ -660,7 +660,7 @@ fn apply_routine(
             .kt_at
             .unwrap_or(Timestamp::from_millis(0)),
         rtk_types::defaults::KT_MAX_STALENESS,
-        None,
+        ctx.inner.webauthn(),
     )?;
     if count == 0 || count < usize::from(set.use_threshold()) {
         return Err(Outcome::PolicyDenied.into());

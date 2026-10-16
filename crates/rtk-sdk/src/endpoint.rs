@@ -113,6 +113,15 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// The adopted WebAuthn verifier, when the deployment supplied one: passkey assertions are
+    /// verified with it, and without it a passkey's statements and bindings are refused (§4.11).
+    pub(crate) fn webauthn(&self) -> Option<&dyn rtk_identity::WebAuthnVerifier> {
+        self.webauthn.get().map(|verifier| {
+            let verifier: &dyn rtk_identity::WebAuthnVerifier = verifier.as_ref();
+            verifier
+        })
+    }
+
     /// The device keys in use now.
     pub(crate) fn keys(&self) -> Arc<DeviceKeys> {
         self.keys
