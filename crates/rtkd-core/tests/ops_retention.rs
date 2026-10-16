@@ -186,6 +186,45 @@ async fn native_attachment_retention_and_burn_survive_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_burn_without_epoch_update_registers_state_before_restart() {
+    let mut daemon = Daemon::start().await;
+    let space = daemon.up().await.solo.space;
+    let generation =
+        completed(daemon.call::<ops::SpaceGet>(&SpaceRequest { space }).await).policy_generation;
+    completed(
+        daemon
+            .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                space,
+                if_generation: generation,
+                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)))
+                    .unwrap(),
+                allowed_triggers: vec![],
+                default_burn: None,
+                compact_tombstones: false,
+                force_mls_update: false,
+                reporting: true,
+                auditor: None,
+            })
+            .await,
+    );
+    let message = sent(
+        &daemon,
+        &text_request(space, 130, "register the deletion generation"),
+    )
+    .await;
+    completed(daemon.call::<ops::Burn>(&BurnRequest { message }).await);
+    daemon.restart().await;
+    daemon.up().await;
+    outcome(
+        daemon
+            .call::<ops::MessageRead>(&MessageRequest { message })
+            .await,
+        Outcome::TargetBurned,
+    );
+    daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_acceptance_contract_refuses_evidence_that_expires_before_dispute_close() {
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;

@@ -134,6 +134,7 @@ pub struct BrokerClient {
     commands: mpsc::Sender<Command>,
     status: watch::Receiver<ClientStatus>,
     pub(crate) endpoint: Endpoint,
+    native: bool,
     tasks: JoinSet<()>,
 }
 
@@ -246,6 +247,7 @@ impl BrokerClient {
             commands,
             status,
             endpoint,
+            native,
             tasks,
         }
     }
@@ -460,6 +462,12 @@ impl BrokerClient {
         .await
         .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
         self.endpoint.burn_local(target).await?;
+        // Burn deletion advances rollback-sensitive local state. Publish that committed
+        // generation before acknowledging this native operation, so an immediate restart
+        // does not mistake an unregistered burn for a regressed broker (§4.6, §8.5).
+        if self.native {
+            self.register_endpoint_state().await?;
+        }
         Ok(annotation)
     }
 
