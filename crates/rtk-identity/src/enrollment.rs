@@ -1,6 +1,8 @@
 //! Short-lived, single-use enrollment tickets and proof-of-possession decisions.
 
-use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
+use rtk_crypto::{
+    HpkeEnvelope, KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, X25519Public,
+};
 use rtk_proto::{
     Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
     ControllerSet, DeviceCertificate, KeyMaterial, Proposal, Signed, Statement, rendered_digest,
@@ -82,7 +84,7 @@ impl EnrollmentToken {
         rtk_crypto::sha256(&self.0)
     }
 
-    /// Take the bearer bytes a [`TicketGrant`] or [`TicketClaim`] carried.
+    /// Take the bearer bytes a native client opened from a [`TicketGrant`] or [`TicketClaim`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdentityError> {
         if bytes.len() != 32 {
             return Err(IdentityError::TicketNotUsable);
@@ -97,28 +99,69 @@ impl EnrollmentToken {
     }
 }
 
-/// An issued enrollment ticket and its bearer token, as handed to the enrolling party over a
-/// channel separate from the broker (§4.2). Deliberately not `Debug`.
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+/// The HPKE context of a ticket's bearer token sealed to the native client that asked for it.
+pub const TICKET_GRANT_CONTEXT: &[u8] = b"ratatoskr.enrollment-ticket.grant";
+/// The HPKE context of a ticket's bearer token sealed back to the issuing device.
+pub const TICKET_CLAIM_CONTEXT: &[u8] = b"ratatoskr.enrollment-ticket.claim";
+
+/// What the issuing device hands its native client for one ticket (§4.2): the ticket's public
+/// metadata, the key the enrolling side seals the bearer token back to, and the bearer token
+/// sealed to the native client's own key. The token never travels through an API in the clear.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketGrant {
     /// The ticket's public metadata.
     pub ticket: EnrollmentTicket,
-    /// The bearer token.
-    #[serde(with = "serde_bytes")]
-    pub token: Vec<u8>,
+    /// The issuer's key for the token the enrolling side carries back.
+    pub claim_key: X25519Public,
+    /// The bearer token, sealed to the native client that asked for the ticket.
+    pub sealed_token: HpkeEnvelope,
 }
 
-/// What the enrolling party carries back to the issuer: the ticket's ID and bearer token and a
-/// proof of possession of its locally generated device key (§4.2). Deliberately not `Debug`.
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
-pub struct TicketClaim {
-    /// The ticket redeemed.
-    pub ticket: EnrollmentTicketId,
-    /// The bearer token.
-    #[serde(with = "serde_bytes")]
-    pub token: Vec<u8>,
+/// What an enrolling device presents with a ticket (§4.2): the first certificate of the new
+/// principal's device set, signed by the key the device generated locally, the controller keys
+/// it generated for the principal, the recovery signer a human's first device generated, and
+/// its proof of possession of the device key for this ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketPresentation {
+    /// The device's self-signed first certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The new principal's controller set.
+    pub controllers: ControllerSet,
+    /// The recovery signer, required on a human's first device.
+    pub recovery: Option<RecoverySignerBinding>,
     /// The proof of possession.
     pub proof: EnrollmentProof,
+}
+
+/// The recovery signer a human's first device generated during enrollment (§4.2, §4.6): its
+/// public key, when the device bound it, and the device key's signature over that binding in
+/// the endpoint library's recovery-binding statement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverySignerBinding {
+    /// The recovery signer's public key.
+    pub key: VerifyingKey,
+    /// When the device bound it.
+    pub bound_at: Timestamp,
+    /// The device key's signature over the binding.
+    pub signature: Signature,
+}
+
+impl TicketPresentation {
+    /// The digest the sealed bearer token is bound to.
+    pub fn digest(&self) -> Result<[u8; 32], IdentityError> {
+        rtk_proto::tagged_digest("ratatoskr.identity.ticket-presentation", self)
+            .map_err(|_| IdentityError::Invalid("ticket presentation"))
+    }
+}
+
+/// What the enrolling side carries back to the issuer: its presentation and the ticket's bearer
+/// token sealed to the issuer's claim key, bound to that presentation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketClaim {
+    /// The presentation.
+    pub presentation: TicketPresentation,
+    /// The bearer token, sealed to the grant's claim key.
+    pub sealed_token: HpkeEnvelope,
 }
 
 /// The class a new device signs its link offer under, proving possession of its key.
@@ -256,12 +299,22 @@ impl EnrollmentProof {
         if token.digest() != ticket.token_digest {
             return Err(IdentityError::TicketNotUsable);
         }
+        Self::sign_ticket(ticket.id, device, key)
+    }
+
+    /// Makes a proof for the ticket `ticket` with the locally generated device key, on a device
+    /// that never sees the bearer token: only the issuer checks the token, at redemption.
+    pub fn sign_ticket(
+        ticket: EnrollmentTicketId,
+        device: DeviceId,
+        key: &SigningKey,
+    ) -> Result<Self, IdentityError> {
         if key.class() != KeyClass::Device {
             return Err(IdentityError::PolicyDenied);
         }
         let device_key = key.verifying_key();
         let statement = EnrollmentProofStatement {
-            ticket: ticket.id,
+            ticket,
             device,
             device_key,
         };
@@ -269,7 +322,7 @@ impl EnrollmentProof {
             .sign(ENROLLMENT_PROOF, &statement)
             .map_err(|_| IdentityError::SignatureInvalid)?;
         Ok(Self {
-            ticket: ticket.id,
+            ticket,
             device,
             device_key,
             signature,
@@ -392,6 +445,78 @@ impl EnrollmentTicket {
             principal: self.principal,
             mode: self.mode,
         })
+    }
+
+    /// Redeems the ticket exactly once with an enrolling device's presentation (§4.2): unexpired,
+    /// unused, with its bearer token and a valid proof of possession, for a device whose
+    /// self-signed certificate starts the device set of exactly the principal the ticket names,
+    /// as a native client holding its own keys. The device key, the controller keys and the
+    /// recovery signer are all distinct. A human's first device brings the recovery signer it
+    /// generated and a second controller key, so that no one key changes the set (§4.5, §4.6,
+    /// §12.9). Nothing is consumed when a check fails.
+    pub fn redeem_presentation(
+        &mut self,
+        token: &EnrollmentToken,
+        presentation: &TicketPresentation,
+        now: Timestamp,
+    ) -> Result<EnrollmentClaim, IdentityError> {
+        let principal = self
+            .principal
+            .ok_or(IdentityError::Invalid("ticket names no principal"))?;
+        if !matches!(
+            self.mode,
+            EnrollmentMode::AgentTicket | EnrollmentMode::HumanFirstDevice
+        ) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let proof = &presentation.proof;
+        let certificate = &presentation.certificate.statement;
+        let expected = DeviceCertificate {
+            device: proof.device,
+            principal,
+            device_key: proof.device_key,
+            client_class: rtk_types::ClientClass::Native,
+            key_custody: rtk_types::KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(proof.device),
+            issued_at: certificate.issued_at,
+        };
+        if *certificate != expected
+            || certificate.issued_at < self.issued_at
+            || certificate.issued_at > now
+        {
+            return Err(IdentityError::NotAdmitted);
+        }
+        presentation
+            .certificate
+            .verify(&proof.device_key)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        let controllers = &presentation.controllers;
+        let id = |key: &KeyMaterial| key.id().map_err(|_| IdentityError::Invalid("public key"));
+        let mut keys = std::collections::BTreeSet::new();
+        for key in controllers
+            .keys()
+            .iter()
+            .cloned()
+            .chain(std::iter::once(KeyMaterial::Ed25519(proof.device_key)))
+            .chain(
+                presentation
+                    .recovery
+                    .iter()
+                    .map(|recovery| KeyMaterial::Ed25519(recovery.key)),
+            )
+        {
+            if !keys.insert(id(&key)?) {
+                return Err(IdentityError::PolicyDenied);
+            }
+        }
+        if self.mode == EnrollmentMode::HumanFirstDevice
+            && (controllers.keys().len() < 2
+                || controllers.change_threshold() < 2
+                || presentation.recovery.is_none())
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.redeem(token, proof, now)
     }
 
     /// Produces the exact certificate fields an authority/admitting device must sign for an

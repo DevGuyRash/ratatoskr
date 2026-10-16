@@ -1632,6 +1632,145 @@ fn ticket_pop_is_verified_and_single_use() {
     ));
 }
 
+/// A presentation of `ticket` by a native first device with its own key, two controller keys
+/// and, for a human, a recovery signer.
+fn presentation(
+    ticket: &EnrollmentTicket,
+    device: rtk_types::DeviceId,
+    key: &SigningKey,
+    rng: &mut SeededRng,
+    recovery: bool,
+) -> TicketPresentation {
+    let principal = ticket.principal.unwrap();
+    let mut controller =
+        || KeyMaterial::Ed25519(SigningKey::generate(rng, KeyClass::Controller).verifying_key());
+    let controllers = ControllerSet::new(1, vec![controller(), controller()], 1, 2).unwrap();
+    TicketPresentation {
+        certificate: Signed::sign(
+            DeviceCertificate {
+                issued_at: Timestamp::from_millis(101),
+                ..certificate(principal, device, key, Admitter::Device(device))
+            },
+            key,
+        )
+        .unwrap(),
+        controllers,
+        recovery: recovery.then(|| RecoverySignerBinding {
+            key: RecoveryCode::from_bytes(&[7; 16]).unwrap().verifying_key(),
+            bound_at: Timestamp::from_millis(101),
+            signature: Signature::from_bytes(&[0; 64]),
+        }),
+        proof: EnrollmentProof::sign_ticket(ticket.id, device, key).unwrap(),
+    }
+}
+
+#[test]
+fn a_ticket_is_redeemed_only_by_a_native_first_device_of_its_principal() {
+    let mut rng = SeededRng::from_u64(9);
+    let (principal, device, _) = ids(95);
+    let issue = |mode, rng: &mut SeededRng| {
+        EnrollmentTicket::issue_default(
+            TicketIssuer::Principal(PrincipalId::from_bytes([94; 16])),
+            rtk_types::OrgId::from_bytes([94; 16]),
+            Some(principal),
+            mode,
+            Timestamp::from_millis(100),
+            rng,
+        )
+        .unwrap()
+    };
+    let at = Timestamp::from_millis(102);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let (mut ticket, token) = issue(EnrollmentMode::AgentTicket, &mut rng);
+    let good = presentation(&ticket, device, &key, &mut rng, false);
+
+    // Refused, and the ticket stays unspent: a certificate for another principal, one that
+    // another device admitted, a host-trusting device, and a device key among the controllers.
+    let mut other = good.clone();
+    other.certificate = Signed::sign(
+        DeviceCertificate {
+            principal: PrincipalId::from_bytes([96; 16]),
+            ..good.certificate.statement.clone()
+        },
+        &key,
+    )
+    .unwrap();
+    let mut admitted = good.clone();
+    admitted.certificate = Signed::sign(
+        DeviceCertificate {
+            admitted_by: Admitter::Device(rtk_types::DeviceId::from_bytes([97; 16])),
+            ..good.certificate.statement.clone()
+        },
+        &key,
+    )
+    .unwrap();
+    let mut browser = good.clone();
+    browser.certificate = Signed::sign(
+        DeviceCertificate {
+            client_class: ClientClass::HostTrusting,
+            ..good.certificate.statement.clone()
+        },
+        &key,
+    )
+    .unwrap();
+    for refused in [other, admitted, browser] {
+        assert_eq!(
+            ticket
+                .redeem_presentation(&token, &refused, at)
+                .unwrap_err(),
+            IdentityError::NotAdmitted
+        );
+    }
+    let mut controlling = good.clone();
+    controlling.controllers = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(key.verifying_key()),
+            good.controllers.keys()[0].clone(),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        ticket
+            .redeem_presentation(&token, &controlling, at)
+            .unwrap_err(),
+        IdentityError::PolicyDenied
+    );
+    assert!(!ticket.is_used());
+    let claim = ticket.redeem_presentation(&token, &good, at).unwrap();
+    assert_eq!(
+        (claim.device, claim.device_key),
+        (device, key.verifying_key())
+    );
+    assert_eq!(
+        ticket.redeem_presentation(&token, &good, at).unwrap_err(),
+        IdentityError::TicketNotUsable
+    );
+
+    // A human's first device brings the recovery signer and a set no one key changes.
+    let (mut human, human_token) = issue(EnrollmentMode::HumanFirstDevice, &mut rng);
+    let without_recovery = presentation(&human, device, &key, &mut rng, false);
+    let mut one_key = presentation(&human, device, &key, &mut rng, true);
+    one_key.controllers =
+        ControllerSet::new(1, vec![one_key.controllers.keys()[0].clone()], 1, 1).unwrap();
+    for refused in [without_recovery, one_key] {
+        assert_eq!(
+            human
+                .redeem_presentation(&human_token, &refused, at)
+                .unwrap_err(),
+            IdentityError::PolicyDenied
+        );
+    }
+    let with_recovery = presentation(&human, device, &key, &mut rng, true);
+    assert!(
+        human
+            .redeem_presentation(&human_token, &with_recovery, at)
+            .is_ok()
+    );
+}
+
 #[test]
 fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
     let mut rng = SeededRng::from_u64(8);

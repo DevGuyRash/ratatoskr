@@ -71,9 +71,10 @@ pub use core::{
 pub use enrollment::{
     DEVICE_LINK_OFFER, DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentClaim, EnrollmentMode,
     EnrollmentProof, EnrollmentTicket, EnrollmentTicketId, EnrollmentToken, HumanEnrollmentPlan,
-    LinkApproval, LinkInvitation, LinkOffer, TicketClaim, TicketGrant, TicketIssuer,
-    link_comparison, link_transcript, prepare_human_enrollment, validate_device_link,
-    verify_link_offer,
+    LinkApproval, LinkInvitation, LinkOffer, RecoverySignerBinding,
+    TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT, TicketClaim, TicketGrant, TicketIssuer,
+    TicketPresentation, link_comparison, link_transcript, prepare_human_enrollment,
+    validate_device_link, verify_link_offer,
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
