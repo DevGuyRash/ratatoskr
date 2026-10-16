@@ -3,8 +3,9 @@
 //! external-key role bindings are recorded in KT, so every endpoint that checks the principal
 //! against KT sees the same state.
 
+use rtk_identity::{IdentityState, StatementState};
 use rtk_kt::{ExternalKeyRoleBinding, KtAttribute, KtEntry};
-use rtk_proto::BindingRole;
+use rtk_proto::{BindingRole, ControllerSet, ControllerStatementBody};
 use rtk_types::Outcome;
 
 use crate::{Endpoint, Result, SdkError};
@@ -67,21 +68,38 @@ fn active_devices(
     Ok(devices)
 }
 
-/// The controller set a KT entry publishes: the one this endpoint's replay put in force, unless
-/// the log already carries a later version (another publisher evaluated a change this endpoint
-/// cannot), so a publication never takes the set back to an earlier version.
+/// The controller set a KT entry publishes: `replayed`, the one this endpoint's replay of the
+/// principal's journal put in force. A later version the log already carries is kept (another
+/// publisher evaluated a change this endpoint cannot), so a publication does not take the set
+/// back to an earlier version, unless the replay `reverted` a controller change signed inside a
+/// compromised key's suspect range: the journaled compromise authenticates that rollback, and
+/// the set returns to its last version before the range (§4.11).
 fn later_set(
-    replayed: Option<rtk_proto::ControllerSet>,
+    replayed: Option<ControllerSet>,
+    reverted: bool,
     current: Option<&KtEntry>,
-) -> Option<rtk_proto::ControllerSet> {
+) -> Option<ControllerSet> {
     let published = current.and_then(|entry| entry.controller_set.clone());
     match (replayed, published) {
-        (Some(replayed), Some(published)) if published.version() > replayed.version() => {
+        (Some(replayed), Some(published))
+            if published.version() > replayed.version() && !reverted =>
+        {
             Some(published)
         }
         (Some(replayed), _) => Some(replayed),
         (None, published) => published,
     }
+}
+
+/// Whether the replay reverted a controller change as signed inside a suspect range (§4.11).
+fn reverted(state: &IdentityState) -> bool {
+    state.statements.iter().any(|record| {
+        record.state == StatementState::Suspect
+            && matches!(
+                record.statement.statement.body,
+                ControllerStatementBody::ControllerChange { .. }
+            )
+    })
 }
 
 impl Endpoint {
@@ -146,15 +164,19 @@ impl Endpoint {
                     .map(|entry| entry.custodian_keys.clone())
                     .unwrap_or_default(),
                 controller_set: match &facts.credential.statement.controller_set {
-                    Some(initial) => later_set(
-                        Some(
-                            crate::identity_journal::state_of(ctx, principal)
-                                .ok()
-                                .and_then(|state| state.controller_set)
-                                .unwrap_or_else(|| initial.clone()),
-                        ),
-                        current.as_ref(),
-                    ),
+                    Some(initial) => {
+                        let state = crate::identity_journal::state_of(ctx, principal).ok();
+                        later_set(
+                            Some(
+                                state
+                                    .as_ref()
+                                    .and_then(|state| state.controller_set.clone())
+                                    .unwrap_or_else(|| initial.clone()),
+                            ),
+                            state.as_ref().is_some_and(reverted),
+                            current.as_ref(),
+                        )
+                    }
                     None => current
                         .as_ref()
                         .and_then(|entry| entry.controller_set.clone()),
@@ -190,10 +212,14 @@ impl Endpoint {
                     active_devices(&facts, current.as_ref(), ctx.now)?
                 };
             let controller_set = match identity.credential.statement.controller_set {
-                Some(_) => later_set(
-                    crate::identity_journal::settle(ctx)?.controller_set,
-                    current.as_ref(),
-                ),
+                Some(_) => {
+                    let state = crate::identity_journal::settle(ctx)?;
+                    later_set(
+                        state.controller_set.clone(),
+                        reverted(&state),
+                        current.as_ref(),
+                    )
+                }
                 None => None,
             };
             let published: Vec<ExternalKeyRoleBinding> = current

@@ -1262,10 +1262,52 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
         Outcome::DurablyQueued,
     );
     assert_eq!(version().await, old.version + 2);
+    // The external key and the working key change the controller set too, and KT publishes it.
+    let statement = rtk_proto::ControllerStatement {
+        principal,
+        body: ControllerStatementBody::ControllerChange {
+            base_version: 2,
+            change: ControllerSetChange::AddKey(new_controller(75)),
+            proposed_at: endpoint.now(),
+        },
+        signed_at: endpoint.now(),
+    };
+    let mut change =
+        rtk_proto::SignedControllerStatement::sign_ed25519(statement.clone(), &[&f.working])
+            .unwrap();
+    change.signatures.push((
+        key_id,
+        rtk_proto::ControllerSignature::Ed25519(
+            external
+                .sign(
+                    rtk_proto::Statement::statement_class(&statement),
+                    &statement,
+                )
+                .unwrap(),
+        ),
+    ));
+    reported(
+        a.call::<ops::ControllerChange>(&ControllerStatementRequest {
+            statement: Rce::new(&change).unwrap(),
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let client = f.members[0].sequencer().await.unwrap();
+    let published = async || {
+        rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+        let kt: KtCurrent = client
+            .request(&KtRead { principal }, REQUEST)
+            .await
+            .unwrap();
+        kt.entry.unwrap().controller_set.unwrap().version()
+    };
+    assert_eq!(published().await, 3);
 
     // The controller set revokes the binding, declaring the key compromised since before the
     // loosening: the loosening is suspect and is undone, while the later deny stands and the
-    // manifest's version moves on (§4.11, P11).
+    // manifest's version moves on (§4.11, P11). The set change in the range is reverted too, in
+    // KT as well: the set returns to its last version before the range.
     let id = endpoint.external_bindings().await.unwrap()[0]
         .binding_id()
         .unwrap();
@@ -1309,6 +1351,12 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
         !reverted.rules.contains(&observation),
         "the suspect loosening is undone"
     );
+    assert_eq!(
+        endpoint.controller_set().await.unwrap().version(),
+        2,
+        "the suspect set change is undone"
+    );
+    assert_eq!(published().await, 2);
     // After its revocation, the key's statements are rejected.
     let statement = rtk_proto::ControllerStatement {
         principal,
@@ -1369,8 +1417,14 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
         .await,
     );
     let actions = explained.revocation.unwrap().suspect_range_actions;
-    assert_eq!(actions.len(), 1);
-    assert!(actions[0].contains(&loosening), "{actions:?}");
+    assert_eq!(actions.len(), 2);
+    let set_change = rtk_sdk::proposal_id(&change.digest().unwrap()).to_string();
+    for proposal in [&loosening, &set_change] {
+        assert!(
+            actions.iter().any(|action| action.contains(proposal)),
+            "{actions:?}"
+        );
+    }
     a.close().await;
     f.close().await;
 }
