@@ -507,6 +507,57 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
     );
 }
 
+/// §20.1 "what is shown is what is signed": a pass-through (MRA-4) use is granted at activation,
+/// so such a policy activates only with a confirmation over the whole policy and the controller
+/// grants, never with the bare activation digest, which covers neither destinations, uses nor
+/// lifetime.
+#[tokio::test]
+async fn a_pass_through_policy_activates_only_with_the_whole_policy_confirmed() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let now = env.now();
+    let mut policy = policy_for_token(&creator, key, now);
+    policy.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    policy.acknowledgments.reveal_equivalent = true;
+    let value = bearer();
+    let request = creator.request(&policy, IngestOrigin::Import, key, value.len(), now);
+    assert!(matches!(
+        custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let device = device_key();
+    let bare = creator.confirm(&device, policy.handle, policy.generation, now);
+    assert_eq!(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &bare,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    );
+    let whole = creator.confirm_with_grants(&device, &policy, &[], now);
+    assert!(matches!(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &whole,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+        IngestAnswer::Sealed { .. }
+    ));
+}
+
 /// SEC-7.11-S1-CARRY: an S1 envelope sealed to the final custodian is forwarded unchanged; the
 /// carrier cannot open it, and the final custodian verifies the creator's policy before
 /// accepting. An envelope paired with any other policy does not open.

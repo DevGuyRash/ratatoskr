@@ -23,7 +23,7 @@ use rtk_secrets::policy::ControllerGrant;
 use rtk_secrets::registry::{Fingerprint, Registration, RegistrationResult};
 use rtk_secrets::{VersionId, machine::UseState};
 use rtk_types::HasOutcome;
-use rtk_types::{Outcome, SecretHandle, SecretHandleId, Timestamp};
+use rtk_types::{MraClass, Outcome, SecretHandle, SecretHandleId, Timestamp, UseClass};
 use zeroize::Zeroizing;
 
 /// The exposure list `rtk secret put` prints for the path used (§7.11 "import").
@@ -467,10 +467,20 @@ impl Custodian {
         let statement = confirmation
             .verify(device_key)
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "confirmation signature"))?;
+        // A pass-through use is granted at activation, so its confirmation must show the
+        // whole policy and the controller's grants; the bare activation digest covers neither
+        // the destinations, the uses nor the lifetime (§20.1 "what is shown is what is signed").
+        let pass_through = pending
+            .bundle
+            .policy
+            .uses
+            .iter()
+            .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4));
         let ceremony = statement.decision == rtk_proto::CeremonyDecision::Confirm
-            && (statement.rendered
-                == activation_digest(handle, pending.version, creator.principal)
-                || statement.rendered == activation_grant_digest(&pending.bundle.policy, grants))
+            && (statement.rendered == activation_grant_digest(&pending.bundle.policy, grants)
+                || !pass_through
+                    && statement.rendered
+                        == activation_digest(handle, pending.version, creator.principal))
             && statement.channel != rtk_proto::CeremonyChannel::SharedShell
             && pending.principal == creator.principal;
         let lineage = self

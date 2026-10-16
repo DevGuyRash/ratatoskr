@@ -190,6 +190,23 @@ impl Creator {
     }
 }
 
+impl Creator {
+    /// The confirmation of an activation that grants pass-through uses: the confirming device
+    /// signs the whole policy together with the controller grants it rendered.
+    pub fn confirm_with_grants(
+        &self,
+        device: &SigningKey,
+        policy: &UsePolicy,
+        grants: &[Signed<rtk_secrets::policy::ControllerGrant>],
+        now: Timestamp,
+    ) -> Signed<CeremonyConfirmation> {
+        let mut confirmation = self.confirm(device, policy.handle, policy.generation, now);
+        confirmation.statement.rendered =
+            rtk_custodian::ingest::activation_grant_digest(policy, grants);
+        Signed::sign(confirmation.statement, device).unwrap()
+    }
+}
+
 pub fn device_key() -> SigningKey {
     SigningKey::generate(&mut OsRng, KeyClass::Device)
 }
@@ -407,7 +424,16 @@ pub async fn import_payload(
         "{answer:?}"
     );
     let device = device_key();
-    let confirmation = creator.confirm(&device, policy.handle, policy.generation, now);
+    // A pass-through use is activated only with the confirmation that shows its policy.
+    let confirmation = if policy
+        .uses
+        .iter()
+        .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+    {
+        creator.confirm_with_grants(&device, policy, &[], now)
+    } else {
+        creator.confirm(&device, policy.handle, policy.generation, now)
+    };
     sealed(
         custodian
             .activate(
