@@ -169,3 +169,46 @@ async fn atomic_replacement_preserves_required_client_certificate_authentication
     }
     server.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn owner_waits_until_one_third_remains_before_opening_a_challenge_or_order() {
+    let pki = Ca::new();
+    // The fixture's 90-day lifetime starts 61 days before NOW: the boundary is NOW - 1 day.
+    pki.clock.set(rtk_types::Timestamp::from_millis(
+        NOW.as_millis() - 2 * 86_400_000,
+    ));
+    let state = tempfile::tempdir().unwrap();
+    let reserved = listener().await;
+    let challenge_address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut ca = acme_ca::AcmeCa::start(&pki, challenge_address, acme_ca::HOLD).await;
+    let owner = CertificateRenewal::new(
+        acme_ca::config(&ca, state.path(), challenge_address, &pki),
+        &pki.identity,
+        None,
+        pki.clock.clone(),
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(owner.run(stop.clone()));
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        drop(
+            tokio::net::TcpListener::bind(challenge_address)
+                .await
+                .expect("no renewal before the threshold"),
+        );
+        assert_eq!(ca.orders.load(Ordering::SeqCst), 0);
+    }
+    pki.clock.set(rtk_types::Timestamp::from_millis(
+        NOW.as_millis() - 86_400_000,
+    ));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    ca.event("challenged").await;
+    assert_eq!(ca.orders.load(Ordering::SeqCst), 1);
+    stop.cancel();
+    task.await.unwrap();
+    ca.shutdown().await;
+}
