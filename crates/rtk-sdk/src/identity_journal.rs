@@ -315,7 +315,9 @@ pub(crate) fn own_records(
 
 /// The controller set in force for this principal.
 pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<rtk_proto::ControllerSet> {
-    Ok(settle(ctx)?.controller_set)
+    settle(ctx)?
+        .controller_set
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
 }
 
 /// Whether `principal`'s high-risk rights are withheld from its `device` here (§4.6).
@@ -612,19 +614,8 @@ fn replay(
 ) -> Result<IdentityState> {
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let initial = facts
-        .credential
-        .statement
-        .controller_set
-        .clone()
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let device_set = facts.device_set(ctx.now)?;
     let root = crate::trust::root(ctx, facts.credential.statement.org).ok();
-    let bindings = crate::identity_bindings::live(ctx, principal)?;
-    let suspect = crate::identity_bindings::suspect(ctx, principal)?;
-    let kt_head_at = crate::facts::marks(ctx.tx)?
-        .kt_at
-        .unwrap_or(Timestamp::from_millis(0));
     let mut entries = entries(ctx.tx, principal, own)?;
     if let Some(event) = extra {
         let last = entries.last();
@@ -634,9 +625,32 @@ fn replay(
             event: event.clone(),
         });
     }
+    // A principal whose credential carries no controller set (§4.1 attaches one for agents and
+    // services) has no controller statement in effect: its recovery events, their vetoes and
+    // its device-set changes are what its journal decides, by the recovery evaluator alone.
+    let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
+        return Ok(IdentityState {
+            controller_set: None,
+            history: Vec::new(),
+            statements: Vec::new(),
+            recoveries: rtk_identity::replay_recoveries(
+                &entries,
+                principal,
+                &device_set,
+                root.as_ref(),
+                rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+                ctx.now,
+            )?,
+        });
+    };
+    let bindings = crate::identity_bindings::live(ctx, principal)?;
+    let suspect = crate::identity_bindings::suspect(ctx, principal)?;
+    let kt_head_at = crate::facts::marks(ctx.tx)?
+        .kt_at
+        .unwrap_or(Timestamp::from_millis(0));
     let cx = IdentityContext {
         owner: principal,
-        initial_set: &initial,
+        initial_set: initial,
         device_set: &device_set,
         root: root.as_ref(),
         bindings: &bindings,

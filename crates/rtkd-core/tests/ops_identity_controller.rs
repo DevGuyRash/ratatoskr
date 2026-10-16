@@ -2187,7 +2187,7 @@ async fn a_re_established_controller_set_takes_effect_after_its_window_and_reach
     .unwrap();
     let state = daemon.runtime.endpoint().identity_state().await.unwrap();
     assert!(!state.contested());
-    assert_eq!(state.controller_set, set);
+    assert_eq!(state.controller_set.as_ref(), Some(&set));
     let kt: KtCurrent = daemon
         .client
         .request(&KtRead { principal }, REQUEST)
@@ -2351,6 +2351,120 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
+}
+
+/// PRD §4.1, §4.6: a principal whose credential carries no controller set (§4.1 attaches one for
+/// agents and services) still goes through recovery: its re-issuance is journaled and shown under
+/// a proposal, its own device reads it and carries it into its spaces, where a member withholds
+/// its high-risk rights while the window runs, and its device vetoes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_principal_without_a_controller_set_sees_and_vetoes_its_re_issuance() {
+    use rtk_crypto::X25519Secret;
+    let f = Fixture::new().await;
+    let (target, device) = (f.members[1].principal(), f.members[1].device());
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    // A third member joins the principal's space and hears from it there.
+    admit(
+        &f.members[0],
+        &f.members[2],
+        f.space,
+        f.members[2].principal(),
+    )
+    .await;
+    say(&b, f.space, "the third member hears this", 1).await;
+    heard(&c, f.space, "the third member hears this").await;
+    // The org's identity authority renews that principal's credential as a human's, without a
+    // controller set; its device and every member record it.
+    let (_, authority) = f
+        .shared_keys
+        .iter()
+        .find(|(name, _)| *name == "daemon-identity-authority")
+        .unwrap();
+    let identity = f.members[1].endpoint().identity().await.unwrap();
+    let mut credential = identity.credential.statement.clone();
+    credential.kind = rtk_proto::PrincipalKind::Human;
+    credential.controller_set = None;
+    let credential = Signed::sign(credential, authority).unwrap();
+    f.members[1]
+        .endpoint()
+        .install_identity(rtk_sdk::Identity {
+            credential: credential.clone(),
+            ..identity
+        })
+        .await
+        .unwrap();
+    let mut facts = f.members[1]
+        .endpoint()
+        .identity_facts(target)
+        .await
+        .unwrap();
+    facts.credential = credential;
+    for member in &f.members {
+        member
+            .endpoint()
+            .record_principal(facts.clone())
+            .await
+            .unwrap();
+    }
+
+    // The authority re-issues it: journaled and shown under a proposal.
+    let operator = X25519Secret::generate(&mut rand_core::OsRng);
+    let proposal = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal: target,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Human,
+        }))
+        .await,
+    )
+    .proposal
+    .unwrap();
+    // Its device reads it from its journal and carries it into its spaces; the third member
+    // withholds the principal's high-risk rights while its window runs.
+    rtkd_core::identity::maintain(&f.members[1]).await.unwrap();
+    let state = f.members[1].endpoint().identity_state().await.unwrap();
+    assert_eq!(state.controller_set, None);
+    assert!(matches!(
+        state.recoveries.as_slice(),
+        [record] if matches!(record.state, rtk_identity::RecoveryState::WindowOpen { .. })
+    ));
+    until(async || {
+        f.members[2]
+            .endpoint()
+            .high_risk_withheld(target, device)
+            .await
+            .unwrap()
+    })
+    .await;
+
+    // Its device vetoes it, and the members of its spaces restore its rights.
+    reported(
+        b.call::<ops::IdentityVeto>(&IdentityVetoRequest {
+            proposal,
+            recovery: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let state = f.members[1].endpoint().identity_state().await.unwrap();
+    assert_eq!(
+        state.recoveries.last().unwrap().state,
+        rtk_identity::RecoveryState::Vetoed
+    );
+    until(async || {
+        !f.members[2]
+            .endpoint()
+            .high_risk_withheld(target, device)
+            .await
+            .unwrap()
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+    c.close().await;
+    f.close().await;
 }
 
 /// Send `text` in `space` through a daemon's local API.

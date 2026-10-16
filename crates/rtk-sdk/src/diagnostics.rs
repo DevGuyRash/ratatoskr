@@ -59,7 +59,10 @@ impl Endpoint {
                         return Err(Outcome::NotFound.into());
                     }
                     let state = crate::identity_journal::settle(ctx)?;
-                    let set = state.controller_set.clone();
+                    let set = state
+                        .controller_set
+                        .clone()
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let posture = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?;
                     let keys = set
                         .keys()

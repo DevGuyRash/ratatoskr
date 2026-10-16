@@ -233,7 +233,7 @@ fn the_window_runs_from_the_sequencers_time_never_from_the_signers() {
         matches!(state(&before, &change), StatementState::Pending(pending)
         if pending.window_ends == at(sequenced + 72 * HOUR))
     );
-    assert_eq!(before.controller_set, set);
+    assert_eq!(before.controller_set.as_ref(), Some(&set));
     let after = p.replay(&set, &entries, &[], sequenced + 72 * HOUR);
     assert_eq!(
         state(&after, &change),
@@ -241,7 +241,7 @@ fn the_window_runs_from_the_sequencers_time_never_from_the_signers() {
             at: at(sequenced + 72 * HOUR)
         }
     );
-    assert_eq!(after.controller_set.version(), 2);
+    assert_eq!(after.controller_set.as_ref().unwrap().version(), 2);
     assert_eq!(
         after.history.last().unwrap().sequenced_at,
         at(sequenced + 72 * HOUR)
@@ -273,7 +273,11 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
     assert_eq!(state(&contested, &thief), StatementState::Deadlocked);
     assert_eq!(state(&contested, &holder), StatementState::Deadlocked);
     assert!(contested.contested());
-    assert_eq!(contested.controller_set, set, "neither change takes effect");
+    assert_eq!(
+        contested.controller_set.as_ref(),
+        Some(&set),
+        "neither change takes effect"
+    );
     // A fresh proposal made while the set is contested does not take effect either, however
     // long its window runs unvetoed.
     let fresh = p.change(9, &[&p.controllers[1]], 100);
@@ -284,7 +288,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
         state(&bypass, &fresh),
         StatementState::Refused(IdentityError::PolicyDenied)
     );
-    assert_eq!(bypass.controller_set, set);
+    assert_eq!(bypass.controller_set.as_ref(), Some(&set));
     assert!(bypass.contested());
 
     // Only the identity authority's re-identification resolves it, as a re-establishment that
@@ -322,10 +326,10 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
     ));
     let open = p.replay(&set, &entries, &[], 21 * HOUR);
     assert!(open.high_risk_withheld_until().is_some());
-    assert_eq!(open.controller_set, set);
+    assert_eq!(open.controller_set.as_ref(), Some(&set));
     assert!(open.contested());
     let resolved = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
-    assert_eq!(resolved.controller_set, reestablished);
+    assert_eq!(resolved.controller_set.as_ref(), Some(&reestablished));
     assert!(!resolved.contested());
     // Once re-established, the set changes again in the ordinary way.
     let next = SignedControllerStatement::sign_ed25519(
@@ -350,7 +354,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
         state(&changed, &next),
         StatementState::Applied { .. }
     ));
-    assert_eq!(changed.controller_set.version(), 3);
+    assert_eq!(changed.controller_set.as_ref().unwrap().version(), 3);
     // A re-establishment signed by an authority key the root did not certify is refused.
     let uncertified =
         SigningKey::generate(&mut SeededRng::from_u64(4198), KeyClass::IdentityAuthority);
@@ -369,7 +373,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
         refused.recoveries[0].state,
         RecoveryState::Refused(_)
     ));
-    assert_eq!(refused.controller_set, set);
+    assert_eq!(refused.controller_set.as_ref(), Some(&set));
 }
 
 #[test]
@@ -413,7 +417,7 @@ fn only_the_identity_authority_vetoes_a_one_key_sets_change() {
     ];
     let vetoed = p.replay(&set, &entries, &[], 100 * HOUR);
     assert_eq!(state(&vetoed, &change), StatementState::Vetoed);
-    assert_eq!(vetoed.controller_set, set);
+    assert_eq!(vetoed.controller_set.as_ref(), Some(&set));
 }
 
 #[test]
@@ -496,7 +500,7 @@ fn statements_a_key_signed_inside_its_compromise_range_are_suspect() {
     ));
     assert_eq!(state(&state_now, &after), StatementState::Suspect);
     // The suspect change has no effect: the set stays at its last version before the range.
-    assert_eq!(state_now.controller_set.version(), 2);
+    assert_eq!(state_now.controller_set.as_ref().unwrap().version(), 2);
     assert_eq!(state_now.history.len(), 2);
 }
 
@@ -516,7 +520,7 @@ fn another_principals_entries_are_refused() {
         state(&replayed, &foreign),
         StatementState::Refused(_)
     ));
-    assert_eq!(replayed.controller_set, set);
+    assert_eq!(replayed.controller_set.as_ref(), Some(&set));
 }
 
 #[test]
@@ -885,11 +889,11 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
         state(&applied, &change),
         StatementState::Applied { .. }
     ));
-    assert_eq!(applied.controller_set.version(), 2);
+    assert_eq!(applied.controller_set.as_ref().unwrap().version(), 2);
     // After the binding's ordinary expiry, and after an ordinary revocation, the change it
     // signed while live stands.
     let expired = replay(std::slice::from_ref(&binding), 200 * HOUR);
-    assert_eq!(expired.controller_set.version(), 2);
+    assert_eq!(expired.controller_set.as_ref().unwrap().version(), 2);
     let mut revoked = binding.clone();
     revoked
         .record_journaled_revocation(&binding.revocation_statement(None).unwrap(), at(95 * HOUR))
@@ -899,7 +903,10 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
         state(&after_revocation, &change),
         StatementState::Applied { .. }
     ));
-    assert_eq!(after_revocation.controller_set.version(), 2);
+    assert_eq!(
+        after_revocation.controller_set.as_ref().unwrap().version(),
+        2
+    );
     // A statement it signs after the revocation is refused.
     let late = p.change(12, &[&external], 96);
     let mut revoked = binding.clone();

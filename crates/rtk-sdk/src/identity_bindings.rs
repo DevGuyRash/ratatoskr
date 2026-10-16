@@ -448,7 +448,8 @@ pub(crate) fn install_authorized(
         .filter(|version| version.sequenced_at <= applied_at)
         .max_by_key(|version| version.sequenced_at)
         .map(|version| version.set.clone())
-        .unwrap_or(state.controller_set);
+        .or(state.controller_set)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let (id, record) = binding_record(ctx, statement, evidence, set, ctx.now.max(applied_at))?;
     ctx.tx.put(kind::BINDING, &id, &record)?;
     ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;

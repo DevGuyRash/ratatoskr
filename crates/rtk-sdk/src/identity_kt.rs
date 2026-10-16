@@ -142,8 +142,9 @@ impl Endpoint {
                     Some(initial) => later_set(
                         Some(
                             crate::identity_journal::state_of(ctx, principal)
-                                .map(|state| state.controller_set)
-                                .unwrap_or_else(|_| initial.clone()),
+                                .ok()
+                                .and_then(|state| state.controller_set)
+                                .unwrap_or_else(|| initial.clone()),
                         ),
                         current.as_ref(),
                     ),
@@ -177,7 +178,7 @@ impl Endpoint {
             let devices = active_devices(&facts, current.as_ref(), ctx.now)?;
             let controller_set = match identity.credential.statement.controller_set {
                 Some(_) => later_set(
-                    Some(crate::identity_journal::settle(ctx)?.controller_set),
+                    crate::identity_journal::settle(ctx)?.controller_set,
                     current.as_ref(),
                 ),
                 None => None,

@@ -742,7 +742,11 @@ pub(crate) async fn enroll_link(
                     Some("PRD §4.6, §12.9: only a contested controller set is re-established"),
                 );
             }
-            if set.version() <= state.controller_set.version() {
+            if state
+                .controller_set
+                .as_ref()
+                .is_none_or(|held| set.version() <= held.version())
+            {
                 return Err(Error::refused(Outcome::Malformed, "controller set version"));
             }
             let record = authority_announcement(

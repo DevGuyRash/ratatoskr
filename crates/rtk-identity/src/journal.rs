@@ -556,8 +556,10 @@ pub struct RecoveryRecord {
 /// The principal's identity state at one instant, derived from its journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityState {
-    /// The controller set in force.
-    pub controller_set: ControllerSet,
+    /// The controller set in force; `None` for a principal whose credential carries none (§4.1
+    /// attaches one for agents and services), whose journal only recovery events, their vetoes
+    /// and device-set changes affect.
+    pub controller_set: Option<ControllerSet>,
     /// Every version the set had, with the time it took effect.
     pub history: Vec<ControllerSetHistory>,
     /// Every journaled controller statement.
@@ -1339,7 +1341,7 @@ pub fn replay_identity(
     }
     replay.mature(now)?;
     Ok(IdentityState {
-        controller_set: replay.set,
+        controller_set: Some(replay.set),
         history: replay.history,
         statements: replay.statements,
         recoveries: replay.recoveries,
