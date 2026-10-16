@@ -412,6 +412,11 @@ async fn run(
             ),
         )?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+        // As its org's identity authority, the daemon verifies a human's passkey assertions for
+        // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
+        if let Some(relying_party) = config.webauthn()? {
+            rtkd_core::identity::install_webauthn(endpoint.endpoint(), relying_party)?;
+        }
         let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {

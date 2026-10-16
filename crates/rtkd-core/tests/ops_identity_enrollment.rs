@@ -24,7 +24,7 @@ use rtk_identity::{
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, KeyMaterial, PrincipalKind, Signed};
 use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use support::{Fixture, until};
 
 const REQUEST: Duration = Duration::from_secs(20);
@@ -123,55 +123,99 @@ fn present(
     })
 }
 
-/// A stand-in for the adopted WebAuthn verifier: an assertion verifies when its signature is
-/// the digest of the challenge under the credential's key.
-struct TestWebAuthn;
+/// The WebAuthn relying party the org's identity authority is configured with.
+const RP_ID: &str = "example.org";
+const ORIGIN: &str = "https://example.org";
+/// Authenticator-data flags: user present, user verified.
+const PRESENT: u8 = 0x01;
+const VERIFIED: u8 = 0x04;
 
-impl rtk_identity::WebAuthnVerifier for TestWebAuthn {
-    fn verify(
-        &self,
-        _credential_id: &[u8],
-        cose_key: &[u8],
-        challenge: [u8; 32],
-        _authenticator_data: &[u8],
-        _client_data_json: &[u8],
-        signature: &[u8],
-    ) -> Result<(), rtk_identity::IdentityError> {
-        (signature == rtk_crypto::sha256(&[challenge.as_slice(), cose_key].concat()))
-            .then_some(())
-            .ok_or(rtk_identity::IdentityError::SignatureInvalid)
-    }
+/// A passkey on a software authenticator: an ES256 key, as a platform authenticator holds it.
+struct Passkey {
+    key: rcgen::KeyPair,
+    credential_id: Vec<u8>,
 }
 
-/// The human's passkey assertion over the first-device enrollment that `proposal` shows.
-fn authenticate(proposal: &rtk_proto::Proposal) -> rtk_identity::EnrollmentAuthentication {
-    let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
-        rtk_codec::from_slice(&proposal.decision).unwrap()
-    else {
-        panic!("not a first-device enrollment");
-    };
-    let challenge = rtk_identity::FirstDeviceAuthentication {
-        ticket: decision.ticket,
-        principal: proposal.principal,
-        device: decision.device,
-        device_key: decision.device_key,
-        controllers: decision.controllers.clone(),
-        recovery_key: decision.recovery_key,
-        proposal: proposal.id,
+impl Passkey {
+    fn new() -> Self {
+        Passkey {
+            key: rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+            credential_id: vec![0x5a; 32],
+        }
     }
-    .challenge()
-    .unwrap();
-    let cose_key = vec![7; 32];
-    rtk_identity::EnrollmentAuthentication {
-        assertion: rtk_proto::ControllerSignature::WebAuthn {
-            authenticator_data: vec![0; 37],
-            client_data_json: b"{}".to_vec(),
-            signature: rtk_crypto::sha256(&[challenge.as_slice(), &cose_key].concat()).to_vec(),
-        },
-        key: KeyMaterial::Passkey {
-            credential_id: vec![1],
-            cose_key,
-        },
+
+    /// Its public key in the COSE encoding the authenticator reports (CTAP2 canonical CBOR).
+    fn cose_key(&self) -> Vec<u8> {
+        let point = self.key.public_key_raw();
+        [
+            &[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20][..],
+            &point[1..33],
+            &[0x22, 0x58, 0x20],
+            &point[33..65],
+        ]
+        .concat()
+    }
+
+    /// Its assertion over `challenge`, made at `origin` with authenticator-data `flags`.
+    fn assert(&self, origin: &str, challenge: &[u8], flags: u8) -> rtk_proto::ControllerSignature {
+        let authenticator_data = [
+            rtk_crypto::sha256(RP_ID.as_bytes()).as_slice(),
+            &[flags],
+            &7u32.to_be_bytes(),
+        ]
+        .concat();
+        let client_data_json = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{origin}","crossOrigin":false}}"#,
+            data_encoding::BASE64URL_NOPAD.encode(challenge)
+        )
+        .into_bytes();
+        let signature = rcgen::SigningKey::sign(
+            &self.key,
+            &[
+                authenticator_data.as_slice(),
+                &rtk_crypto::sha256(&client_data_json),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        rtk_proto::ControllerSignature::WebAuthn {
+            authenticator_data,
+            client_data_json,
+            signature,
+        }
+    }
+
+    /// The human's assertion over the first-device enrollment `proposal` shows, made at
+    /// `origin` with authenticator-data `flags`.
+    fn authenticate(
+        &self,
+        proposal: &rtk_proto::Proposal,
+        origin: &str,
+        flags: u8,
+    ) -> rtk_identity::EnrollmentAuthentication {
+        let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
+            rtk_codec::from_slice(&proposal.decision).unwrap()
+        else {
+            panic!("not a first-device enrollment");
+        };
+        let challenge = rtk_identity::FirstDeviceAuthentication {
+            ticket: decision.ticket,
+            principal: proposal.principal,
+            device: decision.device,
+            device_key: decision.device_key,
+            controllers: decision.controllers.clone(),
+            recovery_key: decision.recovery_key,
+            proposal: proposal.id,
+        }
+        .challenge()
+        .unwrap();
+        rtk_identity::EnrollmentAuthentication {
+            assertion: self.assert(origin, &challenge, flags),
+            key: KeyMaterial::Passkey {
+                credential_id: self.credential_id.clone(),
+                cose_key: self.cose_key(),
+            },
+        }
     }
 }
 
@@ -383,7 +427,8 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
         "the ceremony names the client"
     );
     let confirmed = confirmation(&d, d_runtime.endpoint(), &d_key, ceremony).await;
-    let authentication = authenticate(&shown.proposal);
+    let passkey = Passkey::new();
+    let authentication = passkey.authenticate(&shown.proposal, ORIGIN, PRESENT | VERIFIED);
     let presentation = api::completed(
         d.call::<ops::Enroll>(&present(
             &grant.ticket,
@@ -410,13 +455,20 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
         a.call::<ops::Enroll>(&redeem()).await,
         Outcome::CapabilityAbsent,
     );
+    // The daemon configured with its WebAuthn relying party verifies passkey assertions with
+    // the adopted verifier.
+    let config = rtkd_core::config::DaemonConfig::from_toml(&format!(
+        "[webauthn]\nrp_id = \"{RP_ID}\"\norigin = \"{ORIGIN}\"\n"
+    ))
+    .unwrap();
+    rtkd_core::identity::install_webauthn(
+        f.members[0].endpoint(),
+        config.webauthn().unwrap().unwrap(),
+    )
+    .unwrap();
     // An enrollment the human did not confirm is refused.
     let mut unconfirmed = presentation.clone();
     unconfirmed.ceremony = None;
-    f.members[0]
-        .endpoint()
-        .set_webauthn_verifier(Arc::new(TestWebAuthn))
-        .unwrap();
     reported(
         a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
             claim: claim(&grant, &token, unconfirmed),
@@ -424,6 +476,40 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
         .await,
         Outcome::PolicyDenied,
     );
+    // So is an assertion made at another origin, over another challenge, without user
+    // verification, by another passkey than it names, or that does not parse; the invitation
+    // stays unspent.
+    let other = Passkey::new();
+    let mut misnamed = passkey.authenticate(&shown.proposal, ORIGIN, PRESENT | VERIFIED);
+    misnamed.key = KeyMaterial::Passkey {
+        credential_id: passkey.credential_id.clone(),
+        cose_key: other.cose_key(),
+    };
+    let mut elsewhere = authentication.clone();
+    elsewhere.assertion = passkey.assert(ORIGIN, &[9; 32], PRESENT | VERIFIED);
+    let mut malformed = authentication.clone();
+    malformed.assertion = rtk_proto::ControllerSignature::WebAuthn {
+        authenticator_data: vec![0; 36],
+        client_data_json: b"{".to_vec(),
+        signature: vec![0; 70],
+    };
+    for refused in [
+        passkey.authenticate(&shown.proposal, "https://evil.example", PRESENT | VERIFIED),
+        elsewhere,
+        passkey.authenticate(&shown.proposal, ORIGIN, PRESENT),
+        misnamed,
+        malformed,
+    ] {
+        let mut presented = presentation.clone();
+        presented.authentication = Some(refused);
+        reported(
+            a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+                claim: claim(&grant, &token, presented),
+            }))
+            .await,
+            Outcome::SignatureInvalid,
+        );
+    }
     let approval = api::completed(a.call::<ops::Enroll>(&redeem()).await)
         .approval
         .unwrap();

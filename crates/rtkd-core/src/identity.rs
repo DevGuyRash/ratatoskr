@@ -36,6 +36,45 @@ pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after start the first round runs, once the broker session had time to attach.
 const FIRST_MAINTENANCE: Duration = Duration::from_secs(5);
 
+/// The adopted WebAuthn verifier for the relying party this daemon serves as its org's identity
+/// authority (§4.2, §4.11): a human's first device enrolls only with a passkey assertion it
+/// verifies, made with user verification over the enrollment's challenge.
+struct PasskeyVerifier(rtk_crypto::WebAuthnRelyingParty);
+
+impl rtk_identity::WebAuthnVerifier for PasskeyVerifier {
+    fn verify(
+        &self,
+        credential_id: &[u8],
+        cose_key: &[u8],
+        challenge: [u8; 32],
+        authenticator_data: &[u8],
+        client_data_json: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), rtk_identity::IdentityError> {
+        self.0
+            .verify_assertion(
+                credential_id,
+                cose_key,
+                &challenge,
+                authenticator_data,
+                client_data_json,
+                signature,
+            )
+            .map_err(|_| rtk_identity::IdentityError::SignatureInvalid)
+    }
+}
+
+/// Verify passkey assertions for `relying_party` at `endpoint` (§4.2): the configured WebAuthn
+/// relying party of this identity authority.
+pub fn install_webauthn(
+    endpoint: &Endpoint,
+    relying_party: rtk_crypto::WebAuthnRelyingParty,
+) -> Result<()> {
+    endpoint
+        .set_webauthn_verifier(Arc::new(PasskeyVerifier(relying_party)))
+        .map_err(domain)
+}
+
 /// The org identity-authority key this daemon holds, if it holds one.
 fn authority_key(runtime: &EndpointRuntime) -> Result<Option<SigningKey>> {
     match runtime.identity_keys() {

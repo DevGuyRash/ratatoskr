@@ -108,6 +108,17 @@ struct RawConfig {
     loopback: LoopbackConfig,
     agent: Option<AgentConfig>,
     trust: TrustConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webauthn: Option<WebAuthnConfig>,
+}
+/// The WebAuthn relying party this daemon, as its org's identity authority, verifies a human's
+/// passkey assertions for (§4.2, §4.11): the RP ID passkeys are registered under and the exact
+/// origin its enrollment ceremonies run on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebAuthnConfig {
+    rp_id: String,
+    origin: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -204,8 +215,21 @@ impl DaemonConfig {
     pub fn release_signers(&self) -> &[rtk_crypto::VerifyingKey] {
         &self.0.trust.release_signers
     }
+    /// The WebAuthn relying party passkey assertions are verified for, when one is configured
+    /// (§4.2): without one, this daemon enrolls no human.
+    pub fn webauthn(&self) -> Result<Option<rtk_crypto::WebAuthnRelyingParty>> {
+        self.0
+            .webauthn
+            .as_ref()
+            .map(|config| {
+                rtk_crypto::WebAuthnRelyingParty::new(&config.rp_id, &config.origin)
+                    .map_err(|_| Error::malformed("WebAuthn relying party"))
+            })
+            .transpose()
+    }
     pub fn validate(&self) -> Result<()> {
         self.0.loopback.validate()?;
+        self.webauthn()?;
         if self.0.trust.release_signers.len() > 32
             || self
                 .0

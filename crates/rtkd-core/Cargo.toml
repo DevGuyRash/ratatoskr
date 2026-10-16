@@ -27,7 +27,7 @@ adapter-llm = ["rtk-custodian/adapter-llm"]
 [dependencies]
 rtk-api.workspace = true
 rtk-codec.workspace = true
-rtk-crypto.workspace = true
+rtk-crypto = { workspace = true, features = ["webauthn"] }
 rtk-proto.workspace = true
 rtk-secrets.workspace = true
 rtk-net.workspace = true
@@ -95,6 +95,8 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 tokio-tungstenite.workspace = true
 http-body-util.workspace = true
+# A software ES256 authenticator for passkey assertions in the enrollment tests.
+rcgen.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["ptrace", "uio"] }

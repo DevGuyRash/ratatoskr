@@ -20,6 +20,36 @@ fn websocket_broker_configuration_accepts_the_shipped_session_path() {
 }
 
 #[test]
+fn a_webauthn_relying_party_is_a_domain_with_an_exact_origin_on_it() {
+    let config = DaemonConfig::from_toml(
+        "[webauthn]\nrp_id = \"example.org\"\norigin = \"https://login.example.org\"\n",
+    )
+    .unwrap();
+    let party = config.webauthn().unwrap().unwrap();
+    assert_eq!(
+        (party.rp_id(), party.origin()),
+        ("example.org", "https://login.example.org")
+    );
+    assert!(config.to_toml().unwrap().contains("[webauthn]"));
+    assert!(
+        DaemonConfig::from_toml("")
+            .unwrap()
+            .webauthn()
+            .unwrap()
+            .is_none()
+    );
+    for refused in [
+        "[webauthn]\nrp_id = \"example.org\"\norigin = \"https://evil.example\"\n",
+        "[webauthn]\nrp_id = \"example.org\"\norigin = \"http://example.org\"\n",
+        "[webauthn]\nrp_id = \"https://example.org\"\norigin = \"https://example.org\"\n",
+        "[webauthn]\nrp_id = \"example.org\"\n",
+        "[webauthn]\nrp_id = \"example.org\"\norigin = \"https://example.org\"\nrp_name = \"x\"\n",
+    ] {
+        assert!(DaemonConfig::from_toml(refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
 fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("daemon.toml");
