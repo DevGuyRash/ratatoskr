@@ -898,32 +898,33 @@ async fn scenario(mut env: Env) {
     );
     let mut stalled = Vec::new();
     for _ in 0..4 {
-        stalled.push(raw_headers(address, &env.ca, &format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {bearer_header}\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
-        )).await);
+        let mut upload = raw_headers(address, &env.ca, &format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {bearer_header}\r\nContent-Length: 1048576\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+        )).await;
+        // PRD §17.4: admission precedes body collection. Hyper sends Continue only when
+        // the admitted handler polls the body, so each upload now demonstrably holds a slot.
+        let mut admitted = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+        tokio::time::timeout(WAIT, upload.read_exact(&mut admitted))
+            .await
+            .expect("stalled upload admission")
+            .unwrap();
+        assert_eq!(&admitted, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stalled.push(upload);
     }
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let response = http(
-                &network,
-                format!("{origin}/mcp"),
-                Some(serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/list"})),
-                Some(&bearer_header),
-                None,
-            )
-            .await;
-            if serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["outcome"]
-                == "overloaded"
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let response = http(
+        &network,
+        format!("{origin}/mcp"),
+        Some(serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/list"})),
+        Some(&bearer_header),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["outcome"],
+        "overloaded"
+    );
     drop(stalled);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(WAIT, async {
         loop {
             let response = http(
                 &network,
@@ -936,7 +937,7 @@ async fn scenario(mut env: Env) {
             if response.status == 200 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
