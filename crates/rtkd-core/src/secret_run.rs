@@ -110,22 +110,40 @@ mod implementation {
         peer: crate::custody::CustodianPeer,
         state: PathBuf,
         record: crate::secret_state::Record,
-        clause: UseClause,
+        /// The mounted clauses: the mount's own, or every allowed operation of a typed mount's
+        /// adapter. A request names one of them.
+        clauses: Vec<UseClause>,
         key: SigningKey,
         attestation: Vec<u8>,
         parameters: BTreeMap<String, Parameter>,
         enforcement: EnforcementClass,
     }
     impl Binding {
-        /// A passport for one use: the mount's fixed parameters, or a typed use's own, and the
-        /// digest of the content that stays in custody.
+        /// The mounted clause a request names.
+        fn clause(&self, use_name: &str) -> Result<&UseClause> {
+            self.clauses
+                .iter()
+                .find(|clause| clause.name == use_name)
+                .ok_or_else(|| {
+                    Error::refused(
+                        Outcome::SecretUseDenied {
+                            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+                        },
+                        "the use is not mounted",
+                    )
+                })
+        }
+        /// A passport for one use of the mounted clause `use_name`: the mount's fixed
+        /// parameters, or a typed use's own, and the digest of the content that stays in custody.
         async fn call(
             &self,
             request: RequestId,
             effect: UseEffect,
+            use_name: &str,
             typed: Option<&BTreeMap<String, Parameter>>,
             content_digest: Option<[u8; 32]>,
         ) -> Result<UseCall> {
+            let clause = self.clause(use_name)?;
             if self
                 .endpoint
                 .secret_is_revoked(self.record.policy.handle)
@@ -151,12 +169,12 @@ mod implementation {
             let passport = Signed::sign(
                 UseRequest {
                     handle: self.record.policy.handle,
-                    use_name: self.clause.name.clone(),
+                    use_name: clause.name.clone(),
                     parameters: rtk_codec::to_vec(&parameters).map_err(domain)?,
                     space: self.record.space,
                     request_id: request,
                     effect,
-                    clause: self.clause.name.clone(),
+                    clause: clause.name.clone(),
                     nonce,
                     cell_key: self.key.verifying_key(),
                     attestation: self.attestation.clone(),
@@ -186,7 +204,7 @@ mod implementation {
                         .record
                         .grants
                         .iter()
-                        .find(|grant| grant.grant.statement.use_name == self.clause.name)
+                        .find(|grant| grant.grant.statement.use_name == clause.name)
                         .cloned(),
                 },
                 // The content stays with the custodian's session, which adds it in custody.
@@ -403,6 +421,10 @@ mod implementation {
     struct ProxyEffect<'a> {
         binding: &'a Binding,
         proxy: ProxyConnection,
+        /// The mounted clause the request is for.
+        use_name: String,
+        /// A pass-through use, whose answer is the scrubbed HTTP response.
+        contained: bool,
         /// SHA-256 of the use's content, which stays in custody.
         content_digest: Option<[u8; 32]>,
         /// A typed use's parameters.
@@ -440,6 +462,7 @@ mod implementation {
                 .call(
                     permit.request,
                     permit.custodian_effect(),
+                    &self.use_name,
                     self.parameters.as_ref(),
                     self.content_digest,
                 )
@@ -535,22 +558,33 @@ mod implementation {
         request: crate::secret_proxy::ProxyUse,
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
-        if binding.clause.effect == rtk_types::EffectClass::E1 {
+        // The gate's own check: only a mounted clause is ever authorized.
+        let clause = match binding.clause(&request.use_name) {
+            Ok(clause) => clause,
+            Err(error) => {
+                let _ = proxy.refuse(error.outcome()).await;
+                return Err(error);
+            }
+        };
+        if clause.effect == rtk_types::EffectClass::E1 {
             return Box::pin(execute_internal(binding, proxy, request, client)).await;
         }
-        // The journal holds the digest of the use's content and a typed use's parameters, never
-        // the request or the value (§7.11 step 4).
+        // The journal holds the digest of the use's content and a typed use's operation and
+        // parameters, never the request or the value (§7.11 step 4).
         let arguments = match &request.parameters {
             None => request
                 .content_digest
                 .map_or_else(Vec::new, |digest| digest.to_vec()),
             Some(parameters) => {
-                rtk_codec::to_vec(&(parameters, request.content_digest)).map_err(domain)?
+                rtk_codec::to_vec(&(&request.use_name, parameters, request.content_digest))
+                    .map_err(domain)?
             }
         };
         let system = ProxyEffect {
             binding,
             proxy: proxy.clone(),
+            use_name: request.use_name.clone(),
+            contained: matches!(clause.form, UseForm::Contained { .. }),
             content_digest: request.content_digest,
             parameters: request.parameters,
             arguments: arguments.clone(),
@@ -593,6 +627,7 @@ mod implementation {
                 .call(
                     random_id(),
                     UseEffect::Internal,
+                    &request.use_name,
                     request.parameters.as_ref(),
                     request.content_digest,
                 )
@@ -726,7 +761,7 @@ mod implementation {
                 // A pass-through use returns the scrubbed response; an adapter-backed one only
                 // the adapter's projection, which the custodian's session already decoded.
                 if let UseResult::Done { output, .. } = answer.result
-                    && matches!(binding.clause.form, UseForm::Contained { .. })
+                    && system.contained
                 {
                     let _: HttpOutput = rtk_codec::from_slice(&output)
                         .map_err(|_| Error::malformed("scrubbed HTTP output"))?;
@@ -776,8 +811,11 @@ mod implementation {
                 Some("secret import activation"),
             );
         };
-        let (clause, origin, parameters) = mount_clause(&record.policy, &mount.destination)?;
-        if clause.class != UseClass::Mediated(MraClass::Mra4) {
+        let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
+        if clauses
+            .iter()
+            .any(|clause| clause.class != UseClass::Mediated(MraClass::Mra4))
+        {
             return Err(Error::refused(
                 Outcome::SecretUseDenied {
                     reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
@@ -785,11 +823,12 @@ mod implementation {
                 "tool adapter grammar",
             ));
         }
-        if !record
-            .grants
-            .iter()
-            .any(|grant| grant.grant.statement.use_name == clause.name)
-        {
+        if !clauses.iter().all(|clause| {
+            record
+                .grants
+                .iter()
+                .any(|grant| grant.grant.statement.use_name == clause.name)
+        }) {
             return crate::api::reported(
                 OperationId::Run,
                 Outcome::CeremonyRequired,
@@ -889,16 +928,19 @@ mod implementation {
         let run_id = random_id();
         let result = async {
             peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters, enforcement: report.x.class };
-            let grant_call = binding.call(run_id, UseEffect::Internal, None, None).await?;
-            match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
-                GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
-                GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
-                _ => return Err(Error::malformed("controller grant ledger")),
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clauses, key, attestation, parameters, enforcement: report.x.class };
+            // D4: each mounted clause's pass-through grant is recorded before any use.
+            for clause in &binding.clauses {
+                let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None).await?;
+                match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
+                    GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
+                    GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
+                    _ => return Err(Error::malformed("controller grant ledger")),
+                }
             }
             // The session owns the tool's output socket: stdout and stderr reach this endpoint
             // only scrubbed by the custodian (§7.11 scrubbing, §17.5).
-            let proxy = peer.proxy(ProxyRequest { handle: mount.handle, use_name: binding.clause.name.clone(), cell_key: binding.key.verifying_key(), expires }, listener, gate.try_clone()?).await?;
+            let proxy = peer.proxy(ProxyRequest { handle: mount.handle, use_name: binding.clauses[0].name.clone(), cell_key: binding.key.verifying_key(), expires }, listener, gate.try_clone()?).await?;
             let ca = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", data_encoding::BASE64.encode(&proxy.info.ca_der));
             let address = format!("http://{}", proxy.info.address);
             // A typed mount's variable names where the tool sends `secret.use`: its session's
@@ -955,20 +997,21 @@ mod implementation {
             },
         )
     }
-    /// The clause a mount names (§7.11 "Routing a credential-bearing tool"): an origin selects
-    /// its pass-through use, and an adapter (`<handle>@<adapter>`) its adapter-backed use. The
-    /// adapter that routes a tool's own requests to its origin is the AWS SigV4 re-signer,
-    /// whose grammar decides what reaches that origin; its fixed parameters are the creator's
-    /// single enumerated values. Every other built adapter's use is typed: the tool sends
-    /// `secret.use{use, parameters}` to its session (no origin, no fixed parameters).
-    fn mount_clause(
-        policy: &rtk_secrets::policy::UsePolicy,
-        destination: &str,
-    ) -> Result<(
-        UseClause,
+    /// A mount's clauses, the origin its tool's own requests reach (none for a typed mount), and
+    /// the fixed parameters the gate signs for them.
+    type Mount = (
+        Vec<UseClause>,
         Option<rtk_net::Origin>,
         BTreeMap<String, Parameter>,
-    )> {
+    );
+    /// The clauses a mount names (§7.11 "Routing a credential-bearing tool"): an origin selects
+    /// its pass-through use, and an adapter (`<handle>@<adapter>`) its adapter-backed uses. The
+    /// adapter that routes a tool's own requests to its origin is the AWS SigV4 re-signer,
+    /// whose grammar decides what reaches that origin; its fixed parameters are the creator's
+    /// single enumerated values. Every other built adapter's uses are typed: the tool sends
+    /// `secret.use{use, parameters}` to its session naming any operation of the adapter the
+    /// policy allows (no origin, no fixed parameters).
+    fn mount_clauses(policy: &rtk_secrets::policy::UsePolicy, destination: &str) -> Result<Mount> {
         let unknown = || {
             Error::refused(
                 Outcome::SecretUseDenied { reason: None },
@@ -986,7 +1029,7 @@ mod implementation {
                 })
                 .cloned()
                 .ok_or_else(unknown)?;
-            return Ok((clause, Some(origin), BTreeMap::new()));
+            return Ok((vec![clause], Some(origin), BTreeMap::new()));
         }
         let clause = policy
             .uses
@@ -1003,7 +1046,13 @@ mod implementation {
         if !matches!(&clause.form, UseForm::Bound { adapter, operation, .. }
             if adapter == "aws-sigv4" && operation == "request")
         {
-            return Ok((clause, None, BTreeMap::new()));
+            let clauses = policy
+                .uses
+                .iter()
+                .filter(|clause| matches!(&clause.form, UseForm::Bound { adapter, .. } if adapter == destination))
+                .cloned()
+                .collect();
+            return Ok((clauses, None, BTreeMap::new()));
         }
         let Destination::Origin { origin, .. } = &clause.destination else {
             return Err(unknown());
@@ -1022,7 +1071,7 @@ mod implementation {
             };
             parameters.insert(name.clone(), Parameter::Text(value.clone()));
         }
-        Ok((clause, Some(origin), parameters))
+        Ok((vec![clause], Some(origin), parameters))
     }
 
     fn next_event(

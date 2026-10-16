@@ -1049,12 +1049,14 @@ impl LiveSession {
                         text(&data_encoding::HEXLOWER.encode(digest)),
                     );
                 }
+                // The clause the request names: the session's own, or a typed use's operation.
+                let named = p.clause(&job.use_name).unwrap().clone();
                 let mut call = cell.call(
                     &creator,
                     &p,
-                    &clause.name,
+                    &named.name,
                     &arguments,
-                    if clause.effect == EffectClass::E1 {
+                    if named.effect == EffectClass::E1 {
                         UseEffect::Internal
                     } else {
                         effect()
@@ -1062,7 +1064,13 @@ impl LiveSession {
                     None,
                     clock.now(),
                 );
-                call.facts.grant = grant.clone();
+                call.facts.grant = grant.as_ref().map(|facts| {
+                    if named.name == clause.name {
+                        facts.clone()
+                    } else {
+                        crate::grant(&creator, &p, &named, clock.now())
+                    }
+                });
                 let _ = job
                     .authorize
                     .send(Ok(ProxyPermit::Credential(Box::new(call))));
@@ -1404,6 +1412,116 @@ async fn a_typed_session_performs_typed_uses_and_keeps_the_value_in_custody() {
     let collected = session.collector.collect(token.as_bytes()).await.unwrap();
     assert_eq!(collected.output, token.as_bytes());
     assert!(collected.echo.is_some());
+}
+
+/// A4 (§7.11 bound uses): a typed session reaches every operation of its adapter the policy
+/// allows, and only those. Through one session acme-http's `get_order` (E1) and `create_order`
+/// (E3) each come back with their projection, while `verify_key_prefix`, which the policy does
+/// not allow, is refused before the gate sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let key = ["acme_", &data_encoding::HEXLOWER.encode(&random16())].concat();
+    let fake = Fake::start(&ca, {
+        let key = key.clone();
+        move |seen| {
+            if seen.authorization.as_deref() != Some(format!("Bearer {key}").as_str()) {
+                return Reply::Json(401, json!({"error": "unauthorized"}));
+            }
+            if let Some(order) = seen.path.strip_prefix("/v1/orders/") {
+                Reply::Json(
+                    200,
+                    json!({"id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"}),
+                )
+            } else if seen.method == "POST" && seen.path == "/v1/orders" {
+                Reply::Json(201, json!({"outcome": "created", "id": "ord-1"}))
+            } else {
+                Reply::Json(404, json!({"error": "not found"}))
+            }
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut get_order = bound(
+        "acme-http",
+        "get_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E1,
+    );
+    get_order.parameters =
+        BTreeMap::from([("order".into(), ParameterRule::Text { max_bytes: 32 })]);
+    let mut create_order = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E3,
+    );
+    create_order.parameters = BTreeMap::from([
+        ("sku".into(), ParameterRule::Text { max_bytes: 32 }),
+        (
+            "quantity".into(),
+            ParameterRule::Integer { min: 1, max: 1000 },
+        ),
+    ]);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![get_order.clone(), create_order.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    import(&custodian, &creator, &p, key.as_bytes(), env.now()).await;
+    let facts = grant(&creator, &p, &get_order, env.now());
+    let session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &get_order,
+        Some(facts),
+        params(&[]),
+    )
+    .await;
+    let (status, body) = session
+        .typed(&json!({"use": get_order.name, "parameters": {"order": "o1"}}).to_string())
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let read: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (&read["id"], &read["status"]),
+        (&json!("o1"), &json!("paid"))
+    );
+    let (status, body) = session
+        .typed(
+            &json!({"use": create_order.name, "parameters": {"sku": "widget", "quantity": 2}})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created["outcome"], "created");
+    let (status, body) = session
+        .typed(
+            &json!({"use": "bound:acme-http:verify_key_prefix", "parameters": {"prefix": "ac"}})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(
+        (status, String::from_utf8(body).unwrap()),
+        (403, "secret-use-denied: outside adapter".to_owned())
+    );
+    assert_eq!(session.emitted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(fake.seen().len(), 2);
 }
 
 /// A short value that is also the pinned origin's port, or that a random placeholder could

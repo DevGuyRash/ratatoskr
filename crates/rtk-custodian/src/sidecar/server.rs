@@ -101,6 +101,9 @@ struct Session {
     /// The value is Tier L (§7.11): every comparison of bytes the tool supplied with it is a
     /// candidate check that N_try and the rate must admit first.
     tier_l: bool,
+    /// The uses a typed session's tool may name: every reveal-equivalent operation of the
+    /// mounted adapter the policy allows (§7.11 bound uses). Other sessions name their own.
+    uses: std::collections::BTreeSet<String>,
     /// An admitted comparison found the value, a component or an encoding in a request the
     /// tool sent: recorded as an echo.
     echoed: std::sync::atomic::AtomicBool,
@@ -296,7 +299,7 @@ impl EgressProxy {
         authorize: mpsc::Sender<PendingUse>,
     ) -> Result<Self> {
         let now = custodian.now();
-        let (origin, record, route, tier_l) = custodian
+        let (origin, record, route, tier_l, uses) = custodian
             .read(|state, _| {
                 let record = state
                     .handles
@@ -352,7 +355,22 @@ impl EgressProxy {
                     .ok_or_else(|| Error::denied("lineage ledger missing"))?
                     .tier()
                     == rtk_secrets::ledger::Tier::L;
-                Ok((origin, record.clone(), route, tier_l))
+                let uses = match (&clause.form, route) {
+                    (UseForm::Bound { adapter, .. }, Route::Typed) => record
+                        .bundle
+                        .policy
+                        .uses
+                        .iter()
+                        .filter(|other| {
+                            matches!(&other.form, UseForm::Bound { adapter: own, .. } if own == adapter)
+                                && other.class
+                                    == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
+                        })
+                        .map(|other| other.name.clone())
+                        .collect(),
+                    _ => std::collections::BTreeSet::from([clause.name.clone()]),
+                };
+                Ok((origin, record.clone(), route, tier_l, uses))
             })
             .await?;
         let mut intercept: std::collections::BTreeSet<_> = origin.iter().cloned().collect();
@@ -464,6 +482,7 @@ impl EgressProxy {
                 scrubber,
                 output_scrubber,
                 tier_l,
+                uses,
                 echoed: std::sync::atomic::AtomicBool::new(false),
                 admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
@@ -698,7 +717,7 @@ async fn request_use(
             fields.extend([name.as_bytes(), value.as_bytes()]);
         }
         fields.push(&request.body);
-        refuse_carried(&session, &fields).await?;
+        refuse_carried(&session, &session.use_name, &fields).await?;
     }
     let resigned = credential_required && session.route != Route::Substitute;
     let content = if resigned {
@@ -791,14 +810,14 @@ async fn request_use(
 /// Refuse what the tool sent if any of `fields` carries the value, a component of it or an
 /// encoding of either, recording the echo. The comparisons are admitted and counted before they
 /// are made (§7.11 Tier L), so their result shows only within N_try and the rate.
-async fn refuse_carried(session: &Session, fields: &[&[u8]]) -> Result<()> {
+async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> Result<()> {
     let candidates = fields
         .iter()
         .map(|field| session.output_scrubber.candidates(field.len()))
         .fold(0u64, u64::saturating_add);
     session
         .custodian
-        .admit_comparisons(session.handle, &session.use_name, candidates)
+        .admit_comparisons(session.handle, use_name, candidates)
         .await?;
     if fields
         .iter()
@@ -861,7 +880,9 @@ async fn typed_use(
     let body = read_body(request.into_body()).await?;
     let typed: TypedUse =
         serde_json::from_slice(&body).map_err(|_| Error::malformed("typed secret use"))?;
-    if typed.use_name != session.use_name {
+    // Any operation of the mounted adapter the policy allows; the gate and the passport carry
+    // the one named.
+    if !session.uses.contains(&typed.use_name) {
         return Err(crate::adapter::schema::outside());
     }
     let mut parameters = crate::adapter::ParamMap::new();
@@ -906,7 +927,7 @@ async fn typed_use(
     {
         fields.push(content);
     }
-    refuse_carried(&session, &fields).await?;
+    refuse_carried(&session, &typed.use_name, &fields).await?;
     let content_digest = content.as_deref().map(rtk_crypto::sha256);
     let mut signed = parameters.clone();
     if let Some(digest) = &content_digest {
@@ -921,7 +942,7 @@ async fn typed_use(
         .authorize
         .try_send(PendingUse {
             handle: session.handle,
-            use_name: session.use_name.clone(),
+            use_name: typed.use_name.clone(),
             cell_key: session.cell_key,
             origin: String::new(),
             content: content.clone(),
@@ -943,7 +964,7 @@ async fn typed_use(
     let statement = &call.passport.statement;
     if statement.cell_key != session.cell_key
         || statement.handle != session.handle
-        || statement.use_name != session.use_name
+        || statement.use_name != typed.use_name
         || call.content.is_some()
         || rtk_codec::from_slice::<crate::adapter::ParamMap>(&statement.parameters).ok()
             != Some(signed)

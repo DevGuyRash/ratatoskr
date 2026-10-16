@@ -30,6 +30,8 @@ pub(crate) struct ProxyRequest {
 /// passport and journals, and for a typed use the parameters the tool asked for.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ProxyUse {
+    /// The clause the request is for: the session's own, or the operation a typed use names.
+    pub use_name: String,
     pub origin: String,
     pub content_digest: Option<[u8; 32]>,
     pub parameters: Option<rtk_custodian::adapter::ParamMap>,
@@ -250,6 +252,7 @@ impl ProxyServer {
                 write(
                     &mut stream,
                     &ProxyEvent::Use(ProxyUse {
+                        use_name: pending.use_name.clone(),
                         origin: pending.origin.clone(),
                         content_digest: pending.content_digest,
                         parameters: pending.parameters.clone(),

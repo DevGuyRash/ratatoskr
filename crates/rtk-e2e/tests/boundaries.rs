@@ -1229,7 +1229,7 @@ async fn typed_bound_use(backend: common::Backend) {
     );
     let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
     let canary = Canary::generate(&mut rand_core::OsRng);
-    let mut fixture = secret::Fixture::with_features(backend, &canary, &["adapter-crypto"]).await;
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
     let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
     let (handle, proposal) = fixture
         .import_value(&seed[..], |metadata| {
@@ -1358,6 +1358,109 @@ async fn a_typed_bound_use_signs_in_custody_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_typed_bound_use_signs_in_custody_postgres() {
     typed_bound_use(common::Backend::Postgres).await;
+}
+
+/// The adapters the typed-use tests mount: one build serves both.
+#[cfg(target_os = "linux")]
+const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference"];
+
+/// A4 (§7.11 bound uses): every operation of a mounted adapter that the policy allows is
+/// reachable through one mount. With acme-http's `get_order` (E1) and `create_order` (E3,
+/// journaled) allowed, the confined tool uses both and receives each projection, while
+/// `verify_key_prefix`, which the creator did not allow, is refused in custody before the gate or
+/// the destination sees it. The credential never reaches the endpoint.
+#[cfg(target_os = "linux")]
+async fn typed_operations(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let origin = fixture.api.origin();
+    let destination = serde_json::json!({"kind": "origin", "origin": origin, "method": null, "path_prefix": null});
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["bound_uses"] = serde_json::json!([
+                {
+                    "adapter": "acme-http",
+                    "operation": "get_order",
+                    "parameters": {"order": {"kind": "text", "max_bytes": 32}},
+                    "charged": false,
+                    "twin": null,
+                    "destination": destination,
+                    "rate": {"uses": 10, "per": 60_000}
+                },
+                {
+                    "adapter": "acme-http",
+                    "operation": "create_order",
+                    "parameters": {
+                        "sku": {"kind": "text", "max_bytes": 32},
+                        "quantity": {"kind": "integer", "min": 1, "max": 1000}
+                    },
+                    "charged": false,
+                    "twin": null,
+                    "destination": destination,
+                    "rate": {"uses": 10, "per": 60_000}
+                }
+            ]);
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("ACME={handle}@acme-http");
+    let bodies = [
+        serde_json::json!({"use": "bound:acme-http:get_order", "parameters": {"order": "o1"}}),
+        serde_json::json!({"use": "bound:acme-http:create_order",
+                           "parameters": {"sku": "widget", "quantity": 2}}),
+        serde_json::json!({"use": "bound:acme-http:verify_key_prefix",
+                           "parameters": {"prefix": "ab"}}),
+    ]
+    .map(|body| body.to_string());
+    let mut arguments = vec![
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        "for body; do curl --silent --show-error --data \"$body\" \"$ACME\"; printf '\\n'; done",
+        "tool",
+    ];
+    arguments.extend(bodies.iter().map(String::as_str));
+    let response = fixture.daemon.cli(&arguments, None).await.1;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("typed operations run: {response}"));
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    let lines: Vec<&str> = result.output.lines().collect();
+    assert_eq!(lines.len(), 3, "tool output: {}", result.output);
+    let read: serde_json::Value = serde_json::from_str(lines[0])
+        .unwrap_or_else(|_| panic!("the order projection: {}", result.output));
+    assert_eq!(
+        (&read["id"], &read["status"]),
+        (&serde_json::json!("o1"), &serde_json::json!("paid"))
+    );
+    let created: serde_json::Value = serde_json::from_str(lines[1])
+        .unwrap_or_else(|_| panic!("the creation projection: {}", result.output));
+    assert_eq!(created["outcome"], "created");
+    assert_eq!(lines[2], "secret-use-denied: outside adapter");
+    assert_eq!(
+        (fixture.api.authorized(), fixture.api.refused()),
+        (2, 0),
+        "the two allowed operations reached the API, the third nothing"
+    );
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_sqlite() {
+    typed_operations(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_postgres() {
+    typed_operations(common::Backend::Postgres).await;
 }
 
 /// A fixture holding an activated secret with a sequenced budget of `uses`.

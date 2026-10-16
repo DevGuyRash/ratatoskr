@@ -23,6 +23,7 @@ adapter-registry = ["rtk-custodian/adapter-registry"]
 adapter-ssh = ["rtk-custodian/adapter-ssh"]
 adapter-postgres = ["rtk-custodian/adapter-postgres"]
 adapter-llm = ["rtk-custodian/adapter-llm"]
+adapter-reference = ["rtk-custodian/adapter-reference"]
 
 [dependencies]
 rtk-api.workspace = true

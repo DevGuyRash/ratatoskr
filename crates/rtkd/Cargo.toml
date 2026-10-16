@@ -42,6 +42,7 @@ adapter-registry = ["rtkd-core/adapter-registry"]
 adapter-ssh = ["rtkd-core/adapter-ssh"]
 adapter-postgres = ["rtkd-core/adapter-postgres"]
 adapter-llm = ["rtkd-core/adapter-llm"]
+adapter-reference = ["rtkd-core/adapter-reference"]
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true

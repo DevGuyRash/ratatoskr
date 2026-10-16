@@ -3,9 +3,9 @@
 use crate::{TestCa, https::HttpsServer};
 use axum::{
     Router,
-    extract::State,
-    http::{HeaderMap, Method, StatusCode, Uri},
-    routing::get,
+    extract::{Path, State},
+    http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_TYPE},
+    routing::{get, post},
 };
 use std::sync::{
     Arc,
@@ -33,6 +33,8 @@ impl CredentialApi {
             .route("/resource", get(resource))
             .route("/resource/echo", get(echo))
             .route("/examplebucket/{key}", get(s3_object))
+            .route("/v1/orders", post(create_order))
+            .route("/v1/orders/{order}", get(get_order))
             .with_state(state.clone());
         Self {
             server: HttpsServer::start(ca, router).await,
@@ -67,6 +69,55 @@ async fn resource(
         state.refused.fetch_add(1, Ordering::SeqCst);
         (StatusCode::UNAUTHORIZED, "credential-refused")
     }
+}
+
+/// The part of Appendix G's `acme` API that `bound:acme-http` reads and writes: an order and
+/// an order creation, each answering only the expected value as its bearer credential.
+type Json = (
+    StatusCode,
+    [(axum::http::HeaderName, &'static str); 1],
+    String,
+);
+fn acme(
+    state: &ApiState,
+    headers: &HeaderMap,
+    answer: impl FnOnce() -> (StatusCode, String),
+) -> Json {
+    let json = [(CONTENT_TYPE, "application/json")];
+    if headers
+        .get("authorization")
+        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
+        == Some(state.expected.as_slice())
+    {
+        state.authorized.fetch_add(1, Ordering::SeqCst);
+        let (status, body) = answer();
+        (status, json, body)
+    } else {
+        state.refused.fetch_add(1, Ordering::SeqCst);
+        (
+            StatusCode::UNAUTHORIZED,
+            json,
+            "{\"error\":\"unauthorized\"}".into(),
+        )
+    }
+}
+async fn get_order(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Path(order): Path<String>,
+) -> Json {
+    acme(&state, &headers, || {
+        let body = serde_json::json!({
+            "id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"
+        });
+        (StatusCode::OK, body.to_string())
+    })
+}
+async fn create_order(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
+    acme(&state, &headers, || {
+        let body = serde_json::json!({"outcome": "created", "id": "ord-1"});
+        (StatusCode::CREATED, body.to_string())
+    })
 }
 
 /// The access-key ID the S3 route expects, signing with the expected value as the secret key.
