@@ -412,11 +412,27 @@ pub(crate) fn install_authorized(
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let digest = statement.digest()?;
-    let evidence: BindingEvidence = ctx
+    let principal = ctx.principal()?;
+    // The device that bound the key holds the evidence; every other device of the principal
+    // reads it from the journal, where it precedes the statement.
+    let evidence = match ctx
         .tx
-        .get(kind::BINDING_EVIDENCE, &digest)?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let state = crate::identity_journal::state_of(ctx, ctx.principal()?)?;
+        .get::<BindingEvidence>(kind::BINDING_EVIDENCE, &digest)?
+    {
+        Some(evidence) => evidence,
+        None => crate::identity_journal::own_records(ctx.tx, principal)?
+            .into_iter()
+            .find_map(|(_, record)| match record {
+                rtk_identity::IdentityRecord::BindingEvidence {
+                    statement,
+                    evidence,
+                    ..
+                } if statement == digest => Some(evidence),
+                _ => None,
+            })
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?,
+    };
+    let state = crate::identity_journal::state_of(ctx, principal)?;
     let applied_at = state
         .statements
         .iter()
@@ -438,6 +454,44 @@ pub(crate) fn install_authorized(
     ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
     tracing::info!(target: "rtk_sdk", "external-key role binding installed");
     Ok(())
+}
+
+/// Record the binding revocations this principal's journal holds against the installed
+/// bindings they revoke, from their sequencing time, whichever device of the principal journaled
+/// them; `true` when one was new here. A revocation of a binding not installed here yet waits.
+pub(crate) fn apply_journaled_revocations(ctx: &Ctx<'_>) -> Result<bool> {
+    let principal = ctx.principal()?;
+    let mut changed = false;
+    for (at, record) in crate::identity_journal::own_records(ctx.tx, principal)? {
+        let rtk_identity::IdentityRecord::BindingRevocation { proof, revocation } = record else {
+            continue;
+        };
+        let Some(mut installed) = ctx
+            .tx
+            .get::<BindingRecord>(kind::BINDING, &revocation.binding)?
+        else {
+            continue;
+        };
+        if installed.revocations.iter().any(|old| old.proof == proof) {
+            continue;
+        }
+        installed.revocations.push(RevocationRecord {
+            proof,
+            statement: revocation.clone(),
+            at,
+        });
+        let earlier: Vec<_> = live(ctx, principal)?
+            .into_iter()
+            .filter(|binding| binding.binding_id().ok() != Some(revocation.binding))
+            .collect();
+        if let Err(error) = rebuild(principal, &installed, &earlier) {
+            tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a journaled binding revocation does not apply");
+            continue;
+        }
+        ctx.tx.put(kind::BINDING, &revocation.binding, &installed)?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// Whether `key` holds an installed role binding of this principal.
@@ -479,22 +533,31 @@ impl Endpoint {
     ) -> Result<crate::ControllerWrite> {
         let digest = authorization.digest()?;
         let held = authorization.clone();
-        self.run(move |ctx| {
-            let ControllerStatementBody::RoleBinding(binding) = &held.statement.body else {
-                return Err(SdkError::Outcome(Outcome::Malformed));
-            };
-            if held.statement.principal != ctx.principal()?
-                || matches!(binding.key, KeyMaterial::Ed25519(_))
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            // Both directions and the controller set's authorization must verify now: a
-            // binding signed in one direction is never journaled, so never shown as bound.
-            let set = crate::identity_journal::current_controller_set(ctx)?;
-            binding_record(ctx, &held, evidence.clone(), set, ctx.now)?;
-            ctx.tx.put(kind::BINDING_EVIDENCE, &digest, &evidence)
-        })
-        .await?;
+        let record = self
+            .run(move |ctx| {
+                let ControllerStatementBody::RoleBinding(binding) = &held.statement.body else {
+                    return Err(SdkError::Outcome(Outcome::Malformed));
+                };
+                if held.statement.principal != ctx.principal()?
+                    || matches!(binding.key, KeyMaterial::Ed25519(_))
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                // Both directions and the controller set's authorization must verify now: a
+                // binding signed in one direction is never journaled, so never shown as bound.
+                let set = crate::identity_journal::current_controller_set(ctx)?;
+                binding_record(ctx, &held, evidence.clone(), set, ctx.now)?;
+                ctx.tx.put(kind::BINDING_EVIDENCE, &digest, &evidence)?;
+                Ok(rtk_identity::IdentityRecord::BindingEvidence {
+                    principal: held.statement.principal,
+                    statement: digest,
+                    evidence,
+                })
+            })
+            .await?;
+        // The evidence is journaled ahead of the statement, so every device of the principal
+        // that holds the statement holds what it installs the binding from.
+        self.submit_identity_record(client, record).await?;
         self.submit_controller_statement(client, authorization)
             .await
     }
@@ -583,23 +646,17 @@ impl Endpoint {
                 std::time::Duration::from_secs(20),
             )
             .await?;
-        self.run_changed(move |ctx| {
-            let mut record: BindingRecord = ctx
-                .tx
-                .get(kind::BINDING, &id)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !record.revocations.iter().any(|old| old.proof == proof) {
-                record.revocations.push(RevocationRecord {
-                    proof,
-                    statement,
-                    at: requested_at,
-                });
-                ctx.tx.put(kind::BINDING, &id, &record)?;
-            }
-            crate::identity_journal::settle(ctx)?;
-            Ok(())
-        })
-        .await
+        // The revocation is journaled for the principal too: every device of the principal
+        // records it from its sequencing time, and so does this one as it settles.
+        self.submit_identity_record(
+            client,
+            rtk_identity::IdentityRecord::BindingRevocation {
+                proof,
+                revocation: statement,
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// This principal's controller keys with a declared `compromised-since` time (§4.11).

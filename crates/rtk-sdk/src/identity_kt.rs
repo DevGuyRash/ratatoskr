@@ -132,15 +132,26 @@ impl Endpoint {
                 .filter(|attribute| !matches!(attribute, KtAttribute::ExternalKeyRole(_)))
                 .cloned()
                 .collect();
-            for binding in crate::identity_bindings::live(ctx, principal)? {
+            let installed = crate::identity_bindings::live(ctx, principal)?;
+            let mut held = Vec::new();
+            for binding in &installed {
                 let fingerprint = binding.key().id()?.as_bytes().to_vec();
                 let previous = published
                     .iter()
                     .find(|published| published.key_fingerprint == fingerprint);
                 attributes.push(KtAttribute::ExternalKeyRole(attribute(
-                    &binding, previous, size,
+                    binding, previous, size,
                 )?));
+                held.push(fingerprint);
             }
+            // A binding the log records that this endpoint does not hold yet (another device
+            // bound the key and its evidence has not reached this one) stays as recorded.
+            attributes.extend(
+                published
+                    .into_iter()
+                    .filter(|published| !held.contains(&published.key_fingerprint))
+                    .map(KtAttribute::ExternalKeyRole),
+            );
             let entry = KtEntry {
                 principal,
                 devices,

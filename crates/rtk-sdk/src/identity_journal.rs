@@ -183,29 +183,65 @@ pub(crate) fn withheld_from(
 }
 
 /// This principal's identity state, with the local effect of every statement that took effect
-/// applied exactly once (a matured consent loosening, a bridge opt-in, …).
+/// applied exactly once (a matured consent loosening, a bridge opt-in, a role binding, …). An
+/// effect whose input has not reached this device yet (a binding's evidence, a fresh KT head) is
+/// tried again on a later call, never recorded as done.
 pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
-    let state = state_of(ctx, ctx.principal()?)?;
-    for record in &state.statements {
-        if matches!(record.state, StatementState::Applied { .. })
-            && !matches!(
-                record.statement.statement.body,
-                ControllerStatementBody::ControllerChange { .. }
-            )
-            && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
-        {
-            let refused = crate::governance::apply_effect(ctx, &record.statement)
-                .err()
-                .map(|error| rtk_types::HasOutcome::outcome(&error));
-            if let Some(outcome) = &refused {
-                tracing::info!(target: "rtk_sdk", %outcome, "a matured controller statement could not take local effect");
+    let principal = ctx.principal()?;
+    let mut state = state_of(ctx, principal)?;
+    // An installed binding or a recorded revocation changes what the journal is evaluated
+    // against, so the journal is replayed again until neither changes.
+    for _ in 0..4 {
+        let mut changed = false;
+        for record in &state.statements {
+            if matches!(record.state, StatementState::Applied { .. })
+                && !matches!(
+                    record.statement.statement.body,
+                    ControllerStatementBody::ControllerChange { .. }
+                )
+                && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+            {
+                let refused = crate::governance::apply_effect(ctx, &record.statement)
+                    .err()
+                    .map(|error| rtk_types::HasOutcome::outcome(&error));
+                match &refused {
+                    Some(Outcome::NotFound | Outcome::PolicyInputStale) => continue,
+                    Some(outcome) => {
+                        tracing::info!(target: "rtk_sdk", %outcome, "a matured controller statement could not take local effect");
+                    }
+                    None => {
+                        changed |= matches!(
+                            record.statement.statement.body,
+                            ControllerStatementBody::RoleBinding(_)
+                        );
+                    }
+                }
+                ctx.tx
+                    .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
             }
-            ctx.tx
-                .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
         }
+        changed |= crate::identity_bindings::apply_journaled_revocations(ctx)?;
+        if !changed {
+            break;
+        }
+        state = state_of(ctx, principal)?;
     }
     crate::identity_bindings::revert_suspect(ctx, &state)?;
     Ok(state)
+}
+
+/// The identity records of this principal's journal held here, with their sequencing times.
+pub(crate) fn own_records(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+) -> Result<Vec<(Timestamp, IdentityRecord)>> {
+    Ok(entries(tx, principal, true)?
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            IdentityEvent::Record(record) => Some((entry.sequenced_at, record)),
+            IdentityEvent::Statement(_) | IdentityEvent::ControllerVeto(_) => None,
+        })
+        .collect())
 }
 
 /// The controller set in force for this principal.
