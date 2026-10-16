@@ -2294,30 +2294,43 @@ pub(crate) fn unresolved_attempts(
     space: SpaceId,
     request: RequestId,
 ) -> Result<BTreeSet<AttemptId>> {
-    let mut unresolved = BTreeSet::new();
-    if let Some(log) = ctx
-        .tx
-        .get::<AttemptLog>(kind::ATTEMPT, &log_key(space, request))?
-        && log.record_acked
-        && (!log.outcome_acked
-            || log
-                .outcome
-                .as_ref()
-                .is_some_and(|o| o.statement.status == OutcomeStatus::Unknown))
-    {
-        unresolved.extend(log.attempts);
-    }
     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
-    for (_, record) in ctx
-        .tx
-        .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
+    let mut attempts = std::collections::BTreeMap::new();
+    for (kind, prefix) in [
+        (crate::evidence::ATTEMPT, effect.as_bytes().as_slice()),
+        (crate::evidence::ATTEMPT, space.as_bytes().as_slice()),
+        (kind::ATTEMPT_COPY, effect.as_bytes().as_slice()),
+    ] {
+        for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(kind, prefix)? {
+            if record.statement.request_id == request && record.statement.effect_id == effect {
+                attempts.insert(record.statement.attempt_id, record);
+            }
+        }
+    }
+    let local: Option<AttemptLog> = ctx.tx.get(kind::ATTEMPT, &log_key(space, request))?;
+    if let Some(record) = local
+        .as_ref()
+        .filter(|log| log.record_acked)
+        .and_then(|log| log.record.clone())
     {
+        attempts.insert(record.statement.attempt_id, record);
+    }
+    let mut unresolved = BTreeSet::new();
+    for (attempt, _) in attempts {
+        if local
+            .as_ref()
+            .is_some_and(|log| log.not_sent == Some(attempt))
+        {
+            continue;
+        }
         let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
             crate::evidence::OUTCOME,
-            &crate::evidence::outcome_key(space, record.statement.attempt_id),
+            &crate::evidence::outcome_key(space, attempt),
         )?;
-        if outcome.is_none_or(|o| o.statement.status == OutcomeStatus::Unknown) {
-            unresolved.insert(record.statement.attempt_id);
+        if local.as_ref().is_some_and(|log| log.evidence_gap)
+            || outcome.is_none_or(|outcome| outcome.statement.status == OutcomeStatus::Unknown)
+        {
+            unresolved.insert(attempt);
         }
     }
     Ok(unresolved)

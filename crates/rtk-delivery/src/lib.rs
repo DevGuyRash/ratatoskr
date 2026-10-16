@@ -31,7 +31,7 @@ mod patterns;
 mod register;
 mod request;
 mod safety;
-pub use safety::{SafetyCommand, SafetyView};
+pub use safety::{InterruptReport, SafetyCommand, SafetyView};
 mod retry;
 mod sequencer;
 

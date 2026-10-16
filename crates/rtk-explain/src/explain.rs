@@ -195,6 +195,7 @@ fn serialize_category<S: serde::Serializer>(
         rtk_proto::AuthorityCategory::LinkEnd => "link-end",
         rtk_proto::AuthorityCategory::RegistrationRemoval => "registration-removal",
         rtk_proto::AuthorityCategory::ConsentFilter => "consent-filter",
+        rtk_proto::AuthorityCategory::RequestForceClose => "request-force-close",
     })
 }
 impl AuthorityTrace {

@@ -90,8 +90,6 @@ pub struct SpacePolicy {
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
     /// The rotating send grant when floor mode is enabled (§6.6).
     pub floor: Option<rtk_delivery::FloorControl>,
-    /// Force-close restrictions and unfinished work retained in the authority journal (§14.4).
-    pub force_closed: BTreeMap<rtk_types::RequestId, rtk_delivery::ForceCloseRecord>,
 }
 
 impl SpacePolicy {
@@ -141,7 +139,6 @@ impl SpacePolicy {
             max_hops: 8,
             budgets: BTreeMap::new(),
             floor: None,
-            force_closed: BTreeMap::new(),
         }
     }
 
@@ -173,7 +170,6 @@ impl SpacePolicy {
         };
         let locked = !matches!(self.lock, MembershipLock::None);
         if !card_ok
-            || self.force_closed.len() > 4096
             || self.budgets.len() > 128
             || self.budgets.iter().any(|(name, slice)| {
                 name.is_empty()
@@ -201,13 +197,6 @@ impl SpacePolicy {
     pub fn check_change(&self, current: &SpacePolicy, principal: PrincipalId) -> BrokerResult<()> {
         if current.generation.next() != Some(self.generation) {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
-        }
-        if current
-            .force_closed
-            .iter()
-            .any(|(request, record)| self.force_closed.get(request) != Some(record))
-        {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let held = current.rights_of(principal);
         if !holds(&held, rights::ADMIN) || self.lock != current.lock {

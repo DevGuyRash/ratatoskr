@@ -1556,7 +1556,7 @@ where
     }
     match (cap.as_str(), op.as_str()) {
         (caps::SIGNATURE_BINDING, "request.force-close") => {
-            let change: crate::floor::ForceClose = frame.open()?;
+            let change: crate::request_control::ForceClose = frame.open()?;
             let space = handle(shared, change.space);
             let result = ask_session(session, retry, space, |reply| Command::ForceClose {
                 caller,
@@ -2218,7 +2218,10 @@ where
     }
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
         (caps::SIGNATURE_BINDING, "request.force-close") => {
-            frame.open::<crate::floor::ForceClose>().ok()?.space
+            frame
+                .open::<crate::request_control::ForceClose>()
+                .ok()?
+                .space
         }
         (caps::SIGNATURE_BINDING, "floor.change") => {
             frame.open::<crate::floor::FloorChange>().ok()?.space

@@ -195,6 +195,9 @@ fn apply_notice_payload(
 ) -> Result<()> {
     let annotation = &notice.annotation.statement;
     match &notice.notice {
+        rtk_broker::wire::Notice::RequestForceClosed { report, .. } => {
+            crate::safety::apply_force_close(ctx, annotation.space, report)?;
+        }
         rtk_broker::wire::Notice::Policy(policy) => {
             policy
                 .validate(annotation.space)
@@ -208,9 +211,6 @@ fn apply_notice_payload(
                 || (policy.generation == old.generation && **policy != old))
             {
                 return Err(Outcome::PolicyInputStale.into());
-            }
-            for report in policy.force_closed.values() {
-                crate::safety::apply_force_close(ctx, annotation.space, report)?;
             }
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;

@@ -18,34 +18,58 @@ fn tree(ctx: &Ctx<'_>, space: SpaceId) -> Result<CancellationTree> {
     Ok(ctx.tx.get(TREE, space.as_bytes())?.unwrap_or_default())
 }
 
+const HEADER_INDEX: &str = "request-header-index";
 pub(crate) fn record_request(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<()> {
     if held.history_only {
         return Ok(());
     }
-    let key = crate::request::key(held.space, held.request_id());
+    record_header(ctx, &held.header, &held.annotation, held.requester)
+}
+pub(crate) fn record_header(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::SignedHeader,
+    annotation: &rtk_proto::SignedAnnotation,
+    requester: PrincipalId,
+) -> Result<()> {
+    let h = &header.statement;
+    let key = crate::request::key(h.space, h.request_id);
+    let reference = annotation.statement.message_ref();
+    if let Some(previous) = ctx.tx.get::<MessageRef>(HEADER_INDEX, &key)? {
+        if previous != reference {
+            return Err(Outcome::CasConflict.into());
+        }
+        return Ok(());
+    }
+    if let Some(held) = crate::request::load(ctx.tx, h.space, h.request_id)?
+        && held.message() != reference
+    {
+        return Err(Outcome::CasConflict.into());
+    }
+    ctx.tx.put(HEADER_INDEX, &key, &reference)?;
     if ctx.tx.exists(CONSTRAINTS, &key)? {
         return Ok(());
     }
-    let mut tree = tree(ctx, held.space)?;
-    tree.add(held.request_id(), held.header.statement.parent_request)?;
-    ctx.tx.put(TREE, held.space.as_bytes(), &tree)?;
-    let record = crate::space::load(ctx.tx, held.space)?;
+    let mut tree = tree(ctx, h.space)?;
+    tree.add(h.request_id, h.parent_request)?;
+    ctx.tx.put(TREE, h.space.as_bytes(), &tree)?;
+    let record = crate::space::load(ctx.tx, h.space)?;
     let own = record
         .policy
         .authority
-        .get(&held.requester)
+        .get(&requester)
         .map(|s| s.statement.rules.inherited.clone())
         .unwrap_or_default();
-    let parent = match held.header.statement.parent_request {
-        Some(parent) => constraints(ctx, held.space, parent)?,
+    let parent = match h.parent_request {
+        Some(parent) => constraints(ctx, h.space, parent)?,
         None => InheritedConstraints::default(),
     };
     let mut effective = parent.attenuate(own.as_set().iter().cloned());
-    if let Some(capability) = &held.header.statement.capability_ref {
+    if let Some(capability) = &h.capability_ref {
         let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
-        let restrictions =
-            rtk_policy::capability_constraints(&token, record.policy.capability_root)?;
-        effective = effective.attenuate(restrictions);
+        effective = effective.attenuate(rtk_policy::capability_constraints(
+            &token,
+            record.policy.capability_root,
+        )?);
     }
     if let Some(verified) = ctx
         .tx
@@ -53,7 +77,44 @@ pub(crate) fn record_request(ctx: &Ctx<'_>, held: &crate::request::RequestRecord
     {
         effective = effective.attenuate(verified.as_set().iter().cloned());
     }
-    ctx.tx.put(CONSTRAINTS, &key, &effective)
+    ctx.tx.put(CONSTRAINTS, &key, &effective)?;
+    if let Some(report) = ctx
+        .tx
+        .get::<rtk_delivery::ForceCloseRecord>("force-close-report", &key)?
+    {
+        apply_force_close(ctx, h.space, &report)?;
+    }
+    Ok(())
+}
+fn header_record(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<crate::receive::MessageRecord>> {
+    let Some(reference) = ctx
+        .tx
+        .get::<MessageRef>(HEADER_INDEX, &crate::request::key(space, request))?
+    else {
+        return Ok(None);
+    };
+    Ok(crate::receive::message(ctx.tx, space, reference.seq)?
+        .filter(|m| m.reference() == reference))
+}
+pub(crate) fn parent_ancestry(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<rtk_delivery::ParentAncestry>> {
+    let header = if let Some(held) = crate::request::load(ctx.tx, space, request)? {
+        Some(held.header)
+    } else {
+        header_record(ctx, space, request)?.map(|m| m.header)
+    };
+    Ok(header.map(|h| rtk_delivery::ParentAncestry {
+        request,
+        digest: h.statement.ancestry_digest,
+        hop_count: h.statement.hop_count,
+    }))
 }
 /// Walk authenticated request parents at every boundary so a later restriction also applies to existing descendants (§14.9).
 pub(crate) fn constraints(
@@ -67,22 +128,29 @@ pub(crate) fn constraints(
         let Some(id) = current else {
             return Ok(result);
         };
-        if let Some(held) = crate::request::load(ctx.tx, space, id)? {
-            let own: InheritedConstraints = ctx
-                .tx
-                .get(CONSTRAINTS, &crate::request::key(space, id))?
-                .unwrap_or_default();
-            result = result.attenuate(own.as_set().iter().cloned());
-            current = held.header.statement.parent_request;
+        let parent = if let Some(held) = crate::request::load(ctx.tx, space, id)? {
+            held.header.statement.parent_request
+        } else if let Some(held) = header_record(ctx, space, id)? {
+            held.header.statement.parent_request
         } else {
             return Err(Outcome::DependencyMissing.into());
-        }
+        };
+        let own: InheritedConstraints = ctx
+            .tx
+            .get(CONSTRAINTS, &crate::request::key(space, id))?
+            .unwrap_or_default();
+        result = result.attenuate(own.as_set().iter().cloned());
+        current = parent;
     }
     Err(Outcome::PolicyDenied.into())
 }
 pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
     let tree = tree(ctx, space)?;
-    if crate::request::load(ctx.tx, space, request)?.is_some() {
+    if crate::request::load(ctx.tx, space, request)?.is_some()
+        || ctx
+            .tx
+            .exists(HEADER_INDEX, &crate::request::key(space, request))?
+    {
         tree.check_boundary(request)?;
     }
     Ok(())
@@ -97,8 +165,14 @@ pub(crate) fn boundary_for_result(
     Ok(())
 }
 fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: PrincipalId) -> Result<()> {
-    let held = crate::request::require(ctx.tx, space, request)?;
-    if held.requester != sender
+    let requester = if let Some(held) = crate::request::load(ctx.tx, space, request)? {
+        held.requester
+    } else {
+        header_record(ctx, space, request)?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?
+            .sender
+    };
+    if requester != sender
         && !crate::space::load(ctx.tx, space)?
             .policy
             .holds(sender, "space:admin")
@@ -153,31 +227,9 @@ pub(crate) fn apply(
             if tree.cancellation(request).is_some() {
                 return Ok(());
             }
-            let affected = tree.cancel(request, Ok(()))?;
+            let _ = tree.cancel(request, Ok(()))?;
             for step in cleanup {
                 tree.add_cleanup(request, step)?;
-            }
-            for affected in affected {
-                let held = crate::request::require(ctx.tx, space, affected)?;
-                let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
-                if held.claim.is_none() && held.result.is_none() {
-                    let cancellation = tree
-                        .cancellation_mut(affected)
-                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                    cancellation.acknowledge()?;
-                    cancellation.stop()?;
-                    // No running executor implies no provider work to assert undone; explicit cleanup still needs reports.
-                    if cancellation.cleanup(at).is_ok() {
-                        lifecycle.apply(
-                            rtk_delivery::LifecycleEvent::OperationalClose {
-                                reason: rtk_delivery::CloseReason::Cancelled,
-                                at,
-                            },
-                            Ok(()),
-                        )?;
-                        crate::request_lifecycle::store(ctx, space, &lifecycle)?;
-                    }
-                }
             }
         }
         Command::AcknowledgeCancellation {
@@ -194,9 +246,14 @@ pub(crate) fn apply(
             generation,
         } => {
             holder(ctx, space, request, device, generation, at)?;
-            tree.cancellation_mut(request)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?
-                .stop()?;
+            let unknown = crate::effect::unresolved_attempts(ctx, space, request)?;
+            let cancellation = tree
+                .cancellation_mut(request)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            for attempt in &unknown {
+                cancellation.record_unknown_attempt(*attempt)?;
+            }
+            cancellation.stop()?;
             let held = crate::request::require(ctx.tx, space, request)?;
             let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
             if lifecycle.state() == rtk_delivery::RequestState::Submitted {
@@ -207,6 +264,9 @@ pub(crate) fn apply(
                     },
                     Ok(()),
                 )?;
+                if !unknown.is_empty() {
+                    lifecycle.record_outcome(Outcome::OutcomeUnknown { reason: None })?;
+                }
                 crate::request_lifecycle::store(ctx, space, &lifecycle)?;
             }
         }
@@ -274,13 +334,44 @@ fn interrupt_key(message: MessageRef, principal: PrincipalId) -> Vec<u8> {
     key
 }
 pub(crate) fn notify(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     message: MessageRef,
     sender: PrincipalId,
     payload: &rtk_proto::InterruptPayload,
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, message.space)?;
     let me = ctx.principal()?;
+    let original = crate::receive::message(ctx.tx, message.space, message.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let mut targets = std::collections::BTreeSet::new();
+    for certificate in crate::space::roster(ctx, message.space)? {
+        if crate::ops::addressed(
+            ctx.tx,
+            &record,
+            &original.header.statement,
+            certificate.principal,
+        )? {
+            targets.insert(certificate.principal);
+        }
+    }
+    // A remote slot tracks issuance, not delivery or preemption. Only that recipient's signed control advances it past Notified.
+    for recipient in targets.iter().copied().filter(|recipient| *recipient != me) {
+        let key = interrupt_key(message, recipient);
+        if !ctx.tx.exists(INTERRUPT, &key)? {
+            let pending = CooperativeInterrupt::notify(
+                payload.request,
+                payload.deadline,
+                original.annotation.statement.delivered_at,
+                record.policy.holds(sender, "interrupt"),
+                Ok(()),
+                rtk_types::WakeTier::A,
+            )?;
+            ctx.tx.put(INTERRUPT, &key, &pending)?;
+        }
+    }
+    if !targets.contains(&me) {
+        return Ok(());
+    }
     let tier = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?
         .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
     let consent =
@@ -317,17 +408,30 @@ impl Endpoint {
                 .execute_batch("ROLLBACK TO safety_preview; RELEASE safety_preview")?;
             preview?;
             let thread = crate::space::load(ctx.tx, space)?.main_thread;
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&command)?,
-                    }),
-                ),
-            )
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: CONTROL.into(),
+                    body: rtk_codec::to_vec(&command)?,
+                }),
+            );
+            if let Command::Stopped {
+                request,
+                generation,
+            } = command
+            {
+                compose.request = Some(crate::outbox::RequestHeader {
+                    request_id: request,
+                    parent: None,
+                    op_class: rtk_types::OpClass::Inform,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+                compose.state_change = Some((rtk_proto::StateChange::Cancel, generation));
+            }
+            crate::outbox::queue(ctx, compose)
         })
         .await
     }
@@ -424,7 +528,17 @@ pub(crate) fn apply_force_close(
     space: SpaceId,
     report: &rtk_delivery::ForceCloseRecord,
 ) -> Result<()> {
-    if crate::request::load(ctx.tx, space, report.request)?.is_none() {
+    ctx.tx.put(
+        "force-close-report",
+        &crate::request::key(space, report.request),
+        report,
+    )?;
+    let held_request = crate::request::load(ctx.tx, space, report.request)?;
+    if held_request.is_none()
+        && !ctx
+            .tx
+            .exists(HEADER_INDEX, &crate::request::key(space, report.request))?
+    {
         return Ok(());
     }
     let mut tree = tree(ctx, space)?;
@@ -443,7 +557,9 @@ pub(crate) fn apply_force_close(
         &crate::request::key(space, report.request),
         report,
     )?;
-    let held = crate::request::require(ctx.tx, space, report.request)?;
+    let Some(held) = held_request else {
+        return Ok(());
+    };
     let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
     if lifecycle.state() == rtk_delivery::RequestState::Submitted {
         lifecycle.apply(
@@ -461,13 +577,14 @@ pub(crate) fn apply_force_close(
     Ok(())
 }
 impl Endpoint {
-    /// Operator escape hatch. The broker records the content-free report in its policy authority event before any local projection changes (§14.4).
+    /// Operator escape hatch. The broker records the content-free report in its authority event before any local projection changes (§14.4).
     pub async fn force_close_request(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,
         request: RequestId,
     ) -> Result<rtk_delivery::ForceCloseRecord> {
+        client.synchronize_evidence(space).await?;
         let report = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
@@ -480,33 +597,34 @@ impl Endpoint {
                 {
                     return Ok(prior);
                 }
-                let mut tree = tree(ctx, space)?;
-                if tree.cancellation(request).is_none() {
-                    tree.cancel(request, Ok(()))?;
-                }
-                let cancellation = tree
-                    .cancellation_mut(request)
-                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                let mut cancellation = tree(ctx, space)?
+                    .cancellation(request)
+                    .cloned()
+                    .unwrap_or_else(|| rtk_delivery::Cancellation::new(request, Vec::new()));
                 for attempt in crate::effect::unresolved_attempts(ctx, space, request)? {
                     cancellation.record_unknown_attempt(attempt)?;
                 }
                 Ok(cancellation.force_close(Ok(()), ctx.now)?)
             })
             .await?;
-        let _: rtk_broker::wire::AuthorityAck = client
+        let result: rtk_broker::request_control::ForceClosed = client
             .request(
-                &rtk_broker::floor::ForceClose {
+                &rtk_broker::request_control::ForceClose {
                     space,
                     record: report.clone(),
                 },
                 std::time::Duration::from_secs(15),
             )
             .await?;
-        // The received authority notice applies the same projection at every endpoint; this caller can complete immediately after the durable acknowledgment.
-        let saved = report.clone();
+        let mut expected = report;
+        expected.at = result.record.at;
+        if result.space != space || result.record != expected {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let saved = result.record.clone();
         self.run_changed(move |ctx| apply_force_close(ctx, space, &saved))
             .await?;
-        Ok(report)
+        Ok(result.record)
     }
     pub async fn force_close_report(
         &self,
@@ -517,6 +635,44 @@ impl Endpoint {
             ctx.tx
                 .get("force-close-report", &crate::request::key(space, request))?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))
+        })
+        .await
+    }
+}
+
+impl Endpoint {
+    /// Recipient-authenticated reports visible to a notification's sender and members holding its history (§14.6).
+    pub async fn interrupt_reports(
+        &self,
+        message: MessageRef,
+    ) -> Result<Vec<rtk_delivery::InterruptReport>> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, message.space)?;
+            if !record.policy.holds(ctx.principal()?, "read") {
+                return Err(Outcome::NotVisible.into());
+            }
+            let original = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if original.reference() != message {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            let mut reports = Vec::new();
+            for (key, mut interrupt) in ctx.tx.scan::<CooperativeInterrupt>(
+                INTERRUPT,
+                &crate::store::seq_key(message.space, message.seq),
+            )? {
+                let bytes: [u8; 16] = key
+                    .get(24..)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or(SdkError::Invalid("interrupt recipient key"))?;
+                interrupt.tick(ctx.now);
+                ctx.tx.put(INTERRUPT, &key, &interrupt)?;
+                reports.push(rtk_delivery::InterruptReport {
+                    recipient: PrincipalId::from_bytes(bytes),
+                    interrupt,
+                });
+            }
+            Ok(reports)
         })
         .await
     }

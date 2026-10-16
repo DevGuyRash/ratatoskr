@@ -275,6 +275,11 @@ impl<'de> Deserialize<'de> for NoticeDeliver {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Notice {
+    /// An operator force-closed a request; members retain its unfinished-work report (§14.4).
+    RequestForceClosed {
+        operator: PrincipalId,
+        report: rtk_delivery::ForceCloseRecord,
+    },
     /// A monetary reservation settled in this space's order (§14.3).
     BudgetSettled {
         request: rtk_types::RequestId,

@@ -447,6 +447,19 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     }
     let id = OutboxId(ctx.random());
     let delegated_capability = crate::delegate::record(ctx, &compose, id)?;
+    if matches!(compose.payload, Payload::Request(_)) {
+        let capability = delegated_capability
+            .as_ref()
+            .or_else(|| {
+                compose
+                    .request
+                    .as_ref()
+                    .and_then(|request| request.capability.as_ref())
+            })
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
+        rtk_policy::capability_constraints(&token, record.policy.capability_root)?;
+    }
     let franking = FrankingKey::generate(&mut *ctx.rng);
     let mut request = compose.request;
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());

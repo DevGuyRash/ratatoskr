@@ -428,16 +428,11 @@ fn check_request(
     // Ancestry: a root needs `request:root`; a child names a parent this endpoint holds.
     let parent = match header.parent_request {
         None => None,
-        Some(parent) => {
-            let held =
-                crate::request::load(ctx.tx, record.space, parent).map_err(|e| e.outcome())?;
-            let held = held.ok_or(Outcome::PolicyDenied)?;
-            Some(rtk_delivery::ParentAncestry {
-                request: parent,
-                digest: held.header.statement.ancestry_digest,
-                hop_count: held.header.statement.hop_count,
-            })
-        }
+        Some(parent) => Some(
+            crate::safety::parent_ancestry(ctx, record.space, parent)
+                .map_err(|e| e.outcome())?
+                .ok_or(Outcome::DependencyMissing)?,
+        ),
     };
     let root_authorized = record.policy.holds(sender.principal, "request:root");
     rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)
@@ -1148,6 +1143,15 @@ fn header_only(
             refused_at: None,
         },
     )?;
+    if header.statement.kind == rtk_types::Kind::Request {
+        if !space::roster(ctx, record.space)?
+            .iter()
+            .any(|certificate| certificate.device == header.statement.sender_device)
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        crate::safety::record_header(ctx, header, annotation, sender)?;
+    }
     Ok(Processed::Done(DeliveryReport {
         message,
         receipts: Vec::new(),

@@ -1211,6 +1211,30 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             }
         }
         match &event {
+            AuthorityEvent::RequestForceClose {
+                space,
+                request,
+                report,
+                ..
+            } => {
+                let record: rtk_delivery::ForceCloseRecord =
+                    decode(report).map_err(store_invalid)?;
+                if record.request != *request {
+                    return Err(StoreError::Refused(Outcome::HeaderMismatch));
+                }
+                crate::space::apply_force_close(
+                    tx,
+                    &crate::request_control::ForceClosed {
+                        space: *space,
+                        record,
+                        acknowledgement: crate::wire::AuthorityAck {
+                            position: entry.position(),
+                            deduplicated: false,
+                        },
+                    },
+                )
+                .await
+            }
             AuthorityEvent::Revocation { target, at, .. } => {
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await

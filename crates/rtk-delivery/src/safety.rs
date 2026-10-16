@@ -42,3 +42,10 @@ pub enum SafetyView {
     Cancellation(Cancellation),
     Interrupt(CooperativeInterrupt),
 }
+
+/// A recipient's own sequenced cooperative-interrupt report (§14.6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InterruptReport {
+    pub recipient: rtk_types::PrincipalId,
+    pub interrupt: CooperativeInterrupt,
+}

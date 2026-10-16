@@ -1,4 +1,4 @@
-//! Authority-journal events (§19): exactly the twelve categories, each committed journal-first
+//! Authority-journal events (§19 and the §14.4 operator escape hatch), committed journal-first
 //! (an event is committed exactly when its append to the independent authority journal is
 //! durable) and applied to the primary store from the journal.
 //!
@@ -21,7 +21,7 @@ use crate::ids::{BrokerId, ControllerKeyId, RevocationId};
 use crate::journal::{DedupKey, Scope};
 use crate::sign::tagged_digest;
 
-/// The twelve authority-journal categories of §19, in its order.
+/// The authority-journal categories of §19 and the request force-close of §14.4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AuthorityCategory {
     /// 1. Revocations, including secret and external-key binding revocations.
@@ -48,6 +48,8 @@ pub enum AuthorityCategory {
     RegistrationRemoval,
     /// 12. Broker-enforced consent filter changes.
     ConsentFilter,
+    /// Operator force-close restrictions and their unfinished work (§14.4).
+    RequestForceClose,
 }
 
 /// What a revocation revokes (§4.7).
@@ -117,6 +119,15 @@ pub enum VisibilityTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthorityEvent {
+    /// Operator force-close, including the content-free delivery-owned unfinished-work record (§14.4).
+    RequestForceClose {
+        space: SpaceId,
+        request: rtk_types::RequestId,
+        operator: PrincipalId,
+        device: DeviceId,
+        #[serde(with = "serde_bytes")]
+        report: Vec<u8>,
+    },
     /// A revocation.
     Revocation {
         /// The revocation's ID.
@@ -249,6 +260,7 @@ impl AuthorityEvent {
     /// The §19 category.
     pub fn category(&self) -> AuthorityCategory {
         match self {
+            AuthorityEvent::RequestForceClose { .. } => AuthorityCategory::RequestForceClose,
             AuthorityEvent::Revocation { .. } => AuthorityCategory::Revocation,
             AuthorityEvent::RoleDowngrade { .. } => AuthorityCategory::RoleDowngrade,
             AuthorityEvent::ControllerSetChange(_) | AuthorityEvent::ControllerVeto(_) => {
@@ -273,6 +285,7 @@ impl AuthorityEvent {
     /// The journal scope whose sequencer owns the event.
     pub fn scope(&self) -> Scope {
         match self {
+            AuthorityEvent::RequestForceClose { space, .. } => Scope::Space(*space),
             AuthorityEvent::Revocation { target, .. } => match target {
                 RevocationTarget::Device { principal, .. }
                 | RevocationTarget::ExternalBinding { principal, .. } => {
