@@ -447,8 +447,8 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
         );
     }
     // A declined decision, one dated before the proposal existed, or one dated in the future
-    // (still within the proposal's lifetime) binds nothing. The proposal's own expiry is the
-    // same guard as a confirmation dated at or after it, which only time can reach.
+    // (still within the proposal's lifetime) binds nothing. An expired proposal is
+    // `expired_activation`'s case.
     let binding = Some("secret activation binding".to_owned());
     for (decision, at) in [
         (CeremonyDecision::Decline, now),
@@ -494,6 +494,59 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
             Some("creator pass-through grant is required for each use".into())
         )
     );
+}
+
+/// §20.1 (the decision is the exact authorized one, within its expiry): a confirmation that
+/// was valid when the separate device signed it activates nothing once its proposal expired.
+#[cfg(target_os = "linux")]
+async fn expired_activation(backend: common::Backend) {
+    use rtk_proto::{CeremonyChannel, CeremonyDecision};
+    use rtk_types::*;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let (_, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["expiry"] = serde_json::json!(
+                rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_secs(8))
+            );
+        })
+        .await;
+    let grants = fixture.grants(&proposal);
+    let digest = rtkd_core::ops::secret::render_activation(&proposal, &grants)
+        .unwrap()
+        .1;
+    let confirmation = secret::Fixture::crafted(
+        &proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        digest,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+        &grants,
+    );
+    let wait = proposal
+        .expiry
+        .saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
+    tokio::time::sleep(std::time::Duration::from_millis(wait.as_millis() + 200)).await;
+    assert_eq!(
+        confirm_refusal(&fixture, &confirmation).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("secret activation binding".to_owned())
+        )
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_activation_proposal_activates_nothing_sqlite() {
+    expired_activation(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_activation_proposal_activates_nothing_postgres() {
+    expired_activation(common::Backend::Postgres).await;
 }
 
 /// SEC-7.11-REVOKE-BURN: revoking a secret stops its later uses. The creator's custodian stops
