@@ -25,7 +25,7 @@ use rtk_proto::{
     AuthorityEvent, ControlPayload, ControllerStatementBody, Payload, Signed,
     SignedControllerStatement,
 };
-use rtk_types::{Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
+use rtk_types::{Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -241,11 +241,10 @@ pub(crate) fn require_high_risk(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Seal `notice` into every operational space of this endpoint. Members deduplicate by
-/// journal position, so a notice another device already broadcast costs one message.
-fn broadcast(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<Vec<SpaceId>> {
-    let body = rtk_codec::to_vec(notice)?;
-    let mut spaces = Vec::new();
+/// Seal `body` under the domain control `name` into every operational space of this endpoint:
+/// the ordinary message path every member of those spaces, and every other device of this
+/// principal, receives. Members deduplicate what they already hold.
+pub(crate) fn broadcast(ctx: &mut Ctx<'_>, name: &str, body: &[u8]) -> Result<()> {
     for record in crate::space::all(ctx.tx)? {
         if !record.is_operational() {
             continue;
@@ -256,14 +255,13 @@ fn broadcast(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<Vec<SpaceId>>
                 record.space,
                 record.main_thread,
                 Payload::Control(ControlPayload::Domain {
-                    name: IDENTITY_CONTROL.into(),
-                    body: body.clone(),
+                    name: name.into(),
+                    body: body.to_vec(),
                 }),
             ),
         )?;
-        spaces.push(record.space);
     }
-    Ok(spaces)
+    Ok(())
 }
 
 /// Record and broadcast one of this principal's journaled events.
@@ -274,7 +272,7 @@ fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
     }
     let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
     if new {
-        broadcast(ctx, notice)?;
+        broadcast(ctx, IDENTITY_CONTROL, &rtk_codec::to_vec(notice)?)?;
     }
     Ok(new)
 }

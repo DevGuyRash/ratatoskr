@@ -17,7 +17,7 @@ use rtk_crypto::VerifyingKey;
 use rtk_identity::{
     IdentityAuthorityKeyCertificate, OrgRoot, RootCompromiseStatement, SignedOrgRootRotation,
 };
-use rtk_proto::{ControlPayload, Payload, Signed};
+use rtk_proto::Signed;
 use rtk_types::{OrgId, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -176,23 +176,11 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let changed = apply(ctx, &statement)?;
             if changed {
-                let body = rtk_codec::to_vec(&statement)?;
-                for record in crate::space::all(ctx.tx)? {
-                    if !record.is_operational() {
-                        continue;
-                    }
-                    crate::outbox::queue(
-                        ctx,
-                        crate::Compose::new(
-                            record.space,
-                            record.main_thread,
-                            Payload::Control(ControlPayload::Domain {
-                                name: ORG_ROOT_CONTROL.into(),
-                                body: body.clone(),
-                            }),
-                        ),
-                    )?;
-                }
+                crate::identity_journal::broadcast(
+                    ctx,
+                    ORG_ROOT_CONTROL,
+                    &rtk_codec::to_vec(&statement)?,
+                )?;
             }
             Ok(changed)
         })

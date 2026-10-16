@@ -10,9 +10,7 @@
 //! device installs the approval it is handed back out of band.
 
 use rtk_identity::{LinkApproval, LinkInvitation, LinkOffer};
-use rtk_proto::{
-    Admitter, CeremonyConfirmation, ControlPayload, DeviceCertificate, Payload, Signed,
-};
+use rtk_proto::{Admitter, CeremonyConfirmation, DeviceCertificate, Signed};
 use rtk_types::{ClientClass, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
 use serde::{Deserialize, Serialize};
 
@@ -58,27 +56,6 @@ pub enum LinkProposal {
 
 fn offer_key(offer: &Signed<LinkOffer>) -> Result<[u8; 32]> {
     Ok(rtk_proto::tagged_digest("ratatoskr.sdk.link-offer", offer)?)
-}
-
-/// Seal `body` under the domain control `name` into every operational space of this endpoint.
-pub(crate) fn broadcast(ctx: &mut Ctx<'_>, name: &str, body: &[u8]) -> Result<()> {
-    for record in crate::space::all(ctx.tx)? {
-        if !record.is_operational() {
-            continue;
-        }
-        crate::outbox::queue(
-            ctx,
-            crate::Compose::new(
-                record.space,
-                record.main_thread,
-                Payload::Control(ControlPayload::Domain {
-                    name: name.into(),
-                    body: body.to_vec(),
-                }),
-            ),
-        )?;
-    }
-    Ok(())
 }
 
 /// Admit the device of a confirmed link proposal (§4.3): the ceremony confirmation and the
@@ -139,7 +116,7 @@ pub(crate) fn complete_link(
     facts.chain.push(entry.clone());
     crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
     let body = rtk_codec::to_vec(&DeviceSetNotice { entry })?;
-    broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
+    crate::identity_journal::broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
     let approval = LinkApproval {
         certificate,
         certificate_signer: own_key,
