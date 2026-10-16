@@ -426,14 +426,21 @@ async fn real_tls_relay_and_gateway_forward_ciphertext_without_client_identity()
             )
             .await;
         });
-        let pool = std::sync::Arc::new(rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN).unwrap());
-        let client = rtk_net::fetch::UnauthenticatedClient::new(client_net.clone(), ca.clock.clone())
-            .with_oblivious(selected, accepted, client_net, pool);
+        let pool = std::sync::Arc::new(
+            rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)
+                .unwrap(),
+        );
+        let client =
+            rtk_net::fetch::UnauthenticatedClient::new(client_net.clone(), ca.clock.clone())
+                .with_oblivious(selected, accepted, client_net, pool);
         let mut notices = 0;
-        let response = client.get(target, Limits::default(), |notice| {
-            notices += 1;
-            Ok(notice.displayed())
-        }).await.unwrap();
+        let response = client
+            .get(target, Limits::default(), |notice| {
+                notices += 1;
+                Ok(notice.displayed())
+            })
+            .await
+            .unwrap();
         assert_eq!(notices, usize::from(manual));
         assert_eq!(&*response.response.body, b"KT answer");
         joined(relay_task).await;
@@ -581,13 +588,26 @@ async fn relay_registration_must_match_the_accepted_gateway_and_host_relays_need
         .select(0, config.gateway().origin(), &host_identity(), NOW)
         .unwrap();
     for (relay, expected) in [
-        (&wrong, ErrorKind::RelayNotAllowed),
-        (&host, ErrorKind::DirectFetchDisclosureRequired),
+        (wrong, ErrorKind::RelayNotAllowed),
+        (host, ErrorKind::DirectFetchDisclosureRequired),
     ] {
-        let pool = std::sync::Arc::new(rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN).unwrap());
+        let pool = std::sync::Arc::new(
+            rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)
+                .unwrap(),
+        );
         let client = rtk_net::fetch::UnauthenticatedClient::new(net.clone(), ca.clock.clone())
-            .with_oblivious(relay.clone(), config.clone(), net.clone(), pool);
-        let error = client.get(target.clone(), Limits::default(), |notice| if expected == ErrorKind::RelayNotAllowed { Ok(notice.displayed()) } else { Err(Error::new(ErrorKind::DirectFetchDisclosureRequired)) }).await.err().unwrap();
+            .with_oblivious(relay, configured(&gateway, NOW), net.clone(), pool);
+        let error = client
+            .get(target.clone(), Limits::default(), |notice| {
+                if expected == ErrorKind::RelayNotAllowed {
+                    Ok(notice.displayed())
+                } else {
+                    Err(Error::new(ErrorKind::DirectFetchDisclosureRequired))
+                }
+            })
+            .await
+            .err()
+            .unwrap();
         assert_eq!(error.kind, expected);
     }
 }
@@ -646,4 +666,41 @@ fn oversized_ohttp_responses_name_the_response_bound() {
         error.outcome().to_string(),
         "bound-violated:response-body-read-max"
     );
+}
+
+#[test]
+fn public_gateway_rejects_session_paths_headers_methods_and_get_bodies() {
+    let gateway = gateway(1, NOW);
+    for (method, path, header, body) in [
+        ("GET", "/r", true, false),
+        ("GET", "/v1/ws", false, false),
+        ("GET", "/v1/feeds/x", false, false),
+        ("POST", "/r", false, false),
+        ("GET", "/r", false, true),
+    ] {
+        let mut message = bhttp::Message::request(
+            method.as_bytes().to_vec(),
+            b"https".to_vec(),
+            b"sink.test".to_vec(),
+            path.as_bytes().to_vec(),
+        );
+        if header {
+            message.put_header(b"x-client".to_vec(), b"identity".to_vec());
+        }
+        if body {
+            message.write_content(b"body");
+        }
+        let mut plain = Vec::new();
+        message
+            .write_bhttp(bhttp::Mode::KnownLength, &mut plain)
+            .unwrap();
+        let (encrypted, _) = ohttp::ClientRequest::from_encoded_config(gateway.configuration())
+            .unwrap()
+            .encapsulate(&plain)
+            .unwrap();
+        assert!(
+            gateway.decapsulate_public_request(&encrypted, NOW).is_err(),
+            "{method} {path} header={header} body={body}"
+        );
+    }
 }

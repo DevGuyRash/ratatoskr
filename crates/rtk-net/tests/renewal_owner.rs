@@ -381,3 +381,82 @@ async fn failed_attempts_back_off_exponentially_up_to_one_hour() {
     ca.shutdown().await;
 }
 
+#[tokio::test]
+async fn challenge_listener_bounds_connections_headers_idle_time_and_attempt_duration() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pki = Ca::new();
+    let state = tempfile::tempdir().unwrap();
+    let reserved = listener().await;
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut ca = acme_ca::AcmeCa::start(&pki, address, acme_ca::HOLD).await;
+    let owner = CertificateRenewal::new(
+        acme_ca::config(&ca, state.path(), address, &pki),
+        None,
+        None,
+        pki.clock.clone(),
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(owner.run(stop.clone()));
+    ca.event("challenged").await;
+    let get = b"GET /.well-known/acme-challenge/probe-token HTTP/1.1\r\nHost: sink.test\r\n\r\n";
+    let mut oversized = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut header = get[..get.len() - 2].to_vec();
+    header.resize(4096, b'x');
+    oversized.write_all(&header).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), oversized.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 404"),
+        "a truncated oversized header cannot authorize a challenge"
+    );
+    let mut idle = Vec::new();
+    for _ in 0..16 {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(b"G").await.unwrap();
+        idle.push(socket);
+    }
+    let mut queued = tokio::net::TcpStream::connect(address).await.unwrap();
+    queued.write_all(get).await.unwrap();
+    let mut response = Vec::new();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            queued.read_to_end(&mut response)
+        )
+        .await
+        .is_err(),
+        "the seventeenth connection is queued"
+    );
+    tokio::time::timeout(Duration::from_secs(6), queued.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    for mut socket in idle {
+        let mut byte = [0];
+        assert_eq!(
+            socket.read(&mut byte).await.unwrap(),
+            0,
+            "idle connection was closed within five seconds"
+        );
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    drop(
+        tokio::net::TcpListener::bind(address)
+            .await
+            .expect("the attempt budget closes the listener"),
+    );
+    tokio::time::resume();
+    stop.cancel();
+    task.await.unwrap();
+    ca.shutdown().await;
+}

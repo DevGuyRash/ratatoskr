@@ -607,11 +607,12 @@ async fn serve_challenges(
                             let byte = socket.read_u8().await?;
                             request.push(byte);
                         }
+                        let complete = request.ends_with(b"\r\n\r\n");
                         let request = std::str::from_utf8(&request).unwrap_or("");
                         let mut words = request.lines().next().unwrap_or("").split_whitespace();
                         let method = words.next();
                         let token = words.next().and_then(|path| path.strip_prefix("/.well-known/acme-challenge/"));
-                        let body = if method == Some("GET") { challenges.read().ok().and_then(|map| token.and_then(|token| map.get(token).cloned())) } else { None };
+                        let body = if complete && method == Some("GET") { challenges.read().ok().and_then(|map| token.and_then(|token| map.get(token).cloned())) } else { None };
                         let status = if body.is_some() { "200 OK" } else { "404 Not Found" };
                         let body = body.unwrap_or_default();
                         let hsts = crate::tls::HSTS_VALUE;
