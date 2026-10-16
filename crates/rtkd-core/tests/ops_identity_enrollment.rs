@@ -1204,6 +1204,9 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
         .await
         .unwrap();
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let (binding, version) = published().await;
+    assert_eq!(binding.unwrap().revoked_at, None);
+    assert_eq!(version, 3);
     let journaled = d_runtime.endpoint().identity_state().await.unwrap();
     assert!(matches!(
         journaled.revocations.as_slice(),
@@ -1222,9 +1225,6 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
             .unwrap()
             .is_empty()
     );
-    let (binding, version) = published().await;
-    assert_eq!(binding.unwrap().revoked_at, None);
-    assert_eq!(version, 3);
 
     // Revoked as compromised since before it signed the set change: KT records the revocation
     // and the set returns to its version before the range.
