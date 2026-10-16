@@ -766,7 +766,13 @@ pub(crate) fn apply_burn_feed(
         };
         if let Some(effects) = feed.apply(&item.entry, verified.as_ref(), true)? {
             let target = effects.target;
-            if let Some(notice) = verified.as_ref().map(|v| v.notice()).transpose()? {
+            if let Some(verified) = &verified {
+                let notice = verified.notice()?;
+                ctx.tx.put(
+                    "burn-tombstone",
+                    &seq_key(target.space, target.seq),
+                    verified.record(),
+                )?;
                 crate::receive::apply_burn_notice(ctx, &notice)?;
                 ctx.tx
                     .put(kind::BURN, &seq_key(target.space, target.seq), &notice)?;

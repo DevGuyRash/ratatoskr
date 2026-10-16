@@ -179,8 +179,7 @@ fn apply_notice_payload(
                 &crate::store::seq_key(burn.space, burn.seq),
                 burn,
             )?;
-            // Retain the pending marker: erasure alone does not attest full-tombstone
-            // integrity or a complete, fresh feed for subsequent gateway disclosures.
+            // A notice does not attest a complete, fresh feed for gateway disclosures.
             ctx.tx.put(
                 "native-burn-pending",
                 &crate::store::seq_key(burn.space, burn.seq),
