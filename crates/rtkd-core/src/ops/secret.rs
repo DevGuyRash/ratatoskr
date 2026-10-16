@@ -1549,8 +1549,8 @@ async fn confirm_reveal(
     let (_, digest) = render_reveal(&proposal, confirmed.device, &grants)?;
     let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
         && confirmed.rendered == digest;
-    // `reveal: controller` needs the reveal grant from as many distinct keys of the current
-    // controller set as its use threshold, all over the one statement the device rendered.
+    // `reveal: controller` needs the reveal grant from distinct keys of the current controller
+    // set, all over the one statement the device rendered.
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
     let mut signers = std::collections::BTreeSet::new();
     let mut granted = Vec::with_capacity(grants.len());
@@ -1590,8 +1590,13 @@ async fn confirm_reveal(
         }
         granted.push(facts);
     }
+    // A reveal is a high-risk controller statement (Appendix F1). It takes effect at once only
+    // with as many distinct current controller keys as the high-risk immediate rule of
+    // rtk-identity's evaluator asks, max(use threshold, 2); one key's statement takes effect only
+    // after a broadcast, vetoable objection window, which this lane does not assemble yet, so a
+    // reveal below the immediate rule is refused.
     if decision.policy.reveal == Reveal::Controller
-        && signers.len() < usize::from(controllers.use_threshold())
+        && signers.len() < usize::from(controllers.use_threshold().max(2))
     {
         return Err(Error::refused(
             Outcome::CeremonyRequired,

@@ -858,6 +858,28 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
         .await;
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    // F1: a reveal is a high-risk statement. Under the org default's use threshold of one, one
+    // controller key's grant does not reveal at once.
+    let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
+    let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
+    let request = SecretRevealRequest {
+        handle,
+        recipient: fixture.up.principal,
+        reveal_key,
+    };
+    let view = completed(fixture.daemon.call::<ops::SecretReveal>(&request).await);
+    let proposal = view.proposal.decode().unwrap();
+    let (_, one_key) = tokio::task::block_in_place(|| device.confirm(&proposal));
+    assert_eq!(one_key.secret_grants.len(), 1);
+    assert_eq!(
+        confirm_refusal(&fixture, &one_key).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("controller grant threshold".into())
+        ),
+        "one key of an org-default set"
+    );
+    drop(device);
     // §12.9: from now on any use of the controller needs two keys of the set.
     fixture.require_two_controllers().await;
     // An activation granted by one controller key is refused...
