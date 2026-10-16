@@ -10,6 +10,7 @@ publish.workspace = true
 
 [features]
 default = ["openpgp"]
+acme = ["rtk-net/acme"]
 openpgp = ["rtk-identity/openpgp"]
 # B2: optional public service surfaces used by the separately built gateway.
 gateway = ["dep:rtk-api", "dep:rtk-ipc", "dep:rtk-links", "dep:rtk-custodian", "dep:rtk-webhooks", "dep:serde_json", "dep:rtk-secrets", "rtk-broker/gateway-links"]

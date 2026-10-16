@@ -43,6 +43,11 @@ pub struct BrokerConfig {
     pub push: PushConfig,
     /// Peering with other brokers (§18), when this broker federates.
     pub federation: Option<FederationConfig>,
+    /// Automatic HTTP-01 certificate renewal (§4.9, §5); paths resolve under state.dir.
+    #[cfg(feature = "acme")]
+    pub acme: Option<rtk_net::renewal::AcmeConfig>,
+    #[cfg(not(feature = "acme"))]
+    pub acme: Option<toml::Value>,
 }
 
 impl BrokerConfig {

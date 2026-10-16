@@ -26,7 +26,8 @@ serde_json.workspace = true
 zeroize.workspace = true
 
 [features]
-default = ["broker", "egress-proxy", "notify"]
+default = ["broker", "egress-proxy", "notify", "acme"]
+acme = ["rtk-broker?/acme", "rtkd-core/acme"]
 notify = ["rtkd-core/notify"]
 broker = ["dep:rtk-broker"]
 lan = ["rtkd-core/lan"]

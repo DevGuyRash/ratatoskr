@@ -71,7 +71,7 @@ pub(crate) struct Server<P, J> {
     pub(crate) shared: Arc<Shared<P, J>>,
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) router: Arc<Router>,
-    pub(crate) tls: Arc<rustls::ServerConfig>,
+    pub(crate) tls: rtk_net::tls::ServerTls,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) behind_proxy: bool,
     pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
@@ -145,7 +145,11 @@ where
 {
     let _ = tcp.set_nodelay(true);
     let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
-    let acceptor = tokio_rustls::TlsAcceptor::from(server.tls.clone());
+    let config = server
+        .tls
+        .current()
+        .ok_or(BrokerError::Failed("TLS certificate expired"))?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let shared = server.shared.clone();
     let tls = tokio::select! {
         tls = tokio::time::timeout(deadline, acceptor.accept(tcp)) => tls

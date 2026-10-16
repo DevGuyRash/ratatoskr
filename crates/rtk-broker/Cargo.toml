@@ -13,7 +13,8 @@ name = "rtk-broker"
 path = "src/bin/rtk-broker.rs"
 
 [features]
-default = ["postgres", "raft", "gateway-links"]
+default = ["postgres", "raft", "gateway-links", "acme"]
+acme = ["rtk-net/acme"]
 gateway-links = ["dep:rtk-links", "dep:rtk-labels"]
 raft = ["dep:openraft"]
 # PostgreSQL primary and journal stores and the PostgreSQL lease row. Off in the minimal daemon

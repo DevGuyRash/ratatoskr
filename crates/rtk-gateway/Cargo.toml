@@ -13,6 +13,10 @@ publish.workspace = true
 name = "rtk-gateway"
 path = "src/bin/rtk-gateway.rs"
 
+[features]
+default = ["acme"]
+acme = ["rtk-sdk/acme"]
+
 [dependencies]
 rtk-sdk = { workspace = true, features = ["gateway"] }
 serde.workspace = true

@@ -43,7 +43,9 @@ pub struct BrokerBuilder<P, J> {
     rates: RateLimits,
     trust: Vec<TrustAnchor>,
     operator: OperatorStatement,
-    tls: Arc<rustls::ServerConfig>,
+    tls: rtk_net::tls::ServerTls,
+    #[cfg(feature = "acme")]
+    renewal: Option<rtk_net::renewal::CertificateRenewal>,
     listen: SocketAddr,
     allowed_origins: Vec<String>,
     push: Arc<dyn PushDispatcher>,
@@ -109,7 +111,9 @@ where
             rates: RateLimits::default(),
             trust: Vec::new(),
             operator,
-            tls,
+            tls: tls.into(),
+            #[cfg(feature = "acme")]
+            renewal: None,
             listen,
             allowed_origins: Vec::new(),
             push,
@@ -125,6 +129,14 @@ where
             witnessed: None,
             inclusion: None,
         }
+    }
+
+    /// Own one certificate lifecycle in the broker task tracker (§4.9, §5).
+    #[cfg(feature = "acme")]
+    pub fn certificate_renewal(mut self, renewal: rtk_net::renewal::CertificateRenewal) -> Self {
+        self.tls = renewal.tls();
+        self.renewal = Some(renewal);
+        self
     }
 
     /// Serve the operator statement's inclusion in the release transparency log (§3.8). It must
@@ -392,6 +404,10 @@ where
                     }
                 }
             });
+        }
+        #[cfg(feature = "acme")]
+        if let Some(renewal) = self.renewal {
+            shared.tracker.spawn(renewal.run(shared.cancel.clone()));
         }
         let server = Arc::new(Server {
             shared: shared.clone(),

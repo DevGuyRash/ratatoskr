@@ -87,10 +87,9 @@ fn read(path: &std::path::Path) -> BrokerResult<Vec<u8>> {
         .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))
 }
 
-fn tls_config(
+fn tls_identity(
     config: &BrokerConfig,
-    clock: Arc<dyn Clock>,
-) -> BrokerResult<Arc<rustls::ServerConfig>> {
+) -> BrokerResult<(TlsIdentity, Option<rtk_net::tls::TrustRoots>)> {
     let cert_pem = read(&config.state_path(&config.server.tls_cert))?;
     let mut chain = Vec::new();
     for cert in CertificateDer::pem_slice_iter(&cert_pem) {
@@ -114,8 +113,7 @@ fn tls_config(
             Some(rtk_net::tls::TrustRoots::Private(roots))
         }
     };
-    rtk_net::tls::server_config(&identity, proxy, clock)
-        .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))
+    Ok((identity, proxy))
 }
 
 fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<CertificateDer<'static>>> {
@@ -192,6 +190,11 @@ fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
 /// Start a broker from `config`. `restored` marks a start after loading the primary from a
 /// backup (§19).
 pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
+    #[cfg(not(feature = "acme"))]
+    if config.acme.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    }
+
     std::fs::create_dir_all(&config.state.dir)
         .map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
     match (
@@ -395,6 +398,31 @@ where
         None => None,
     };
     let push = Arc::new(ProviderPush::new(apns, fcm));
+    let (identity, proxy) = tls_identity(config)?;
+    #[cfg(feature = "acme")]
+    let renewal = config
+        .acme
+        .clone()
+        .map(|mut acme| {
+            acme.state_dir = config.state_path(&acme.state_dir);
+            acme.ca_file = acme.ca_file.map(|path| config.state_path(&path));
+            rtk_net::renewal::CertificateRenewal::new(acme, &identity, proxy.clone(), clock.clone())
+                .map_err(|_| BrokerError::Config("unusable ACME configuration or state".into()))
+        })
+        .transpose()?;
+    // A managed lifecycle can restore a renewed certificate after the bootstrap expires.
+    #[cfg(feature = "acme")]
+    let tls = match &renewal {
+        Some(owner) => owner
+            .tls()
+            .current()
+            .ok_or(BrokerError::Failed("TLS certificate expired"))?,
+        None => rtk_net::tls::server_config(&identity, proxy, clock.clone())
+            .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?,
+    };
+    #[cfg(not(feature = "acme"))]
+    let tls = rtk_net::tls::server_config(&identity, proxy, clock.clone())
+        .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?;
     let broker = BrokerBuilder::new(
         primary,
         authority,
@@ -402,7 +430,7 @@ where
         keys,
         leases,
         clock.clone(),
-        tls_config(config, clock.clone())?,
+        tls,
         config.server.listen,
         operator_statement(&config.operator),
         push,
@@ -416,6 +444,11 @@ where
     .kt_origin(KT_ORIGIN)
     .restored(restored)
     .postgres(postgres);
+    #[cfg(feature = "acme")]
+    let broker = match renewal {
+        Some(owner) => broker.certificate_renewal(owner),
+        None => broker,
+    };
     let broker = match &config.operator.inclusion {
         Some(path) => broker.operator_inclusion(decode(&read(&config.state_path(path))?)?),
         None => broker,

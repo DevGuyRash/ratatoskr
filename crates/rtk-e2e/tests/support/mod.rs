@@ -103,7 +103,8 @@ impl Process {
                 }
                 assert!(
                     process.child.try_wait().unwrap().is_none(),
-                    "broker failed before listening"
+                    "broker failed before listening: {}",
+                    String::from_utf8_lossy(&process.stderr())
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

@@ -592,6 +592,7 @@ async fn scenario(mut env: Env) {
     private(&path("delegate.token"), &token.0);
     let trust = pki.trust();
     let mut config = GatewayConfig {
+        acme: None,
         state: state.path().to_owned(),
         custodian_device: None,
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
