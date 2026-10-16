@@ -12,6 +12,13 @@
 //! An endpoint that finds a space's sequence at the broker behind what it already holds reports
 //! `broker-record-regressed`, holds its outbox (no authority action is resent blindly) and
 //! starts no E2/E3 work through this broker until the regression is resolved (§4.6, §19).
+//!
+//! An item this endpoint's own storage or runtime fails to apply ends the session, so that the
+//! next one resumes from the cursor and the broker delivers it again. That recovery is bounded
+//! (§10.1: retries are bounded, and a message is quarantined after N failed handling attempts):
+//! after [`MAX_APPLY_ATTEMPTS`] failed attempts at one item, or at once when the endpoint's MLS
+//! state is corrupt, the client stops with [`ClientStatus::DeliveryHeld`] and the cursor still
+//! before the item. A client started again resumes from there and tries again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -107,6 +114,19 @@ pub enum ClientStatus {
         /// The broker's sequence.
         broker: Seq,
     },
+    /// The endpoint could not apply the item at `seq` of `space` in [`MAX_APPLY_ATTEMPTS`]
+    /// sessions, or found its MLS state corrupt, and the client stopped reconnecting. The cursor
+    /// stays before the item, so neither it nor anything after it in its space is applied (a
+    /// mandatory control is never skipped); nothing is denied. A client started again resumes from
+    /// the cursor and tries again.
+    DeliveryHeld {
+        /// The space.
+        space: SpaceId,
+        /// The position of the item that could not be applied.
+        seq: Seq,
+        /// The typed outcome of the last failure.
+        outcome: Outcome,
+    },
     /// Closed by its owner.
     Closed,
 }
@@ -150,6 +170,14 @@ const EVIDENCE_WINDOW: usize = 64;
 /// `journal-unavailable`. The append may still land: its stable deduplication key makes a
 /// retry recognize it (§19).
 const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
+/// N of §10.1 ("poison-message quarantine applies after N failed handling attempts") for this
+/// endpoint's own application of one sequenced item: after this many failed attempts, a session
+/// apart with the reconnect backoff between them, the client stops retrying and holds (spec 09
+/// §3.2–3.3, "not retried further"). The PRD gives N no value (spec 09 §5: an operational
+/// default). Its poison rule is carried out for agent handling and egress by `rtk-delivery`;
+/// applying an item at a cursor is neither, and nothing is skipped: the cursor stays before the
+/// item, so a mandatory control that cannot be applied is not passed over.
+pub const MAX_APPLY_ATTEMPTS: u32 = 8;
 
 impl BrokerClient {
     /// Fetch a nonce-bound authority snapshot from the live native broker, then apply its
@@ -547,6 +575,46 @@ impl BrokerClient {
 enum SessionEnd {
     Closed,
     Lost(Option<Outcome>),
+    /// An item cannot be applied; the client stops with the cursor before it.
+    Held {
+        space: SpaceId,
+        seq: Seq,
+        outcome: Outcome,
+    },
+}
+
+/// Failed attempts to apply sequenced items, kept across sessions: the bound on the automatic
+/// recovery from a failed apply, which is to end the session and be delivered the item again.
+#[derive(Default)]
+struct ApplyAttempts(BTreeMap<(SpaceId, Seq), u32>);
+
+impl ApplyAttempts {
+    /// The item at `at` was applied.
+    fn applied(&mut self, at: (SpaceId, Seq)) {
+        self.0.remove(&at);
+    }
+
+    /// Applying the item at `at` failed with `error`, which ends the session so that the broker
+    /// delivers the item again: until the bound is spent, then the client holds.
+    fn failed(&mut self, at: (SpaceId, Seq), error: SdkError) -> Result<Option<SessionEnd>> {
+        let attempts = self.0.entry(at).or_default();
+        *attempts = attempts.saturating_add(1);
+        // State that is corrupt or incompatible does not mend between tries.
+        let permanent = matches!(
+            error,
+            SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt))
+        );
+        if *attempts < MAX_APPLY_ATTEMPTS && !permanent {
+            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts = *attempts, "an item was not applied; ending the session so the broker delivers it again");
+            return Err(error);
+        }
+        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts = *attempts, "an item cannot be applied; holding the client with the cursor before it");
+        Ok(Some(SessionEnd::Held {
+            space: at.0,
+            seq: at.1,
+            outcome: error.outcome(),
+        }))
+    }
 }
 
 async fn drive<C: Connector>(
@@ -559,6 +627,7 @@ async fn drive<C: Connector>(
 ) {
     let explicit_cursor_reads = !sending;
     let mut backoff = Duration::from_millis(25);
+    let mut attempts = ApplyAttempts::default();
     loop {
         if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
             status.send_replace(ClientStatus::Connecting);
@@ -575,6 +644,7 @@ async fn drive<C: Connector>(
                     SessionMode {
                         explicit_cursor_reads,
                         native,
+                        attempts: &mut attempts,
                     },
                 )
                 .await;
@@ -588,6 +658,18 @@ async fn drive<C: Connector>(
         match end {
             SessionEnd::Closed => {
                 status.send_replace(ClientStatus::Closed);
+                return;
+            }
+            SessionEnd::Held {
+                space,
+                seq,
+                outcome,
+            } => {
+                status.send_replace(ClientStatus::DeliveryHeld {
+                    space,
+                    seq,
+                    outcome,
+                });
                 return;
             }
             SessionEnd::Lost(outcome) => {
@@ -754,9 +836,12 @@ struct Inflight {
     read_next: BTreeMap<SpaceId, Seq>,
 }
 
-struct SessionMode {
+/// How a session runs, and the count of failed attempts to apply items that the driver keeps
+/// from one session to the next.
+struct SessionMode<'a> {
     explicit_cursor_reads: bool,
     native: bool,
+    attempts: &'a mut ApplyAttempts,
 }
 
 async fn run_session<T: FrameTransport>(
@@ -766,11 +851,12 @@ async fn run_session<T: FrameTransport>(
     commands: &mut mpsc::Receiver<Command>,
     status: &watch::Sender<ClientStatus>,
     sending: &mut bool,
-    mode: SessionMode,
+    mode: SessionMode<'_>,
 ) -> Result<SessionEnd> {
     let SessionMode {
         explicit_cursor_reads,
         native,
+        attempts,
     } = mode;
     let initial_spaces = endpoint.spaces().await?.into_iter().collect();
     let mut session = handshake(endpoint, transport, exporter).await?;
@@ -824,7 +910,9 @@ async fn run_session<T: FrameTransport>(
                         return Ok(SessionEnd::Lost(Some(error.outcome())));
                     }
                 };
-                if let Some(end) = handle_frame(endpoint, &mut inflight, status, frame).await? {
+                if let Some(end) =
+                    handle_frame(endpoint, &mut inflight, status, attempts, frame).await?
+                {
                     fail_evidence(&mut inflight);
                     return Ok(end);
                 }
@@ -1076,6 +1164,7 @@ async fn handle_frame(
     endpoint: &Endpoint,
     inflight: &mut Inflight,
     status: &watch::Sender<ClientStatus>,
+    attempts: &mut ApplyAttempts,
     frame: Frame,
 ) -> Result<Option<SessionEnd>> {
     if let Some(reply) = inflight
@@ -1094,21 +1183,31 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        endpoint.apply_initial_broker_notice(frame.open()?).await?;
+        let notice: rtk_broker::wire::NoticeDeliver = frame.open()?;
+        let at = (
+            notice.annotation.statement.space,
+            notice.annotation.statement.seq,
+        );
+        match endpoint.apply_initial_broker_notice(notice).await {
+            Ok(()) => attempts.applied(at),
+            Err(error) => return attempts.failed(at, error),
+        }
     } else if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;
+        let at = (
+            deliver.annotation.statement.space,
+            deliver.annotation.statement.seq,
+        );
         // Receipts and denials were queued with the item; the session sends them.
         match endpoint.process_delivery(deliver).await {
-            Ok(_) => {}
+            Ok(_) => attempts.applied(at),
             Err(SdkError::Outcome(Outcome::NotFound)) => {}
             // The endpoint's own storage or runtime failed and its transaction rolled back: the
             // item was not applied, and this session never sends it again, so every later item
             // would wait behind the gap. End the session like a failed notice or acceptance
-            // does: the next one resumes from the cursor, and the broker delivers it again.
-            Err(error) if !receive::item_error(&error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not applied; ending the session so the broker delivers it again");
-                return Err(error);
-            }
+            // does: the next one resumes from the cursor, and the broker delivers it again, until
+            // the bound on attempts is spent.
+            Err(error) if !receive::item_error(&error) => return attempts.failed(at, error),
             Err(error) => {
                 tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not processed");
             }
@@ -1119,11 +1218,19 @@ async fn handle_frame(
             let broker = endpoint.inner.trust.broker;
             accepted.receipt.verify(&broker)?;
             let annotation = accepted.annotation;
-            let taken = endpoint
+            let at = (annotation.statement.space, annotation.statement.seq);
+            let taken = match endpoint
                 .run_changed(move |ctx| {
                     receive::take(ctx, receive::Sequenced::Accepted { id, annotation })
                 })
-                .await?;
+                .await
+            {
+                Ok(taken) => {
+                    attempts.applied(at);
+                    taken
+                }
+                Err(error) => return attempts.failed(at, error),
+            };
             match taken {
                 receive::Taken::Applied(_) => {
                     inflight.ids.remove(&id);

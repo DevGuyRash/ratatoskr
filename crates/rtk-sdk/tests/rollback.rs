@@ -6,7 +6,10 @@
 //!
 //! A failed write to the endpoint's own storage is a fault of this endpoint, not a verdict on the
 //! message it was applying: the delivery rolls back whole, nothing is denied or contradicted, and
-//! the item processes cleanly when it comes again.
+//! the item processes cleanly when it comes again. A client does not make it come again for ever
+//! (§10.1: retries are bounded, a message is quarantined after N failed handling attempts): after
+//! the bound it holds, with the cursor still before the item, and a client started again applies
+//! the item once the medium works.
 //!
 //! Failpoints are process-wide, so the tests in this binary take one lock.
 
@@ -16,8 +19,12 @@ use common::{Member, Pki, WAIT, introduce, join};
 use rtk_env::failpoints::{self, Action};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Deliver, DispatchPayload, Payload, PrincipalKind};
-use rtk_sdk::{BrokerClient, ClientStatus, HistoryStatus, SpaceKind, SpaceState};
-use rtk_types::{MessageRef, Seq, SpaceId};
+use rtk_sdk::{
+    BrokerClient, ClientStatus, Connector, HistoryStatus, MAX_APPLY_ATTEMPTS, SpaceKind, SpaceState,
+};
+use rtk_types::{MessageRef, Outcome, Seq, SpaceId};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -38,6 +45,20 @@ async fn items_after(broker: &common::SqliteBroker, space: SpaceId, after: Seq) 
         .into_iter()
         .filter(|item| item.annotation.statement.seq > after)
         .collect()
+}
+
+/// Wait until the live session of `client` has met the failure injected into its endpoint and
+/// ended. The wait only bounds when the failure is lifted, nothing after it depends on having
+/// seen the session end, and it stays well short of the client's last attempt (more than three
+/// seconds of backoff in), after which the client would hold.
+async fn session_ended(client: &BrokerClient) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        client
+            .status()
+            .wait_for(|status| !matches!(status, ClientStatus::Connected { .. })),
+    )
+    .await;
 }
 
 struct Pair {
@@ -157,14 +178,8 @@ async fn a_live_session_delivers_again_an_item_that_failed_to_apply() {
         .send_text(space, thread, "comes again".into())
         .await
         .unwrap();
-    // Bob's session meets the failure and starts over; the wait is only a bound on when to lift
-    // the failure, nothing below depends on having seen it.
-    let _ = tokio::time::timeout(
-        Duration::from_secs(3),
-        b.status()
-            .wait_for(|status| !matches!(status, ClientStatus::Connected { .. })),
-    )
-    .await;
+    // Bob's session meets the failure and starts over.
+    session_ended(&b).await;
     failpoints::remove("endpoint.apply_delivery");
 
     a.wait_accepted(id, WAIT).await.unwrap();
@@ -334,7 +349,7 @@ async fn a_live_session_recovers_from_a_failed_mls_write() {
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     let message = alice.endpoint.sent_ref(id).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    session_ended(&b).await;
     assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
     failure.lift();
 
@@ -454,6 +469,178 @@ async fn a_failed_mls_write_merging_a_commit_does_not_contradict_the_space() {
     assert_eq!((info.state, info.epoch), (SpaceState::Active, before + 1));
     assert!(info.members.contains(&carol.principal));
     a.close().await;
+    c.close().await;
+}
+
+/// Scramble the stored MLS state in Bob's database, as a medium returning the wrong bytes would,
+/// until the returned handle puts it back.
+struct CorruptMlsState(rusqlite::Connection);
+impl CorruptMlsState {
+    fn on(member: &Member) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database.busy_timeout(Duration::from_secs(5)).unwrap();
+        database
+            .execute_batch(
+                "CREATE TEMP TABLE mls_kv_kept AS SELECT k, v FROM mls_kv;
+                 UPDATE mls_kv SET v = x'7b';",
+            )
+            .unwrap();
+        Self(database)
+    }
+    fn restore(self) {
+        self.0
+            .execute_batch(
+                "UPDATE mls_kv SET v = (SELECT v FROM mls_kv_kept WHERE mls_kv_kept.k = mls_kv.k);",
+            )
+            .unwrap();
+    }
+}
+
+/// Opens the sessions of an inner connector and counts them.
+struct Counted<C>(C, Arc<AtomicUsize>);
+impl<C: Connector> Connector for Counted<C> {
+    type Transport = C::Transport;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(C::Transport, Option<[u8; 32]>)> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.connect().await
+    }
+}
+
+/// The status of `client` once it holds an item, and the proof that its driver ended: it let go
+/// of its connector, the other holder of `sessions`.
+async fn held(client: &BrokerClient, sessions: &Arc<AtomicUsize>) -> ClientStatus {
+    let mut status = client.status();
+    let held = match tokio::time::timeout(
+        Duration::from_secs(60),
+        status.wait_for(|status| matches!(status, ClientStatus::DeliveryHeld { .. })),
+    )
+    .await
+    {
+        Ok(held) => (*held.unwrap()).clone(),
+        Err(_) => panic!(
+            "the client kept going: {} sessions",
+            sessions.load(Ordering::SeqCst)
+        ),
+    };
+    tokio::time::timeout(WAIT, async {
+        while Arc::strong_count(sessions) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the driver of a held client ends");
+    held
+}
+
+/// An item the endpoint keeps failing to apply is not delivered again for ever: after the bound
+/// the client holds and says which item, the cursor stays before it, and nothing is denied or
+/// skipped. A client started again applies it once the medium works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_that_keeps_failing_to_apply_holds_the_client_before_it() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(111).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "held, not skipped".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+
+    let failure = RefuseMlsWrites::on(&bob);
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let b = BrokerClient::start(
+        bob.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    assert_eq!(
+        held(&b, &sessions).await,
+        ClientStatus::DeliveryHeld {
+            space,
+            seq: message.seq,
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize,
+        "one session for each attempt, and no more"
+    );
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
+
+    failure.lift();
+    let c = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+    assert_eq!(text_of(&bob, message).await, "held, not skipped");
+    assert!(alice.endpoint.denial(message).await.unwrap().is_none());
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}
+
+/// MLS state that is corrupt does not mend between attempts: the client holds at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_mls_state_holds_the_client_without_further_attempts() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(113).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "held until the state is back".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+
+    let corruption = CorruptMlsState::on(&bob);
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let b = BrokerClient::start(
+        bob.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    assert_eq!(
+        held(&b, &sessions).await,
+        ClientStatus::DeliveryHeld {
+            space,
+            seq: message.seq,
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
+
+    corruption.restore();
+    let c = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+    assert_eq!(text_of(&bob, message).await, "held until the state is back");
+    a.close().await;
+    b.close().await;
     c.close().await;
 }
 
