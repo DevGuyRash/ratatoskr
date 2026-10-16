@@ -10,10 +10,10 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-async fn connect(
+async fn try_connect(
     pki: &common::Ca,
     address: std::net::SocketAddr,
-) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(pki.root.clone()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -29,7 +29,12 @@ async fn connect(
             tokio::net::TcpStream::connect(address).await.unwrap(),
         )
         .await
-        .unwrap()
+}
+async fn connect(
+    pki: &common::Ca,
+    address: std::net::SocketAddr,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    try_connect(pki, address).await.unwrap()
 }
 pub async fn exercise(original: &super::GatewayConfig, config_file: &Path) {
     let pki = common::Ca::at(rtk_env::Clock::now(&rtk_env::SystemClock));
@@ -88,6 +93,48 @@ pub async fn exercise(original: &super::GatewayConfig, config_file: &Path) {
         .unwrap();
     assert!(super::raw_reply(current).await.starts_with("HTTP/1.1 200"));
     super::stop(child).await;
+    // Initial issuance and restart recovery both withhold handshakes through an outage.
+    for absent in [true, false] {
+        config.acme.as_mut().unwrap().state_dir = config.state.join(if absent {
+            "absent-acme"
+        } else {
+            "expired-acme"
+        });
+        if absent {
+            std::fs::remove_file(&config.tls_certificate).unwrap();
+        } else {
+            let at = rcgen::date_time_ymd(1970, 1, 1)
+                + Duration::from_millis(rtk_env::Clock::now(pki.clock.as_ref()).as_millis());
+            params.not_before = at - Duration::from_secs(90 * 86_400);
+            params.not_after = at - Duration::from_secs(86_400);
+            std::fs::write(
+                &config.tls_certificate,
+                params.signed_by(&key, &pki.issuer).unwrap().pem(),
+            )
+            .unwrap();
+        }
+        ca.mode.store(acme_ca::FAIL, Ordering::SeqCst);
+        super::json(config_file, &config);
+        let child = super::start(config_file).await;
+        ca.event("failed").await;
+        assert!(try_connect(&pki, config.listen).await.is_err());
+        super::stop(child).await;
+        ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+        let child = super::start(config_file).await;
+        ca.event("issued").await;
+        let tls = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(tls) = try_connect(&pki, config.listen).await {
+                    break tls;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(tls);
+        super::stop(child).await;
+    }
     ca.shutdown().await;
     super::json(config_file, original);
 }

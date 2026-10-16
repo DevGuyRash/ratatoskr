@@ -125,6 +125,7 @@ impl TlsIdentity {
     fn key_der(&self) -> PrivateKeyDer<'static> {
         PrivatePkcs8KeyDer::from(self.key.to_vec()).into()
     }
+    #[cfg(feature = "acme")]
     pub(crate) fn key_bytes(&self) -> &[u8] {
         &self.key
     }
