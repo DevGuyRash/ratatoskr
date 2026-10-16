@@ -98,6 +98,12 @@ pub(crate) mod kind {
     /// The spaces each of this principal's identity events reached from this device, by
     /// `principal ‖ position ‖ space`.
     pub const IDENTITY_DELIVERED: &str = "identity-delivered";
+    /// Changes this device made to its principal's device set, waiting to be journaled, in
+    /// order.
+    pub const DEVICE_SET_PENDING: &str = "device-set-pending";
+    /// How far this endpoint, as their org's identity authority, has read other principals'
+    /// identity journals, by principal.
+    pub const AUTHORITY_CURSOR: &str = "authority-cursor";
     /// Live pinned org roots, by org.
     pub const ORG_ROOT: &str = "org-root";
     /// Installed external-key role bindings, by binding ID.

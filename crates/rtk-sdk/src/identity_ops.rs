@@ -219,12 +219,19 @@ impl Endpoint {
             {
                 facts.removals.push(crate::facts::DeviceRemoval {
                     after_certificates: facts.chain.len(),
-                    removal,
+                    removal: removal.clone(),
                     signer: ctx.inner.keys.verifying_key(),
                 });
                 facts.device_set(ctx.now)?;
                 ctx.tx
                     .put(crate::store::kind::PEER, principal.as_bytes(), &facts)?;
+                crate::identity_journal::journal_device_set(
+                    ctx,
+                    rtk_identity::DeviceSetChange::Removed {
+                        removal,
+                        signer: ctx.inner.keys.verifying_key(),
+                    },
+                )?;
             }
             ctx.tx
                 .put("device-revocation", device.as_bytes(), &record)?;

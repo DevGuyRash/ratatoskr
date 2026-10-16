@@ -83,6 +83,27 @@ pub(crate) fn installed(ctx: &Ctx<'_>, approval: &LinkApproval) -> Result<()> {
                 certificate: Some(approval.certificate.clone()),
             },
         )?;
+        // The admission and the recovery signer's rotation go to the principal's journal too,
+        // in that order, so every device of the principal and its identity authority hold them.
+        let facts = crate::facts::load(ctx.tx, certificate.principal)?
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        crate::identity_journal::journal_device_set(
+            ctx,
+            rtk_identity::DeviceSetChange::Admitted {
+                certificate: approval.certificate.clone(),
+                signer: approval.certificate_signer,
+            },
+        )?;
+        if let Some(change) = facts.recovery_changes.last() {
+            crate::identity_journal::journal_device_set(
+                ctx,
+                rtk_identity::DeviceSetChange::RecoveryRotated {
+                    rotation: change.rotation.clone(),
+                    device_signature: change.device_signature,
+                    signer: change.signer,
+                },
+            )?;
+        }
     }
     ctx.tx.delete_prefix(kind::RECOVERY_REQUESTED, &[])
 }

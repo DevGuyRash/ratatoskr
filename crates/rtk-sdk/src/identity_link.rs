@@ -115,6 +115,13 @@ pub(crate) fn complete_link(
     };
     facts.chain.push(entry.clone());
     crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
+    crate::identity_journal::journal_device_set(
+        ctx,
+        rtk_identity::DeviceSetChange::Admitted {
+            certificate: entry.certificate.clone(),
+            signer: own_key,
+        },
+    )?;
     let body = rtk_codec::to_vec(&DeviceSetNotice { entry })?;
     crate::identity_journal::broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
     let approval = LinkApproval {

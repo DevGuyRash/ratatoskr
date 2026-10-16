@@ -66,12 +66,51 @@ fn active_devices(
     Ok(devices)
 }
 
+/// The controller set a KT entry publishes: the one this endpoint's replay put in force, unless
+/// the log already carries a later version (another publisher evaluated a change this endpoint
+/// cannot), so a publication never takes the set back to an earlier version.
+fn later_set(
+    replayed: Option<rtk_proto::ControllerSet>,
+    current: Option<&KtEntry>,
+) -> Option<rtk_proto::ControllerSet> {
+    let published = current.and_then(|entry| entry.controller_set.clone());
+    match (replayed, published) {
+        (Some(replayed), Some(published)) if published.version() > replayed.version() => {
+            Some(published)
+        }
+        (Some(replayed), _) => Some(replayed),
+        (None, published) => published,
+    }
+}
+
 impl Endpoint {
+    /// The principals of this endpoint's org whose credentials `authority` certified, other than
+    /// its own, whose facts this endpoint holds: those it enrolled or admitted a device for as
+    /// their identity authority, and those it learned of.
+    pub async fn certified_principals(
+        &self,
+        authority: rtk_crypto::VerifyingKey,
+    ) -> Result<Vec<rtk_types::PrincipalId>> {
+        self.run(move |ctx| {
+            let own = ctx.principal()?;
+            Ok(ctx
+                .tx
+                .scan::<crate::PrincipalFacts>(crate::store::kind::PEER, &[])?
+                .into_iter()
+                .map(|(_, facts)| facts)
+                .filter(|facts| facts.authority.key == authority && facts.principal() != own)
+                .map(|facts| facts.principal())
+                .collect())
+        })
+        .await
+    }
+
     /// The KT entry the identity authority of another principal of its org publishes for
     /// `principal`, from the device set this endpoint recorded for it (an enrollment it
-    /// redeemed, a recovery it admitted), given the entry the log holds: the principal's active
-    /// devices and credential, keeping the controller set, handles, bindings and custodian keys
-    /// the log carries. `None` when the log already says exactly this.
+    /// redeemed, a recovery it admitted, every change journaled since) and the controller set
+    /// its replay of the principal's journal puts in force, given the entry the log holds: the
+    /// principal's active devices and credential, keeping the handles, bindings and custodian
+    /// keys the log carries. `None` when the log already says exactly this.
     pub async fn principal_kt_entry(
         &self,
         principal: rtk_types::PrincipalId,
@@ -87,9 +126,18 @@ impl Endpoint {
                     .as_ref()
                     .map(|entry| entry.custodian_keys.clone())
                     .unwrap_or_default(),
-                controller_set: match &current {
-                    Some(entry) => entry.controller_set.clone(),
-                    None => facts.credential.statement.controller_set.clone(),
+                controller_set: match &facts.credential.statement.controller_set {
+                    Some(initial) => later_set(
+                        Some(
+                            crate::identity_journal::state_of(ctx, principal)
+                                .map(|state| state.controller_set)
+                                .unwrap_or_else(|_| initial.clone()),
+                        ),
+                        current.as_ref(),
+                    ),
+                    None => current
+                        .as_ref()
+                        .and_then(|entry| entry.controller_set.clone()),
                 },
                 credentials: vec![facts.credential.statement],
                 attributes: current
@@ -115,7 +163,10 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let devices = active_devices(&facts, current.as_ref(), ctx.now)?;
             let controller_set = match identity.credential.statement.controller_set {
-                Some(_) => Some(crate::identity_journal::settle(ctx)?.controller_set),
+                Some(_) => later_set(
+                    Some(crate::identity_journal::settle(ctx)?.controller_set),
+                    current.as_ref(),
+                ),
                 None => None,
             };
             let published: Vec<ExternalKeyRoleBinding> = current

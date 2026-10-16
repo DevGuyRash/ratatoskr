@@ -18,10 +18,12 @@
 //! notices of other principals, so they see the event and, for a recovery, withhold the
 //! recovered principal's high-risk rights until its window closes.
 
-use rtk_broker::wire::{IdentityLogRead, IdentityReceipt, IdentitySequenced, IdentitySubmit};
+use rtk_broker::wire::{
+    AuthorityAccess, IdentityLogRead, IdentityReceipt, IdentitySequenced, IdentitySubmit,
+};
 use rtk_identity::{
-    DeviceControllerVeto, IdentityContext, IdentityEvent, IdentityRecord, IdentityState,
-    JournaledIdentity, RecoveryState, StatementState,
+    DeviceControllerVeto, DeviceSetChange, IdentityContext, IdentityEvent, IdentityRecord,
+    IdentityState, JournaledIdentity, RecoveryState, StatementState,
 };
 use rtk_proto::{
     AuthorityEvent, ControlPayload, ControllerStatementBody, Payload, Signed,
@@ -372,6 +374,98 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
     Ok(())
 }
 
+/// Learn what a newly recorded journal entry says about its principal's device set: the
+/// device a recovery admitted, an admission, a removal or a recovery-signer rotation.
+fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
+    crate::identity_recovery::learn(ctx, event)?;
+    if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
+        IdentityEvent::from_authority(event)
+    {
+        apply_device_set(ctx, &change)?;
+    }
+    Ok(())
+}
+
+/// Apply a journaled change of a principal's device set to this endpoint's view of that set,
+/// checked as the chain checks every change (§4.1): one this view already holds is skipped, and
+/// one that does not check against it is left out.
+pub(crate) fn apply_device_set(ctx: &Ctx<'_>, change: &DeviceSetChange) -> Result<()> {
+    let principal = change.principal();
+    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    match change {
+        DeviceSetChange::Admitted {
+            certificate,
+            signer,
+        } => {
+            if facts
+                .chain
+                .iter()
+                .any(|entry| entry.certificate.statement.device == certificate.statement.device)
+            {
+                return Ok(());
+            }
+            facts.chain.push(crate::ChainEntry {
+                certificate: certificate.clone(),
+                signer: *signer,
+            });
+        }
+        DeviceSetChange::Removed { removal, signer } => {
+            if facts
+                .removals
+                .iter()
+                .any(|held| held.removal.statement.device == removal.statement.device)
+            {
+                return Ok(());
+            }
+            facts.removals.push(crate::facts::DeviceRemoval {
+                after_certificates: facts.chain.len(),
+                removal: removal.clone(),
+                signer: *signer,
+            });
+        }
+        DeviceSetChange::RecoveryRotated {
+            rotation,
+            device_signature,
+            signer,
+        } => {
+            if facts
+                .recovery_changes
+                .iter()
+                .any(|held| held.rotation == *rotation)
+            {
+                return Ok(());
+            }
+            facts.recovery_changes.push(crate::facts::RecoveryChange {
+                after_certificates: facts.chain.len(),
+                signer: *signer,
+                rotation: rotation.clone(),
+                device_signature: *device_signature,
+            });
+        }
+    }
+    if let Err(error) = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
+        tracing::info!(target: "rtk_sdk", %principal, %error, "a journaled device-set change did not check");
+    }
+    Ok(())
+}
+
+/// Queue a change this device made to its principal's device set for the principal's journal.
+pub(crate) fn journal_device_set(ctx: &Ctx<'_>, change: DeviceSetChange) -> Result<()> {
+    let next = ctx
+        .tx
+        .get::<u64>(kind::SINGLETON, b"device-set-pending-next")?
+        .unwrap_or(0);
+    ctx.tx
+        .put(kind::DEVICE_SET_PENDING, &next.to_be_bytes(), &change)?;
+    ctx.tx.put(
+        kind::SINGLETON,
+        b"device-set-pending-next",
+        &next.saturating_add(1),
+    )
+}
+
 /// Record and broadcast one of this principal's journaled events.
 fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
     verify(ctx, notice)?;
@@ -380,7 +474,7 @@ fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
     }
     let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
     if new {
-        crate::identity_recovery::learn(ctx, &notice.event)?;
+        learn(ctx, &notice.event)?;
     }
     deliver(ctx, notice, None)?;
     Ok(new)
@@ -401,7 +495,7 @@ pub(crate) fn receive(
     }
     if sender == ctx.principal()? {
         if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
-            crate::identity_recovery::learn(ctx, &notice.event)?;
+            learn(ctx, &notice.event)?;
             settle(ctx)?;
         }
         // This device carries it on into its other spaces at once, without waiting to read
@@ -409,7 +503,7 @@ pub(crate) fn receive(
         return deliver(ctx, &notice, Some(space));
     }
     if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
-        crate::identity_recovery::learn(ctx, &notice.event)?;
+        learn(ctx, &notice.event)?;
     }
     Ok(())
 }
@@ -562,6 +656,7 @@ impl Endpoint {
             .request(
                 &IdentitySubmit {
                     event: authority.clone(),
+                    authority: None,
                 },
                 SUBMIT_TIMEOUT,
             )
@@ -672,7 +767,14 @@ impl Endpoint {
                 .run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
                 .await?;
             let page: rtk_broker::wire::IdentityLog = client
-                .request(&IdentityLogRead { principal, after }, SUBMIT_TIMEOUT)
+                .request(
+                    &IdentityLogRead {
+                        principal,
+                        after,
+                        authority: None,
+                    },
+                    SUBMIT_TIMEOUT,
+                )
                 .await?;
             if page.through < after {
                 return Err(Outcome::PolicyInputStale.into());
@@ -701,6 +803,138 @@ impl Endpoint {
             Ok(state)
         })
         .await
+    }
+
+    /// Journal the changes this device made to its principal's device set (a device it linked,
+    /// one it removed, a recovery it took part in), in the order it made them, so every other
+    /// device of the principal and its identity authority apply them too (§4.1).
+    pub async fn submit_device_set_changes(&self, client: &BrokerClient) -> Result<()> {
+        loop {
+            let next = self
+                .run(|ctx| {
+                    Ok(ctx
+                        .tx
+                        .scan_after::<DeviceSetChange>(kind::DEVICE_SET_PENDING, &[], None, 1)?
+                        .into_iter()
+                        .next())
+                })
+                .await?;
+            let Some((key, change)) = next else {
+                return Ok(());
+            };
+            self.submit_identity_record(client, IdentityRecord::DeviceSet(change))
+                .await?;
+            self.run(move |ctx| ctx.tx.delete(kind::DEVICE_SET_PENDING, &key))
+                .await?;
+        }
+    }
+
+    /// The last position of this principal's identity journal this device has read: the
+    /// position a KT publication of what it read reflects.
+    pub async fn identity_journal_through(&self) -> Result<u64> {
+        self.run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
+            .await
+    }
+
+    /// As the org identity authority of `access`'s principal, another principal than this
+    /// endpoint's own: read that principal's identity journal under the access and record what
+    /// it holds, as a member records a principal's broadcast notices, with every device-set
+    /// change applied to this endpoint's view of the principal (§4.1, §4.6). Returns the journal
+    /// position read through, which a KT publication for the principal reflects.
+    pub async fn authority_sync(
+        &self,
+        client: &BrokerClient,
+        access: AuthorityAccess,
+    ) -> Result<u64> {
+        let principal = access.access.statement.principal;
+        if principal == self.run(|ctx| ctx.principal()).await? {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        for _ in 0..MAX_LOG_PAGES {
+            let after = self
+                .run(move |ctx| {
+                    Ok(ctx
+                        .tx
+                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
+                        .unwrap_or(0))
+                })
+                .await?;
+            let page: rtk_broker::wire::IdentityLog = client
+                .request(
+                    &IdentityLogRead {
+                        principal,
+                        after,
+                        authority: Some(access.clone()),
+                    },
+                    SUBMIT_TIMEOUT,
+                )
+                .await?;
+            if page.through < after {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let done = page.entries.is_empty() && page.through == after;
+            self.run_changed(move |ctx| {
+                for entry in page.entries {
+                    let notice = IdentityNotice {
+                        receipt: entry.receipt,
+                        event: entry.event,
+                    };
+                    verify(ctx, &notice)?;
+                    if notice.receipt.statement.principal != principal {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
+                        learn(ctx, &notice.event)?;
+                    }
+                }
+                ctx.tx
+                    .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &page.through)
+            })
+            .await?;
+            if done {
+                return Ok(page.through);
+            }
+        }
+        Err(Outcome::Overloaded.into())
+    }
+
+    /// As the org identity authority of `access`'s principal, journal its own `record` there:
+    /// a re-issuance or the re-establishment of a contested controller set it announces, or its
+    /// veto of a one-key set's change (§4.6, §12.9). Returns the journaled notice.
+    pub async fn authority_submit(
+        &self,
+        client: &BrokerClient,
+        access: AuthorityAccess,
+        own: IdentityRecord,
+    ) -> Result<IdentityNotice> {
+        let principal = access.access.statement.principal;
+        if own.principal() != principal {
+            return Err(Outcome::Malformed.into());
+        }
+        let event = IdentityEvent::Record(own).to_authority()?;
+        let receipt: IdentityReceipt = client
+            .request(
+                &IdentitySubmit {
+                    event: event.clone(),
+                    authority: Some(access),
+                },
+                SUBMIT_TIMEOUT,
+            )
+            .await?;
+        let notice = IdentityNotice {
+            receipt: receipt.receipt,
+            event,
+        };
+        let held = notice.clone();
+        self.run_changed(move |ctx| {
+            verify(ctx, &held)?;
+            if record(ctx.tx, kind::IDENTITY_NOTICE, &held)? {
+                learn(ctx, &held.event)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(notice)
     }
 
     /// This principal's identity state now: the controller set in force, every journaled
