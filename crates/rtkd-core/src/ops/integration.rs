@@ -1,3 +1,4 @@
+//! Broker integration surfaces, including signed directory search (PRD §13.1, §17.6).
 use super::*;
 
 /// Dispatch requests that need broker-owned integration services.
@@ -138,24 +139,39 @@ async fn directory(
     }
     let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
         rtk_codec::from_slice(&response.body).map_err(|_| Error::malformed("directory cards"))?;
-    let cards = endpoint
-        .endpoint()
-        .verify_directory_cards(cards)
-        .await
-        .map_err(|error| {
-            Error::refused(
-                error.outcome(),
-                "directory owner/device authority cannot be verified",
-            )
-        })?;
-    let items = cards
+    let mut verified = Vec::new();
+    let mut unresolved = 0;
+    for card in cards.into_iter().filter(|card| {
+        input
+            .page
+            .space
+            .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
+    }) {
+        let owner = card.statement.owner;
+        let subject = card.statement.subject.clone();
+        match endpoint.endpoint().verify_directory_cards(vec![card]).await {
+            Ok(cards) => verified.extend(cards),
+            Err(error) if error.outcome() == Outcome::TargetUnavailable => {
+                unresolved += 1;
+                // Do not let one missing KT/device-set lookup suppress verified listings.
+                // The current public page schema has no per-entry error field.
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "directory.search: skipped {subject:?} owned by {owner}: target-unavailable (owner/device authority cannot be resolved)"
+                );
+            }
+            Err(error) => return Err(domain(error)),
+        }
+    }
+    if verified.is_empty() && unresolved != 0 {
+        return Err(Error::refused(
+            Outcome::TargetUnavailable,
+            "directory entries require authenticated owner/device resolution",
+        ));
+    }
+    let items = verified
         .into_iter()
-        .filter(|card| {
-            input
-                .page
-                .space
-                .is_none_or(|space| card.subject == rtk_proto::CardSubject::Space(space))
-        })
         .map(|card| {
             Ok(rtk_api::dto::CardResult {
                 card: rtk_api::dto::Rce::new(&card)
