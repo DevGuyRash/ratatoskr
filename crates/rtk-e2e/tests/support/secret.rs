@@ -672,6 +672,27 @@ impl RevealDevice {
         let request = serde_json::from_value(self.line()).unwrap();
         (rendered, request)
     }
+    /// Hand the device a proposal, then stay silent with its input still open. Returns how long
+    /// the device waited after rendering it before it gave up, and its diagnostics.
+    pub fn lapse(mut self, proposal: &rtk_proto::Proposal) -> (Duration, String) {
+        self.send(proposal);
+        self.line();
+        let rendered = std::time::Instant::now();
+        loop {
+            if let Some(status) = self.process.child.try_wait().unwrap() {
+                assert!(!status.success(), "a lapsed decision is no confirmation");
+                return (
+                    rendered.elapsed(),
+                    String::from_utf8_lossy(&self.process.stderr()).into_owned(),
+                );
+            }
+            assert!(
+                rendered.elapsed() < WAIT,
+                "the device outlived its deadline"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     /// Hand the device the sealed value; it opens and shows it on its own output.
     pub fn show(mut self, sealed: &rtk_proto::SecretEnvelope) -> serde_json::Value {
         self.send(sealed);

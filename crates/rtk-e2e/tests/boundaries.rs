@@ -643,6 +643,54 @@ async fn a_transformed_echo_never_reaches_the_endpoint_postgres() {
     transformed_echo(common::Backend::Postgres).await;
 }
 
+/// §10.1 (every wait has a deadline), §20.1: a peer that hands the confirming device a reveal
+/// proposal and then stays silent with the device's input open cannot hold the device, or the
+/// reveal key it generated, past the decision's expiry.
+#[cfg(target_os = "linux")]
+async fn silent_peer(backend: common::Backend) {
+    use rtk_types::*;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let fixture = secret::Fixture::new(backend, &canary).await;
+    let (_, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["reveal"] = "controller".into()
+        })
+        .await;
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
+    let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let decision = rtkd_core::ops::secret::RevealDecision {
+        policy,
+        recipient: fixture.up.principal,
+        reveal_key: rtk_crypto::X25519Public::from_bytes(reveal_key),
+    };
+    let lapsing = rtk_proto::Proposal {
+        id: ProposalId::from_bytes([9; 16]),
+        class: rtk_proto::CeremonyClass::SecretReveal,
+        principal: fixture.up.principal,
+        decision: rtk_codec::to_vec(&decision).unwrap(),
+        created_at: now,
+        expiry: now.saturating_add(DurationMs::from_secs(3)),
+    };
+    let (waited, diagnostics) = tokio::task::block_in_place(|| device.lapse(&lapsing));
+    assert!(
+        waited < std::time::Duration::from_secs(20),
+        "the device waited {waited:?} for a decision that lapsed after three seconds"
+    );
+    assert!(diagnostics.contains("timed-out"), "{diagnostics}");
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_peer_cannot_hold_the_confirming_device_sqlite() {
+    silent_peer(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_peer_cannot_hold_the_confirming_device_postgres() {
+    silent_peer(common::Backend::Postgres).await;
+}
+
 /// §7.11 `reveal: controller`, §12.9, §20.1, §17.5: the creator's separate device generates a
 /// reveal key, confirms a reveal made for exactly that key with the controller's reveal grant,
 /// and is the only place the value is shown. The custodian seals it to that key, so the endpoint

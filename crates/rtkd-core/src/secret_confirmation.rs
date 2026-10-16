@@ -8,37 +8,112 @@ use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed}
 use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal, UsePolicy};
 use rtk_types::{MraClass, Outcome, UseClass};
 use std::{
-    io::{BufRead, Read, Write},
+    io::{Read, Write},
     path::Path,
 };
 
-/// One length-prefixed RCE record from the device's input, at most 1 MiB.
-fn read_record<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(
-    input: &mut impl Read,
-    what: &'static str,
-) -> Result<T> {
-    let mut size = [0; 4];
-    input.read_exact(&mut size)?;
-    let size = u32::from_be_bytes(size) as usize;
-    if size > 1024 * 1024 {
-        return Err(Error::malformed(what));
+/// The longest this device waits for its peer to hand it a proposal or a sealed value.
+const PROTOCOL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The confirming device's input, read on its own thread so every wait has a deadline (§10.1):
+/// a peer that keeps the input open and silent cannot hold this device, or the reveal key it
+/// holds, past the deadline. The human's decision waits until the proposal's own expiry and no
+/// shorter (§20.1 condition 4).
+struct DeviceInput {
+    chunks: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    buffered: Vec<u8>,
+}
+impl DeviceInput {
+    fn stdin() -> Self {
+        let (send, chunks) = tokio::sync::mpsc::channel(16);
+        std::thread::spawn(move || {
+            let mut input = std::io::stdin();
+            let mut buffer = [0u8; 8192];
+            loop {
+                let chunk = match input.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => Ok(buffer[..count].to_vec()),
+                    Err(error) => Err(error),
+                };
+                let failed = chunk.is_err();
+                if send.blocking_send(chunk).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            chunks,
+            buffered: Vec::new(),
+        }
     }
-    let mut bytes = vec![0; size];
-    input.read_exact(&mut bytes)?;
-    rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+    /// Buffer at least `wanted` bytes before `deadline`.
+    async fn fill(
+        &mut self,
+        wanted: usize,
+        deadline: tokio::time::Instant,
+        what: &'static str,
+    ) -> Result<()> {
+        while self.buffered.len() < wanted {
+            match tokio::time::timeout_at(deadline, self.chunks.recv()).await {
+                Err(_) => return Err(Error::refused(Outcome::TimedOut, what)),
+                Ok(None) => return Err(Error::malformed(what)),
+                Ok(Some(chunk)) => self.buffered.extend_from_slice(&chunk?),
+            }
+        }
+        Ok(())
+    }
+    /// One length-prefixed RCE record, at most 1 MiB.
+    async fn record<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(
+        &mut self,
+        deadline: tokio::time::Instant,
+        what: &'static str,
+    ) -> Result<T> {
+        self.fill(4, deadline, what).await?;
+        let size = u32::from_be_bytes([
+            self.buffered[0],
+            self.buffered[1],
+            self.buffered[2],
+            self.buffered[3],
+        ]) as usize;
+        if size > 1024 * 1024 {
+            return Err(Error::malformed(what));
+        }
+        self.fill(4 + size, deadline, what).await?;
+        let record = rtk_codec::from_slice(&self.buffered[4..4 + size])
+            .map_err(|_| Error::malformed(what))?;
+        self.buffered.drain(..4 + size);
+        Ok(record)
+    }
+    /// The human types back the code this device rendered; anything else declines.
+    async fn confirmed_by_human(
+        &mut self,
+        digest: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        const WHAT: &str = "confirm the rendered digest on this device";
+        let line = loop {
+            if let Some(end) = self.buffered.iter().position(|byte| *byte == b'\n') {
+                break self.buffered.drain(..=end).collect::<Vec<_>>();
+            }
+            if self.buffered.len() >= 128 {
+                return Err(Error::refused(Outcome::CeremonyRequired, WHAT));
+            }
+            self.fill(self.buffered.len() + 1, deadline, WHAT).await?;
+        };
+        if String::from_utf8_lossy(&line).trim_end() != format!("CONFIRM {digest}") {
+            return Err(Error::refused(Outcome::CeremonyRequired, WHAT));
+        }
+        Ok(())
+    }
 }
 
-/// The human types back the code this device rendered; anything else declines.
-fn confirmed_by_human(input: &mut impl BufRead, digest: &str) -> Result<()> {
-    let mut answer = String::new();
-    input.take(128).read_line(&mut answer)?;
-    if answer.trim_end() != format!("CONFIRM {digest}") {
-        return Err(Error::refused(
-            Outcome::CeremonyRequired,
-            "confirm the rendered digest on this device",
-        ));
-    }
-    Ok(())
+/// When the human's decision on `proposal` lapses, as a deadline on this device's clock.
+fn decision_deadline(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    proposal: &rtk_proto::Proposal,
+) -> tokio::time::Instant {
+    let remaining = proposal.expiry.saturating_since(endpoint.endpoint().now());
+    tokio::time::Instant::now() + std::time::Duration::from_millis(remaining.as_millis())
 }
 
 /// The controller keys this device holds that are in the principal's current controller set:
@@ -95,8 +170,13 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
     if reveal {
         return confirm_reveal(&endpoint, keys.as_ref(), &key).await;
     }
-    let mut input = std::io::stdin().lock();
-    let proposal: rtk_proto::Proposal = read_record(&mut input, "secret confirmation proposal")?;
+    let mut input = DeviceInput::stdin();
+    let proposal: rtk_proto::Proposal = input
+        .record(
+            tokio::time::Instant::now() + PROTOCOL_WAIT,
+            "secret confirmation proposal",
+        )
+        .await?;
     if proposal.principal != endpoint.principal() || endpoint.endpoint().now() >= proposal.expiry {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -146,7 +226,9 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         serde_json::json!({ "rendered": text, "digest": digest_text, "device": endpoint.device() })
     )?;
     output.flush()?;
-    confirmed_by_human(&mut input, &digest_text)?;
+    input
+        .confirmed_by_human(&digest_text, decision_deadline(&endpoint, &proposal))
+        .await?;
     let grants = grants
         .iter()
         .map(|grant| {
@@ -205,8 +287,13 @@ async fn confirm_reveal(
         })
     )?;
     output.flush()?;
-    let mut input = std::io::stdin().lock();
-    let proposal: rtk_proto::Proposal = read_record(&mut input, "secret reveal proposal")?;
+    let mut input = DeviceInput::stdin();
+    let proposal: rtk_proto::Proposal = input
+        .record(
+            tokio::time::Instant::now() + PROTOCOL_WAIT,
+            "secret reveal proposal",
+        )
+        .await?;
     let decision: crate::ops::secret::RevealDecision = rtk_codec::from_slice(&proposal.decision)
         .map_err(|_| Error::malformed("secret reveal decision"))?;
     // A proposal for any other key would let whoever relayed it read the value.
@@ -251,7 +338,9 @@ async fn confirm_reveal(
         serde_json::json!({ "rendered": text, "digest": digest_text, "device": endpoint.device() })
     )?;
     output.flush()?;
-    confirmed_by_human(&mut input, &digest_text)?;
+    input
+        .confirmed_by_human(&digest_text, decision_deadline(endpoint, &proposal))
+        .await?;
     let confirmation = Signed::sign(
         CeremonyConfirmation {
             proposal: proposal.id,
@@ -284,7 +373,9 @@ async fn confirm_reveal(
         serde_json::to_string(&request).map_err(|_| Error::malformed("secret reveal reply"))?
     )?;
     output.flush()?;
-    let sealed: rtk_proto::SecretEnvelope = read_record(&mut input, "sealed reveal")?;
+    let sealed: rtk_proto::SecretEnvelope = input
+        .record(tokio::time::Instant::now() + PROTOCOL_WAIT, "sealed reveal")
+        .await?;
     if sealed.device != endpoint.device() || sealed.custodian_key != reveal_key.public_key() {
         return Err(Error::refused(
             Outcome::DecryptFailed,
