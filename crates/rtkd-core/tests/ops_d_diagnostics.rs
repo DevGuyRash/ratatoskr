@@ -500,6 +500,22 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     assert!(!registration.revoked);
     assert!(result.mermaid.is_some());
 
+    let outsider = Api::start(fixture.dirs[2].path(), fixture.members[2].clone()).await;
+    let denied = outsider
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Link(link),
+            diagram: true,
+        })
+        .await;
+    assert!(matches!(
+        denied.reply,
+        Reply::Reported {
+            outcome: Outcome::NotFound,
+            result: None,
+            ..
+        }
+    ));
+    outsider.close().await;
     let revocation = rtk_identity::RevocationRecord {
         id: rtk_proto::RevocationId::from_bytes([96; 16]),
         target: rtk_proto::RevocationTarget::Device {

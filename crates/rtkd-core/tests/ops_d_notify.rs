@@ -160,6 +160,48 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
     );
     assert!(removed.registration.unwrap().revoked);
     api.close().await;
+    // Keep the real owner-created index, but serve it to another local principal with no
+    // broker session. The local owner guard must refuse before any broker access.
+    let outsider_state = tempfile::tempdir().unwrap();
+    let outsider_identity = rtkd_core::endpoint::EndpointRuntime::open(outsider_state.path())
+        .await
+        .unwrap();
+    let outsider = std::sync::Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            outsider_identity.endpoint().clone(),
+            rtk_crypto::SigningKey::generate(
+                &mut rand_core::OsRng,
+                rtk_crypto::KeyClass::ReleaseSigner,
+            ),
+            runtime.broker_anchor().await.unwrap().root,
+            outsider_state.path().to_owned(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_ne!(outsider.principal(), runtime.principal());
+    let outsider_api = Api::start(state.path(), outsider.clone()).await;
+    let response = outsider_api
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Notify(registration.registration),
+            diagram: true,
+        })
+        .await;
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                result: None,
+                ..
+            }
+        ),
+        "notify index must not disclose another owner's registration: {response:?}"
+    );
+    outsider_api.close().await;
+    drop(outsider);
+    drop(outsider_identity);
     drop(runtime);
     server.shutdown().await;
 }

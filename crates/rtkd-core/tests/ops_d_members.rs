@@ -1825,6 +1825,29 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
         webhook.detail.unwrap()["expiry"],
         serde_json::json!(declaration.registration.expires)
     );
+    let outsider = Member::enroll(&team.pki, 6583, PrincipalKind::Human).await;
+    let outsider_broker = Arc::new(BrokerClient::start(
+        outsider.endpoint.clone(),
+        team.memory_connector(),
+    ));
+    outsider_broker.connected(WAIT).await.unwrap();
+    let outsider_api = Socket::start(
+        outsider.endpoint.clone(),
+        outsider_broker.clone(),
+        &team.pki,
+    )
+    .await;
+    refused(
+        outsider_api
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Webhook(registration),
+                diagram: true,
+            })
+            .await,
+        Outcome::NotFound,
+    );
+    outsider_api.close().await;
+    close_broker_client(outsider_broker).await;
     a.close().await;
     b.close().await;
     close_broker_client(team.a).await;
