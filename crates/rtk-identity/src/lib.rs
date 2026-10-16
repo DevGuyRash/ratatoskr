@@ -90,7 +90,7 @@ pub use journal::{
     AnnouncementSigner, IdentityContext, IdentityEvent, IdentityRecord, IdentityState,
     JournaledIdentity, RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE,
     RecoveryAnnouncement, RecoveryRecord, RecoveryState, StatementRecord, StatementState,
-    replay_identity,
+    replay_identity, replay_recoveries,
 };
 pub use markings::*;
 pub use openpgp::OpenPgpCert;

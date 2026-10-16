@@ -1024,38 +1024,22 @@ impl Replay<'_, '_> {
         position: u64,
         sequenced_at: Timestamp,
     ) {
-        let verified = RecoveryAnnouncement::verify(
+        let record = recovery_record(
             announcement,
-            self.cx.device_set,
-            authority.zip(self.cx.root),
+            authority,
+            position,
             sequenced_at,
-            self.cx.window,
+            &RecoveryInputs {
+                device_set: self.cx.device_set,
+                root: self.cx.root,
+                window: self.cx.window,
+                now: self.now,
+            },
+            &self.vetoes,
         );
-        let (event, state) = match verified {
-            Err(error) => (None, RecoveryState::Refused(error)),
-            Ok(event) => {
-                let state = match evaluate_recovery(
-                    event.clone(),
-                    self.now,
-                    &self.vetoes.device,
-                    &self.vetoes.recovery,
-                    self.cx.device_set,
-                ) {
-                    Ok(RecoveryDecision::WindowOpen(event)) => RecoveryState::WindowOpen {
-                        until: event.window_ends(),
-                    },
-                    Ok(RecoveryDecision::Vetoed) => RecoveryState::Vetoed,
-                    Ok(RecoveryDecision::Applied(event)) => RecoveryState::Applied {
-                        at: event.window_ends(),
-                    },
-                    Err(error) => RecoveryState::Refused(error),
-                };
-                (Some(event), state)
-            }
-        };
         let index = self.recoveries.len();
         if announcement.statement.kind == RecoveryEventKind::ControllerSetReestablished
-            && let (Some(event), RecoveryState::Applied { .. }) = (&event, &state)
+            && let (Some(event), RecoveryState::Applied { .. }) = (&record.event, &record.state)
         {
             // The re-established set takes effect at its window's end, in order.
             self.open.push(Open {
@@ -1065,28 +1049,71 @@ impl Replay<'_, '_> {
                 snapshot: Vec::new(),
             });
         }
-        self.recoveries.push(RecoveryRecord {
-            announcement: announcement.clone(),
-            position,
-            sequenced_at,
-            event,
-            state,
-        });
+        self.recoveries.push(record);
     }
 }
 
-/// Replay a principal's identity journal at `now` (§4.5, §4.6, §12.9, F1).
-///
-/// Entries are taken in journal-position order; entries sequenced after `now` are not yet in
-/// effect and are ignored. Entries about another principal are refused, never applied.
-pub fn replay_identity(
-    entries: &[JournaledIdentity],
-    cx: &IdentityContext<'_>,
+/// What a recovery announcement is verified and evaluated against.
+struct RecoveryInputs<'a> {
+    device_set: &'a DeviceSet,
+    root: Option<&'a OrgRoot>,
+    window: DurationMs,
     now: Timestamp,
-) -> Result<IdentityState, IdentityError> {
-    if cx.device_set.principal() != cx.owner {
-        return Err(IdentityError::NotAdmitted);
+}
+
+/// Verify one journaled recovery announcement and decide where it stands at `now`.
+fn recovery_record(
+    announcement: &Signed<RecoveryAnnouncement>,
+    authority: Option<&IdentityAuthorityKeyCertificate>,
+    position: u64,
+    sequenced_at: Timestamp,
+    inputs: &RecoveryInputs<'_>,
+    vetoes: &Vetoes,
+) -> RecoveryRecord {
+    let verified = RecoveryAnnouncement::verify(
+        announcement,
+        inputs.device_set,
+        authority.zip(inputs.root),
+        sequenced_at,
+        inputs.window,
+    );
+    let (event, state) = match verified {
+        Err(error) => (None, RecoveryState::Refused(error)),
+        Ok(event) => {
+            let state = match evaluate_recovery(
+                event.clone(),
+                inputs.now,
+                &vetoes.device,
+                &vetoes.recovery,
+                inputs.device_set,
+            ) {
+                Ok(RecoveryDecision::WindowOpen(event)) => RecoveryState::WindowOpen {
+                    until: event.window_ends(),
+                },
+                Ok(RecoveryDecision::Vetoed) => RecoveryState::Vetoed,
+                Ok(RecoveryDecision::Applied(event)) => RecoveryState::Applied {
+                    at: event.window_ends(),
+                },
+                Err(error) => RecoveryState::Refused(error),
+            };
+            (Some(event), state)
+        }
+    };
+    RecoveryRecord {
+        announcement: announcement.clone(),
+        position,
+        sequenced_at,
+        event,
+        state,
     }
+}
+
+/// The entries in effect at `now` (sequenced by then), in journal-position order; a journal
+/// whose positions repeat or whose sequencing times run backwards is refused.
+fn in_effect(
+    entries: &[JournaledIdentity],
+    now: Timestamp,
+) -> Result<Vec<&JournaledIdentity>, IdentityError> {
     let mut ordered: Vec<&JournaledIdentity> = entries
         .iter()
         .filter(|entry| entry.sequenced_at <= now)
@@ -1097,9 +1124,14 @@ pub fn replay_identity(
     }) {
         return Err(IdentityError::Invalid("identity journal order"));
     }
+    Ok(ordered)
+}
+
+/// Every veto in `owner`'s journal, with its sequencing time.
+fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
     let mut vetoes = Vetoes::default();
-    for entry in &ordered {
-        if entry.event.principal() != cx.owner {
+    for entry in ordered {
+        if entry.event.principal() != owner {
             continue;
         }
         match &entry.event {
@@ -1121,6 +1153,66 @@ pub fn replay_identity(
             | IdentityEvent::Record(IdentityRecord::Recovery { .. }) => {}
         }
     }
+    vetoes
+}
+
+/// The recovery and re-issuance events of `owner`'s journal at `now`, decided exactly as
+/// [`replay_identity`] decides them, for any principal, with or without a controller set: a
+/// recovery window withholds every principal's high-risk rights (§4.6), and only the vetoes of
+/// its surviving devices and recovery signer bear on it.
+pub fn replay_recoveries(
+    entries: &[JournaledIdentity],
+    owner: PrincipalId,
+    device_set: &DeviceSet,
+    root: Option<&OrgRoot>,
+    window: DurationMs,
+    now: Timestamp,
+) -> Result<Vec<RecoveryRecord>, IdentityError> {
+    if device_set.principal() != owner {
+        return Err(IdentityError::NotAdmitted);
+    }
+    let ordered = in_effect(entries, now)?;
+    let vetoes = vetoes_of(&ordered, owner);
+    let inputs = RecoveryInputs {
+        device_set,
+        root,
+        window,
+        now,
+    };
+    Ok(ordered
+        .into_iter()
+        .filter_map(|entry| match &entry.event {
+            IdentityEvent::Record(IdentityRecord::Recovery {
+                announcement,
+                authority,
+                ..
+            }) if announcement.statement.principal == owner => Some(recovery_record(
+                announcement,
+                authority.as_ref(),
+                entry.position,
+                entry.sequenced_at,
+                &inputs,
+                &vetoes,
+            )),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Replay a principal's identity journal at `now` (§4.5, §4.6, §12.9, F1).
+///
+/// Entries are taken in journal-position order; entries sequenced after `now` are not yet in
+/// effect and are ignored. Entries about another principal are refused, never applied.
+pub fn replay_identity(
+    entries: &[JournaledIdentity],
+    cx: &IdentityContext<'_>,
+    now: Timestamp,
+) -> Result<IdentityState, IdentityError> {
+    if cx.device_set.principal() != cx.owner {
+        return Err(IdentityError::NotAdmitted);
+    }
+    let ordered = in_effect(entries, now)?;
+    let vetoes = vetoes_of(&ordered, cx.owner);
     let mut replay = Replay {
         cx,
         now,

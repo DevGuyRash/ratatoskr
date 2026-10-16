@@ -177,6 +177,36 @@ impl Principal {
         )
         .unwrap()
     }
+
+    /// The recovery events alone, as decided for a principal with no controller set.
+    fn recoveries(
+        &self,
+        devices: &DeviceSet,
+        entries: &[(u64, IdentityEvent)],
+        now: u64,
+    ) -> Vec<RecoveryState> {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        replay_recoveries(
+            &entries,
+            self.id,
+            devices,
+            Some(&self.root),
+            WINDOW,
+            at(now),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|record| record.state)
+        .collect()
+    }
 }
 
 fn state(state: &IdentityState, statement: &SignedControllerStatement) -> StatementState {
@@ -552,6 +582,17 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
         RecoveryState::Applied { at: at(82 * HOUR) }
     );
     assert_eq!(applied.high_risk_withheld_until(), None);
+    // A principal without a controller set has its recovery windows decided the same way.
+    assert_eq!(
+        p.recoveries(&devices, &entries, 11 * HOUR),
+        vec![RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }]
+    );
+    assert_eq!(
+        p.recoveries(&devices, &entries, 82 * HOUR),
+        vec![RecoveryState::Applied { at: at(82 * HOUR) }]
+    );
 
     // The surviving device vetoes it inside the window: it never applies.
     let digest = open.recoveries[0].event.as_ref().unwrap().digest().unwrap();
@@ -568,6 +609,10 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
     let entries = [(10 * HOUR, event), (20 * HOUR, veto)];
     let vetoed = p.replay_with(&devices, &set, &entries, &[], 200 * HOUR);
     assert_eq!(vetoed.recoveries[0].state, RecoveryState::Vetoed);
+    assert_eq!(
+        p.recoveries(&devices, &entries, 200 * HOUR),
+        vec![RecoveryState::Vetoed]
+    );
     assert_eq!(
         vetoed.vetoed_recovery_devices().collect::<Vec<_>>(),
         vec![replacement_id]
