@@ -185,6 +185,53 @@ pub(crate) fn suspect(
     Ok(suspect)
 }
 
+/// The statements of this principal a compromised key signed inside its suspect range
+/// (§4.11), optionally only those of `key`: a set change is reverted, a loosening narrowed back,
+/// anything already acted on is listed for quarantine.
+pub(crate) fn suspect_actions(
+    ctx: &Ctx<'_>,
+    state: &IdentityState,
+    key: Option<ControllerKeyId>,
+) -> Result<Vec<rtk_explain::explain::SuspectAction>> {
+    use rtk_explain::explain::{SuspectAction, SuspectRemedy};
+    let suspect: Vec<_> = suspect(ctx, ctx.principal()?)?
+        .into_iter()
+        .filter(|(id, _)| key.is_none_or(|key| *id == key))
+        .collect();
+    Ok(state
+        .statements
+        .iter()
+        .filter(|record| record.state == StatementState::Suspect)
+        .filter_map(|record| {
+            let compromised_since = record
+                .statement
+                .signatures
+                .iter()
+                .filter_map(|(signer, _)| {
+                    suspect
+                        .iter()
+                        .find(|(id, since)| id == signer && *since <= record.sequenced_at)
+                        .map(|(_, since)| *since)
+                })
+                .min()?;
+            Some(SuspectAction {
+                proposal: crate::identity_journal::proposal_id(&record.digest),
+                sequenced_at: record.sequenced_at,
+                compromised_since,
+                remedy: match record.statement.statement.body {
+                    ControllerStatementBody::ControllerChange { .. } => {
+                        SuspectRemedy::RevertControllerSet
+                    }
+                    ControllerStatementBody::ConsentLoosen(_)
+                    | ControllerStatementBody::ConsentReplace(_)
+                    | ControllerStatementBody::BridgeOptIn { .. } => SuspectRemedy::NarrowAuthority,
+                    _ => SuspectRemedy::Quarantine,
+                },
+            })
+        })
+        .collect())
+}
+
 /// Keep the consent manifest a controller statement is about to replace, so a suspect range
 /// can return to the version in force before it (§4.11).
 pub(crate) fn retain_manifest(ctx: &Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
@@ -457,6 +504,24 @@ impl Endpoint {
             }
             crate::identity_journal::settle(ctx)?;
             Ok(())
+        })
+        .await
+    }
+
+    /// This principal's controller keys with a declared `compromised-since` time (§4.11).
+    pub async fn controller_suspect_ranges(&self) -> Result<Vec<(ControllerKeyId, Timestamp)>> {
+        self.run(|ctx| suspect(ctx, ctx.principal()?)).await
+    }
+
+    /// What `key`'s compromise left behind (§4.7, §4.11): each statement it signed inside its
+    /// suspect range and how it is handled.
+    pub async fn suspect_actions_of(
+        &self,
+        key: ControllerKeyId,
+    ) -> Result<Vec<rtk_explain::explain::SuspectAction>> {
+        self.run(move |ctx| {
+            let state = crate::identity_journal::settle(ctx)?;
+            suspect_actions(ctx, &state, Some(key))
         })
         .await
     }

@@ -103,45 +103,8 @@ impl Endpoint {
                         })
                         .map(|record| crate::identity_journal::proposal_id(&record.digest))
                         .collect();
-                    // Statements a compromised key signed inside its suspect range (§4.11):
-                    // loosenings were reverted, set changes have no effect, the rest are listed.
-                    let suspect = crate::identity_bindings::suspect(ctx, principal)?;
-                    report.suspect_actions = state
-                        .statements
-                        .iter()
-                        .filter(|record| record.state == rtk_identity::StatementState::Suspect)
-                        .filter_map(|record| {
-                            let compromised_since = record
-                                .statement
-                                .signatures
-                                .iter()
-                                .filter_map(|(key, _)| {
-                                    suspect
-                                        .iter()
-                                        .find(|(id, since)| {
-                                            id == key && *since <= record.sequenced_at
-                                        })
-                                        .map(|(_, since)| *since)
-                                })
-                                .min()?;
-                            Some(rtk_explain::explain::SuspectAction {
-                                proposal: crate::identity_journal::proposal_id(&record.digest),
-                                sequenced_at: record.sequenced_at,
-                                compromised_since,
-                                remedy: match record.statement.statement.body {
-                                    rtk_proto::ControllerStatementBody::ControllerChange {
-                                        ..
-                                    } => rtk_explain::explain::SuspectRemedy::RevertControllerSet,
-                                    rtk_proto::ControllerStatementBody::ConsentLoosen(_)
-                                    | rtk_proto::ControllerStatementBody::ConsentReplace(_)
-                                    | rtk_proto::ControllerStatementBody::BridgeOptIn { .. } => {
-                                        rtk_explain::explain::SuspectRemedy::NarrowAuthority
-                                    }
-                                    _ => rtk_explain::explain::SuspectRemedy::Quarantine,
-                                },
-                            })
-                        })
-                        .collect();
+                    report.suspect_actions =
+                        crate::identity_bindings::suspect_actions(ctx, &state, None)?;
                     Item::Controller(report)
                 }
                 Target::Key(id) => {
