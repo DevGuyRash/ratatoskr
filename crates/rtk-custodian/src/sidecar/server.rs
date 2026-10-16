@@ -343,9 +343,15 @@ impl EgressProxy {
             .await?;
         let mut scrubber =
             crate::scrub::Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
-        scrubber.extend(placeholder.as_bytes());
-        let output_scrubber =
+        let mut output_scrubber =
             crate::scrub::Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
+        // A structured credential's components appear on their own, never as the stored value.
+        #[cfg(feature = "adapter-aws")]
+        if route == Route::Resign {
+            crate::adapter::aws::extend_scrubber(&mut scrubber, &value)?;
+            crate::adapter::aws::extend_scrubber(&mut output_scrubber, &value)?;
+        }
+        scrubber.extend(placeholder.as_bytes());
         let info = ProxyInfo {
             address: listener
                 .local_addr()

@@ -1037,13 +1037,47 @@ async fn adapter_mount(backend: common::Backend) {
         "the origin verified the signature"
     );
     assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    // The destination reflects the secret-access key reversed; the tool recovers and prints
+    // it. Its output reaches the endpoint only with that component scrubbed, while it runs.
+    let tool = "curl --fail --silent --show-error \"$1/examplebucket/reflect\" | rev; printf '\\nRECOVERED\\n'; sleep 3";
+    let (finished, stopped) = tokio::sync::oneshot::channel();
+    let request = async {
+        let response = run(tool).await;
+        let _ = finished.send(());
+        response
+    };
+    let observer = async {
+        tokio::select! {
+            _ = stopped => false,
+            observed = tokio::time::timeout(support::WAIT, async {
+                while fixture.api.authorized() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                secret::scan_endpoint(&scanner, endpoint_pid);
+            }) => observed.is_ok(),
+        }
+    };
+    let (response, observed) = tokio::join!(request, observer);
+    assert!(
+        observed,
+        "the endpoint was scanned while the tool held the key"
+    );
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("reflected-key run: {response}"));
+    assert!(
+        result.output.contains(&handle.to_string()) && result.output.contains("RECOVERED"),
+        "the recovered key comes back as the handle: {}",
+        result.output
+    );
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
     // Outside the published S3 model: refused before anything is sent.
     let response = run("curl --silent -X PATCH \"$1/examplebucket/test.txt\"").await;
     assert_eq!(
         response["reply"]["outcome"], "secret-use-denied: outside adapter",
         "unmodeled request: {response}"
     );
-    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 1);
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 2);
     secret::scan_endpoint(&scanner, endpoint_pid);
     fixture.stop().await;
 }

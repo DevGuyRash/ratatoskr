@@ -73,19 +73,26 @@ async fn resource(
 pub const S3_ACCESS_KEY: &str = "RTKTESTACCESSKEY";
 
 /// A path-style S3 object that answers only an AWS SigV4 request signed with the expected
-/// value as the secret access key: it recomputes the signature over what it received.
+/// value as the secret access key: it recomputes the signature over what it received. The
+/// object `reflect` holds that secret key reversed, which no response scrubbing recognizes.
 async fn s3_object(
     State(state): State<Arc<ApiState>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-) -> (StatusCode, &'static str) {
+) -> (StatusCode, Vec<u8>) {
     if sigv4_valid(&state.expected, &method, &uri, &headers) {
         state.authorized.fetch_add(1, Ordering::SeqCst);
-        (StatusCode::OK, "{\"object\":\"signed\"}")
+        if uri.path() == "/examplebucket/reflect" {
+            return (
+                StatusCode::OK,
+                state.expected.iter().rev().copied().collect(),
+            );
+        }
+        (StatusCode::OK, b"{\"object\":\"signed\"}".to_vec())
     } else {
         state.refused.fetch_add(1, Ordering::SeqCst);
-        (StatusCode::FORBIDDEN, "signature-refused")
+        (StatusCode::FORBIDDEN, b"signature-refused".to_vec())
     }
 }
 fn sigv4_valid(secret: &[u8], method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {

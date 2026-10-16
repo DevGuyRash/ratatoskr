@@ -977,6 +977,79 @@ async fn tool_output_leaves_custody_only_scrubbed_inside_a_live_pass_through_ses
     );
 }
 
+/// §7.11 scrubbing for a structured credential: an AWS re-signing session's tool output is
+/// scanned for the secret-access key and the session token on their own (and their encodings),
+/// as the adapter scrubs its own responses, not only for the stored triple.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_aws_session_scrubs_each_credential_component_from_tool_output() {
+    let env = Env::new();
+    let custodian = Custodian::open(env.config()).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "aws-sigv4",
+        "request",
+        "aws-sigv4",
+        rtk_secrets::policy::Destination::Origin {
+            origin: "https://s3.example".into(),
+            identity_pin: [0; 32],
+        },
+        MraClass::Mra4,
+        EffectClass::E3,
+    );
+    clause.parameters = BTreeMap::from([
+        ("region".into(), fixed("us-east-1")),
+        ("service".into(), fixed("s3")),
+    ]);
+    content_rule(&mut clause);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(3),
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    let access = ["AK", "IDRTKCOMPONENT1"].concat();
+    let secret = data_encoding::HEXLOWER.encode(&random32());
+    let token = data_encoding::BASE64.encode(&random32());
+    let value = format!("{access}\n{secret}\n{token}").into_bytes();
+    import(&custodian, &creator, &p, &value, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let proxy = output_session(
+        &custodian,
+        p.handle,
+        &clause.name,
+        cell.key.verifying_key(),
+        p.expires,
+    )
+    .await
+    .unwrap();
+    let printed = format!(
+        "key={secret} token={token} key64={}\n",
+        data_encoding::BASE64.encode(secret.as_bytes())
+    );
+    let collected = proxy
+        .output_collector()
+        .collect(printed.as_bytes())
+        .await
+        .unwrap();
+    let output = String::from_utf8(collected.output).unwrap();
+    let key64 = data_encoding::BASE64.encode(secret.as_bytes());
+    assert!(
+        !output.contains(&secret) && !output.contains(&token) && !output.contains(&key64),
+        "{output}"
+    );
+    assert_eq!(output.matches(&p.handle.to_string()).count(), 3, "{output}");
+    assert!(
+        collected
+            .echo
+            .expect("an echo record")
+            .statement
+            .echo_detected
+    );
+}
+
 fn client_identity() -> (
     rtk_net::tls::TlsIdentity,
     rustls::pki_types::CertificateDer<'static>,

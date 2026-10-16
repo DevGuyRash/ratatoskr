@@ -292,6 +292,21 @@ impl BoundAdapter for Adapter {
     }
 }
 
+/// Add the credential's components to `scrubber`: the access-key ID, the secret-access key and
+/// any session token each appear on their own, never as the stored triple.
+pub(crate) fn extend_scrubber(
+    scrubber: &mut crate::scrub::Scrubber,
+    value: &SecretValue,
+) -> Result<()> {
+    let (id, key, token) = credentials(value)?;
+    scrubber.extend(id.as_bytes());
+    scrubber.extend(key);
+    if let Some(token) = token {
+        scrubber.extend(token.as_bytes());
+    }
+    Ok(())
+}
+
 /// Secret fields are borrowed directly from the zeroizing value. No Deserialize, Debug or
 /// standalone credential configuration exists for AWS.
 fn credentials(value: &SecretValue) -> Result<(&str, &[u8], Option<&str>)> {
