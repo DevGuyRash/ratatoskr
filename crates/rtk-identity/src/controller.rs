@@ -208,12 +208,11 @@ fn external_binding_is_live(
         return Err(IdentityError::PolicyInputStale);
     }
     // The key holds its role while any of its bindings is live: a key bound again after an
-    // earlier binding of it expired signs through the new one.
+    // earlier binding of it expired signs through the new one. Liveness is that of the
+    // statement's sequencing position (§4.11): a statement sequenced while its binding was live
+    // keeps its effect after the binding expires or is revoked; only a declared compromise
+    // range reverts it, and the replay applies that separately.
     for binding in matching {
-        if kt_head_at >= binding.expiry() || binding.revoked_at().is_some_and(|at| at <= kt_head_at)
-        {
-            continue;
-        }
         if matches!(
             binding.state(
                 now,

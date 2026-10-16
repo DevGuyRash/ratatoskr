@@ -1332,20 +1332,29 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
     assert_eq!(binding.compromised_since(), Some(at(1_700_000_100_000)));
     assert!(binding.statement_is_suspect(at(1_700_000_150_000)));
     assert_eq!(count(&binding, &statement, 1_700_000_200_000), Ok(0));
-    // Replaying the old signature at a current head also cannot resurrect its authority.
-    assert_eq!(
-        valid_controller_signature_count(
-            &set,
-            &statement,
-            &[binding],
-            at(1_700_000_200_000),
-            at(1_700_000_030_000),
-            at(1_700_000_200_000),
-            DurationMs::from_hours(1),
-            None,
-        ),
-        Ok(0)
-    );
+    // At a current head, the signature counts at the position it was sequenced (§4.11): before
+    // the compromise range it stands, inside the range it is suspect, after the revocation it
+    // is rejected.
+    for (sequenced, counted) in [
+        (1_700_000_030_000, 1),
+        (1_700_000_150_000, 0),
+        (1_700_000_200_001, 0),
+    ] {
+        assert_eq!(
+            valid_controller_signature_count(
+                &set,
+                &statement,
+                std::slice::from_ref(&binding),
+                at(1_700_000_200_001),
+                at(sequenced),
+                at(1_700_000_200_001),
+                DurationMs::from_hours(1),
+                None,
+            ),
+            Ok(counted),
+            "sequenced at {sequenced}"
+        );
+    }
     let unrelated = KeyMaterial::OpenPgp {
         fingerprint: vec![0; 20],
         primary: vec![0; 20],
