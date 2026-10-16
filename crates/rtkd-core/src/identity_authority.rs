@@ -1,5 +1,5 @@
-//! Concrete journaled authority for the daemon's local enrollment. Remote organizations
-//! require their own configured authority; possessing a local key never controls that org.
+//! Concrete journaled authority for local enrollment (PRD §4.7, §13.8, §19). Remote
+//! organizations require their own configured authority; a local key never controls that org.
 use crate::{Error, Result, endpoint::EndpointRuntime, ops::domain};
 use rtk_authority::{
     Authority, ControllerHandleRequest, HandleAction, OperatorCommand, OrgConfiguration,
@@ -11,18 +11,34 @@ use rtk_store::{JournalStore, SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::{DurationMs, Generation, Outcome, PrincipalId};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-type LocalAuthority = Authority<SqlitePrimaryStore, SqliteJournalStore, FileKeyStore>;
+pub(crate) type LocalAuthority = Authority<SqlitePrimaryStore, SqliteJournalStore, FileKeyStore>;
 
 pub(crate) async fn open(
     runtime: &EndpointRuntime,
     state_dir: &Path,
-) -> Result<(LocalAuthority, SigningKey)> {
+) -> Result<(Arc<LocalAuthority>, Arc<SigningKey>)> {
     if state_dir.join("remote-broker.rce").try_exists()? {
         return Err(Error::refused(
             Outcome::TargetUnavailable,
             "remote identity authority",
         ));
     }
+    // One authority owns the stores, compute pool and writer lock for this runtime. The
+    // OnceCell also serializes first use so concurrent calls cannot race initialization.
+    let (authority, controller) = runtime
+        .identity_authority
+        .get_or_try_init(|| async {
+            let (authority, controller) = open_local(runtime, state_dir).await?;
+            Ok::<_, Error>((Arc::new(authority), Arc::new(controller)))
+        })
+        .await?;
+    Ok((authority.clone(), controller.clone()))
+}
+
+async fn open_local(
+    runtime: &EndpointRuntime,
+    state_dir: &Path,
+) -> Result<(LocalAuthority, SigningKey)> {
     let directory = state_dir.join("identity-authority");
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let keys = runtime.identity_keys()?;

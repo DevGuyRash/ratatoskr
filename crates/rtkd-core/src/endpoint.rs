@@ -56,6 +56,12 @@ pub struct EndpointRuntime {
     root: rtk_crypto::VerifyingKey,
     broker: Arc<Mutex<Option<BrokerSession>>>,
     keystore: Option<Arc<FileKeyStore>>,
+    pub(crate) identity_authority: Arc<
+        tokio::sync::OnceCell<(
+            Arc<crate::identity_authority::LocalAuthority>,
+            Arc<SigningKey>,
+        )>,
+    >,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -308,6 +314,7 @@ impl EndpointRuntime {
                 remote: None,
             }))),
             keystore: None,
+            identity_authority: Default::default(),
         })
     }
 
