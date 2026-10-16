@@ -296,7 +296,8 @@ pub struct UseCall {
     pub facts: GateFacts,
     /// The document a crypto adapter operation consumes (bound by `content_sha256`).
     pub content: Option<serde_bytes::ByteBuf>,
-    /// The sequenced spend register's signed winner, on the second call of a sequenced use.
+    /// Always `None` for a use: a sequenced use's winner is the one this custodian proved by
+    /// replaying the creating space itself (`ReplayReserve`); any supplied winner is refused.
     pub register: Option<Signed<RegisterWin>>,
 }
 
@@ -308,7 +309,8 @@ pub struct UseAnswer {
     pub result: UseResult,
     /// The use-ledger record of this use or refusal.
     pub ledger: Option<Signed<UseLedgerEntry>>,
-    /// Reserve this slot in the space's spend register, then repeat the call with the winner.
+    /// The use waits for its spend-register winner: reserve (`PrepareReserve`, publish,
+    /// `ReplayReserve`), then repeat the call with the same passport.
     pub reserve: Option<ReserveRequest>,
 }
 
@@ -389,10 +391,58 @@ pub struct RelayNarrowing {
     pub token: Vec<u8>,
 }
 
+/// One sequenced space message for the private spend-register proof: its signed header and
+/// sequencing annotation, and for a `state` message its exact padded plaintext opening. Debug
+/// shows presence only; dropping it clears the opening.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReserveProofItem {
+    pub header: rtk_proto::SignedHeader,
+    pub annotation: rtk_proto::SignedAnnotation,
+    pub plaintext: Option<serde_bytes::ByteBuf>,
+}
+impl std::fmt::Debug for ReserveProofItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReserveProofItem")
+            .field("seq", &self.annotation.statement.seq)
+            .field("opened", &self.plaintext.is_some())
+            .finish_non_exhaustive()
+    }
+}
+impl Drop for ReserveProofItem {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(bytes) = &mut self.plaintext {
+            bytes.as_mut_slice().zeroize();
+        }
+    }
+}
+
+/// How far this custodian has verified the space, and the slot this passport's use won.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReserveProgress {
+    pub through: Seq,
+    pub winner: Option<rtk_secrets::budget::SpendStamp>,
+}
+
 /// Calls on the use socket (the gate only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// A sequenced use's checks without its use: every preceding check passes, then the passport
+    /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
+    /// existing attempt is already held here; the use itself rechecks all of it.
+    PreflightReserve(Box<UseCall>),
+    /// This custodian's private spend-register progress for an exact preflighted passport.
+    ReserveStatus { passport: Signed<UseRequest> },
+    /// Sign the reservation of the next slot for an exact preflighted passport; the endpoint
+    /// publishes it as an ordinary sealed `state` write (§6.13).
+    PrepareReserve { passport: Signed<UseRequest> },
+    /// Apply the next gap-free page of the space, with the opening of every `state` message.
+    ReplayReserve {
+        passport: Signed<UseRequest>,
+        terminal: Seq,
+        items: Vec<ReserveProofItem>,
+    },
     /// Principal-scoped current handle inventory.
     Inventory {
         principal: PrincipalId,
@@ -463,6 +513,10 @@ pub enum GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    /// Private spend-register progress, and this passport's won slot once proven.
+    ReserveProgress(ReserveProgress),
+    /// A reservation signed by this custodian, to publish in the creating space.
+    ReserveProposal(Signed<rtk_secrets::sealed_register::SpendProposal>),
     /// Current metadata only.
     Inventory(Vec<SecretHandle>),
     AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),

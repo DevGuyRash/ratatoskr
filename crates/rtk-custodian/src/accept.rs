@@ -419,6 +419,9 @@ impl Custodian {
                             old.lineage = policy.lineage;
                             old.leak_slice = slice;
                             old.sequencer = facts.sequencer.or(old.sequencer);
+                            // The new generation's count is its own: its private replay
+                            // starts again under the new policy digest.
+                            old.spend = None;
                             txn.record(
                                 keys,
                                 UseLedgerEntry {
@@ -453,6 +456,7 @@ impl Custodian {
                             importer: policy.creator,
                             state: UseState::new(&policy, now)?,
                             sequencer: facts.sequencer,
+                            spend: None,
                             twin: None,
                             echoes: 0,
                             relay_signers: facts.relay_signers.clone(),

@@ -967,3 +967,75 @@ pub async fn crash_in_child(
     );
     assert!(!dir.join("answer").exists());
 }
+
+/// One sequenced space message carrying a signed spend proposal as a real committed `state`
+/// write, annotated by `broker` at `seq`, with its padded opening.
+pub fn reserve_message(
+    proposal: &Signed<rtk_secrets::sealed_register::SpendProposal>,
+    broker: &SigningKey,
+    seq: u64,
+    now: Timestamp,
+) -> rtk_custodian::protocol::ReserveProofItem {
+    let device = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let request = RequestId::from_bytes(random16());
+    let body = rtk_proto::SealedBody::new(
+        rtk_proto::Payload::State(rtk_proto::RegisterWrite {
+            register: rtk_secrets::sealed_register::register_name(proposal.statement.handle),
+            value: rtk_codec::to_vec(proposal).unwrap(),
+            if_seq: proposal.statement.if_seq,
+        }),
+        rtk_crypto::FrankingKey::from_bytes(random32()),
+    );
+    let (bucket, plaintext) = body.to_plaintext(&[4096, 8192]).unwrap();
+    let mut header = rtk_proto::PublicHeader {
+        space: space(),
+        thread: rtk_types::ThreadId::from_bytes([8; 16]),
+        sender_device: DeviceId::from_bytes([7; 16]),
+        kind: rtk_types::Kind::State,
+        op_class: rtk_types::OpClass::None,
+        request_id: request,
+        parent_request: None,
+        ancestry_digest: rtk_proto::AncestryDigest::root(&space(), &request),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: Generation(0),
+        size_bucket: bucket,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake_requested: rtk_types::WakeLevel::None,
+        wake_targets: BTreeSet::new(),
+        budget_claim: None,
+        burn_class: rtk_proto::HeaderBurnClass::default(),
+        retention_class: rtk_types::RetentionClass::default(),
+        effect_class: None,
+        idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+        policy_generation: Generation(1),
+        capability_ref: None,
+        prev_link: rtk_proto::ChainLink::GENESIS,
+    };
+    header.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &header.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
+    let header = Signed::sign(header, &device).unwrap();
+    let annotation = Signed::sign(
+        rtk_proto::DeliveryAnnotation {
+            space: space(),
+            seq: rtk_types::Seq(seq),
+            generation: Generation(1),
+            delivered_at: now,
+            wake_granted: rtk_types::WakeLevel::None,
+            header_digest: header.digest().unwrap(),
+            epoch: 1,
+            franking_tag: rtk_crypto::FrankingTag([0; 32]),
+        },
+        broker,
+    )
+    .unwrap();
+    rtk_custodian::protocol::ReserveProofItem {
+        header,
+        annotation,
+        plaintext: Some(plaintext.to_vec().into()),
+    }
+}

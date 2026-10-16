@@ -1137,7 +1137,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
 #[tokio::test]
 async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     let env = Env::new();
-    let custodian = open(&env).await;
+    let mut custodian = open(&env).await;
     let creator = Creator::new(1);
     let key = custodian.identity().custodian_key;
     let mut policy = policy(
@@ -1175,34 +1175,10 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     facts.sequencer = Some(sequencer.verifying_key());
     custodian.accept(payload, facts).await.unwrap();
     let cell = Cell::register(&custodian, env.now()).await;
-    let mut register = rtk_secrets::budget::SpendRegister::new(&policy).unwrap();
-    let win = |register: &mut rtk_secrets::budget::SpendRegister,
-               call: &UseCall,
-               seq: u64,
-               signer: &rtk_crypto::SigningKey| {
-        let won = register.reserve(
-            CustodianId::from(key),
-            rtk_secrets::budget::use_count_command(&call.passport.statement).unwrap(),
-            // A conditional write on the register's previous sequence.
-            (seq > 1).then(|| rtk_types::Seq(seq - 1)),
-            rtk_types::Seq(seq),
-            1,
-            true,
-        );
-        won.map(|won| {
-            rtk_proto::Signed::sign(
-                rtk_custodian::protocol::RegisterWin {
-                    handle: policy.handle,
-                    seq: rtk_types::Seq(seq),
-                    reservation: rtk_codec::to_vec(&won).unwrap(),
-                },
-                signer,
-            )
-            .unwrap()
-        })
-    };
     for seq in 1..=2 {
-        let mut call = jwt_call(&cell, &creator, &policy, 60, &env);
+        let call = jwt_call(&cell, &creator, &policy, 60, &env);
+        // Nothing is signed for a passport that has not passed the use's every check.
+        assert!(custodian.prepare_reserve(&call.passport).await.is_err());
         // First call: every check passes, then the custodian asks for the reservation.
         let answer = custodian.use_secret(call.clone()).await;
         assert_eq!(
@@ -1211,31 +1187,198 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
         );
         let reserve = answer.reserve.expect("a reservation request");
         assert_eq!((reserve.handle, reserve.uses), (policy.handle, 1));
-        // A winner the sequencer did not sign is refused.
-        let impostor = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
-        let mut forged = call.clone();
-        forged.register = Some(win(&mut register.clone(), &call, seq, &impostor).unwrap());
+        let proposal = custodian.prepare_reserve(&call.passport).await.unwrap();
+        proposal
+            .verify(&custodian.identity().statement_key)
+            .unwrap();
+        let item = reserve_message(&proposal, &sequencer, seq, env.now());
+        // A withheld state opening proves nothing and leaves the verified prefix unchanged.
+        let mut withheld = item.clone();
+        withheld.plaintext = None;
         assert_eq!(
-            refusal(&custodian.use_secret(forged).await),
+            custodian
+                .replay_reserve(&call.passport, rtk_types::Seq(seq), &[withheld])
+                .await
+                .unwrap_err()
+                .outcome,
+            Outcome::SecretBudgetUnreachable
+        );
+        // So does a message the sequencer did not sign.
+        let impostor = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+        assert_eq!(
+            custodian
+                .replay_reserve(
+                    &call.passport,
+                    rtk_types::Seq(seq),
+                    &[reserve_message(&proposal, &impostor, seq, env.now())]
+                )
+                .await
+                .unwrap_err()
+                .outcome,
             Outcome::SignatureInvalid
         );
-        // The same passport with the register's signed winner performs the use, once.
-        call.register = Some(win(&mut register, &call, seq, &sequencer).unwrap());
+        // And a page reaching past the exact terminal, atomically.
+        let later = reserve_message(&proposal, &sequencer, seq + 1, env.now());
+        assert!(
+            custodian
+                .replay_reserve(&call.passport, rtk_types::Seq(seq), &[item.clone(), later])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            custodian
+                .reserve_status(&call.passport)
+                .await
+                .unwrap()
+                .through,
+            rtk_types::Seq(seq - 1)
+        );
+        let progress = custodian
+            .replay_reserve(&call.passport, rtk_types::Seq(seq), &[item])
+            .await
+            .unwrap();
+        assert_eq!(progress.through, rtk_types::Seq(seq));
+        assert!(matches!(
+            progress.winner,
+            Some(rtk_secrets::budget::SpendStamp::Sequenced { seq: won, uses: 1, .. })
+                if won == rtk_types::Seq(seq)
+        ));
+        if seq == 1 {
+            // The proof is anchored custody state: it survives a restart before the use.
+            drop(custodian);
+            custodian = open(&env).await;
+            assert_eq!(
+                custodian.reserve_status(&call.passport).await.unwrap(),
+                progress
+            );
+        }
+        // A reserve-only preflight now finds the winner and performs nothing.
+        assert!(
+            custodian
+                .preflight_reserve(call.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // No winner from anyone else is accepted, even one the sequencer signed.
+        let mut supplied = call.clone();
+        supplied.register = Some(
+            rtk_proto::Signed::sign(
+                rtk_custodian::protocol::RegisterWin {
+                    handle: policy.handle,
+                    seq: rtk_types::Seq(seq),
+                    reservation: Vec::new(),
+                },
+                &sequencer,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            custodian.use_secret(supplied).await.result,
+            UseResult::Refused(Outcome::SecretUseDenied { .. })
+        ));
+        // The same passport uses its proven winner, once.
         done(&custodian.use_secret(call.clone()).await);
         assert!(matches!(
             custodian.use_secret(call).await.result,
             UseResult::Refused(_)
         ));
     }
-    // The register is the authority: with no slot left it grants nothing.
+    // The register is the authority: with no slot left nothing more is signed.
     let call = jwt_call(&cell, &creator, &policy, 60, &env);
     assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
     assert_eq!(
-        win(&mut register, &call, 3, &sequencer)
+        custodian
+            .prepare_reserve(&call.passport)
+            .await
             .unwrap_err()
             .outcome,
         Outcome::SecretBudgetExhausted
     );
+}
+
+/// SEC-7.11-BUDGET-SEQUENCED: two uses race for the last slot; the space's order decides, the
+/// loser's custodian learns it only from its own replay, and it is refused, never re-spent.
+#[tokio::test]
+async fn the_last_sequenced_slot_goes_to_the_first_sequenced_reservation() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        None,
+        env.now(),
+    );
+    policy.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(1),
+        slices: vec![],
+    };
+    let sequencer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    let mut facts = creator.facts(IngestOrigin::Generate);
+    facts.sequencer = Some(sequencer.verifying_key());
+    custodian.accept(payload, facts).await.unwrap();
+    let (first_cell, second_cell) = (
+        Cell::register(&custodian, env.now()).await,
+        Cell::register(&custodian, env.now()).await,
+    );
+    let first = jwt_call(&first_cell, &creator, &policy, 60, &env);
+    let second = jwt_call(&second_cell, &creator, &policy, 60, &env);
+    for call in [&first, &second] {
+        let answer = custodian.preflight_reserve(call.clone()).await.unwrap();
+        assert!(answer.and_then(|answer| answer.reserve).is_some());
+    }
+    // Both sign the same free slot against the same verified prefix.
+    let proposals = (
+        custodian.prepare_reserve(&first.passport).await.unwrap(),
+        custodian.prepare_reserve(&second.passport).await.unwrap(),
+    );
+    assert_eq!(
+        (proposals.0.statement.slot, proposals.0.statement.if_seq),
+        (proposals.1.statement.slot, proposals.1.statement.if_seq)
+    );
+    // The sequencer orders the second use's write first.
+    let page = [
+        reserve_message(&proposals.1, &sequencer, 1, env.now()),
+        reserve_message(&proposals.0, &sequencer, 2, env.now()),
+    ];
+    let lost = custodian
+        .replay_reserve(&first.passport, rtk_types::Seq(2), &page)
+        .await
+        .unwrap();
+    assert_eq!((lost.through, lost.winner), (rtk_types::Seq(2), None));
+    // The other use's replay of the same prefix is already verified: it reads its winner.
+    let won = custodian
+        .replay_reserve(&second.passport, rtk_types::Seq(1), &page[..1])
+        .await
+        .unwrap();
+    assert_eq!(won.through, rtk_types::Seq(2));
+    assert!(won.winner.is_some());
+    assert_eq!(
+        custodian
+            .prepare_reserve(&first.passport)
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(
+        refusal(&custodian.use_secret(first).await),
+        Outcome::SecretBudgetUnreachable
+    );
+    done(&custodian.use_secret(second).await);
 }
 
 #[tokio::test]

@@ -18,14 +18,14 @@ use crate::cells::{channel, charge_sources, release_id};
 use crate::custodian::Custodian;
 use crate::envelope;
 use crate::error::{Error, Result};
-use crate::protocol::{RegisterWin, UseAnswer, UseCall};
+use crate::protocol::{ReserveProgress, ReserveProofItem, UseAnswer, UseCall};
 use crate::scrub::Scrubber;
 use crate::state::{
     AttemptBinding, AttemptStage, CellRecord, HandleRecord, LedgerEvent, Preflight, UseLedgerEntry,
 };
 use crate::value::SecretValue;
 use rtk_proto::{ExternalClass, ReserveRequest, Signed, UseEffect, UseRequest, UseResult};
-use rtk_secrets::budget::{BudgetMode, SpendStamp, WonReservation, use_count_command};
+use rtk_secrets::budget::{BudgetMode, SpendStamp, use_count_command};
 use rtk_secrets::custody::DecryptionFormat;
 use rtk_secrets::machine::{AdapterAdmission, AdmittedUse, UseContext};
 use rtk_secrets::passport::{CellAttestation, PassportBook};
@@ -35,7 +35,7 @@ use rtk_secrets::policy::{
 };
 use rtk_secrets::release::ObservationClass;
 use rtk_secrets::{CellId, CustodianId, SliceId};
-use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretHandleId, Timestamp, UseClass};
+use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -69,6 +69,8 @@ pub(crate) struct Prepared {
 
 /// What admission decided.
 enum Admitted {
+    /// A reserve-only preflight found this use's winner or its bound attempt already held here.
+    Ready,
     /// Proceed with the use.
     Use(Box<AdmittedUse>, Option<Bound>),
     /// Resume a bound E2/E3 use without a new spend.
@@ -180,8 +182,9 @@ impl Custodian {
     }
 
     async fn use_owned(&self, call: UseCall) -> UseAnswer {
-        match Box::pin(self.use_inner(&call)).await {
-            Ok(answer) => answer,
+        match Box::pin(self.use_inner(&call, false)).await {
+            Ok(Some(answer)) => answer,
+            Ok(None) => refused(Outcome::Malformed, None),
             Err(e) => {
                 tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
                 let ledger = self
@@ -238,8 +241,32 @@ impl Custodian {
         .await
     }
 
-    async fn use_inner(&self, call: &UseCall) -> Result<UseAnswer> {
+    /// A sequenced use's every check without the use (§7.11 `sequenced`): `None` when this
+    /// use's winner or its bound attempt is already held here, otherwise the use's answer — a
+    /// refusal, or `reserve` once the passport waits for its spend-register winner. Nothing is
+    /// performed; the use that follows rechecks everything.
+    pub async fn preflight_reserve(&self, call: UseCall) -> Result<Option<UseAnswer>> {
+        match Box::pin(self.use_inner(&call, true)).await {
+            Ok(answer) => Ok(answer),
+            Err(e) => {
+                let ledger = self
+                    .record_refusal(&call, e.outcome.clone())
+                    .await
+                    .ok()
+                    .flatten();
+                Ok(Some(refused(e.outcome, ledger)))
+            }
+        }
+    }
+
+    /// The use's answer; `None` only for a reserve-only preflight that needs no reservation.
+    async fn use_inner(&self, call: &UseCall, reserve_only: bool) -> Result<Option<UseAnswer>> {
         let request = call.passport.statement.clone();
+        // A sequenced count's authority is this custodian's own verified replay of the space;
+        // no signed winner from anyone else is accepted (§6.13: the broker takes no part).
+        if call.register.is_some() {
+            return Err(Error::denied("a caller-supplied register winner"));
+        }
         let _in_flight = if let Some(bound) = bound(&request) {
             let mut active = self
                 .inner
@@ -312,14 +339,19 @@ impl Custodian {
             None => None,
         };
         let now = self.now();
-        let register = match &call.register {
-            Some(win) => Some(self.verify_register(&record, win)?),
-            None => None,
-        };
         let admitted = self
-            .admit_use(call, &request, content, &prepared, cell_id, register, now)
+            .admit_use(
+                call,
+                &request,
+                content,
+                &prepared,
+                cell_id,
+                now,
+                reserve_only,
+            )
             .await?;
         match admitted {
+            Admitted::Ready => Ok(None),
             Admitted::Answer(answer, charged) => {
                 if matches!(answer.result, UseResult::Done { .. }) {
                     self.deliver_into_cell(
@@ -337,23 +369,23 @@ impl Custodian {
                 ) {
                     tokio::time::sleep(std::time::Duration::from_millis(predicate.delay_ms)).await;
                 }
-                Ok(answer)
+                Ok(Some(answer))
             }
-            Admitted::Reserve(reserve) => Ok(UseAnswer {
+            Admitted::Reserve(reserve) => Ok(Some(UseAnswer {
                 result: UseResult::Refused(Outcome::SecretBudgetUnreachable),
                 ledger: None,
                 reserve: Some(reserve),
-            }),
-            Admitted::Resume(bound, binding) => {
-                self.resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
-                    .await
-            }
-            Admitted::Use(admitted, attempt) => {
-                self.perform_use(
+            })),
+            Admitted::Resume(bound, binding) => self
+                .resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
+                .await
+                .map(Some),
+            Admitted::Use(admitted, attempt) => self
+                .perform_use(
                     &record, &request, prepared, cell_id, *admitted, attempt, now,
                 )
                 .await
-            }
+                .map(Some),
         }
     }
 
@@ -543,25 +575,6 @@ impl Custodian {
             .await?
     }
 
-    fn verify_register(
-        &self,
-        record: &HandleRecord,
-        win: &Signed<RegisterWin>,
-    ) -> Result<WonReservation> {
-        let key = record
-            .sequencer
-            .as_ref()
-            .ok_or_else(|| Error::denied("no sequencer key for this secret"))?;
-        let statement = win
-            .verify(key)
-            .map_err(|_| Error::new(Outcome::SignatureInvalid, "register winner signature"))?;
-        if statement.handle != record.bundle.policy.handle {
-            return Err(Error::denied("register winner names another secret"));
-        }
-        rtk_codec::from_slice(&statement.reservation)
-            .map_err(|_| Error::malformed("register winner"))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn admit_use(
         &self,
@@ -570,8 +583,8 @@ impl Custodian {
         content: Option<&[u8]>,
         prepared: &Prepared,
         cell_id: CellId,
-        register: Option<WonReservation>,
         now: Timestamp,
+        reserve_only: bool,
     ) -> Result<Admitted> {
         let me = self.inner.keys.custodian_id();
         let default_custody = self.custody();
@@ -580,11 +593,29 @@ impl Custodian {
         let keys = &self.inner.keys;
         let passport_key =
             rtk_crypto::sha256(&rtk_codec::to_vec(&(&request.cell_key, &request.nonce))?);
+        let command = use_count_command(request)?;
+        let passport_digest = reserve_passport_digest(&call.passport)?;
         self.transact(|txn, _| {
             let record = txn
                 .handle(&request.handle)
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            // The winner this custodian proved for exactly this use's command, if any.
+            let register = record
+                .spend
+                .as_ref()
+                .and_then(|log| log.winner(&command))
+                .cloned();
+            if reserve_only {
+                if record.bundle.policy.budget.mode != BudgetMode::Sequenced {
+                    return Err(Error::policy("reserve preflight needs a sequenced budget"));
+                }
+                if register.is_some()
+                    || bound(request).is_some_and(|effect| txn.attempt(&effect.key).is_some())
+                {
+                    return Ok(Admitted::Ready);
+                }
+            }
             // A version this custodian registered must still be live: activated, not retired,
             // its lineage not frozen (CI-3′, R-IND′).
             if txn.registry().version(record.version).is_some() {
@@ -611,14 +642,20 @@ impl Custodian {
             let mut scratch = PassportBook::default();
             let mut real = txn.passports().clone();
             let passport = match &preflighted {
-                // The sequenced preflight already consumed this passport's nonce.
-                Some(p) if p.handle == request.handle => scratch.redeem(
-                    &call.passport,
-                    &attestation,
-                    cell.principal,
-                    request.request_id,
-                    now,
-                )?,
+                // The sequenced preflight already consumed this exact passport's nonce.
+                Some(p)
+                    if p.handle == request.handle
+                        && p.command == command
+                        && p.passport == passport_digest =>
+                {
+                    scratch.redeem(
+                        &call.passport,
+                        &attestation,
+                        cell.principal,
+                        request.request_id,
+                        now,
+                    )?
+                }
                 _ => real.redeem(
                     &call.passport,
                     &attestation,
@@ -935,6 +972,8 @@ impl Custodian {
                 }
             });
             match decision {
+                // Unreachable: without its winner a sequenced use stops at its spend.
+                Ok(_) if reserve_only => Err(Error::denied("reserve preflight admitted a use")),
                 Ok(admitted) => {
                     if let Some(preflight) = &preflighted
                         && preflight.handle == request.handle
@@ -972,18 +1011,21 @@ impl Custodian {
                         && register.is_none()
                         && policy.budget.mode == BudgetMode::Sequenced =>
                 {
-                    // Every preceding check passed: the gate may now reserve at the register.
+                    // Every preceding check passed: the gate may now reserve at the register, for
+                    // exactly this passport in this cell.
                     txn.put_preflight(
                         passport_key,
                         Preflight {
+                            cell: Some(cell_id),
+                            passport: passport_digest,
                             handle: request.handle,
-                            command: use_count_command(request)?,
+                            command,
                             at: now,
                         },
                     );
                     Ok(Admitted::Reserve(ReserveRequest {
                         space: request.space,
-                        register: register_name(request.handle),
+                        register: rtk_secrets::sealed_register::register_name(request.handle),
                         handle: request.handle,
                         slot: 0,
                         uses: 1,
@@ -1720,11 +1762,6 @@ pub(crate) fn ordinal(stamp: SpendStamp) -> u64 {
     }
 }
 
-/// The spend register's name in the creating space.
-pub(crate) fn register_name(handle: SecretHandleId) -> String {
-    format!("secret-spend/{handle}")
-}
-
 /// The reviewed adapter facts admission reads (never from the cell).
 fn admission<'a>(
     adapter: &'a dyn BoundAdapter,
@@ -1766,5 +1803,197 @@ fn output_provenance(class: UseClass, charged: bool) -> rtk_secrets::release::Pr
         Provenance::KeyBound
     } else {
         Provenance::UncertifiedMediated
+    }
+}
+
+/// Binds a reservation to the exact signed passport whose preflight passed every check.
+fn reserve_passport_digest(passport: &Signed<UseRequest>) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.custodian.reserve-passport/1",
+        passport,
+    )?)
+}
+
+/// The preflight record of a signed passport, keyed as admission keys it.
+fn reserve_preflight_key(passport: &Signed<UseRequest>) -> Result<[u8; 32]> {
+    passport
+        .verify(&passport.statement.cell_key)
+        .map_err(|_| Error::new(Outcome::SignatureInvalid, "reserve passport"))?;
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        &passport.statement.cell_key,
+        &passport.statement.nonce,
+    ))?))
+}
+
+/// A reservation step proceeds only for the exact passport, in its live cell, whose sequenced
+/// preflight passed every check here within the revocation-freshness bound, on a live secret.
+fn check_reserve_preflight(
+    record: &HandleRecord,
+    preflight: Option<&Preflight>,
+    cell: Option<&CellRecord>,
+    passport: &Signed<UseRequest>,
+    now: Timestamp,
+) -> Result<()> {
+    let command = use_count_command(&passport.statement)?;
+    let digest = reserve_passport_digest(passport)?;
+    let policy = &record.bundle.policy;
+    if policy.budget.mode != BudgetMode::Sequenced
+        || record.revoked
+        || record.envelope.is_none()
+        || now >= policy.expires
+        || record.space != passport.statement.space
+        || !cell.is_some_and(|cell| {
+            !cell.destroyed && now < cell.valid_until && cell.key == passport.statement.cell_key
+        })
+        || !preflight.is_some_and(|p| {
+            p.handle == policy.handle
+                && p.command == command
+                && p.passport == digest
+                && now >= p.at
+                && now.saturating_since(p.at) <= policy.revocation_freshness
+        })
+    {
+        return Err(Error::denied(
+            "a reservation needs this exact passport's current preflight",
+        ));
+    }
+    if record
+        .spend
+        .as_ref()
+        .is_some_and(|log| log.policy_digest() != policy.digest().unwrap_or_default())
+    {
+        return Err(Error::new(Outcome::EpochStale, "reserve policy changed"));
+    }
+    Ok(())
+}
+
+fn reserve_progress(record: &HandleRecord, command: &[u8; 32]) -> ReserveProgress {
+    let log = record.spend.as_ref();
+    ReserveProgress {
+        through: log.map_or(rtk_types::Seq(0), |log| log.through()),
+        winner: log
+            .and_then(|log| log.winner(command))
+            .map(|winner| winner.stamp()),
+    }
+}
+
+impl Custodian {
+    /// How far this custodian has verified the creating space, and the slot an exact
+    /// preflighted passport's use won, if it has won.
+    pub async fn reserve_status(&self, passport: &Signed<UseRequest>) -> Result<ReserveProgress> {
+        let now = self.now();
+        let key = reserve_preflight_key(passport)?;
+        let command = use_count_command(&passport.statement)?;
+        self.read(|state, _| {
+            let record = state
+                .handles
+                .get(&passport.statement.handle)
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let preflight = state.preflights.get(&key);
+            let cell = preflight
+                .and_then(|p| p.cell)
+                .and_then(|id| state.cells.get(&id));
+            check_reserve_preflight(record, preflight, cell, passport, now)?;
+            Ok(reserve_progress(record, &command))
+        })
+        .await
+    }
+
+    /// Sign the reservation of the next slot for an exact preflighted passport, against the
+    /// prefix this custodian verified (§7.11 `sequenced`). The endpoint publishes it sealed; only
+    /// this custodian's replay decides whether it won.
+    pub async fn prepare_reserve(
+        &self,
+        passport: &Signed<UseRequest>,
+    ) -> Result<Signed<rtk_secrets::sealed_register::SpendProposal>> {
+        let now = self.now();
+        let key = reserve_preflight_key(passport)?;
+        let command = use_count_command(&passport.statement)?;
+        let me = self.inner.keys.custodian_id();
+        let proposal = self
+            .read(|state, _| {
+                let record = state
+                    .handles
+                    .get(&passport.statement.handle)
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                let preflight = state.preflights.get(&key);
+                let cell = preflight
+                    .and_then(|p| p.cell)
+                    .and_then(|id| state.cells.get(&id));
+                check_reserve_preflight(record, preflight, cell, passport, now)?;
+                let log = match &record.spend {
+                    Some(log) => log.clone(),
+                    None => rtk_secrets::sealed_register::SealedSpendLog::new(
+                        record.space,
+                        &record.bundle.policy,
+                    )?,
+                };
+                Ok(log.proposal(me, command, 1)?)
+            })
+            .await?;
+        Ok(Signed::sign(proposal, self.inner.keys.device())?)
+    }
+
+    /// Verify and apply the next page of the creating space: every message after this
+    /// custodian's progress, gap-free and sequencer-signed, with the opening of every `state`
+    /// message. A page that fails verification changes nothing. Messages this custodian already
+    /// verified, for another use of the same secret, are skipped.
+    pub async fn replay_reserve(
+        &self,
+        passport: &Signed<UseRequest>,
+        terminal: rtk_types::Seq,
+        items: &[ReserveProofItem],
+    ) -> Result<ReserveProgress> {
+        let now = self.now();
+        let key = reserve_preflight_key(passport)?;
+        let command = use_count_command(&passport.statement)?;
+        let me = self.inner.keys.custodian_id();
+        let own = self.inner.keys.statement_key();
+        self.transact(|txn, _| {
+            let mut record = txn
+                .handle(&passport.statement.handle)
+                .cloned()
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let preflight = txn.preflight(&key);
+            let cell = preflight.and_then(|p| p.cell).and_then(|id| txn.cell(&id));
+            check_reserve_preflight(&record, preflight, cell, passport, now)?;
+            let broker = record.sequencer.ok_or_else(|| {
+                Error::new(
+                    Outcome::PolicyInputStale,
+                    "the space sequencer's key is unknown",
+                )
+            })?;
+            let policy = record.bundle.policy.clone();
+            let mut log = match record.spend.take() {
+                Some(log) => log,
+                None => rtk_secrets::sealed_register::SealedSpendLog::new(record.space, &policy)?,
+            };
+            let through = log.through();
+            let fresh: Vec<_> = items
+                .iter()
+                .filter(|item| item.annotation.statement.seq > through)
+                .map(|item| rtk_secrets::sealed_register::SealedRegisterItem {
+                    header: &item.header,
+                    annotation: &item.annotation,
+                    plaintext: item.plaintext.as_ref().map(|bytes| bytes.as_slice()),
+                })
+                .collect();
+            if terminal > through && !fresh.is_empty() {
+                let mut custodians: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record
+                    .relay_signers
+                    .iter()
+                    .map(|(key, signer)| (CustodianId::from(*key), *signer))
+                    .collect();
+                custodians.insert(me, own);
+                log.replay_page(&policy, &broker, &custodians, terminal, &fresh)?;
+                record.spend = Some(log);
+                let progress = reserve_progress(&record, &command);
+                txn.put_handle(passport.statement.handle, record);
+                return Ok(progress);
+            }
+            record.spend = Some(log);
+            Ok(reserve_progress(&record, &command))
+        })
+        .await
     }
 }

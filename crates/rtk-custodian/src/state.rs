@@ -50,6 +50,10 @@ pub(crate) struct HandleRecord {
     pub state: UseState,
     /// The sequencer key of the space whose spend register holds a sequenced budget.
     pub sequencer: Option<VerifyingKey>,
+    /// A sequenced budget's authenticated private spend-register prefix (§6.13, §7.11),
+    /// persisted under the same anchored head as the use state.
+    #[serde(default)]
+    pub spend: Option<rtk_secrets::sealed_register::SealedSpendLog>,
     /// The twin's handle, when a twin is armed for this secret's MRA-2 reads.
     pub twin: Option<SecretHandleId>,
     /// Destinations that echoed the value (scrubbing matches); rotate at source.
@@ -162,9 +166,15 @@ impl AttemptStage {
 }
 
 /// A use admitted by the sequenced preflight, waiting for its register winner. The passport's
-/// nonce is already consumed; this record lets the same passport complete admission once.
+/// nonce is already consumed; this record lets the same passport complete admission once, and
+/// lets the gate reserve only for the exact passport and cell that passed every check.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Preflight {
+    #[serde(default)]
+    pub cell: Option<CellId>,
+    /// The tagged digest of the exact signed passport.
+    #[serde(default)]
+    pub passport: [u8; 32],
     pub handle: SecretHandleId,
     pub command: [u8; 32],
     pub at: Timestamp,
