@@ -37,6 +37,22 @@ impl Fixture {
         canary: &Canary,
         failpoints: Option<&str>,
     ) -> Self {
+        Self::launch(backend, canary, failpoints, &[]).await
+    }
+    /// A fixture whose daemon is built with these additional features, such as an adapter.
+    pub async fn with_features(
+        backend: Backend,
+        canary: &Canary,
+        features: &[&'static str],
+    ) -> Self {
+        Self::launch(backend, canary, None, features).await
+    }
+    async fn launch(
+        backend: Backend,
+        canary: &Canary,
+        failpoints: Option<&str>,
+        features: &[&'static str],
+    ) -> Self {
         let env = Env::new(backend).await.expect("PostgreSQL is required");
         let api = CredentialApi::start(&env.ca, canary.value()).await;
         let other = CredentialApi::start(&env.ca, canary.value()).await;
@@ -119,8 +135,10 @@ impl Fixture {
             rtk_codec::to_vec(&network).unwrap(),
         )
         .unwrap();
-        let binary = tokio::task::spawn_blocking(|| {
-            rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["postgres"])
+        let mut features = features.to_vec();
+        features.push("postgres");
+        let binary = tokio::task::spawn_blocking(move || {
+            rtk_testkit::bin_path_with_features("rtkd", "rtkd", &features)
         })
         .await
         .unwrap();
@@ -244,6 +262,14 @@ impl Fixture {
         canary: &Canary,
         adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (SecretHandleId, rtk_proto::Proposal) {
+        self.import_value(canary.value(), adjust).await
+    }
+    /// Import `value` with the fixture's policy, adjusted by `adjust` before submission.
+    pub async fn import_value(
+        &self,
+        value: &[u8],
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
         let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rtk-api/tests/golden/requests.json"
         ))
@@ -253,7 +279,7 @@ impl Fixture {
         metadata["recipients"] = serde_json::json!([self.up.principal]);
         metadata["display_name"] = "pinned e2e credential".into();
         metadata["origin"] = "import".into();
-        metadata["value_len"] = canary.value().len().into();
+        metadata["value_len"] = value.len().into();
         metadata["declared_entropy_bits"] = 256.into();
         metadata["policy"]["budget"] = serde_json::json!({"mode":"partitioned","uses":2,"slices":[{"recipient":self.up.principal,"size":2}]});
         metadata["policy"]["expiry"] = serde_json::json!(
@@ -271,7 +297,7 @@ impl Fixture {
             .daemon
             .cli(
                 &["secret", "put", "--metadata", &metadata.to_string()],
-                Some(canary.value()),
+                Some(value),
             )
             .await;
         assert!(!status.success(), "an upload is still pending activation");

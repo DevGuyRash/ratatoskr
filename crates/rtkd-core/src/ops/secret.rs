@@ -201,6 +201,31 @@ async fn prepare_put(
     if input.metadata.recipients != [principal] {
         return Err(Error::refused(Outcome::NotAdmitted, "recipient custodian"));
     }
+    // A bound-use adapter this binary does not include is an absent optional capability,
+    // `secret.adapter.<id>` (§23.4).
+    if let Some(bound) = input
+        .metadata
+        .policy
+        .bound_uses
+        .iter()
+        .find(|bound| rtk_custodian::adapter::built(&bound.adapter).is_none())
+    {
+        let named = bound.adapter.len() <= 64
+            && bound
+                .adapter
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        return crate::api::reported(
+            OperationId::SecretPut,
+            Outcome::CapabilityAbsent,
+            None,
+            Some(&if named {
+                format!("secret.adapter.{} is not built", bound.adapter)
+            } else {
+                "the bound-use adapter is not built".to_owned()
+            }),
+        );
+    }
     let custodian = context
         .custodian
         .as_ref()
@@ -416,16 +441,8 @@ fn policy_from_input(
     agent: bool,
     now: rtk_types::Timestamp,
 ) -> Result<UsePolicy> {
-    // Every use this daemon can perform is a contained use through `rtk run`'s sidecar: the
-    // local API's callers are SC-3, so no bound use could ever be exercised (an absent optional
-    // capability, `secret.s2.bound`), and veiled execution needs the T-CELL hardware cell,
-    // which is not built (§7.11). Creating a secret that can never be used is refused.
-    if !input.policy.bound_uses.is_empty() || input.policy.adapter_domain.is_some() {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "bound uses (secret.s2.bound) are not usable through this daemon",
-        ));
-    }
+    // Veiled execution needs the T-CELL hardware cell, which is not built (§7.11). Creating a
+    // secret that can never be used is refused.
     if !input.policy.veiled_uses.is_empty() {
         return Err(Error::refused(
             Outcome::CapabilityAbsent,
@@ -506,9 +523,17 @@ fn policy_from_input(
             twin: None,
         });
     }
+    for bound in &input.policy.bound_uses {
+        let clause = bound_clause(bound)?;
+        if input.policy.adapter_domain.as_ref().is_some_and(
+            |domain| !matches!(&clause.form, UseForm::Bound { domain: own, .. } if own == domain),
+        ) {
+            return Err(Error::malformed("secret adapter domain"));
+        }
+        uses.push(clause);
+    }
     if uses.is_empty()
-        || !input.policy.bound_uses.is_empty()
-        || !input.policy.veiled_uses.is_empty()
+        || (input.policy.adapter_domain.is_some() && input.policy.bound_uses.is_empty())
     {
         return Err(Error::refused(Outcome::Malformed, "secret policy form"));
     }
@@ -612,6 +637,159 @@ fn policy_from_input(
     };
     policy.validate(now).map_err(domain)?;
     Ok(policy)
+}
+
+/// A bound use of an adapter built into this binary (§7.11 "Bound uses"): its operation, effect
+/// and typed grammar come from the adapter's schema, and the creator only narrows parameters.
+/// This daemon records no independent adapter review, so every adapter use stays labeled
+/// reveal-equivalent (MRA-4), needs the creator's acknowledgment and controller grant, and
+/// carries a rate, as a contained use does (§25 E1).
+fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
+    use rtk_custodian::adapter::{AdapterKind, ParamType};
+    let outside = || {
+        Error::refused(
+            Outcome::SecretUseDenied {
+                reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+            },
+            "bound use grammar",
+        )
+    };
+    let manifest = rtk_custodian::adapter::built(&input.adapter).ok_or_else(|| {
+        Error::refused(
+            Outcome::CapabilityAbsent,
+            "the bound-use adapter is not built",
+        )
+    })?;
+    let operation = manifest
+        .operation(&input.operation)
+        .map_err(|_| outside())?;
+    if input.twin.is_some() {
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "twin gating needs the twin's registered version",
+        ));
+    }
+    if input
+        .parameters
+        .keys()
+        .any(|name| !operation.params.iter().any(|spec| spec.name == name))
+    {
+        return Err(outside());
+    }
+    let mut parameters = BTreeMap::new();
+    for spec in operation.params {
+        let given = input.parameters.get(spec.name);
+        let rule = match (given, spec.ty) {
+            (Some(rtk_api::dto::SecretParameterRule::Enumeration { values }), ty)
+                if !values.is_empty()
+                    && values.iter().all(|value| match ty {
+                        ParamType::Text { max, .. } => value.len() as i64 <= max,
+                        ParamType::Enum(allowed) => allowed.contains(&value.as_str()),
+                        _ => false,
+                    }) =>
+            {
+                ParameterRule::Enumeration(values.iter().cloned().collect())
+            }
+            _ if spec.fixed => return Err(outside()),
+            (
+                Some(rtk_api::dto::SecretParameterRule::Text { max_bytes }),
+                ParamType::Text { max, .. },
+            ) if i64::from(*max_bytes) <= max => ParameterRule::Text {
+                max_bytes: *max_bytes,
+            },
+            (
+                Some(rtk_api::dto::SecretParameterRule::Integer { min, max }),
+                ParamType::Integer {
+                    min: low,
+                    max: high,
+                },
+            ) if low <= *min && max <= &high => ParameterRule::Integer {
+                min: *min,
+                max: *max,
+            },
+            (Some(rtk_api::dto::SecretParameterRule::Boolean {}), ParamType::Boolean)
+            | (None, ParamType::Boolean) => ParameterRule::Boolean,
+            (None, ParamType::Text { max, .. }) => ParameterRule::Text {
+                max_bytes: u32::try_from(max).map_err(|_| outside())?,
+            },
+            (None, ParamType::Integer { min, max }) => ParameterRule::Integer { min, max },
+            (None, ParamType::Enum(values)) => {
+                ParameterRule::Enumeration(values.iter().map(|value| (*value).to_owned()).collect())
+            }
+            _ => return Err(outside()),
+        };
+        parameters.insert(spec.name.to_owned(), rule);
+    }
+    if operation.content_max.is_some() {
+        parameters.insert(
+            "content_sha256".to_owned(),
+            ParameterRule::Text { max_bytes: 64 },
+        );
+    }
+    // A network adapter sends only to the creator's exact origin; a key adapter's object goes
+    // back to the executable the creator names.
+    let destination = match (&input.destination, manifest.kind) {
+        (
+            Some(rtk_api::dto::SecretDestination::Origin {
+                origin,
+                method: None,
+                path_prefix: None,
+            }),
+            AdapterKind::Http | AdapterKind::Protocol,
+        ) => {
+            let normalized = rtk_net::Origin::parse(origin).map_err(domain)?;
+            if !origin.starts_with("https://") || normalized.as_str() != origin {
+                return Err(Error::malformed("exact HTTPS secret origin"));
+            }
+            Destination::Origin {
+                origin: normalized.as_str().to_owned(),
+                identity_pin: [0; 32],
+            }
+        }
+        (
+            Some(rtk_api::dto::SecretDestination::Executable { digest, arguments }),
+            AdapterKind::Crypto | AdapterKind::Decrypt,
+        ) => Destination::Executable {
+            digest: *digest,
+            arguments: arguments.clone(),
+        },
+        _ => return Err(Error::malformed("bound use destination")),
+    };
+    let rate = input
+        .rate
+        .as_ref()
+        .map(|rate| Rate {
+            count: u64::from(rate.uses),
+            per: rate.per,
+        })
+        .ok_or_else(|| {
+            Error::refused(
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::SecretUseRate,
+                },
+                "a reveal-equivalent use needs a rate",
+            )
+        })?;
+    Ok(UseClause {
+        name: format!("bound:{}:{}", manifest.id, operation.name),
+        form: UseForm::Bound {
+            adapter: manifest.id.to_owned(),
+            operation: operation.name.to_owned(),
+            domain: manifest.domain.to_owned(),
+        },
+        destination,
+        class: UseClass::Mediated(MraClass::Mra4),
+        parameters,
+        effect: operation.effect,
+        charged: input.charged,
+        response_alphabet: if input.charged {
+            operation.charged_alphabet().map_err(domain)?
+        } else {
+            Charge::bits(1).map_err(domain)?
+        },
+        rate: Some(rate),
+        twin: None,
+    })
 }
 
 async fn explain(

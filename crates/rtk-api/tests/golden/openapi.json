@@ -444,6 +444,17 @@
           "charged": {
             "type": "boolean"
           },
+          "destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretDestination"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the adapter's operation goes: the exact origin of a network adapter, or the\nexecutable a key adapter's object returns to."
+          },
           "operation": {
             "type": "string"
           },
@@ -453,6 +464,17 @@
             },
             "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
             "type": "object"
+          },
+          "rate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretUseRate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The per-custodian rate; required while the use is reveal-equivalent (an unreviewed\nadapter's, §25 E1), as it is for every contained use."
           },
           "twin": {
             "anyOf": [
@@ -29853,7 +29875,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/11"
+                          "const": "cli.json.preflight/12"
                         }
                       }
                     }
@@ -29878,7 +29900,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/11",
+        "x-rtk-json-capability": "cli.json.preflight/12",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -34045,7 +34067,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.put/6"
+                          "const": "cli.json.secret.put/7"
                         }
                       }
                     }
@@ -34070,7 +34092,7 @@
         },
         "summary": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.put/6",
+        "x-rtk-json-capability": "cli.json.secret.put/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -34202,7 +34224,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.relay/6"
+                          "const": "cli.json.secret.relay/7"
                         }
                       }
                     }
@@ -34227,7 +34249,7 @@
         },
         "summary": "Relay a handle with policy intersection and budget transfer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.relay/6",
+        "x-rtk-json-capability": "cli.json.secret.relay/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

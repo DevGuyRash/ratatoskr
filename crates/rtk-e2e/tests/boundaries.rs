@@ -957,6 +957,107 @@ fn ran(response: &serde_json::Value) -> bool {
     response["reply"]["result"]["exit"] == 0
 }
 
+/// §7.11 "Routing a credential-bearing tool", §25 E1: a mount that names an adapter routes the
+/// confined tool's own requests through the adapter's closed grammar. The AWS SigV4 re-signer
+/// (a built, unreviewed adapter, so reveal-equivalent) signs a modeled S3 request inside custody
+/// toward the pinned origin, whose verifier accepts only that signature; the tool sees only the
+/// adapter's projection, and a request outside the published model is refused before sending.
+#[cfg(target_os = "linux")]
+async fn adapter_mount(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::with_features(backend, &canary, &["adapter-aws"]).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let mut value = format!("{}\n", rtk_testkit::credential_api::S3_ACCESS_KEY).into_bytes();
+    value.extend_from_slice(canary.value());
+    let origin = fixture.api.origin();
+    let (handle, proposal) = fixture
+        .import_value(&value, |metadata| {
+            // The credential triple is a compound value the custodian keeps at Tier L (no
+            // documented secret-part estimate); its lineage takes no lower Q_L ceiling.
+            metadata["policy"]["q_l"] = serde_json::Value::Null;
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["bound_uses"] = serde_json::json!([{
+                "adapter": "aws-sigv4",
+                "operation": "request",
+                "parameters": {
+                    "region": {"kind": "enumeration", "values": ["us-east-1"]},
+                    "service": {"kind": "enumeration", "values": ["s3"]}
+                },
+                "charged": false,
+                "twin": null,
+                "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
+                "rate": {"uses": 10, "per": 60_000}
+            }]);
+        })
+        .await;
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    assert_eq!(policy.uses.len(), 1);
+    assert_eq!(policy.uses[0].name, "bound:aws-sigv4:request");
+    assert_eq!(
+        policy.uses[0].class,
+        rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
+        "an unreviewed adapter's use stays reveal-equivalent"
+    );
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    let mount = format!("AWS_SECRET_ACCESS_KEY={handle}@aws-sigv4");
+    let run = |tool: &'static str| {
+        let mount = mount.clone();
+        let origin = origin.clone();
+        let fixture = &fixture;
+        async move {
+            let arguments = [
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                tool,
+                "tool",
+                &origin,
+            ];
+            fixture.daemon.cli(&arguments, None).await.1
+        }
+    };
+    let response = run("curl --fail --silent --show-error \"$1/examplebucket/test.txt\"").await;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("adapter-backed run: {response}"));
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    assert!(
+        result.output.contains("{\"object\":\"signed\"}"),
+        "the tool sees the adapter's projection: {}",
+        result.output
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        1,
+        "the origin verified the signature"
+    );
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    // Outside the published S3 model: refused before anything is sent.
+    let response = run("curl --silent -X PATCH \"$1/examplebucket/test.txt\"").await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-use-denied: outside adapter",
+        "unmodeled request: {response}"
+    );
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 1);
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adapter_mount_signs_only_modeled_requests_in_custody_sqlite() {
+    adapter_mount(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adapter_mount_signs_only_modeled_requests_in_custody_postgres() {
+    adapter_mount(common::Backend::Postgres).await;
+}
+
 /// A fixture holding an activated secret with a sequenced budget of `uses`.
 #[cfg(target_os = "linux")]
 async fn sequenced_fixture(

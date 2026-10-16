@@ -639,9 +639,10 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
 }
 
 /// Forms this daemon can never exercise are refused when the secret is created, with the PRD's
-/// outcome for an absent optional capability, and so is an in-place policy edit. A spend register
-/// is written only by recipient custodians before their own uses (§6.13, §7.11), never by a
-/// caller's reservation.
+/// outcome for an absent optional capability naming it: a bound use of an adapter this build does
+/// not include (`secret.adapter.<id>`, §23.4) and a veiled use without the T-CELL hardware cell.
+/// So is an in-place policy edit. A spend register is written only by recipient custodians before
+/// their own uses (§6.13, §7.11), never by a caller's reservation.
 #[tokio::test]
 async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
     let state = tempfile::tempdir().unwrap();
@@ -654,6 +655,8 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         parameters: Default::default(),
         charged: false,
         twin: None,
+        destination: None,
+        rate: None,
     });
     let mut veiled = import_metadata(&up);
     veiled.policy.veiled_uses.push(VeiledUseInput {
@@ -661,7 +664,13 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         executable_digest: [7; 32],
         arguments: Vec::new(),
     });
-    for metadata in [bound, veiled] {
+    for (metadata, absent) in [
+        (bound, "secret.adapter.acme-http is not built"),
+        (
+            veiled,
+            "veiled uses need the T-CELL hardware cell, which is not built",
+        ),
+    ] {
         let response = daemon
             .client
             .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
@@ -669,11 +678,12 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
             .unwrap();
         assert!(
             matches!(
-                response.reply,
+                &response.reply,
                 Reply::Reported {
                     outcome: Outcome::CapabilityAbsent,
+                    reason: Some(reason),
                     ..
-                }
+                } if reason == absent
             ),
             "secret.put: {:?}",
             response.reply

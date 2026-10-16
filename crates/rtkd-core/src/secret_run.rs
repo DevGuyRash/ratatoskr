@@ -532,16 +532,9 @@ mod implementation {
         binding: &Binding,
         proxy: ProxyConnection,
         request: HttpUse,
+        content: Vec<u8>,
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
-        let content = match request.encode() {
-            Ok(content) => content,
-            Err(error) => {
-                let error = domain(error);
-                let _ = proxy.refuse(error.outcome()).await;
-                return Err(error);
-            }
-        };
         let system = ProxyEffect {
             binding,
             proxy: proxy.clone(),
@@ -649,7 +642,11 @@ mod implementation {
                 let answer: rtk_custodian::protocol::UseAnswer =
                     rtk_codec::from_slice(&response.body)
                         .map_err(|_| Error::malformed("secret effect output"))?;
-                if let UseResult::Done { output, .. } = answer.result {
+                // A pass-through use returns the scrubbed response; an adapter-backed one only
+                // the adapter's projection, which the custodian's session already decoded.
+                if let UseResult::Done { output, .. } = answer.result
+                    && matches!(binding.clause.form, UseForm::Contained { .. })
+                {
                     let _: HttpOutput = rtk_codec::from_slice(&output)
                         .map_err(|_| Error::malformed("scrubbed HTTP output"))?;
                 }
@@ -698,8 +695,7 @@ mod implementation {
                 Some("secret import activation"),
             );
         };
-        let origin = rtk_net::Origin::parse(&mount.destination).map_err(domain)?;
-        let clause = record.policy.uses.iter().find(|clause| matches!(&clause.destination, Destination::Origin { origin: allowed, .. } if rtk_net::Origin::parse(allowed).ok().as_ref() == Some(&origin)) && matches!(clause.form, UseForm::Contained { .. })).cloned().ok_or_else(|| Error::refused(Outcome::SecretUseDenied { reason: None }, "secret mount destination"))?;
+        let (clause, origin, parameters) = mount_clause(&record.policy, &mount.destination)?;
         if clause.class != UseClass::Mediated(MraClass::Mra4) {
             return Err(Error::refused(
                 Outcome::SecretUseDenied {
@@ -803,7 +799,7 @@ mod implementation {
         let run_id = random_id();
         let result = async {
             peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters: BTreeMap::new(), enforcement: report.x.class };
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters, enforcement: report.x.class };
             let grant_call = binding.call(run_id, UseEffect::Internal, None).await?;
             match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
                 GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
@@ -828,7 +824,7 @@ mod implementation {
                     event = &mut pending => match event.map_err(|_| Error::refused(Outcome::Failed, "proxy event task"))?? {
                         ProxyEvent::Use(ready) => {
                             if !ready.credential_required { proxy.refuse(Outcome::SecretUseDenied { reason: None }).await?; }
-                            else { Box::pin(execute_request(&binding, proxy.clone(), ready.request, &client)).await?; }
+                            else { Box::pin(execute_request(&binding, proxy.clone(), ready.request, ready.content, &client)).await?; }
                             pending = next_event(proxy.clone());
                         }
                         ProxyEvent::Output(scrubbed) => {
@@ -863,6 +859,76 @@ mod implementation {
             },
         )
     }
+    /// The clause a mount names (§7.11 "Routing a credential-bearing tool"): an origin selects
+    /// its pass-through use, and an adapter (`<handle>@<adapter>`) its adapter-backed use, whose
+    /// grammar then decides what reaches the adapter's origin. In this build the adapter that
+    /// routes a tool's own requests is the AWS SigV4 re-signer; its fixed parameters are the
+    /// creator's single enumerated values.
+    fn mount_clause(
+        policy: &rtk_secrets::policy::UsePolicy,
+        destination: &str,
+    ) -> Result<(UseClause, rtk_net::Origin, BTreeMap<String, Parameter>)> {
+        let unknown = || {
+            Error::refused(
+                Outcome::SecretUseDenied { reason: None },
+                "secret mount destination",
+            )
+        };
+        if let Ok(origin) = rtk_net::Origin::parse(destination) {
+            let clause = policy
+                .uses
+                .iter()
+                .find(|clause| {
+                    matches!(clause.form, UseForm::Contained { .. })
+                        && matches!(&clause.destination, Destination::Origin { origin: allowed, .. }
+                            if rtk_net::Origin::parse(allowed).ok().as_ref() == Some(&origin))
+                })
+                .cloned()
+                .ok_or_else(unknown)?;
+            return Ok((clause, origin, BTreeMap::new()));
+        }
+        let clause = policy
+            .uses
+            .iter()
+            .find(|clause| matches!(&clause.form, UseForm::Bound { adapter, .. } if adapter == destination))
+            .cloned()
+            .ok_or_else(unknown)?;
+        if rtk_custodian::adapter::built(destination).is_none() {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "the mounted adapter is not built",
+            ));
+        }
+        if !matches!(&clause.form, UseForm::Bound { adapter, operation, .. }
+            if adapter == "aws-sigv4" && operation == "request")
+        {
+            return Err(Error::refused(
+                Outcome::SecretUseDenied {
+                    reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+                },
+                "the adapter does not route a tool's own requests",
+            ));
+        }
+        let Destination::Origin { origin, .. } = &clause.destination else {
+            return Err(unknown());
+        };
+        let origin = rtk_net::Origin::parse(origin).map_err(domain)?;
+        let mut parameters = BTreeMap::new();
+        for (name, rule) in &clause.parameters {
+            if name == "content_sha256" {
+                continue;
+            }
+            let rtk_secrets::policy::ParameterRule::Enumeration(values) = rule else {
+                return Err(unknown());
+            };
+            let [value] = values.iter().collect::<Vec<_>>()[..] else {
+                return Err(unknown());
+            };
+            parameters.insert(name.clone(), Parameter::Text(value.clone()));
+        }
+        Ok((clause, origin, parameters))
+    }
+
     fn next_event(
         proxy: ProxyConnection,
     ) -> tokio_util::task::AbortOnDropHandle<Result<ProxyEvent>> {

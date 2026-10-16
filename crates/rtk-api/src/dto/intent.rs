@@ -155,6 +155,14 @@ pub struct BoundUseInput {
     pub charged: bool,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub twin: Option<SecretHandleId>,
+    /// Where the adapter's operation goes: the exact origin of a network adapter, or the
+    /// executable a key adapter's object returns to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<SecretDestination>,
+    /// The per-custodian rate; required while the use is reveal-equivalent (an unreviewed
+    /// adapter's, §25 E1), as it is for every contained use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<SecretUseRate>,
 }
 
 /// Policy rules supported by the custodian; no caller-supplied patterns or schema references.

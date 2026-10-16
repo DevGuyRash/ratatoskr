@@ -7971,6 +7971,17 @@
             "charged": {
               "type": "boolean"
             },
+            "destination": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretDestination"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where the adapter's operation goes: the exact origin of a network adapter, or the\nexecutable a key adapter's object returns to."
+            },
             "operation": {
               "type": "string"
             },
@@ -7980,6 +7991,17 @@
               },
               "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
               "type": "object"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretUseRate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The per-custodian rate; required while the use is reveal-equivalent (an unreviewed\nadapter's, §25 E1), as it is for every contained use."
             },
             "twin": {
               "anyOf": [
@@ -10291,7 +10313,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/11:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/12:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -13843,6 +13865,17 @@
             "charged": {
               "type": "boolean"
             },
+            "destination": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretDestination"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where the adapter's operation goes: the exact origin of a network adapter, or the\nexecutable a key adapter's object returns to."
+            },
             "operation": {
               "type": "string"
             },
@@ -13852,6 +13885,17 @@
               },
               "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
               "type": "object"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretUseRate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The per-custodian rate; required while the use is reveal-equivalent (an unreviewed\nadapter's, §25 E1), as it is for every contained use."
             },
             "twin": {
               "anyOf": [
@@ -14600,7 +14644,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/6:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -14841,6 +14885,17 @@
             "charged": {
               "type": "boolean"
             },
+            "destination": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretDestination"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where the adapter's operation goes: the exact origin of a network adapter, or the\nexecutable a key adapter's object returns to."
+            },
             "operation": {
               "type": "string"
             },
@@ -14850,6 +14905,17 @@
               },
               "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
               "type": "object"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretUseRate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The per-custodian rate; required while the use is reveal-equivalent (an unreviewed\nadapter's, §25 E1), as it is for every contained use."
             },
             "twin": {
               "anyOf": [
@@ -15556,7 +15622,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/6:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",

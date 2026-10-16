@@ -28,6 +28,9 @@ pub(crate) struct ProxyRequest {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ProxyUse {
     pub request: HttpUse,
+    /// The use's exact content, as the custodian's session will check it.
+    #[serde(with = "serde_bytes")]
+    pub content: Vec<u8>,
     pub credential_required: bool,
 }
 /// The tool's stdout and stderr as its session scrubbed them, and the use-ledger record of an
@@ -235,6 +238,7 @@ impl ProxyServer {
                     &mut stream,
                     &ProxyEvent::Use(ProxyUse {
                         request: pending.request,
+                        content: pending.content,
                         credential_required: pending.credential_required,
                     }),
                 )
