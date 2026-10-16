@@ -12,6 +12,7 @@ use rtk_identity::{
 };
 use rtk_proto::{Admitter, CeremonyConfirmation, RevocationTarget, Signed};
 use rtk_types::{DeviceId, Outcome, ProposalId, Seq, Timestamp};
+use serde::{Deserialize, Serialize};
 
 use crate::identity_ops::IdentityDecision;
 use crate::store::kind;
@@ -40,7 +41,16 @@ pub enum IdentityOutcome {
 /// A confirmed decision whose remaining steps need the sequencer.
 enum Confirmed {
     Done(IdentityOutcome),
-    Recover(Vec<DeviceId>),
+    Pending(Action),
+}
+
+/// The sequencer steps a confirmed decision authorized. They are kept, with the confirmation
+/// that authorized them, until they complete, so a failure part-way is retried with the same
+/// confirmation instead of leaving the decision spent and its work undone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Action {
+    /// Remove the lost devices and announce the replacement, as proposed at the given time.
+    Recover(Vec<DeviceId>, Timestamp),
     Bind(
         Box<rtk_proto::SignedControllerStatement>,
         rtk_identity::BindingEvidence,
@@ -51,11 +61,19 @@ enum Confirmed {
     ),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Authorized {
+    confirmation: Signed<CeremonyConfirmation>,
+    action: Action,
+}
+
 impl Endpoint {
     /// Complete the identity proposal `proposal` with the human's ceremony confirmation (§20.1).
     /// The confirmation must sign the digest of exactly this library's rendering, come from an
     /// active device of this principal on a separated channel, within the proposal's lifetime;
-    /// then the decision is carried out and the proposal is spent.
+    /// then the decision is carried out, and the proposal is spent once the steps it authorized
+    /// have completed at the sequencer. Steps that failed resume when the same confirmation is
+    /// presented again, even after the proposal's lifetime.
     pub async fn confirm_identity(
         &self,
         client: &BrokerClient,
@@ -64,6 +82,15 @@ impl Endpoint {
     ) -> Result<IdentityOutcome> {
         let confirmed = self
             .run_changed(move |ctx| {
+                let authorized = ctx
+                    .tx
+                    .get::<Authorized>(kind::IDENTITY_AUTHORIZED, proposal.as_bytes())?;
+                // Steps this confirmation already authorized resume where they stopped.
+                if let Some(authorized) = &authorized
+                    && authorized.confirmation == confirmation
+                {
+                    return Ok(Confirmed::Pending(authorized.action.clone()));
+                }
                 let pending = crate::ceremony::pending(ctx.tx, proposal)?
                     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                 let TypedDecision::Identity(decision) = crate::ceremony::decision(&pending)? else {
@@ -97,13 +124,18 @@ impl Endpoint {
                     }
                     IdentityDecision::Recover { lost_devices, .. } => {
                         replacement(ctx, &lost_devices)?;
-                        Confirmed::Recover(lost_devices)
+                        Confirmed::Pending(Action::Recover(
+                            lost_devices,
+                            confirmation.statement.confirmed_at,
+                        ))
                     }
                     IdentityDecision::BindKey {
                         statement,
                         evidence,
-                    } => Confirmed::Bind(statement, evidence),
-                    IdentityDecision::RevokeKey { key, proof, .. } => Confirmed::Revoke(key, proof),
+                    } => Confirmed::Pending(Action::Bind(statement, evidence)),
+                    IdentityDecision::RevokeKey { key, proof, .. } => {
+                        Confirmed::Pending(Action::Revoke(key, proof))
+                    }
                     // Replacing a device's key in place needs the endpoint's signing key, its
                     // broker session certificate and its MLS leaf in every space to change
                     // together, which this build cannot do.
@@ -111,21 +143,57 @@ impl Endpoint {
                         return Err(Outcome::CapabilityAbsent.into());
                     }
                 };
-                ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
-                Ok(confirmed)
+                match confirmed {
+                    Confirmed::Done(_) => {
+                        ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                        Ok(confirmed)
+                    }
+                    // A decision already authorized keeps the steps it authorized first; the
+                    // proposal stays until they complete.
+                    Confirmed::Pending(_) if authorized.is_some() => Ok(Confirmed::Pending(
+                        authorized
+                            .map(|authorized| authorized.action)
+                            .ok_or(SdkError::Outcome(Outcome::NotFound))?,
+                    )),
+                    Confirmed::Pending(action) => {
+                        ctx.tx.put(
+                            kind::IDENTITY_AUTHORIZED,
+                            proposal.as_bytes(),
+                            &Authorized {
+                                confirmation,
+                                action: action.clone(),
+                            },
+                        )?;
+                        Ok(Confirmed::Pending(action))
+                    }
+                }
             })
             .await?;
-        match confirmed {
-            Confirmed::Done(outcome) => Ok(outcome),
-            Confirmed::Recover(lost) => self.replace_lost_devices(client, lost).await,
-            Confirmed::Bind(statement, evidence) => Ok(IdentityOutcome::Bound(
-                self.bind_external_key(client, *statement, evidence).await?,
-            )),
-            Confirmed::Revoke(key, proof) => {
-                self.revoke_external_key(client, key, proof).await?;
-                Ok(IdentityOutcome::Revoked)
+        let action = match confirmed {
+            Confirmed::Done(outcome) => return Ok(outcome),
+            Confirmed::Pending(action) => action,
+        };
+        let outcome = match action {
+            Action::Recover(lost, proposed_at) => {
+                self.replace_lost_devices(client, lost, proposed_at).await?
             }
-        }
+            Action::Bind(statement, evidence) => {
+                IdentityOutcome::Bound(self.bind_external_key(client, *statement, evidence).await?)
+            }
+            Action::Revoke(key, proof) => {
+                self.revoke_external_key(client, key, proof).await?;
+                IdentityOutcome::Revoked
+            }
+        };
+        // The sequencer has the result: the authorized steps are complete and the decision is
+        // spent.
+        self.run_changed(move |ctx| {
+            ctx.tx
+                .delete(kind::IDENTITY_AUTHORIZED, proposal.as_bytes())?;
+            ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())
+        })
+        .await?;
+        Ok(outcome)
     }
 
     /// The first loss case of §4.6: this surviving device removes the lost devices
@@ -137,6 +205,7 @@ impl Endpoint {
         &self,
         client: &BrokerClient,
         lost: Vec<DeviceId>,
+        proposed_at: Timestamp,
     ) -> Result<IdentityOutcome> {
         let principal = self.run(|ctx| ctx.principal()).await?;
         for device in &lost {
@@ -192,7 +261,8 @@ impl Endpoint {
                         removed_device: lost.first().copied(),
                         org: Some(identity.credential.statement.org),
                         controller_set: None,
-                        proposed_at: ctx.now,
+                        // The confirmation's time, so a retried announcement is the same event.
+                        proposed_at,
                     },
                     ctx.inner.keys.signing(),
                 )?)

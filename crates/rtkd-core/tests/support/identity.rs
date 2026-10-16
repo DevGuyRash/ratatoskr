@@ -134,3 +134,45 @@ pub async fn install(
     let d = api::Api::start(dir.path(), runtime.clone()).await;
     (runtime, d)
 }
+
+/// A posture for `device`, as the org's classifier declares it: its controller keys held apart
+/// from the agent host, so a ceremony confirmed on it is separated.
+pub fn posture(
+    f: &Fixture,
+    principal: rtk_types::PrincipalId,
+    device: rtk_types::DeviceId,
+    controllers: &rtk_proto::ControllerSet,
+    now: rtk_types::Timestamp,
+) -> Signed<rtk_sdk::MemberPosture> {
+    let root = &f
+        .shared_keys
+        .iter()
+        .find(|(name, _)| *name == "daemon-org-root")
+        .unwrap()
+        .1;
+    Signed::sign(
+        rtk_sdk::MemberPosture {
+            principal,
+            device,
+            generation: rtk_types::Generation(1),
+            at: now,
+            expires: now.saturating_add(rtk_types::DurationMs::from_days(1)),
+            declaration: rtk_policy::MemberDeclaration {
+                controller_separation: rtk_types::ControllerSeparation::Cc1,
+                ..Default::default()
+            },
+            controllers: controllers
+                .keys()
+                .iter()
+                .cloned()
+                .map(|key| rtk_sdk::ControllerLocation {
+                    key,
+                    separation: rtk_types::ControllerSeparation::Cc1,
+                    on_agent_host: false,
+                })
+                .collect(),
+        },
+        root,
+    )
+    .unwrap()
+}

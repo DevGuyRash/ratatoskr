@@ -10,7 +10,9 @@ mod identity;
 #[path = "support/governance.rs"]
 mod support;
 
-use identity::{confirmation, enroll, install, new_device, proposed, reported};
+use identity::{
+    confirmation, enroll, install, new_device, new_device_with_key, posture, proposed, reported,
+};
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
 use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
@@ -638,9 +640,7 @@ async fn a_surviving_device_replaces_a_lost_one_in_an_objection_window() {
                     capability,
                     deadline: endpoint.now().saturating_add(DurationMs::from_mins(10)),
                     parent: None,
-                    audience: rtk_proto::Audience::Principals(
-                        [f.members[1].principal()].into(),
-                    ),
+                    audience: rtk_proto::Audience::Principals([f.members[1].principal()].into()),
                     wake: rtk_types::WakeLevel::Normal,
                     wake_targets: [f.members[1].principal()].into(),
                 },
@@ -1272,5 +1272,108 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
     assert_eq!(actions.len(), 1);
     assert!(actions[0].contains(&loosening), "{actions:?}");
     a.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_decision_whose_step_failed_completes_when_retried() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    // A linked device of the principal proposes binding an external key.
+    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    let now = d_runtime.endpoint().now();
+    let controllers = f.members[0].endpoint().controller_set().await.unwrap();
+    d_runtime
+        .endpoint()
+        .record_posture(posture(
+            &f,
+            principal,
+            d_runtime.device(),
+            &controllers,
+            now,
+        ))
+        .await
+        .unwrap();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(77), KeyClass::Controller);
+    let material = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let id: ControllerKeyId = material.id().unwrap().into();
+    let expiry = now.saturating_add(DurationMs::from_days(1));
+    let attestation = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        material.clone(),
+        now,
+        expiry,
+        &f.working,
+        &external,
+        None,
+    )
+    .unwrap();
+    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: material,
+                validity_start: now,
+                expiry,
+                status_sources: vec![],
+            }),
+            signed_at: now,
+        },
+        &[&f.working, &f.recovery],
+    )
+    .unwrap();
+    let proposal = proposed(
+        d.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&statement).unwrap(),
+            evidence: Rce::new(&attestation.evidence(None, None)).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    let confirm = ConfirmRequest {
+        secret_grants: vec![],
+        confirmation: Some(confirmation(&d, d_runtime.endpoint(), &d_key, proposal).await),
+        proposal,
+    };
+
+    // The human confirms, but the device holds no fresh KT head yet, so the binding cannot be
+    // journaled: the decision is authorized and its work is not done.
+    reported(
+        d.call::<ops::Confirm>(&confirm).await,
+        Outcome::PolicyInputStale,
+    );
+
+    // Once the input arrives, the same confirmation completes what it authorized; after that
+    // the decision is spent.
+    let mut feeds = f.feeds.clone();
+    feeds.kt_at = Some(d_runtime.endpoint().now());
+    d_runtime
+        .endpoint()
+        .apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
+        .await
+        .unwrap();
+    reported(
+        d.call::<ops::Confirm>(&confirm).await,
+        Outcome::DurablyQueued,
+    );
+    let bound = api::completed(
+        d.call::<ops::KeyList>(&PrincipalPageRequest {
+            principal,
+            cursor: None,
+            limit: 10,
+        })
+        .await,
+    )
+    .items;
+    assert!(bound.iter().any(|key| key.key == id && !key.revoked));
+    reported(d.call::<ops::Confirm>(&confirm).await, Outcome::NotFound);
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
     f.close().await;
 }

@@ -121,6 +121,8 @@ pub(crate) mod kind {
     pub const RECOVERY_REQUESTED: &str = "recovery-requested";
     /// Recovery codes released to a native client, sealed to its key, by proposal.
     pub const RECOVERY_HANDOFF: &str = "recovery-handoff";
+    /// Confirmed identity decisions whose sequencer steps have not completed, by proposal.
+    pub const IDENTITY_AUTHORIZED: &str = "identity-authorized";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
     /// Metadata for capabilities issued through the governance surface.

@@ -12,7 +12,7 @@ mod identity;
 mod support;
 
 use identity::{
-    confirmation, enroll, install, new_device, new_device_with_key, proposed, reported,
+    confirmation, enroll, install, new_device, new_device_with_key, posture, proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -334,48 +334,6 @@ async fn an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_o
     a.close().await;
     drop(d_runtime);
     f.close().await;
-}
-
-/// A posture for `device`, as the org's classifier declares it: its controller keys held apart
-/// from the agent host, so a ceremony confirmed on it is separated.
-fn posture(
-    f: &Fixture,
-    principal: PrincipalId,
-    device: DeviceId,
-    controllers: &ControllerSet,
-    now: rtk_types::Timestamp,
-) -> Signed<rtk_sdk::MemberPosture> {
-    let root = &f
-        .shared_keys
-        .iter()
-        .find(|(name, _)| *name == "daemon-org-root")
-        .unwrap()
-        .1;
-    Signed::sign(
-        rtk_sdk::MemberPosture {
-            principal,
-            device,
-            generation: rtk_types::Generation(1),
-            at: now,
-            expires: now.saturating_add(DurationMs::from_days(1)),
-            declaration: rtk_policy::MemberDeclaration {
-                controller_separation: rtk_types::ControllerSeparation::Cc1,
-                ..Default::default()
-            },
-            controllers: controllers
-                .keys()
-                .iter()
-                .cloned()
-                .map(|key| rtk_sdk::ControllerLocation {
-                    key,
-                    separation: rtk_types::ControllerSeparation::Cc1,
-                    on_agent_host: false,
-                })
-                .collect(),
-        },
-        root,
-    )
-    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
