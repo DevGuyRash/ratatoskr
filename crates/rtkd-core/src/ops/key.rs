@@ -74,6 +74,29 @@ pub async fn dispatch(
             } else {
                 Vec::new()
             };
+            let mut bindings = bindings;
+            if input.principal == runtime.principal() {
+                // Bindings this principal's identity journal installed (§4.11).
+                for binding in endpoint.external_bindings().await.map_err(domain)? {
+                    if bindings
+                        .iter()
+                        .any(|(held, _, _)| &held.key == binding.key())
+                    {
+                        continue;
+                    }
+                    bindings.push((
+                        rtk_proto::RoleBinding {
+                            role: binding.role(),
+                            key: binding.key().clone(),
+                            validity_start: binding.validity_start(),
+                            expiry: binding.expiry(),
+                            status_sources: binding.status_sources().to_vec(),
+                        },
+                        binding.revoked_at().is_some(),
+                        binding.status_high_water(),
+                    ));
+                }
+            }
             for material in set.keys() {
                 let matching = bindings
                     .iter()
