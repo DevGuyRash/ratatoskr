@@ -304,17 +304,20 @@ where
     };
     let mut pending = None;
     if actor.exists()
-        && let Err(error) = actor.expire_content().await
+        && let Err(error) = actor.expire_content(None).await
     {
         tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "retention startup refused");
     }
+    let period = std::time::Duration::from_secs(1);
+    let mut retention = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let idle = if actor.exists() { IDLE } else { PHANTOM_IDLE };
         let command = match pending.take() {
             Some(command) => Some(command),
             None => tokio::select! {
                 command = rx.recv() => command,
-                () = tokio::time::sleep(std::time::Duration::from_secs(1)), if actor.exists() => Some(Command::RetentionTick),
+                _ = retention.tick(), if actor.exists() => Some(Command::RetentionTick),
                 () = tokio::time::sleep(idle), if actor.idle() => None,
             },
         };
@@ -357,7 +360,8 @@ where
                     _ => break,
                 }
             }
-            let result = match actor.expire_content().await {
+            let targets = requests.iter().map(|(_, seq)| *seq).collect();
+            let result = match actor.expire_content(Some(targets)).await {
                 Ok(()) => actor.deliver_batch(&requests).await,
                 Err(error) => Err(error),
             };
@@ -834,7 +838,7 @@ where
         }
         match command {
             Command::RetentionTick => {
-                let result = self.expire_content().await;
+                let result = self.expire_content(None).await;
                 let _ = self.fenced(result).await;
             }
             Command::SecretRevocation {

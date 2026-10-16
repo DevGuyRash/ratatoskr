@@ -16,6 +16,7 @@ use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 on_both! {
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
     automatic_time_triggers_retain_checkable_proofs => automatic_time_burn;
+    automatic_time_burns_publish_during_continuous_space_activity => busy_time_burn;
     send_commit_ambiguity_is_typed_and_retries_preserve_the_result => send_commit_ambiguity;
     acknowledged_queues_remain_bounded_across_batches_and_restart => acknowledged_queues;
     two_clients_send_and_receive_in_order_with_dedup => send_receive_in_order;
@@ -1399,6 +1400,84 @@ async fn send_commit_ambiguity(env: Env) {
 
 /// The production maintenance path emits an independently checkable time authorization and
 /// serves it in the native journal feed; no explicit burn request is sent (PRD §8.4–§8.6).
+/// PRD §8.4–§8.5: activity that reads past an already delivered message must not
+/// postpone its global time burn by continually restarting the maintenance timer.
+async fn busy_time_burn(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"busy-space expiry", |header| {
+        header.burn_class = rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+                after: DurationMs::from_secs(5),
+            }]),
+            hide_until_floor: false,
+        };
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"busy-space expiry"))
+            .await,
+    )
+    .unwrap();
+    let target = accepted.annotation.statement.message_ref();
+    items_through(&mut owner, target.seq.0, WAIT).await;
+    clock.advance(DurationMs::from_secs(5));
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut reads = 0;
+    while tokio::time::Instant::now() < until {
+        // This traffic keeps the actor active without requesting the expired message.
+        owner
+            .call(&rtk_proto::CursorRead {
+                space,
+                after: target.seq,
+                max: 1,
+            })
+            .await;
+        reads += 1;
+    }
+    assert!(reads > 1);
+    let response = owner
+        .call_frame(Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: "burn.sync".into(),
+            corr: 900,
+            body: rtk_codec::to_vec(
+                &Signed::sign(
+                    rtk_broker::burn_feed::Query {
+                        space,
+                        after: 0,
+                        nonce: [35; 32],
+                    },
+                    &id.key,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        })
+        .await;
+    let signed: Signed<rtk_broker::burn_feed::Page> =
+        rtk_codec::from_slice(&response.body).unwrap();
+    let page = signed.verify(&broker.key).unwrap();
+    assert!(
+        page.entries.iter().any(|entry| {
+            rtk_broker::burn_feed::proof(entry.body())
+                .unwrap()
+                .is_some_and(|(proof, _)| proof.statement.seq == target.seq)
+        }),
+        "global expiry must publish while the space remains active"
+    );
+    owner.close().await;
+    broker.stop().await;
+}
+
 async fn automatic_time_burn(env: Env) {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let broker = env

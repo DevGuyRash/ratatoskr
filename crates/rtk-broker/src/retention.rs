@@ -10,7 +10,12 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    pub(super) async fn expire_content(&mut self) -> BrokerResult<()> {
+    /// A handoff checks only its requested rows; maintenance visits the full retained log.
+    /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
+    pub(super) async fn expire_content(
+        &mut self,
+        targets: Option<BTreeSet<Seq>>,
+    ) -> BrokerResult<()> {
         if !self.exists() {
             return Ok(());
         }
@@ -24,15 +29,33 @@ where
             .transpose()?;
 
         let mut from = Seq(1);
+        let mut requested = targets.map(BTreeSet::into_iter);
         // Each page is bounded. The space actor owns the full scan so sends, delivery and
         // burns cannot interleave between a decision and its journal-first commit.
         loop {
-            let page = shared
-                .journals
-                .primary
-                .read_space_from(self.space, from, 128)
-                .await?;
+            let page = match requested.as_mut() {
+                Some(requested) => {
+                    let Some(seq) = requested.next() else { break };
+                    let mut page = shared
+                        .journals
+                        .primary
+                        .read_space_from(self.space, seq, 1)
+                        .await?;
+                    page.retain(|item| item.seq == seq);
+                    page
+                }
+                None => {
+                    shared
+                        .journals
+                        .primary
+                        .read_space_from(self.space, from, 128)
+                        .await?
+                }
+            };
             if page.is_empty() {
+                if requested.is_some() {
+                    continue;
+                }
                 break;
             }
             for item in page {
