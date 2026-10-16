@@ -220,7 +220,7 @@ impl Publisher {
             })
             .await?;
             let mut request = format!("old {}\n", old.size).into_bytes();
-            for node in proof.chunks_exact(32) {
+            for node in proof.as_chunks::<32>().0 {
                 request.extend_from_slice(data_encoding::BASE64.encode(node).as_bytes());
                 request.push(b'\n');
             }
