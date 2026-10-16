@@ -99,17 +99,17 @@ pub async fn dispatch(
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
         },
-        // A sequenced budget is spent only through a spend-register reservation whose winner the
-        // custodian verifies under the space sequencer's key; resolving a sealed register is
-        // endpoint-only (§6.13) and nothing in this build signs such a winner, so sequenced
-        // budgets are refused at creation and here (an absent optional capability, §23.4).
+        // A spend register is written only by the secret's recipient custodians, each reserving
+        // the next slot before its own use (§6.13, §7.11 `sequenced`): the custodian signs its
+        // reservation for a use that passed every check, and `rtk run` publishes it. A
+        // reservation composed by a caller is not a write the register admits.
         Request::SecretReserve(_) => {
             context.endpoint()?;
             crate::api::reported(
                 operation,
-                Outcome::CapabilityAbsent,
+                Outcome::PolicyDenied,
                 None,
-                Some(SEQUENCED_ABSENT),
+                Some("a spend register is written only by recipient custodians before their uses"),
             )
         }
         // §7.11 changes a secret's policy only by rotation (a new generation with a new value)
@@ -127,9 +127,6 @@ pub async fn dispatch(
         _ => Err(Error::malformed("secret operation mismatch")),
     }
 }
-
-const SEQUENCED_ABSENT: &str =
-    "sequenced secret budgets (secret.budget.sequenced) are not built in this daemon";
 
 /// `secret.relay` (§7.11): the relayer must be a recipient holding `secret:share` under fresh
 /// authority, and the creator's policy must be relayable to the target from its depth. The
@@ -527,9 +524,12 @@ fn policy_from_input(
             slices: Vec::new(),
             carry: None,
         },
-        rtk_api::dto::SecretBudgetInput::Sequenced { .. } => {
-            return Err(Error::refused(Outcome::CapabilityAbsent, SEQUENCED_ABSENT));
-        }
+        rtk_api::dto::SecretBudgetInput::Sequenced { uses } => BudgetPolicy {
+            mode: BudgetMode::Sequenced,
+            count: Some(*uses),
+            slices: Vec::new(),
+            carry: None,
+        },
         rtk_api::dto::SecretBudgetInput::Partitioned { uses, slices } => BudgetPolicy {
             mode: BudgetMode::Partitioned,
             count: Some(*uses),
@@ -1474,7 +1474,7 @@ async fn confirm_reveal(
                 accept: rtk_custodian::protocol::AcceptFacts {
                     creator_root: record.creator.root,
                     space: record.space,
-                    sequencer: None,
+                    sequencer: Some(endpoint.endpoint().secret_sequencer_key()),
                     twin_of: None,
                     origin: rtk_proto::IngestOrigin::Import,
                     relay_signers: Vec::new(),

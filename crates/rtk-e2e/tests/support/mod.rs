@@ -143,7 +143,16 @@ impl Daemon {
         Self::resume_binary(state, executable).await
     }
     pub async fn resume_binary(state: tempfile::TempDir, executable: PathBuf) -> Self {
-        let (process, client, authorization) = Self::launch(state.path(), &executable, None).await;
+        Self::resume_binary_with_failpoints(state, executable, None).await
+    }
+    /// Start with failpoints configured (§15.4 fault injection) until the next restart.
+    pub async fn resume_binary_with_failpoints(
+        state: tempfile::TempDir,
+        executable: PathBuf,
+        failpoints: Option<&str>,
+    ) -> Self {
+        let (process, client, authorization) =
+            Self::launch(state.path(), &executable, failpoints).await;
         Self {
             state,
             process: Some(process),

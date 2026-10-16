@@ -876,6 +876,193 @@ async fn a_revoked_secret_stops_later_runs_postgres() {
     revoke_then_run(common::Backend::Postgres, true).await;
 }
 
+/// One use of the pinned credential through `rtk run`: the daemon's response.
+#[cfg(target_os = "linux")]
+async fn use_once(
+    fixture: &secret::Fixture,
+    handle: rtk_types::SecretHandleId,
+) -> serde_json::Value {
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    response
+}
+#[cfg(target_os = "linux")]
+fn ran(response: &serde_json::Value) -> bool {
+    response["reply"]["result"]["exit"] == 0
+}
+
+/// A fixture holding an activated secret with a sequenced budget of `uses`.
+#[cfg(target_os = "linux")]
+async fn sequenced_fixture(
+    backend: common::Backend,
+    canary: &Canary,
+    uses: u64,
+    failpoints: Option<&str>,
+) -> (secret::Fixture, rtk_types::SecretHandleId) {
+    let fixture = secret::Fixture::with_failpoints(backend, canary, failpoints).await;
+    let (handle, proposal) = fixture
+        .import_with(canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "sequenced", "uses": uses});
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    (fixture, handle)
+}
+
+/// §7.11 `sequenced`, §6.13 spend registers: each use first wins the next slot of the creating
+/// space's spend register; the custodian's verified replay of the space survives a restart; the
+/// count is exact; and a reservation composed by a caller is no spend-register write.
+#[cfg(target_os = "linux")]
+async fn sequenced_budget(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let (mut fixture, handle) = sequenced_fixture(backend, &canary, 2, None).await;
+    let response = use_once(&fixture, handle).await;
+    assert!(
+        ran(&response),
+        "first sequenced use: {response}; daemon diagnostics: {}",
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+    );
+    assert_eq!(fixture.api.authorized(), 1);
+    // After a restart the custodian continues from the prefix it verified and anchored.
+    fixture.restart(None).await;
+    let response = use_once(&fixture, handle).await;
+    assert!(ran(&response), "second sequenced use: {response}");
+    assert_eq!(fixture.api.authorized(), 2);
+    let response = use_once(&fixture, handle).await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-budget-exhausted",
+        "third sequenced use: {response}"
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        2,
+        "an exhausted register sends nothing"
+    );
+    let reserve = fixture
+        .daemon
+        .call::<ops::SecretReserve>(&SecretReserveRequest {
+            reservation: rtk_proto::ReserveRequest {
+                space: fixture.up.solo.space,
+                register: format!("secret-spend/{handle}"),
+                handle,
+                slot: 2,
+                uses: 1,
+                if_seq: None,
+            },
+        })
+        .await;
+    assert!(
+        matches!(
+            reserve.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "caller reservation: {:?}",
+        reserve.reply
+    );
+    secret::scan_endpoint(
+        &scanner,
+        fixture.daemon.process.as_ref().unwrap().child.id(),
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequenced_budget_is_spent_only_through_won_reservations_sqlite() {
+    sequenced_budget(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequenced_budget_is_spent_only_through_won_reservations_postgres() {
+    sequenced_budget(common::Backend::Postgres).await;
+}
+
+/// §7.11 `sequenced`: "A custodian that cannot reach the sequencer does not use the secret
+/// (`secret-budget-unreachable`)." Here the reservation is never sequenced.
+#[cfg(target_os = "linux")]
+async fn sequenced_unreachable(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let (mut fixture, handle) =
+        sequenced_fixture(backend, &canary, 2, Some("secret.reserve.publish=error")).await;
+    let response = use_once(&fixture, handle).await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-budget-unreachable",
+        "unreachable sequencer: {response}"
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        0,
+        "nothing is sent without a won slot"
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_sequencer_stops_sequenced_uses_sqlite() {
+    sequenced_unreachable(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_sequencer_stops_sequenced_uses_postgres() {
+    sequenced_unreachable(common::Backend::Postgres).await;
+}
+
+/// §7.11 `sequenced`, spec 07 §3.5: two uses race for the last slot. Each holds its signed
+/// reservation a moment before publishing it, so both reserve against the same register state;
+/// the space's order makes one the winner, and the other, learning that only from its
+/// custodian's replay, finds the budget exhausted. Nothing is spent twice.
+#[cfg(target_os = "linux")]
+async fn sequenced_race(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let (mut fixture, handle) = sequenced_fixture(
+        backend,
+        &canary,
+        1,
+        Some("secret.reserve.publish=sleep(2000)"),
+    )
+    .await;
+    let (first, second) = tokio::join!(use_once(&fixture, handle), use_once(&fixture, handle));
+    let (won, lost) = match (ran(&first), ran(&second)) {
+        (true, false) => (first, second),
+        (false, true) => (second, first),
+        _ => panic!("exactly one use wins the last slot: {first} / {second}"),
+    };
+    assert_eq!(won["reply"]["result"]["exit"], 0, "{won}");
+    assert_eq!(
+        lost["reply"]["outcome"], "secret-budget-exhausted",
+        "the losing use: {lost}"
+    );
+    assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_sequenced_slot_is_won_once_sqlite() {
+    sequenced_race(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_sequenced_slot_is_won_once_postgres() {
+    sequenced_race(common::Backend::Postgres).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_run_secret_routes_only_to_the_pinned_api_sqlite() {

@@ -29,6 +29,14 @@ pub struct Fixture {
 }
 impl Fixture {
     pub async fn new(backend: Backend, canary: &Canary) -> Self {
+        Self::with_failpoints(backend, canary, None).await
+    }
+    /// A fixture whose daemon runs with failpoints until its first restart.
+    pub async fn with_failpoints(
+        backend: Backend,
+        canary: &Canary,
+        failpoints: Option<&str>,
+    ) -> Self {
         let env = Env::new(backend).await.expect("PostgreSQL is required");
         let api = CredentialApi::start(&env.ca, canary.value()).await;
         let other = CredentialApi::start(&env.ca, canary.value()).await;
@@ -116,7 +124,7 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let daemon = Daemon::resume_binary(state, binary.clone()).await;
+        let daemon = Daemon::resume_binary_with_failpoints(state, binary.clone(), failpoints).await;
         let up = completed(
             daemon
                 .call::<ops::Up>(&UpRequest {
@@ -202,14 +210,21 @@ impl Fixture {
             Some(spec) => self.daemon.restart_with_failpoints(spec).await,
             None => self.daemon.restart().await,
         }
-        let up = completed(
-            self.daemon
-                .call::<ops::Up>(&UpRequest {
-                    broker: Some(self.remote.clone()),
-                    display_name: None,
-                })
-                .await,
-        );
+        let response = self
+            .daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: Some(self.remote.clone()),
+                display_name: None,
+            })
+            .await;
+        if !matches!(response.reply, Reply::Completed { .. }) {
+            panic!(
+                "restart Up: {:?}; daemon diagnostics: {}",
+                response.reply,
+                String::from_utf8_lossy(&self.daemon.process.as_ref().unwrap().stderr())
+            );
+        }
+        let up = completed(response);
         assert_eq!(up.principal, self.up.principal);
     }
     /// The confirming device also holds the recovery controller, so it signs with both keys.

@@ -69,7 +69,10 @@ mod implementation {
     };
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::{
-        protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
+        protocol::{
+            AcceptFacts, GateAnswer, GateCall, GateFacts, ReserveProgress, ReserveProofBody,
+            ReserveProofItem, UseAnswer, UseCall,
+        },
         sidecar::{HttpOutput, HttpUse},
     };
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
@@ -90,6 +93,8 @@ mod implementation {
         time::Duration,
     };
     const WAIT: Duration = Duration::from_secs(30);
+    /// Reservations one use makes before it gives up on a contended spend register.
+    const RESERVE_ROUNDS: usize = 8;
 
     fn random_id() -> RequestId {
         let mut bytes = [0; 16];
@@ -102,6 +107,7 @@ mod implementation {
 
     struct Binding {
         endpoint: rtk_sdk::Endpoint,
+        peer: crate::custody::CustodianPeer,
         state: PathBuf,
         record: crate::secret_state::Record,
         clause: UseClause,
@@ -196,6 +202,208 @@ mod implementation {
                 .await
                 .map(|_| ())
         }
+        /// §7.11 `sequenced`: before a use, win the next slot of the creating space's spend
+        /// register (§6.13). The custodian runs the use's every check, signs its reservation and
+        /// decides the winner from its own verified replay of the space; this endpoint only
+        /// carries the sealed write and the space's messages, and the broker learns nothing.
+        /// `Some` is the custodian's refusal of the use; a sequencer this endpoint cannot reach
+        /// is `secret-budget-unreachable`, and no free slot `secret-budget-exhausted`.
+        async fn reserve(
+            &self,
+            call: &UseCall,
+            client: &rtk_sdk::BrokerClient,
+        ) -> Result<Option<UseAnswer>> {
+            match self
+                .peer
+                .gate(GateCall::PreflightReserve(Box::new(call.clone())))
+                .await?
+            {
+                // This use's winner, or its bound attempt, is already held in custody.
+                GateAnswer::Done => return Ok(None),
+                GateAnswer::Use(answer) if answer.reserve.is_none() => return Ok(Some(answer)),
+                GateAnswer::Use(_) => {}
+                GateAnswer::Refused(outcome) => {
+                    return Err(Error::refused(outcome, "sequenced use preflight"));
+                }
+                _ => return Err(Error::malformed("sequenced use preflight")),
+            }
+            let passport = &call.passport;
+            let mut progress = match self
+                .peer
+                .gate(GateCall::ReserveStatus {
+                    passport: passport.clone(),
+                })
+                .await?
+            {
+                GateAnswer::ReserveProgress(progress) => progress,
+                GateAnswer::Refused(outcome) => {
+                    return Err(Error::refused(outcome, "spend-register progress"));
+                }
+                _ => return Err(Error::malformed("spend-register progress")),
+            };
+            for _ in 0..RESERVE_ROUNDS {
+                // Sign against everything this endpoint already holds, then let the space's
+                // order decide; a lost race shows only in the custodian's replay.
+                let held = self
+                    .endpoint
+                    .space_info(self.record.space)
+                    .await
+                    .map_err(domain)?
+                    .cursor;
+                progress = self.replay(passport, progress, held).await?;
+                if progress.winner.is_some() {
+                    return Ok(None);
+                }
+                let proposal = match self
+                    .peer
+                    .gate(GateCall::PrepareReserve {
+                        passport: passport.clone(),
+                    })
+                    .await?
+                {
+                    GateAnswer::ReserveProposal(proposal) => proposal,
+                    GateAnswer::Refused(outcome) => {
+                        return Err(Error::refused(outcome, "spend-register reservation"));
+                    }
+                    _ => return Err(Error::malformed("spend-register reservation")),
+                };
+                let sequenced = self.publish_reservation(&proposal, client).await?;
+                progress = self.replay(passport, progress, sequenced).await?;
+                if progress.winner.is_some() {
+                    return Ok(None);
+                }
+            }
+            Err(Error::refused(
+                Outcome::SecretBudgetUnreachable,
+                "spend-register contention",
+            ))
+        }
+        /// Publish a custodian-signed reservation as an ordinary sealed `state` write and return
+        /// a sequence the space holds it by: its own, or, when this endpoint's register view saw a
+        /// conflicting write first, the space's position after it.
+        async fn publish_reservation(
+            &self,
+            proposal: &Signed<rtk_secrets::sealed_register::SpendProposal>,
+            client: &rtk_sdk::BrokerClient,
+        ) -> Result<rtk_types::Seq> {
+            let unreachable = || {
+                Error::refused(
+                    Outcome::SecretBudgetUnreachable,
+                    "the space sequencer did not sequence the reservation",
+                )
+            };
+            rtk_env::failpoint!("secret.reserve.publish").map_err(|_| unreachable())?;
+            let space = self.record.space;
+            let info = self.endpoint.space_info(space).await.map_err(domain)?;
+            let value = rtk_codec::to_vec(proposal).map_err(domain)?;
+            let intent =
+                rtk_proto::tagged_digest("ratatoskr.secret.spend-reservation/1", &(space, &value))
+                    .map_err(domain)?;
+            let key = RequestId::from_bytes(
+                intent[..16]
+                    .try_into()
+                    .map_err(|_| Error::malformed("reservation key"))?,
+            );
+            let outbox = self
+                .endpoint
+                .send_idempotent(
+                    rtk_sdk::Compose::new(
+                        space,
+                        info.main_thread,
+                        rtk_proto::Payload::State(rtk_proto::RegisterWrite {
+                            register: rtk_secrets::sealed_register::register_name(
+                                self.record.policy.handle,
+                            ),
+                            value,
+                            if_seq: proposal.statement.if_seq,
+                        }),
+                    ),
+                    key,
+                    intent,
+                )
+                .await
+                .map_err(|_| unreachable())?;
+            match client.wait_accepted(outbox, WAIT).await {
+                Ok(seq) => Ok(seq),
+                Err(error) if error.outcome() == Outcome::CasConflict => Ok(self
+                    .endpoint
+                    .space_info(space)
+                    .await
+                    .map_err(domain)?
+                    .cursor),
+                Err(_) => Err(unreachable()),
+            }
+        }
+        /// Carry the space's messages through `terminal` to the custodian, a bounded page at a
+        /// time. A message not yet held here is waited for, within the deadline.
+        async fn replay(
+            &self,
+            passport: &Signed<UseRequest>,
+            mut progress: ReserveProgress,
+            terminal: rtk_types::Seq,
+        ) -> Result<ReserveProgress> {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            while progress.through < terminal {
+                let page = self
+                    .endpoint
+                    .secret_spend_prefix(self.record.space, progress.through, terminal)
+                    .await
+                    .map_err(domain)?;
+                if page.is_empty() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Error::refused(
+                            Outcome::SecretBudgetUnreachable,
+                            "the space's messages before the reservation",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                let items = page
+                    .into_iter()
+                    .map(|item| ReserveProofItem {
+                        annotation: item.annotation,
+                        body: match item.body {
+                            rtk_sdk::secret_gate::SpendPrefixBody::Message {
+                                header,
+                                mut opening,
+                            } => ReserveProofBody::Message {
+                                header,
+                                opening: opening
+                                    .as_mut()
+                                    .map(|opening| std::mem::take(&mut **opening).into()),
+                            },
+                            rtk_sdk::secret_gate::SpendPrefixBody::Notice(encoded) => {
+                                ReserveProofBody::Notice(encoded.into())
+                            }
+                        },
+                    })
+                    .collect();
+                let previous = progress.through;
+                progress = match self
+                    .peer
+                    .gate(GateCall::ReplayReserve {
+                        passport: passport.clone(),
+                        terminal,
+                        items,
+                    })
+                    .await?
+                {
+                    GateAnswer::ReserveProgress(progress) => progress,
+                    GateAnswer::Refused(outcome) => {
+                        return Err(Error::refused(outcome, "spend-register proof"));
+                    }
+                    _ => return Err(Error::malformed("spend-register proof")),
+                };
+                if progress.through <= previous {
+                    return Err(Error::refused(
+                        Outcome::SecretBudgetUnreachable,
+                        "the spend-register proof did not progress",
+                    ));
+                }
+            }
+            Ok(progress)
+        }
     }
     struct ProxyEffect<'a> {
         binding: &'a Binding,
@@ -206,8 +414,8 @@ mod implementation {
         client: &'a rtk_sdk::BrokerClient,
         /// The proxy's pending request has its one decision: a permit or a refusal.
         decided: AtomicBool,
-        /// Why the gate refused a use it never sent, as the typed outcome.
-        refused: Mutex<Option<Outcome>>,
+        /// Why the gate refused a use it never sent: the typed outcome and its reason.
+        refused: Mutex<Option<(Outcome, &'static str)>>,
     }
     impl ExternalSystem for ProxyEffect<'_> {
         fn declaration(&self) -> ExternalDeclaration {
@@ -238,14 +446,18 @@ mod implementation {
                 .await
             {
                 Ok(call) => call,
-                Err(error) => {
-                    self.decided.store(true, Ordering::SeqCst);
-                    let _ = self.proxy.refuse(error.outcome()).await;
-                    *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(error.outcome());
-                    return CallResult::NotSent;
-                }
+                Err(error) => return self.not_sent(error).await,
             };
+            // A sequenced use wins its slot before the tool's pending request gets its one
+            // decision: the custodian's use, or this refusal.
+            if self.binding.record.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced
+            {
+                match self.binding.reserve(&call, self.client).await {
+                    Ok(None) => {}
+                    Ok(Some(answer)) => return self.refused_use(answer).await,
+                    Err(error) => return self.not_sent(error).await,
+                }
+            }
             self.decided.store(true, Ordering::SeqCst);
             let reply = self.proxy.authorize(call).await;
             let answer = match reply {
@@ -279,6 +491,37 @@ mod implementation {
         }
         async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
             LookupAnswer::Unknown
+        }
+    }
+    impl ProxyEffect<'_> {
+        /// The gate refuses a use it never sent; the run reports this typed outcome.
+        async fn not_sent(&self, error: Error) -> CallResult {
+            self.decided.store(true, Ordering::SeqCst);
+            let _ = self.proxy.refuse(error.outcome()).await;
+            *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some((
+                error.outcome(),
+                error.context().unwrap_or("secret effect gate"),
+            ));
+            CallResult::NotSent
+        }
+        /// The custodian refused the use before performing it, and recorded why.
+        async fn refused_use(&self, answer: UseAnswer) -> CallResult {
+            self.decided.store(true, Ordering::SeqCst);
+            let outcome = match &answer.result {
+                UseResult::Refused(outcome) => outcome.clone(),
+                UseResult::Done { .. } => Outcome::Malformed,
+            };
+            let _ = self.proxy.refuse(outcome).await;
+            let response = ExternalResponse {
+                status: None,
+                body: rtk_codec::to_vec(&answer).unwrap_or_default(),
+            };
+            if let Some(ledger) = answer.ledger
+                && self.binding.ledger(ledger, self.client).await.is_err()
+            {
+                return CallResult::Ambiguous(response);
+            }
+            CallResult::Refused(response)
         }
     }
 
@@ -395,10 +638,10 @@ mod implementation {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
-                return Err(Error::refused(
-                    refused.unwrap_or_else(|| error.outcome()),
-                    "secret effect runner",
-                ));
+                return Err(match refused {
+                    Some((outcome, reason)) => Error::refused(outcome, reason),
+                    None => Error::refused(error.outcome(), "secret effect runner"),
+                });
             }
         };
         match outcome {
@@ -482,14 +725,15 @@ mod implementation {
             .as_ref()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?
             .clone();
+        // Decide on current authority: a restarted endpoint refreshes it before its first use.
+        let client = endpoint.sequencer().await?;
+        client.refresh_authority().await.map_err(domain)?;
         endpoint
             .endpoint()
             .secret_gate_state(record.space, "secret:use".into())
             .await
             .and_then(|state| state.require())
             .map_err(domain)?;
-        let client = endpoint.sequencer().await?;
-        client.refresh_authority().await.map_err(domain)?;
         let executable = if Path::new(&input.command[0]).is_absolute() {
             PathBuf::from(&input.command[0])
         } else {
@@ -558,8 +802,8 @@ mod implementation {
             .await?;
         let run_id = random_id();
         let result = async {
-            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: None, twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters: BTreeMap::new(), enforcement: report.x.class };
+            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters: BTreeMap::new(), enforcement: report.x.class };
             let grant_call = binding.call(run_id, UseEffect::Internal, None).await?;
             match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
                 GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,

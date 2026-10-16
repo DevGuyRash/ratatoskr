@@ -638,16 +638,15 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
     daemon.stop().await;
 }
 
-/// Forms and budgets this daemon can never exercise are refused when the secret is created,
-/// with the PRD's outcome for an absent optional capability, and so are the operations that
-/// would need them.
+/// Forms this daemon can never exercise are refused when the secret is created, with the PRD's
+/// outcome for an absent optional capability, and so is an in-place policy edit. A spend register
+/// is written only by recipient custodians before their own uses (§6.13, §7.11), never by a
+/// caller's reservation.
 #[tokio::test]
 async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
-    let mut sequenced = import_metadata(&up);
-    sequenced.policy.budget = SecretBudgetInput::Sequenced { uses: 2 };
     let mut bound = import_metadata(&up);
     bound.policy.bound_uses.push(BoundUseInput {
         adapter: "acme-http".into(),
@@ -662,7 +661,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         executable_digest: [7; 32],
         arguments: Vec::new(),
     });
-    for metadata in [sequenced, bound, veiled] {
+    for metadata in [bound, veiled] {
         let response = daemon
             .client
             .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
@@ -692,7 +691,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
     assert!(matches!(
         reserved.reply,
         Reply::Reported {
-            outcome: Outcome::CapabilityAbsent,
+            outcome: Outcome::PolicyDenied,
             ..
         }
     ));
