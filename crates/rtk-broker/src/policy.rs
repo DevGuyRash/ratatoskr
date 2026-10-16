@@ -88,6 +88,8 @@ pub struct SpacePolicy {
     pub max_hops: u32,
     /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
+    /// The rotating send grant when floor mode is enabled (§6.6).
+    pub floor: Option<rtk_delivery::FloorControl>,
 }
 
 impl SpacePolicy {
@@ -136,6 +138,7 @@ impl SpacePolicy {
             card: None,
             max_hops: 8,
             budgets: BTreeMap::new(),
+            floor: None,
         }
     }
 

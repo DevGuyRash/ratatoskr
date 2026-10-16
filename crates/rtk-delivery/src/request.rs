@@ -35,7 +35,7 @@ pub fn validate_request_admission(a: RequestAdmission) -> Result<EffectClassific
     }
     Ok(a.classification)
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestState {
     Submitted,
     OperationallyClosed,
@@ -44,7 +44,7 @@ pub enum RequestState {
     Disputed,
     DisputeClosed,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CloseReason {
     Completed,
     Cancelled,
@@ -77,7 +77,7 @@ pub enum LifecycleEvent {
     ResolveDispute { at: Timestamp },
     Tick { now: Timestamp },
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestLifecycle {
     request_id: RequestId,
     generation: Generation,
@@ -118,6 +118,7 @@ impl RequestLifecycle {
     pub const fn state(&self) -> RequestState {
         self.state
     }
+    pub const fn accepted(&self) -> bool { self.acceptance.is_some() }
     pub const fn id(&self) -> RequestId {
         self.request_id
     }

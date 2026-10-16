@@ -6,11 +6,11 @@ use crate::error::{DeliveryError, Result};
 
 /// A monotone delegation constraint. The policy layer supplies the meaning; delivery preserves
 /// the set and refuses any attenuation that would remove a prior constraint.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Constraint(pub String);
 
 /// Accumulated inherited constraints for a request and its descendants.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InheritedConstraints(BTreeSet<Constraint>);
 
 impl InheritedConstraints {
@@ -47,7 +47,7 @@ impl InheritedConstraints {
 }
 
 /// Delegation constraints carried into the current hop.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DelegationChain {
     effective: InheritedConstraints,
 }
@@ -81,7 +81,7 @@ impl DelegationChain {
 }
 
 /// Per-step guarantees only: no workflow-wide exactly-once claim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WorkflowStepState {
     Pending,
     Executing,
@@ -91,14 +91,14 @@ pub enum WorkflowStepState {
     Cancelling,
     Compensated,
 }
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowStep {
     pub request: RequestId,
     pub effect_class: EffectClass,
     pub compensation: Option<RequestId>,
     pub dependencies: BTreeSet<RequestId>,
 }
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Workflow {
     steps: BTreeMap<RequestId, WorkflowStep>,
     states: BTreeMap<RequestId, WorkflowStepState>,

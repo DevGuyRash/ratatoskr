@@ -68,6 +68,11 @@ pub(crate) enum Command {
         local: bool,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
+    Floor {
+        caller: Caller,
+        change: crate::floor::FloorChange,
+        reply: oneshot::Sender<BrokerResult<crate::floor::FloorStatus>>,
+    },
     BudgetSettle {
         caller: Caller,
         settle: crate::wire::BudgetSettle,
@@ -408,6 +413,7 @@ where
 
 fn refuse(command: Command, error: BrokerError) {
     match command {
+        Command::Floor { reply, .. } => drop(reply.send(Err(error))),
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
@@ -773,7 +779,8 @@ where
 
     async fn handle(&mut self, mut command: Command) {
         let caller = match &mut command {
-            Command::BudgetSettle { caller, .. }
+            Command::Floor { caller, .. }
+            | Command::BudgetSettle { caller, .. }
             | Command::Create { caller, .. }
             | Command::Send { caller, .. }
             | Command::Commit { caller, .. }
@@ -838,6 +845,15 @@ where
                     }
                     Err(error) => Err(error),
                 };
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
+            Command::Floor {
+                caller,
+                change,
+                reply,
+            } => {
+                let result = self.change_floor(caller, change).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1349,6 +1365,15 @@ where
         }
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        if header.kind != Kind::Reaction
+            && self
+                .policy
+                .floor
+                .as_ref()
+                .is_some_and(|floor| !floor.allows(caller.principal, now))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let role_rights = self.policy.rights_of(caller.principal);
         let registry = &shared.registry;
@@ -2487,11 +2512,85 @@ where
         Ok(())
     }
 
+    async fn change_floor(
+        &mut self,
+        caller: Caller,
+        change: crate::floor::FloorChange,
+    ) -> BrokerResult<crate::floor::FloorStatus> {
+        use crate::floor::FloorAction;
+        self.member_write(&caller).await?;
+        let now = self.now();
+        let mut policy = self.policy.clone();
+        let admin = crate::policy::holds(&policy.rights_of(caller.principal), rights::ADMIN);
+        match change.action {
+            FloorAction::Enable if admin => {
+                if policy.floor.is_none() {
+                    policy.floor = Some(rtk_delivery::FloorControl::new());
+                }
+            }
+            FloorAction::Disable if admin => policy.floor = None,
+            FloorAction::Request => {
+                if !crate::policy::holds(&policy.rights_of(caller.principal), rights::SEND) {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                let floor = policy
+                    .floor
+                    .as_mut()
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
+                floor.request(caller.principal);
+            }
+            FloorAction::Grant { holder, deadline } if admin => {
+                if !self.roster.principals().contains(&holder) {
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                policy
+                    .floor
+                    .as_mut()
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?
+                    .grant(holder, deadline, now, Ok(()))?;
+            }
+            FloorAction::Yield => {
+                policy
+                    .floor
+                    .as_mut()
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?
+                    .yield_floor(caller.principal, now)?;
+            }
+            _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+        }
+        policy.generation = policy
+            .generation
+            .next()
+            .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+        let result = crate::floor::FloorStatus {
+            floor: policy.floor.clone(),
+            generation: policy.generation,
+        };
+        self.change_policy_authorized(
+            caller,
+            crate::wire::PolicyChange {
+                space: self.space,
+                policy,
+            },
+            true,
+        )
+        .await?;
+        Ok(result)
+    }
+
     /// Commit a new policy generation journal-first (§19 category 6) and sequence its notice.
     async fn change_policy(
         &mut self,
         caller: Caller,
         change: PolicyChange,
+    ) -> BrokerResult<AuthorityAck> {
+        self.change_policy_authorized(caller, change, false).await
+    }
+    async fn change_policy_authorized(
+        &mut self,
+        caller: Caller,
+        change: PolicyChange,
+        floor_authorized: bool,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -2500,7 +2599,9 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
-        policy.check_change(&current, caller.principal)?;
+        if !floor_authorized {
+            policy.check_change(&current, caller.principal)?;
+        }
         let listing = policy.visibility == Discoverability::Listed
             && (current.visibility != Discoverability::Listed || policy.card != current.card);
         if listing {

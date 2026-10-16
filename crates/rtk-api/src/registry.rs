@@ -603,6 +603,14 @@ catalogue! {
     Inbox: "inbox", 2, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
     InboxWatch: "inbox.watch", 2, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
     Ack: "ack", 2, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
+    Summarize: "summarize", 1, SummaryRequest => Committed, Send, false, "Seal a member-produced summary with authenticated source lineage and inherited retention.";
+    Floor: "floor", 1, FloorRequest => Rce<rtk_delivery::FloorStatus>, Request, false, "Request, grant or yield the broker-enforced rotating send right.";
+    CoordinationApply: "coordination.apply", 1, CoordinationRequest => Committed, Request, false, "Sequence a commit-reveal round, workflow or register-history transition.";
+    CoordinationGet: "coordination.get", 1, CoordinationGetRequest => Rce<rtk_delivery::CoordinationView>, Read, false, "Read a durable round or workflow with deadline outcomes.";
+    WaitFor: "wait-for", 1, WaitForRequest => bool, Request, false, "Hold message dispatch until its dependencies arrive or its deadline.";
+    HandlingBegin: "handling.begin", 1, RequestRef => Committed, Request, false, "Begin guarded local request handling.";
+    HandlingReport: "handling.report", 1, HandlingReportRequest => Rce<rtk_delivery::DeliveryEntry>, Request, false, "Report handling success or failure with bounded retry and poison quarantine.";
+    HandlingGet: "handling.get", 1, RequestRef => Rce<rtk_delivery::DeliveryEntry>, Read, false, "Read durable handling and dead-letter evidence.";
     RequestSubmit: "request.submit", 2, RequestSubmitRequest => RequestView, Request, false, "Submit a typed domain request with a required deadline.";
     RequestGet: "request.get", 2, RequestRef => RequestView, Read, false, "Read operational, acceptance and dispute state.";
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";

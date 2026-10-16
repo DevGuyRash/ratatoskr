@@ -1,5 +1,5 @@
 use super::*;
-use rtk_proto::{Audience, ResultStatus};
+use rtk_proto::Audience;
 use rtk_sdk::{EffectRunner, RequestSnapshot, RequestSpec};
 use rtk_types::Generation;
 use std::collections::BTreeSet;
@@ -230,26 +230,248 @@ pub async fn dispatch(
                 })?;
             crate::api::completed(operation, view(current))
         }
+        (OperationId::Summarize, Request::Summarize(input)) => {
+            let id = endpoint
+                .endpoint()
+                .summarize(input.space, input.thread, input.sources, input.text)
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
+        (OperationId::Floor, Request::Floor(input)) => {
+            let action = input
+                .action
+                .decode()
+                .map_err(|_| Error::malformed("floor action"))?;
+            let client = endpoint.sequencer().await?;
+            let result = endpoint
+                .endpoint()
+                .floor(&client, input.space, action)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&result).map_err(|_| Error::malformed("floor status"))?,
+            )
+        }
+        (OperationId::CoordinationApply, Request::CoordinationApply(input)) => {
+            let command = input
+                .command
+                .decode()
+                .map_err(|_| Error::malformed("coordination command"))?;
+            let id = endpoint
+                .endpoint()
+                .coordinate(input.space, command)
+                .await
+                .map_err(domain)?;
+            let accepted = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq: accepted,
+                },
+            )
+        }
+        (OperationId::CoordinationGet, Request::CoordinationGet(input)) => {
+            let view = endpoint
+                .endpoint()
+                .coordination(input.space, input.id)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("coordination view"))?,
+            )
+        }
+        (OperationId::WaitFor, Request::WaitFor(input)) => {
+            let ready = endpoint
+                .endpoint()
+                .wait_for(input.message, input.dependencies, input.deadline)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, ready)
+        }
+        (OperationId::HandlingBegin, Request::HandlingBegin(input)) => {
+            endpoint
+                .endpoint()
+                .begin_handling(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::HandlingReport, Request::HandlingReport(input)) => {
+            let row = endpoint
+                .endpoint()
+                .report_handling(input.space, input.request, input.failure)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&row).map_err(|_| Error::malformed("handling view"))?,
+            )
+        }
+        (OperationId::HandlingGet, Request::HandlingGet(input)) => {
+            let row = endpoint
+                .endpoint()
+                .request_delivery(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            let row = row.ok_or_else(|| Error::refused(Outcome::NotFound, "handling row"))?;
+            let row =
+                rtk_api::dto::Rce::new(&row).map_err(|_| Error::malformed("handling view"))?;
+            crate::api::completed(operation, row)
+        }
+        (OperationId::RequestRedrive, Request::RequestRedrive(input)) => {
+            endpoint
+                .endpoint()
+                .redrive_request(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            crate::api::completed(operation, view(snapshot))
+        }
+        (OperationId::Accept, Request::Accept(input)) => {
+            let evidence = input
+                .evidence
+                .into_iter()
+                .map(|evidence| {
+                    Ok(match evidence {
+                        rtk_api::dto::EvidenceRef::Message(m) => {
+                            rtk_delivery::AcceptanceEvidence::Message(m)
+                        }
+                        rtk_api::dto::EvidenceRef::ArtifactHash(h) => {
+                            rtk_delivery::AcceptanceEvidence::ArtifactHash(h)
+                        }
+                        rtk_api::dto::EvidenceRef::Locator(l) => {
+                            rtk_delivery::AcceptanceEvidence::Locator(
+                                l.decode()
+                                    .map_err(|_| Error::malformed("acceptance locator"))?,
+                            )
+                        }
+                        rtk_api::dto::EvidenceRef::TestOutput(m) => {
+                            rtk_delivery::AcceptanceEvidence::TestOutput(m)
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let outbox = endpoint
+                .endpoint()
+                .accept_request(input.space, input.request, evidence)
+                .await
+                .map_err(domain)?;
+            endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            crate::api::completed(operation, view(snapshot))
+        }
+        (OperationId::RequestDispute, Request::RequestDispute(input))
+        | (OperationId::RequestResolve, Request::RequestResolve(input)) => {
+            let outbox = endpoint
+                .endpoint()
+                .dispute_request(
+                    input.space,
+                    input.request,
+                    input.reason,
+                    operation == OperationId::RequestResolve,
+                )
+                .await
+                .map_err(domain)?;
+            endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            crate::api::completed(operation, view(snapshot))
+        }
+        (OperationId::Reconcile, Request::Reconcile(input)) => {
+            let mut found = None;
+            for space in endpoint.endpoint().spaces().await.map_err(domain)? {
+                if endpoint
+                    .endpoint()
+                    .request_snapshot(space, input.request)
+                    .await
+                    .map_err(domain)?
+                    .is_some()
+                {
+                    if found.replace(space).is_some() {
+                        return Err(Error::refused(
+                            Outcome::CasConflict,
+                            "ambiguous request ID across spaces",
+                        ));
+                    }
+                }
+            }
+            let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            let runner = EffectRunner::new(endpoint.endpoint().clone());
+            if let Some(attempt) = input.attempt
+                && runner.attempt_records(space, input.request).await.map_err(domain)?.iter().max_by_key(|record| record.statement.time).is_none_or(|record| record.statement.attempt_id != attempt)
+            {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "attempt does not belong to request",
+                ));
+            }
+            runner
+                .reconcile(
+                    endpoint.sequencer().await?.as_ref(),
+                    space,
+                    input.request,
+                    input.resolution,
+                )
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
         _ => unavailable(operation, "request operation is not assembled"),
     }
 }
 
 fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
-    let (state, outcome, result, accepted) = match snapshot.result {
-        None => (rtk_api::dto::RequestStateView::Submitted, None, None, false),
-        Some((ResultStatus::Completed, message)) => (
-            rtk_api::dto::RequestStateView::OperationallyClosed,
-            None,
-            Some(message),
-            false,
-        ),
-        Some((ResultStatus::Failed(outcome), message)) => (
-            rtk_api::dto::RequestStateView::OperationallyClosed,
-            Some(outcome),
-            Some(message),
-            false,
-        ),
-    };
+    let state = snapshot.state.into();
+    let accepted = snapshot.accepted;
+    let result = snapshot.result.map(|(_, message)| message);
+    let outcome = snapshot
+        .outcome
+        .filter(|outcome| *outcome != Outcome::DurablyQueued);
     rtk_api::dto::RequestView {
         space: snapshot.space,
         request: snapshot.request,

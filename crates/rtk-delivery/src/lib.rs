@@ -17,6 +17,8 @@ mod approval;
 mod budget;
 mod claim;
 mod control;
+mod coordination;
+pub use coordination::{CoordinationCommand, CoordinationView};
 mod delegation;
 pub mod effect;
 mod error;
@@ -69,8 +71,9 @@ pub use outbound::{
 };
 pub use patterns::{
     CommitRevealRound, Commitment, Dependency, DerivationInput, DerivationPlan, DerivativeCopy,
-    FloorControl, FloorState, RevealPhase, SummaryMembership, SummaryProducer, commit,
-    cross_post_decision, derive_summary, fork_decision, verify_opening, wait_for,
+    FloorAction, FloorControl, FloorState, FloorStatus, RevealPhase, SummaryMembership,
+    SummaryProducer, commit, cross_post_decision, derive_summary, fork_decision, verify_opening,
+    wait_for,
 };
 pub use register::{
     CustodianRole, Register, RegisterHistory, RegisterVersion, SpendRegister, SpendWrite,

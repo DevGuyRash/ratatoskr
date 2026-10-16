@@ -1,0 +1,451 @@
+//! Durable endpoint coordination for PRD §6.6, §6.13, §10.1 and §14.4.
+//! Sealed commands apply in the ordinary authenticated message transaction. Workflow execution rechecks the actual request's authority and claim; it never creates a second effect runner.
+use crate::endpoint::{Ctx, Endpoint};
+use crate::outbox::{self, Compose, OutboxId};
+use crate::{Result, SdkError};
+use rtk_delivery::{
+    Claim, ClaimCoordinator, CommitRevealRound, CoordinationCommand as Command, CoordinationView,
+    Workflow,
+};
+use rtk_proto::{ControlPayload, Payload, ResultStatus};
+use rtk_types::{
+    DeviceId, Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub(crate) const CONTROL: &str = "rtk-sdk.coordination";
+const ROUND: &str = "coordination-round";
+const WORKFLOW: &str = "coordination-workflow";
+const OWNER: &str = "coordination-owner";
+const WAIT: &str = "causal-wait";
+
+fn key(space: SpaceId, id: RequestId) -> Vec<u8> {
+    crate::request::key(space, id)
+}
+fn round(ctx: &Ctx<'_>, space: SpaceId, id: RequestId) -> Result<CommitRevealRound> {
+    let bytes = ctx
+        .tx
+        .get_secret(ROUND, &key(space, id))?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    Ok(rtk_codec::from_slice(&bytes)?)
+}
+fn save_round(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    id: RequestId,
+    round: &CommitRevealRound,
+) -> Result<()> {
+    ctx.tx.put_with_secret(
+        ROUND,
+        &key(space, id),
+        &(),
+        Some(&rtk_codec::to_vec(round)?),
+    )
+}
+fn workflow(ctx: &Ctx<'_>, space: SpaceId, id: RequestId) -> Result<Workflow> {
+    ctx.tx
+        .get(WORKFLOW, &key(space, id))?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
+}
+fn owner(ctx: &Ctx<'_>, space: SpaceId, id: RequestId, principal: PrincipalId) -> Result<()> {
+    let owner: PrincipalId = ctx
+        .tx
+        .get(OWNER, &key(space, id))?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if owner != principal
+        && !crate::space::load(ctx.tx, space)?
+            .policy
+            .holds(principal, "space:admin")
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+fn claimed(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    id: RequestId,
+    device: DeviceId,
+    generation: Generation,
+    at: Timestamp,
+) -> Result<ClaimCoordinator> {
+    let held = crate::request::require(ctx.tx, space, id)?;
+    let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
+    let coordinator = ClaimCoordinator::from_stored(
+        id,
+        claim.generation,
+        Some(Claim {
+            request_id: id,
+            holder: claim.device,
+            claim_generation: claim.generation,
+            lease_expires_at: claim.at.saturating_add(crate::CLAIM_LEASE),
+        }),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    )?;
+    coordinator.check(device, generation, at)?;
+    Ok(coordinator)
+}
+
+pub(crate) fn apply(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: DeviceId,
+    command: Command,
+    at: Timestamp,
+) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    if !record.policy.holds(sender, "send") {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    match command {
+        Command::CreateRound {
+            round,
+            participants,
+            commit_deadline,
+            reveal_deadline,
+        } => {
+            if participants.len() > 1024 || commit_deadline <= at {
+                return Err(Outcome::Malformed.into());
+            }
+            let roster: BTreeSet<_> = crate::space::roster(ctx, space)?
+                .into_iter()
+                .map(|m| m.principal)
+                .collect();
+            if !participants.is_subset(&roster) {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            if ctx.tx.exists(ROUND, &key(space, round))? {
+                return Err(Outcome::CasConflict.into());
+            }
+            save_round(
+                ctx,
+                space,
+                round,
+                &CommitRevealRound::new(participants, commit_deadline, reveal_deadline)?,
+            )?;
+            ctx.tx.put(OWNER, &key(space, round), &sender)?;
+        }
+        Command::Commit { round: id, digest } => {
+            let mut round = round(ctx, space, id)?;
+            round.add_commitment(sender, digest, at)?;
+            save_round(ctx, space, id, &round)?;
+        }
+        Command::Reveal {
+            round: id,
+            answer,
+            nonce,
+        } => {
+            if answer.len() > 65536 {
+                return Err(Outcome::Malformed.into());
+            }
+            let mut round = round(ctx, space, id)?;
+            if round.phase() == rtk_delivery::RevealPhase::Committing {
+                round.begin_reveal(at)?;
+            }
+            round.open(sender, answer, &nonce, at)?;
+            save_round(ctx, space, id, &round)?;
+        }
+        Command::CreateWorkflow {
+            workflow: id,
+            steps,
+        } => {
+            if steps.is_empty() || steps.len() > 1024 {
+                return Err(Outcome::Malformed.into());
+            }
+            if ctx.tx.exists(WORKFLOW, &key(space, id))? {
+                return Err(Outcome::CasConflict.into());
+            }
+            for step in &steps {
+                let request = crate::request::require(ctx.tx, space, step.request)?;
+                if request.requester != sender
+                    || request.history_only
+                    || request.header.statement.effect_class != Some(step.effect_class)
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+            }
+            let workflow = Workflow::new(steps)?;
+            ctx.tx.put(WORKFLOW, &key(space, id), &workflow)?;
+            ctx.tx.put(OWNER, &key(space, id), &sender)?;
+        }
+        Command::BeginStep {
+            workflow: id,
+            request,
+            generation,
+            resume,
+        } => {
+            let mut graph = workflow(ctx, space, id)?;
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let authority = crate::dispatch::revalidate(ctx, &record, held.message()).map(|_| ());
+            crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
+            let claim = claimed(ctx, space, request, device, generation, at)?;
+            if resume {
+                graph.resume(request, authority, &claim, device, generation, at)?;
+            } else {
+                graph.begin(request, authority, &claim, device, generation, at)?;
+            }
+            ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
+        }
+        Command::FinishStep {
+            workflow: id,
+            request,
+            generation,
+            outcome,
+        } => {
+            claimed(ctx, space, request, device, generation, at)?;
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let actual = match held.result {
+                Some((ResultStatus::Completed, _)) => None,
+                Some((ResultStatus::Failed(outcome), _)) => Some(outcome),
+                None => return Err(Outcome::DependencyMissing.into()),
+            };
+            if actual != outcome {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+            let mut graph = workflow(ctx, space, id)?;
+            graph.finish(request, outcome)?;
+            ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
+        }
+        Command::CancelWorkflow {
+            workflow: id,
+            request,
+        } => {
+            owner(ctx, space, id, sender)?;
+            let mut graph = workflow(ctx, space, id)?;
+            graph.cancel(request)?;
+            ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
+        }
+        Command::Compensated {
+            workflow: id,
+            request,
+        } => {
+            owner(ctx, space, id, sender)?;
+            let mut graph = workflow(ctx, space, id)?;
+            graph.compensated(request)?;
+            ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
+        }
+        Command::RegisterHistory { register, history } => {
+            if !record.policy.holds(sender, "space:admin")
+                || register.is_empty()
+                || register.len() > 256
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            rtk_delivery::Register::with_history(&register, history)?;
+            ctx.tx.put(
+                "register-history-mode",
+                &rtk_codec::to_vec(&(space, register))?,
+                &history,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn receive(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: DeviceId,
+    bytes: &[u8],
+    at: Timestamp,
+) -> Result<()> {
+    apply(
+        ctx,
+        space,
+        sender,
+        device,
+        rtk_codec::from_slice(bytes)?,
+        at,
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+struct CausalWait {
+    dependencies: Vec<MessageRef>,
+    deadline: Timestamp,
+}
+pub(crate) fn wait_gate(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let Some(wait) = ctx
+        .tx
+        .get::<CausalWait>(WAIT, &crate::store::seq_key(message.space, message.seq))?
+    else {
+        return Ok(true);
+    };
+    let mut ready = true;
+    for reference in wait.dependencies {
+        let state = if crate::facts::burn_notice(ctx.tx, reference.space, reference.seq)?.is_some()
+        {
+            rtk_delivery::Dependency::Burned
+        } else {
+            match crate::receive::message(ctx.tx, reference.space, reference.seq)? {
+                Some(held) if held.reference() != reference => rtk_delivery::Dependency::Unknown,
+                Some(held) if held.status == crate::receive::MessageStatus::Burned => {
+                    rtk_delivery::Dependency::Burned
+                }
+                Some(_) => rtk_delivery::Dependency::Arrived,
+                None => rtk_delivery::Dependency::Pending,
+            }
+        };
+        ready &= rtk_delivery::wait_for(ctx.now, wait.deadline, state)?;
+    }
+    Ok(ready)
+}
+
+impl Endpoint {
+    /// Sequence a durable coordination transition. Its result becomes visible only after broker acceptance.
+    pub async fn coordinate(&self, space: SpaceId, command: Command) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let thread = crate::space::load(ctx.tx, space)?.main_thread;
+            // Validate in a savepoint, then discard the preview: only sequence order mutates machines.
+            ctx.tx
+                .raw()
+                .execute_batch("SAVEPOINT coordination_preview")?;
+            let result = apply(
+                ctx,
+                space,
+                ctx.principal()?,
+                ctx.inner.device,
+                command.clone(),
+                ctx.now,
+            );
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO coordination_preview; RELEASE coordination_preview")?;
+            result?;
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: CONTROL.into(),
+                        body: rtk_codec::to_vec(&command)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+    /// Poll a round or workflow. Deadline closure persists withheld participants even across restart.
+    pub async fn coordination(&self, space: SpaceId, id: RequestId) -> Result<CoordinationView> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "read") {
+                return Err(Outcome::NotVisible.into());
+            }
+            if ctx.tx.exists(ROUND, &key(space, id))? {
+                let mut round = round(ctx, space, id)?;
+                let withheld = if round.phase() == rtk_delivery::RevealPhase::Closed {
+                    ctx.tx
+                        .get("round-withheld", &key(space, id))?
+                        .unwrap_or_default()
+                } else {
+                    match round.close(ctx.now) {
+                        Ok(withheld) => {
+                            save_round(ctx, space, id, &round)?;
+                            ctx.tx.put("round-withheld", &key(space, id), &withheld)?;
+                            withheld
+                        }
+                        Err(_) => BTreeSet::new(),
+                    }
+                };
+                Ok(CoordinationView::Round { round, withheld })
+            } else {
+                Ok(CoordinationView::Workflow(workflow(ctx, space, id)?))
+            }
+        })
+        .await
+    }
+    /// Hold a message until all explicitly known sequenced references arrive, or its deadline. Unknown references are rejected when their space is not known locally (§6.6).
+    pub async fn wait_for(
+        &self,
+        message: MessageRef,
+        dependencies: Vec<MessageRef>,
+        deadline: Timestamp,
+    ) -> Result<bool> {
+        self.run_changed(move |ctx| {
+            if dependencies.is_empty() || dependencies.len() > 1024 || deadline <= ctx.now {
+                return Err(Outcome::DependencyMissing.into());
+            }
+            for reference in &dependencies {
+                crate::space::load(ctx.tx, reference.space)?;
+                if reference.seq.0 == 0
+                    || *reference == message
+                    || (reference.space == message.space && reference.seq >= message.seq)
+                {
+                    return Err(Outcome::DependencyMissing.into());
+                }
+            }
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if held.reference() != message {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            ctx.tx.put(
+                WAIT,
+                &crate::store::seq_key(message.space, message.seq),
+                &CausalWait {
+                    dependencies,
+                    deadline,
+                },
+            )?;
+            wait_gate(ctx, message)
+        })
+        .await
+    }
+}
+
+pub(crate) fn reconciled(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    resolution: rtk_proto::Resolution,
+) -> Result<()> {
+    for (key, mut graph) in ctx.tx.scan::<Workflow>(WORKFLOW, space.as_bytes())? {
+        if graph.state(request) == Some(rtk_delivery::WorkflowStepState::OutcomeUnknown) {
+            graph.reconciled(request, resolution)?;
+            ctx.tx.put(WORKFLOW, &key, &graph)?;
+        }
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// Operate the broker's journaled rotating send grant, waiting until its new policy fence is installed locally (§6.6).
+    pub async fn floor(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        action: rtk_broker::floor::FloorAction,
+    ) -> Result<rtk_broker::floor::FloorStatus> {
+        let mut changes = self.changes();
+        let budget = std::time::Duration::from_secs(15);
+        let result: rtk_broker::floor::FloorStatus = client
+            .request(&rtk_broker::floor::FloorChange { space, action }, budget)
+            .await?;
+        tokio::time::timeout(budget, async {
+            loop {
+                if self
+                    .run(move |ctx| {
+                        crate::space::header_generation(ctx.tx, &crate::space::load(ctx.tx, space)?)
+                    })
+                    .await?
+                    >= result.generation
+                {
+                    return Ok::<(), SdkError>(());
+                }
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+            }
+        })
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))??;
+        Ok(result)
+    }
+}

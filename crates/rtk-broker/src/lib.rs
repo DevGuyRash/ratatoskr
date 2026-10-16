@@ -56,6 +56,7 @@ pub mod endpoint_state;
 mod error;
 pub mod federation;
 mod feed;
+pub mod floor;
 #[cfg(feature = "gateway-links")]
 pub mod gateway;
 mod hub;

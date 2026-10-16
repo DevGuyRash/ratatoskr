@@ -337,10 +337,10 @@ pub async fn dispatch_with_caller(
         | SubscriptionRequest | ReputationInspect | ReputationRespond => {
             Box::pin(message::dispatch(operation, request, context)).await
         }
-        RequestSubmit | RequestGet | RequestCancel | RequestDispute | RequestResolve
-        | RequestRedrive | Claim | ClaimRenew | ClaimRelease | Result | Accept | Reconcile => {
-            request::dispatch(operation, request, context).await
-        }
+        Summarize | Floor | CoordinationApply | CoordinationGet | WaitFor | HandlingBegin
+        | HandlingReport | HandlingGet | RequestSubmit | RequestGet | RequestCancel
+        | RequestDispute | RequestResolve | RequestRedrive | Claim | ClaimRenew | ClaimRelease
+        | Result | Accept | Reconcile => request::dispatch(operation, request, context).await,
         SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretReserve
         | SecretPolicy | SecretRevoke | SecretReveal | Run => {
             secret::dispatch(operation, request, context).await

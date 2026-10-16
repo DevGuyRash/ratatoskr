@@ -495,9 +495,34 @@ pub(crate) fn retention_gate(
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
+    let mut effective_burn = held.header.statement.burn_class.clone();
+    if let Some((trigger, replaced_at, replacement)) =
+        ctx.tx
+            .get::<(rtk_types::BurnTrigger, rtk_types::Timestamp, MessageRef)>(
+                "register-replacement-burn",
+                &key,
+            )?
+    {
+        let due = match trigger {
+            rtk_types::BurnTrigger::AtTime { at } => Some(at),
+            rtk_types::BurnTrigger::AfterDuration { after } => {
+                Some(replaced_at.saturating_add(after))
+            }
+            rtk_types::BurnTrigger::AfterAck => ctx.tx.get::<rtk_types::Timestamp>(
+                "register-replacement-ack",
+                &seq_key(replacement.space, replacement.seq),
+            )?,
+            _ => None,
+        };
+        if let Some(at) = due {
+            let mut triggers = effective_burn.triggers.triggers().to_vec();
+            triggers.push(rtk_types::BurnTrigger::AtTime { at });
+            effective_burn.triggers = rtk_types::BurnClass::new(triggers);
+        }
+    }
     let decision = copy.evaluate(
         &crate::space_management::thread_envelope(ctx.tx, &record, held.header.statement.thread)?,
-        &held.header.statement.burn_class,
+        &effective_burn,
         ctx.now,
         TriggerFacts::default(),
     )?;
@@ -567,6 +592,11 @@ enum Gate {
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
 fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Result<Gate> {
+    match crate::coordination::wait_gate(ctx, entry.message) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Gate::Settled(InboxState::Pending)),
+        Err(error) => return Ok(Gate::Settled(InboxState::Held(error.outcome()))),
+    }
     let record = space::load(ctx.tx, entry.message.space)?;
     if matches!(
         record.state,
@@ -841,6 +871,9 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         ),
         None => (None, None),
     };
+    if header.kind == Kind::Request && !explicit && !crate::handling::begin(ctx, message)? {
+        return Ok(Gate::Settled(InboxState::Pending));
+    }
     let gates = GatesPassed::attest(&validated, level);
     let sender_device = header.sender_device;
     let thread = header.thread;
@@ -1159,6 +1192,7 @@ impl Endpoint {
                     }
                 }
             }
+            ctx.tx.put("register-replacement-ack", &key, &ctx.now)?;
             queue_receipt(ctx, receipt)
         })
         .await

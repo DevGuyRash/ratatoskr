@@ -127,6 +127,7 @@ pub(crate) fn record(
         history_only,
     };
     crate::outbound::record(tx, statement.space, statement.request_id, &payload.args)?;
+    crate::request_lifecycle::submit(tx, &record)?;
     tx.put_with_secret(
         kind::REQUEST,
         &key(statement.space, statement.request_id),
@@ -227,12 +228,11 @@ pub(crate) fn close(
     if held.result.is_some() {
         return Ok(());
     }
+    let lifecycle_key = key(held.space, held.request_id());
+    let mut lifecycle: RequestLifecycle = tx
+        .get("request-lifecycle", &lifecycle_key)?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let submitted_at = held.annotation.statement.delivered_at;
-    let deadline = held
-        .deadline
-        .max(submitted_at.saturating_add(rtk_types::DurationMs::from_millis(1)));
-    let mut lifecycle =
-        RequestLifecycle::submit(held.request_id(), Generation(1), submitted_at, deadline)?;
     // The fenced claim check above is the authority for this sequenced lifecycle write.
     let state = lifecycle.apply(
         LifecycleEvent::OperationalClose {
@@ -244,6 +244,11 @@ pub(crate) fn close(
     if state != RequestState::OperationallyClosed {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    lifecycle.record_outcome(match &payload.status {
+        ResultStatus::Completed => Outcome::DurablyQueued,
+        ResultStatus::Failed(outcome) => outcome.clone(),
+    })?;
+    tx.put("request-lifecycle", &lifecycle_key, &lifecycle)?;
     held.result = Some((payload.status.clone(), message));
     store(tx, &held)
 }

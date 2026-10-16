@@ -1450,6 +1450,12 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let mut storage = log_key(space, record.statement.request_id);
     storage.extend_from_slice(record.statement.attempt_id.as_bytes());
     storage.extend_from_slice(&record.statement.time.as_millis().to_be_bytes());
+    crate::coordination::reconciled(
+        ctx,
+        space,
+        record.statement.request_id,
+        record.statement.resolution,
+    )?;
     ctx.tx.put(kind::RECONCILIATION, &storage, &record)
 }
 

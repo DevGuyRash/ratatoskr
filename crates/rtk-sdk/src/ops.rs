@@ -79,6 +79,9 @@ pub struct RequestSnapshot {
     pub request: RequestId,
     pub thread: ThreadId,
     pub deadline: Timestamp,
+    pub state: rtk_delivery::RequestState,
+    pub accepted: bool,
+    pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
 }
@@ -276,7 +279,7 @@ pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: 
 fn register_state(log: &RegisterLog, name: &str) -> Register {
     let mut register = Register::new(name);
     for (seq, write, burned) in &log.writes {
-        if register.apply(*seq, write.clone(), Ok(())).is_ok() && *burned {
+        if register.write(*seq, write.value.clone(), None).is_ok() && *burned {
             let _ = register.burn(*seq);
         }
     }
@@ -449,6 +452,30 @@ pub(crate) fn apply_sequenced(
                 let rotation = record.policy.holds(sender, "space:admin");
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
             }
+            crate::coordination::CONTROL if !history_only => {
+                if let Err(error) = crate::coordination::receive(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                    annotation.statement.delivered_at,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::request_lifecycle::CONTROL if !history_only => {
+                if let Err(error) = crate::request_lifecycle::receive(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                    annotation.statement.delivered_at,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             crate::andon::ANDON_CONTROL if !history_only => {
                 crate::andon::apply(ctx.tx, record, sender, bytes)?;
             }
@@ -533,7 +560,32 @@ pub(crate) fn apply_sequenced(
                     Err(Outcome::PolicyDenied)
                 },
             );
-            log.writes.push((message.seq, write.clone(), false));
+            if result.is_ok() {
+                log.writes.push((message.seq, write.clone(), false));
+                let mode: rtk_delivery::RegisterHistory = ctx
+                    .tx
+                    .get(
+                        "register-history-mode",
+                        &rtk_codec::to_vec(&(record.space, &write.register))?,
+                    )?
+                    .unwrap_or(rtk_delivery::RegisterHistory::All);
+                if let rtk_delivery::RegisterHistory::LatestOnly(trigger) = mode {
+                    let mut machine = rtk_delivery::Register::with_history(&write.register, mode)?;
+                    for (seq, prior, burned) in &log.writes {
+                        machine.write(*seq, prior.value.clone(), None)?;
+                        if *burned {
+                            machine.burn(*seq)?;
+                        }
+                    }
+                    for (seq, _) in machine.replacement_burns() {
+                        ctx.tx.put(
+                            "register-replacement-burn",
+                            &seq_key(record.space, *seq),
+                            &(trigger, annotation.statement.delivered_at, message),
+                        )?;
+                    }
+                }
+            }
             ctx.tx.put(kind::REGISTER, &key, &log)?;
             ctx.tx.put(
                 kind::REGISTER_INDEX,
@@ -573,6 +625,9 @@ pub(crate) fn apply_sequenced(
                 tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "refused a conflicting request identity");
                 return Ok(own.then(|| error.outcome()));
             }
+            let held_request =
+                crate::request::require(ctx.tx, record.space, header.statement.request_id)?;
+            crate::handling::enqueue(ctx, &held_request)?;
             if let Some(key) = &body.effect_key
                 && !history_only
             {
@@ -1422,19 +1477,25 @@ impl Endpoint {
         space: SpaceId,
         request: RequestId,
     ) -> Result<Option<RequestSnapshot>> {
-        self.run(move |ctx| {
-            Ok(
-                crate::request::load(ctx.tx, space, request)?.map(|record| RequestSnapshot {
-                    space: record.space,
-                    request: record.request_id(),
-                    thread: record.header.statement.thread,
-                    deadline: record.deadline,
-                    result: record.result,
-                    claim: record
-                        .claim
-                        .map(|claim| (claim.device, claim.generation, claim.at)),
-                }),
-            )
+        self.run_changed(move |ctx| {
+            let Some(record) = crate::request::load(ctx.tx, space, request)? else {
+                return Ok(None);
+            };
+            let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
+            lifecycle.tick(ctx.now)?;
+            Ok(Some(RequestSnapshot {
+                space: record.space,
+                request: record.request_id(),
+                thread: record.header.statement.thread,
+                deadline: record.deadline,
+                state: lifecycle.state(),
+                accepted: lifecycle.accepted(),
+                outcome: lifecycle.outcome_at(ctx.now),
+                result: record.result,
+                claim: record
+                    .claim
+                    .map(|claim| (claim.device, claim.generation, claim.at)),
+            }))
         })
         .await
     }

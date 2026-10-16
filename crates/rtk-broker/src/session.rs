@@ -1555,6 +1555,17 @@ where
             .await;
     }
     match (cap.as_str(), op.as_str()) {
+        (caps::SIGNATURE_BINDING, "floor.change") => {
+            let change: crate::floor::FloorChange = frame.open()?;
+            let space = handle(shared, change.space);
+            let result = ask_session(session, retry, space, |reply| Command::Floor {
+                caller,
+                change,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
             crate::endpoint_evidence::handle(shared, &caller, &frame).await?,
         ]),
@@ -2195,6 +2206,9 @@ where
         return None;
     }
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
+        (caps::SIGNATURE_BINDING, "floor.change") => {
+            frame.open::<crate::floor::FloorChange>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
             frame
                 .open::<wire::ApprovedBudgetSettle>()

@@ -1,0 +1,63 @@
+//! Local API coordination operations (PRD §6.5–6.6, §6.13, §10.1 and §14).
+use super::*;
+use crate::schema::Via;
+use rtk_types::{MessageRef, Outcome, RequestId, SpaceId, Timestamp};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinationRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub command: Rce<rtk_delivery::CoordinationCommand>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinationGetRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub id: RequestId,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitForRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub dependencies: Vec<MessageRef>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HandlingReportRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub failure: Option<Outcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FloorRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub action: Rce<rtk_delivery::FloorAction>,
+}
+
+/// Summarize selected source messages at a declared member endpoint (§6.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<rtk_types::ThreadId>")]
+    pub thread: rtk_types::ThreadId,
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub sources: Vec<MessageRef>,
+    pub text: String,
+}

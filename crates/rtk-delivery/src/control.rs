@@ -5,9 +5,9 @@ use rtk_types::{
     AttemptId, BurnClass, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
     ThreadId, Timestamp,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CancellationState {
     Requested,
     Acknowledged,
@@ -15,13 +15,13 @@ pub enum CancellationState {
     CleanedUp,
     ForceClosed,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanupStep {
     pub request: RequestId,
     pub deadline: Timestamp,
     pub completed_at: Option<Timestamp>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForceCloseRecord {
     pub request: RequestId,
     pub outstanding_cleanup: Vec<RequestId>,
@@ -29,7 +29,7 @@ pub struct ForceCloseRecord {
     pub unknown_attempts: BTreeSet<AttemptId>,
     pub at: Timestamp,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cancellation {
     request: RequestId,
     state: CancellationState,
@@ -329,7 +329,7 @@ impl Andon {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterruptState {
     Notified,
     Acknowledged,
@@ -337,7 +337,7 @@ pub enum InterruptState {
     ReportedCouldNot,
     DeadlineMissed,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CooperativeInterrupt {
     request: Option<RequestId>,
     deadline: Timestamp,
@@ -415,7 +415,7 @@ impl CooperativeInterrupt {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     pub id: MessageRef,
     pub payload: NoticePayload,
@@ -505,14 +505,14 @@ impl NoticeBoard {
         })
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TrustFloor {
     External,
     BridgeAsserted,
     HostAsserted,
     MemberVerified,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintLineage {
     pub derived_from: BTreeSet<MessageRef>,
     pub trust_floor: TrustFloor,
