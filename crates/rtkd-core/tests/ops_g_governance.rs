@@ -309,11 +309,18 @@ async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
         })
         .await;
     }
-    let held = f.members[0].endpoint().andons(f.space).await.unwrap();
-    assert!(
-        held.iter()
+    // The committer applies its own andon when its message comes back, which can be after the
+    // other member applied it.
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .andons(f.space)
+            .await
+            .unwrap()
+            .iter()
             .any(|(_, v)| v.stop_execution && !v.pause_dispatch)
-    );
+    })
+    .await;
     reported(
         a.call::<ops::Andon>(&AndonRequest {
             scope: rtk_proto::AndonScope::Thread(
