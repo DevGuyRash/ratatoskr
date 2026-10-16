@@ -119,7 +119,7 @@ Source review: `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
 Source reviews: `.git/verify-final-w3-rtk-broker.md` and `.git/verify-final-w3-rtk-broker-minor.md`. The final minor round resolved N1–N6 and P1–P2. The earlier APNs HTTP/2 item from `.git/review-c-ipc-net.md` is also resolved by the provider implementation and conforming HTTP/2 fixture.
 
 - **W2 capacity evidence** (`THROUGHPUT.md`, `rtk-e2e`): the live fan-out and catch-up regressions prove bounded batching and reduced durable commit counts, not PRD §15.3 W2's sustained 15,000 recipient deliveries/s, bounded memory or latency in other spaces. Run the complete workload on named reference hardware and storage before making a capacity claim; per-recipient reads and writes remain proportional to fan-out.
-- **Federation test storage latency** (`tests/federation.rs`): the final verifier observed `a_large_snapshot_is_backpressured_and_resumed::sqlite` exceed its 30-second watchdog on contended `/storage` and pass in 14 seconds with the default tmpfs temporary directory. Its 1,050 sequential durable commits make the watchdog sensitive to fsync latency; retain this environment caveat without treating it as a throughput certification or weakening the replay assertions.
+- **Federation test storage latency** (`tests/federation.rs`): snapshot replay now completes the authority handshake explicitly and waits for both peers with Tokio time held stationary, so 1,050 sequential durable commits are not a 30-second performance assertion. The testkit's separate five-minute deadlock guard still requires storage to make progress. These replay and checkpoint regressions do not certify PRD §15.3 W5 latency on reference hardware.
 
 ## rtk-sdk
 

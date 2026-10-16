@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use common::peers::{FakePeer, PeerCa, Site, peer_tls, upgrades, wait_peered};
 use common::*;
+use futures::FutureExt;
 use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{Accepted, AuthorityAck, ChildSend, ParentProof, RevokeSubmit};
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
@@ -42,13 +43,45 @@ on_both! {
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
-    a_large_snapshot_is_backpressured_and_resumed => large_snapshot;
     sender_resume_checks_the_position_and_journal_hash => sender_resume;
-    real_brokers_replay_a_thousand_revocations => real_snapshot;
     two_brokers_with_blocked_writes_reset_within_the_write_deadline => blocked_writes;
     external_binding_revocations_are_scoped_and_replayed => external_binding;
     secret_revocations_require_explicit_entitlement => secret_entitlement;
     secret_revocations_propagate_retry_and_restore_their_issuer => secret_propagation;
+}
+
+/// PRD §18.6: replay completion, rather than elapsed storage time, gates peer readiness.
+mod a_large_snapshot_is_backpressured_and_resumed {
+    #[tokio::test]
+    async fn sqlite() {
+        if let Some(env) = super::Env::new(super::Backend::Sqlite).await {
+            rtk_testkit::with_paused_time(super::large_snapshot(env)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres() {
+        if let Some(env) = super::Env::new(super::Backend::Postgres).await {
+            rtk_testkit::with_paused_time(super::large_snapshot(env)).await;
+        }
+    }
+}
+
+/// PRD §18.6: a real peer must apply the complete journal before becoming ready.
+mod real_brokers_replay_a_thousand_revocations {
+    #[tokio::test]
+    async fn sqlite() {
+        if let Some(env) = super::Env::new(super::Backend::Sqlite).await {
+            super::real_snapshot(env).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres() {
+        if let Some(env) = super::Env::new(super::Backend::Postgres).await {
+            super::real_snapshot(env).await;
+        }
+    }
 }
 
 // The priority probe controls Tokio time while still using real stores and TLS sockets.
@@ -1372,7 +1405,6 @@ async fn revocation_priority(env: Env) {
     let erin_id = env.org.identity();
     let erin_spare = env.org.device_of(erin_id.principal);
     let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
-    let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
     let space = create_space(&mut alice).await;
     let added = add_members(&mut alice, space, 0, &[&dave]).await;
     const FLOOD: usize = 320;
@@ -1430,8 +1462,11 @@ async fn revocation_priority(env: Env) {
         })
         .collect();
 
+    // Connect only after the durable setup so Erin cannot hit the 120 s idle timeout.
+    let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
     // Slow database I/O must not turn this ordering probe into the separate write-deadline
-    // test. The testkit's wall-clock watchdog still bounds a missing queue barrier or frame.
+    // test. The 300 s deadlock watchdog needs commit latency below roughly 0.4 s for the
+    // remaining catch-up decisions; it is not a performance assertion.
     rtk_testkit::with_paused_time(async {
         // Sender acknowledgments alone do not prove that the asynchronous delivery pump ran.
         // Its durable decision for this message proves that all 255 earlier flood messages
@@ -2616,7 +2651,8 @@ async fn large_snapshot(env: Env) {
         }
     }
     fake.send(&PeerMessage::AuthoritySynced).await;
-    assert!(fake.recv(Duration::from_millis(100)).await.is_none());
+    fake.finish_sync().await.expect("snapshot replay handshake");
+    assert!(fake.recv(WAIT).now_or_never().flatten().is_none());
     wait_peered(&broker, fake.id).await;
     assert_eq!(
         env.query_count(
@@ -2640,7 +2676,8 @@ async fn large_snapshot(env: Env) {
         )
         .await;
     let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key.clone()).await;
-    assert!(fake.recv(Duration::from_millis(100)).await.is_none());
+    fake.finish_sync().await.expect("resumed replay handshake");
+    assert!(fake.recv(WAIT).now_or_never().flatten().is_none());
     assert_eq!(
         fake.resumed.get(&scope),
         Some(&(1050, rtk_proto::EntryHash([1; 32])))
@@ -2807,13 +2844,13 @@ async fn real_snapshot(env: Env) {
     let foreign = Org::new(false);
     let a_site = Site::main(&env, &ca, "snapshot-a.peers.test", env.org.id, "a.example");
     let b_site = Site::other(&env, &ca, "snapshot-b.peers.test", foreign.id, "b.example").await;
-    let a = a_site
-        .start(
-            &env,
-            vec![b_site.as_peer(&ca)],
-            Pair::options(&env, &foreign),
-        )
-        .await;
+    let a = Box::pin(env.start_with(
+        &a_site.stores,
+        a_site.seed,
+        Pair::options(&env, &foreign),
+        None,
+    ))
+    .await;
     let identity = env.org.identity();
     let mut client = Client::connect(a.addr, &env.ca, &identity).await;
     for _ in 0..1050 {
@@ -2832,29 +2869,45 @@ async fn real_snapshot(env: Env) {
         )
         .unwrap();
     }
-    let b = b_site
-        .start(
+    client.close().await;
+    a.stop().await;
+    rtk_testkit::with_paused_time(async {
+        // Start the accepting (higher-ID) peer first, then the dialer, so reconnect backoff
+        // needs no clock advancement. Replay and readiness run with time held stationary.
+        let a = Box::pin(a_site.start(
+            &env,
+            vec![b_site.as_peer(&ca)],
+            Pair::options(&env, &foreign),
+        ));
+        let b = Box::pin(b_site.start(
             &env,
             vec![a_site.as_peer(&ca)],
             Pair::options(&env, &foreign),
-        )
-        .await;
-    wait_peered(&a, b_site.id()).await;
-    wait_peered(&b, a_site.id()).await;
-    let scope = Scope::Principal(identity.principal);
-    assert_eq!(
-        env.query_count_in(
-            &b_site.stores,
-            Db::Authority,
-            "SELECT count(*) FROM journal_entries WHERE scope = $1",
-            &[SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())]
-        )
-        .await,
-        1050
-    );
-    client.close().await;
-    a.stop().await;
-    b.stop().await;
+        ));
+        let (a, b) = if a_site.id() < b_site.id() {
+            let b = b.await;
+            (a.await, b)
+        } else {
+            let a = a.await;
+            (a, b.await)
+        };
+        wait_peered(&a, b_site.id()).await;
+        wait_peered(&b, a_site.id()).await;
+        let scope = Scope::Principal(identity.principal);
+        assert_eq!(
+            env.query_count_in(
+                &b_site.stores,
+                Db::Authority,
+                "SELECT count(*) FROM journal_entries WHERE scope = $1",
+                &[SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())]
+            )
+            .await,
+            1050
+        );
+        a.stop().await;
+        b.stop().await;
+    })
+    .await;
 }
 
 /// Two real brokers stream ciphertext in both directions through a TCP relay. Pausing the
