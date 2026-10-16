@@ -99,15 +99,7 @@ fn notice(pki: &common::Pki, space: SpaceId, seq: u64, notice: Notice) -> Frame 
         &pki.broker,
     )
     .unwrap();
-    Frame::wrap(
-        0,
-        &NoticeDeliver {
-            annotation,
-            notice,
-            burn_proof: None,
-        },
-    )
-    .unwrap()
+    Frame::wrap(0, &NoticeDeliver::new(annotation, notice, None)).unwrap()
 }
 
 #[tokio::test]

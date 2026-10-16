@@ -172,15 +172,103 @@ pub struct WelcomeDeliver {
 }
 
 /// An authority event delivered to a space's members in sequence order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct NoticeDeliver {
+    pub(crate) legacy_encoding: bool,
     /// The broker's annotation; its `header_digest` is the notice's digest.
     pub annotation: SignedAnnotation,
     /// The notice.
     pub notice: Notice,
     /// Checkable burn authorization and the target's sequencing evidence (§8.6).
-    #[serde(default)]
     pub burn_proof: Option<Box<(Signed<rtk_proto::Tombstone>, SignedAnnotation)>>,
+}
+
+impl PartialEq for NoticeDeliver {
+    fn eq(&self, other: &Self) -> bool {
+        self.annotation == other.annotation
+            && self.notice == other.notice
+            && self.burn_proof == other.burn_proof
+    }
+}
+
+impl Eq for NoticeDeliver {}
+
+impl NoticeDeliver {
+    /// Construct a notice in the proof-capable wire schema (§8.5–§8.6).
+    pub fn new(
+        annotation: SignedAnnotation,
+        notice: Notice,
+        burn_proof: Option<Box<(Signed<rtk_proto::Tombstone>, SignedAnnotation)>>,
+    ) -> Self {
+        Self {
+            annotation,
+            notice,
+            burn_proof,
+            legacy_encoding: false,
+        }
+    }
+}
+
+// Legacy records keep their original schema; new records use the extended schema.
+// This also preserves RCE's decode/re-encode equality for old persisted bytes (§4.2).
+impl Serialize for NoticeDeliver {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let legacy = self.legacy_encoding && self.burn_proof.is_none();
+        let mut fields = match legacy {
+            true => serializer.serialize_struct("NoticeDeliverV1", 2)?,
+            false => serializer.serialize_struct("NoticeDeliverV2", 3)?,
+        };
+        fields.serialize_field("annotation", &self.annotation)?;
+        fields.serialize_field("notice", &self.notice)?;
+        if !legacy {
+            fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        fields.end()
+    }
+}
+
+// Accept exactly the pre-proof and proof-carrying schemas (architecture §4.2).
+// RCE's map decoder still enforces canonical ordering, unique keys and size limits.
+impl<'de> Deserialize<'de> for NoticeDeliver {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = NoticeDeliver;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("NoticeDeliver with or without burn_proof")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut annotation = None;
+                let mut notice = None;
+                let mut burn_proof = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "annotation" => annotation = Some(map.next_value()?),
+                        "notice" => notice = Some(map.next_value()?),
+                        "burn_proof" => burn_proof = Some(map.next_value()?),
+                        _ => {
+                            return Err(serde::de::Error::unknown_field(
+                                &key,
+                                &["annotation", "notice", "burn_proof"],
+                            ));
+                        }
+                    }
+                }
+                Ok(NoticeDeliver {
+                    legacy_encoding: burn_proof.is_none(),
+                    annotation: annotation
+                        .ok_or_else(|| serde::de::Error::missing_field("annotation"))?,
+                    notice: notice.ok_or_else(|| serde::de::Error::missing_field("notice"))?,
+                    burn_proof: burn_proof.unwrap_or(None),
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 /// What a notice tells members.
@@ -671,8 +759,9 @@ pub struct CommitRecord {
 }
 
 /// A sequenced authority notice.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct NoticeRecord {
+    pub(crate) legacy_encoding: bool,
     /// When the broker sequenced it.
     pub accepted_at: Timestamp,
     /// The space's epoch then.
@@ -680,8 +769,84 @@ pub struct NoticeRecord {
     /// The notice.
     pub notice: Notice,
     /// Retained with a burn so live delivery and catch-up carry the same evidence (§8.6).
-    #[serde(default)]
     pub burn_proof: Option<Box<(Signed<rtk_proto::Tombstone>, SignedAnnotation)>>,
+}
+
+impl PartialEq for NoticeRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.accepted_at == other.accepted_at
+            && self.epoch == other.epoch
+            && self.notice == other.notice
+            && self.burn_proof == other.burn_proof
+    }
+}
+
+impl Eq for NoticeRecord {}
+
+// Legacy records keep their original schema; new records use the extended schema.
+// This also preserves RCE's decode/re-encode equality for old persisted bytes (§4.2).
+impl Serialize for NoticeRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let legacy = self.legacy_encoding && self.burn_proof.is_none();
+        let mut fields = match legacy {
+            true => serializer.serialize_struct("NoticeRecordV1", 3)?,
+            false => serializer.serialize_struct("NoticeRecordV2", 4)?,
+        };
+        fields.serialize_field("accepted_at", &self.accepted_at)?;
+        fields.serialize_field("epoch", &self.epoch)?;
+        fields.serialize_field("notice", &self.notice)?;
+        if !legacy {
+            fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        fields.end()
+    }
+}
+
+// Accept exactly the pre-proof and proof-carrying schemas (architecture §4.2).
+// RCE's map decoder still enforces canonical ordering, unique keys and size limits.
+impl<'de> Deserialize<'de> for NoticeRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = NoticeRecord;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("NoticeRecord with or without burn_proof")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut accepted_at = None;
+                let mut epoch = None;
+                let mut notice = None;
+                let mut burn_proof = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "accepted_at" => accepted_at = Some(map.next_value()?),
+                        "epoch" => epoch = Some(map.next_value()?),
+                        "notice" => notice = Some(map.next_value()?),
+                        "burn_proof" => burn_proof = Some(map.next_value()?),
+                        _ => {
+                            return Err(serde::de::Error::unknown_field(
+                                &key,
+                                &["accepted_at", "epoch", "notice", "burn_proof"],
+                            ));
+                        }
+                    }
+                }
+                Ok(NoticeRecord {
+                    legacy_encoding: burn_proof.is_none(),
+                    accepted_at: accepted_at
+                        .ok_or_else(|| serde::de::Error::missing_field("accepted_at"))?,
+                    epoch: epoch.ok_or_else(|| serde::de::Error::missing_field("epoch"))?,
+                    notice: notice.ok_or_else(|| serde::de::Error::missing_field("notice"))?,
+                    burn_proof: burn_proof.unwrap_or(None),
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 impl LogRecord {
@@ -974,6 +1139,7 @@ pub(crate) fn frame(
         (LogRecord::Notice(n), ViewClass::Notice) => rtk_proto::Frame::wrap(
             0,
             &NoticeDeliver {
+                legacy_encoding: false,
                 annotation: signer.annotation(space, seq, generation, record, WakeLevel::None)?,
                 notice: n.notice.clone(),
                 burn_proof: n.burn_proof.clone(),

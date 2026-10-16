@@ -1549,6 +1549,7 @@ where
         )
         .await?;
         let record = LogRecord::Notice(NoticeRecord {
+            legacy_encoding: false,
             accepted_at: now,
             epoch: state.epoch,
             burn_proof: None,
@@ -3054,6 +3055,7 @@ where
                 vec![(
                     key,
                     NoticeRecord {
+                        legacy_encoding: false,
                         accepted_at: self.now(),
                         epoch: self.state.epoch,
                         notice,
@@ -3221,6 +3223,7 @@ where
                     notices.push((
                         notice_dedup_key(entry.position())?,
                         NoticeRecord {
+                            legacy_encoding: false,
                             accepted_at: self.now(),
                             epoch: self.state.epoch,
                             notice,
