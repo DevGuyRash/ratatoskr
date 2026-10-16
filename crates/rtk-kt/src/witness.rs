@@ -582,12 +582,12 @@ impl<S: WitnessStore> Witness<S> {
         let mut restored = BTreeMap::new();
         for (origin, key) in registrations {
             LogHead::empty(&origin)?;
-            if let Some(existing) = self.log_keys.get(&origin) {
-                if existing != &key {
-                    return Err(KtError::WitnessRefused(
-                        crate::WitnessRefusalClause::LogKeyChange,
-                    ));
-                }
+            if let Some(existing) = self.log_keys.get(&origin)
+                && existing != &key
+            {
+                return Err(KtError::WitnessRefused(
+                    crate::WitnessRefusalClause::LogKeyChange,
+                ));
             }
             if restored
                 .get(&origin)
