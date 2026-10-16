@@ -2704,6 +2704,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         opened_at: ctx.now,
     };
     store(ctx.tx, &record)?;
+    // The broker sequenced the commit this Welcome follows, so the space is published there
+    // whichever device of this principal created it.
+    ctx.tx
+        .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())?;
     Ok(space)
 }
 
