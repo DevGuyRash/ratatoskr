@@ -60,6 +60,10 @@ async fn role_mutations_and_reads_use_rights_and_role_versions() {
         api::completed(b.call::<ops::RoleList>(&page(f.space)).await).items,
         vec![initial.clone()]
     );
+    // Alice edits at the generation her own endpoint shows. It applies her edit when the broker
+    // accepts it, and the broker delivers an item to the other members first: so wait for Alice's
+    // view of each edit, not only Bob's, before she edits again.
+    until(async || matches!(a.call::<ops::RoleGet>(&get).await.reply, Reply::Completed { result } if result.version == Generation(1))).await;
     reported(
         b.call::<ops::RoleEdit>(&role(f.space, 1, "claim")).await,
         Outcome::PolicyDenied,
@@ -73,6 +77,7 @@ async fn role_mutations_and_reads_use_rights_and_role_versions() {
         Outcome::DurablyQueued,
     );
     until(async || matches!(b.call::<ops::RoleGet>(&get).await.reply, Reply::Completed { result } if result.version == Generation(2))).await;
+    until(async || matches!(a.call::<ops::RoleGet>(&get).await.reply, Reply::Completed { result } if result.version == Generation(2))).await;
     reported(
         b.call::<ops::RoleReplaceAuthority>(&role(f.space, 2, "send"))
             .await,
