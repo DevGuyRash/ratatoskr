@@ -875,3 +875,199 @@ async fn an_external_key_is_bound_published_and_revoked_through_ceremonies() {
     a.close().await;
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compromised_keys_loosening_is_reverted_and_explained() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let endpoint = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let confirm = async |proposal| {
+        reported(
+            a.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(confirmation(&a, endpoint, &f.devices[0], proposal).await),
+                proposal,
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+    };
+    // An external key bound to the controller role and added to the set (§4.11).
+    let now = endpoint.now();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(74), KeyClass::Controller);
+    let material = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let key_id = material.id().unwrap();
+    let both = [&f.working, &f.recovery];
+    let binding = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: material.clone(),
+                validity_start: now,
+                expiry: now.saturating_add(DurationMs::from_days(1)),
+                status_sources: vec![],
+            }),
+            signed_at: now,
+        },
+        &both,
+    )
+    .unwrap();
+    let evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        material.clone(),
+        now,
+        now.saturating_add(DurationMs::from_days(1)),
+        &f.working,
+        &external,
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    confirm(proposed(
+        a.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&binding).unwrap(),
+            evidence: Rce::new(&evidence).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    let add = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                change: ControllerSetChange::AddKey(material),
+                proposed_at: now,
+            },
+            signed_at: now,
+        },
+        &both,
+    )
+    .unwrap();
+    reported(
+        a.call::<ops::ControllerChange>(&ControllerStatementRequest {
+            statement: Rce::new(&add).unwrap(),
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+
+    // The external key and the working key loosen the consent manifest at once.
+    let compromised_since = endpoint.now();
+    let old = endpoint
+        .consent_manifest(principal)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    let statement = rtk_proto::ControllerStatement {
+        principal,
+        body: ControllerStatementBody::ConsentLoosen(rtk_proto::ConsentManifest {
+            version: old.version + 1,
+            base_version: Some(old.version),
+            ..old.clone()
+        }),
+        signed_at: endpoint.now(),
+    };
+    let mut loosen =
+        rtk_proto::SignedControllerStatement::sign_ed25519(statement.clone(), &[&f.working])
+            .unwrap();
+    loosen.signatures.push((
+        key_id,
+        rtk_proto::ControllerSignature::Ed25519(
+            external
+                .sign(
+                    rtk_proto::Statement::statement_class(&statement),
+                    &statement,
+                )
+                .unwrap(),
+        ),
+    ));
+    reported(
+        a.call::<ops::ConsentLoosen>(&ControllerStatementRequest {
+            statement: Rce::new(&loosen).unwrap(),
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let version = async || {
+        endpoint
+            .consent_manifest(principal)
+            .await
+            .unwrap()
+            .unwrap()
+            .statement
+            .version
+    };
+    assert_eq!(version().await, old.version + 1);
+
+    // The controller set revokes the binding, declaring the key compromised since before the
+    // loosening: the loosening is suspect and the manifest returns to its earlier version.
+    let id = endpoint.external_bindings().await.unwrap()[0]
+        .binding_id()
+        .unwrap();
+    let revocation = rtk_identity::BindingRevocation {
+        principal,
+        binding: id,
+        compromised_since: Some(compromised_since),
+    };
+    let sign = |key: &SigningKey| {
+        (
+            KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                key.sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                    .unwrap(),
+            ),
+        )
+    };
+    let proof = rtk_identity::BindingRevocationProof::Controllers {
+        statement: revocation.clone(),
+        signatures: vec![sign(&f.working), sign(&f.recovery)],
+    };
+    confirm(proposed(
+        a.call::<ops::KeyRevoke>(&KeyRequest {
+            principal,
+            key: key_id.into(),
+            proof: Rce::new(&proof).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    assert_eq!(version().await, old.version);
+
+    // `explain` names the suspect range and what happened inside it.
+    let explained = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Controller(principal),
+            diagram: false,
+        })
+        .await,
+    );
+    let trace = explained.controller.unwrap();
+    assert_eq!(trace.suspect_ranges.len(), 1);
+    assert_eq!(trace.suspect_ranges[0].key, key_id.into());
+    assert_eq!(trace.suspect_ranges[0].start, compromised_since);
+    let detail = explained.detail.unwrap().to_string();
+    let loosening = rtk_sdk::proposal_id(&loosen.digest().unwrap()).to_string();
+    assert!(detail.contains(&loosening), "{detail}");
+    let mut revocation_id = [0; 16];
+    revocation_id.copy_from_slice(&id[..16]);
+    let explained = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Revocation(
+                rtk_proto::RevocationId::from_bytes(revocation_id).into(),
+            ),
+            diagram: false,
+        })
+        .await,
+    );
+    let actions = explained.revocation.unwrap().suspect_range_actions;
+    assert_eq!(actions.len(), 1);
+    assert!(actions[0].contains(&loosening), "{actions:?}");
+    a.close().await;
+    f.close().await;
+}
