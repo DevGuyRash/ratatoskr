@@ -1,0 +1,39 @@
+# Native transparency and retention drivers
+
+This note describes the native assembly for PRD §3.8, §7.6–§7.8, §8 and §19. The trust documents below are canonical RCE values of the named public Rust types. Private keys and credential values do not belong in any of these documents.
+
+## Witness role
+
+`rtkd witness-key --state-dir <directory> --name <C2SP-name>` provisions the encrypted role key and emits its public C2SP key. The operator signs a `rtk_kt::WitnessRecord` for that key and writes a `rtkd_core::roles::WitnessConfiguration` to `<directory>/witness/configuration.rce`. Its `initial_log` pins a log origin and public signing key. The TLS certificate chain is public configuration; the role reads its PKCS#8 DER private key from `<directory>/witness/tls-key.der`, which must be a regular file with mode `0600`.
+
+Run `rtkd witness --state-dir <directory>`. The supervisor owns the witness child and its authenticated IPC lifetime. The witness exposes `add-checkpoint`, `register`, `policy` and `<SHA-256-origin-in-lowercase-hex>/checkpoint` below the configured HTTPS endpoint path. Registrations pin the first key for each origin, and changing a pin is refused. Pins and co-signed high-water marks survive a restart. The declared operator and infrastructure still determine whether a witness counts as independent; running multiple witnesses on one host does not create independence.
+
+## Endpoint monitoring
+
+Write a release- or org-provisioned `rtkd_core::monitoring::MonitoringConfiguration` to `<endpoint-state>/monitoring.rce` before starting the daemon. It supplies the pinned KT trust, broker HTTPS origin, optional release-log trust/endpoint, CA roots and explicit private-destination allowlist. Admission, explicit checkpoint refresh and monitoring retain one monotonic log anchor, and authenticated conflicting admission facts preserve evidence without replacing the prior device facts. The endpoint owns a bounded cycle every minute. It fetches its exact-match principal state and reaches configured witnesses directly through `rtk-net`, independently of the broker session. Witness failure clears freshness; authenticated conflicts preserve evidence and stop sending. Unexpected self keys and attributes remain owner alerts until the expected state is explicitly updated through `Endpoint::expect_kt_entry`.
+
+`rtkd transparency-status --state-dir <endpoint-state>` prints the persisted monitoring state, unexpected-key alerts and observed operator-statement changes. Logged operator declarations enter the SDK's existing label evaluator. A later omission cannot remove an earlier adverse operator declaration from the label inputs.
+
+## Journal witnessing and mirrors
+
+The broker TOML's `[journal]` section accepts `witnessing = "<configuration.rce>"`. That file is a `rtk_broker::witnessing::JournalWitnessing`: the selected log origin, pinned witness policy, public TLS/network configuration and an absolute `retained_heads` path outside primary state and its backup set. The driver opens a durable record log, reads both journals' real heads, requests consistency-checked C2SP co-signatures and atomically retains the verified `rtk_broker::WitnessedHeads` every minute. It also checkpoints signed audit heads, retained beside the journal heads with an `audit.rce` extension, and refreshes the hosted KT checkpoint's witness signatures. A missing witness quorum is an unavailable publication, never a manufactured signature.
+
+Startup loads the external retained-head file automatically when witnessing is configured. An invalid trust binding, missing restore anchor or regressed journal fails closed. A failed restore cannot overwrite the external anchor. Federation peers receive witnessed-head snapshots over their existing authenticated links, check the sender's independently pinned log key and witness policy, reject regressions and durably retain the snapshots in their peer-head directory. These snapshots can also be supplied through the existing `[journal].witnessed_heads` restore input. A local SQLite journal remains `LocalOnly`; witnessing does not change its store qualification.
+
+## Release acceptance
+
+`rtkd release-update --state-dir <installer-state> --channel <configuration.rce> --install <artifact-path>` fetches a `rtkd_core::release::ReleasePackage` from the independently pinned HTTPS channel in `ReleaseConfiguration`. Before replacing the destination, it verifies the exact delivered artifact bytes, release threshold, inclusion, independent witness quorum and consistency with the previously accepted release head. The installer state pins its original trust configuration, records signer rotations and persists acceptance before the atomic file replacement. An installation failure can retry the same accepted artifact; an unsigned downgrade cannot reset the accepted version. Before the first update of an existing installation, the signed installer supplies the public `installer_artifact` descriptor; its digest must match the destination and its version becomes an immutable initial floor. An existing destination without either accepted update state or that installer pin is refused. The broker is not the update channel.
+
+## Retention and accountability surfaces
+
+The native `message.send` API accepts message retention overrides and inline attachment bytes through the SDK's existing encrypted blob transport. Inner retention levels raise floors or shorten ceilings; the native policy update carries its current envelope in the same journal-first policy-generation append. Automatic time and ceiling expiry use the existing copy decision machine, snapshot committed transport handoffs, retain signed tombstones and remove controlled broker copies under the space fence. Ordered `burn.sync` pages carry the actual authority entries and complete tombstone proofs; `BrokerClient::refresh_authority` applies them before refreshing authority state.
+
+`request.submit` accepts `independently_reproducible_evidence`. The request is refused with `burn-conflicts-acceptance-contract` when the configured evidence class expires before the acceptance and dispute deadlines. The native `accept` operation records a device-signed acceptance. `rtkd acceptance-evidence --state-dir <endpoint-state> --space <space> --request <request>` renders retained acceptance evidence, including the PRD's attestation after a cited message burns.
+
+`rtkd audit-log --database <broker-audit.db> --space <space> --from <position>` reads the broker-signed metadata chain. The broker uses `rtk_retention::audit::AuditLog`, stable source identities and durable replay to avoid repeating records after restart. No body, plaintext hash or secret value is an audit subject.
+
+`rtkd compact-tombstones --state-dir <endpoint-state> --space <space> --checkpoints <checkpoints.rce>` invokes the existing all-member covering-checkpoint verifier and atomically saves the proof with compact endpoint tombstones. Missing member signatures, a different epoch or mismatching sender chains leave the full tombstones intact. Authority-journal evidence is retained for restoration. The saved covering checkpoint also preserves chain state for still-live messages, so a later range can be compacted without reconstructing removed headers. Historical tombstone verification inputs and acceptance metadata survive the removal of content.
+
+## Integration boundaries
+
+The broker-equivocation handoff to an actual successor remains the explicitly deferred sequencer-succession lane (§7.7, §18.4). Native acknowledgment/request/dispute/space-close burn producers, broker-side tombstone compaction, per-attachment overrides, per-evidence contract propagation and complete link/webhook/bridge export assembly still need their remaining production integration; the existing pure verifiers do not establish those paths by themselves. The implementation report records these as partial, rather than as a PRD refusal or as completed behavior.
