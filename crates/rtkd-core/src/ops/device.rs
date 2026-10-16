@@ -89,6 +89,10 @@ pub async fn dispatch(
                     offer: None,
                     code: None,
                     approval: None,
+                    ticket: None,
+                    presentation: None,
+                    recovery_code: None,
+                    admission: None,
                 },
             )
         }

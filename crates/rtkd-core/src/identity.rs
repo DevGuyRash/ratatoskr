@@ -9,7 +9,7 @@
 use crate::api::{completed, reported};
 use crate::{Error, Result, endpoint::EndpointRuntime, ops::domain};
 use rtk_api::OperationId;
-use rtk_api::dto::{EnrollLink, EnrollmentResult, Rce};
+use rtk_api::dto::{EnrollLink, EnrollmentResult, Rce, TicketPrincipal};
 use rtk_broker::wire::{KtCurrent, KtPublication, KtPublish, KtPublished, KtRead, kt_entry_digest};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::Signed;
@@ -22,9 +22,14 @@ use tokio_util::sync::CancellationToken;
 
 /// The daemon key that signs its local org's identity-authority statements.
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
+/// The daemon's working and offline controller keys.
+const WORKING_CONTROLLER_KEY: &str = "daemon-working-controller";
+const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a running daemon reads its principal's identity journal and publishes the result.
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+/// How long after start the first round runs, once the broker session had time to attach.
+const FIRST_MAINTENANCE: Duration = Duration::from_secs(5);
 
 /// The org identity-authority key this daemon holds, if it holds one.
 fn authority_key(runtime: &EndpointRuntime) -> Result<Option<SigningKey>> {
@@ -52,6 +57,10 @@ pub async fn maintain_with(
     client: &BrokerClient,
     authority: Option<&SigningKey>,
 ) -> Result<Option<KtPublished>> {
+    // A recovered identity opens its objection window as soon as it reaches the sequencer. Until
+    // it does, its high-risk rights stay withheld, so a refusal here only delays them; the next
+    // round tries again.
+    let _ = endpoint.announce_recovery(client).await;
     endpoint.sync_identity(client).await.map_err(domain)?;
     let Some(authority) = authority else {
         return Ok(None);
@@ -95,14 +104,17 @@ pub async fn maintain_with(
     Ok(Some(published))
 }
 
-/// Run [`maintain`] every [`MAINTENANCE_INTERVAL`] until `stop` is cancelled. A round that
+/// Run [`maintain`] shortly after the daemon starts, so a recovered identity announces itself
+/// at once, and then every [`MAINTENANCE_INTERVAL`] until `stop` is cancelled. A round that
 /// cannot reach the sequencer is retried at the next one.
 pub async fn run_maintenance(runtime: Arc<EndpointRuntime>, stop: CancellationToken) {
+    let mut wait = FIRST_MAINTENANCE;
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            () = tokio::time::sleep(MAINTENANCE_INTERVAL) => {}
+            () = tokio::time::sleep(wait) => {}
         }
+        wait = MAINTENANCE_INTERVAL;
         // Nothing is lost by a failed round: the journal and KT are read afresh next time.
         let _ = maintain(&runtime).await;
     }
@@ -151,7 +163,97 @@ fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
         offer: None,
         code: None,
         approval: None,
+        ticket: None,
+        presentation: None,
+        recovery_code: None,
+        admission: None,
     }
+}
+
+/// The org identity-authority key that certified this daemon's own credential: only a daemon
+/// holding it issues and redeems enrollment tickets for its org.
+async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
+    let identity = runtime.endpoint().identity().await.map_err(domain)?;
+    authority_key(runtime)?
+        .filter(|key| key.verifying_key() == identity.authority.key)
+        .ok_or_else(|| {
+            Error::refused(
+                Outcome::TargetUnavailable,
+                "organization identity authority",
+            )
+        })
+}
+
+/// The controller set this daemon brings to the principal it enrolls as with a ticket (§4.2,
+/// §12.9): its working and offline controller keys, either of which uses the controller and
+/// both of which change the set without an objection window.
+fn controller_set(runtime: &EndpointRuntime) -> Result<rtk_proto::ControllerSet> {
+    let keys = runtime.identity_keys()?;
+    let key = |name: &str| {
+        keys.signing_key(name)
+            .map_err(domain)?
+            .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+            .ok_or_else(|| Error::denied("controller key"))
+    };
+    rtk_proto::ControllerSet::new(
+        1,
+        vec![key(WORKING_CONTROLLER_KEY)?, key(RECOVERY_CONTROLLER_KEY)?],
+        1,
+        2,
+    )
+    .map_err(domain)
+}
+
+/// As the org identity authority of `principal`, another principal than this daemon's own,
+/// publish in KT the device set this daemon recorded for it: a principal enrolled by a ticket
+/// it redeemed, or one a recovery signer recovered through it, so the new device can
+/// authenticate as it. Returns the publication, if the log did not already say this.
+async fn publish_principal(
+    runtime: &EndpointRuntime,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<Option<KtPublished>> {
+    let client = runtime.sequencer().await?;
+    let current: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST_TIMEOUT)
+        .await
+        .map_err(domain)?;
+    let previous = current
+        .entry
+        .as_ref()
+        .map(kt_entry_digest)
+        .transpose()
+        .map_err(domain)?;
+    let Some(entry) = runtime
+        .endpoint()
+        .principal_kt_entry(principal, current.entry)
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(None);
+    };
+    let publication = Signed::sign(
+        KtPublication {
+            org: runtime
+                .endpoint()
+                .identity()
+                .await
+                .map_err(domain)?
+                .credential
+                .statement
+                .org,
+            entry,
+            previous,
+            issued_at: runtime.endpoint().now(),
+        },
+        authority,
+    )
+    .map_err(domain)?;
+    client
+        .request(&KtPublish { publication }, REQUEST_TIMEOUT)
+        .await
+        .map(Some)
+        .map_err(domain)
 }
 
 fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -218,6 +320,134 @@ pub(crate) async fn enroll_link(
                     },
                 ),
             }
+        }
+        EnrollLink::IssueTicket {
+            recipient,
+            principal,
+            lifetime,
+        } => {
+            org_authority(runtime).await?;
+            let kind = match principal {
+                TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
+                TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
+            };
+            let grant = endpoint
+                .issue_enrollment_ticket(
+                    rtk_crypto::X25519Public::from_bytes(recipient),
+                    kind,
+                    lifetime,
+                )
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    ticket: Some(artifact(&grant, "enrollment ticket")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::PresentTicket { ticket } => {
+            let ticket = ticket
+                .decode()
+                .map_err(|_| Error::malformed("enrollment ticket"))?;
+            let presentation = endpoint
+                .present_enrollment_ticket(ticket, controller_set(runtime)?)
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    presentation: Some(artifact(&presentation, "ticket presentation")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::RedeemTicket { claim } => {
+            let claim = claim
+                .decode()
+                .map_err(|_| Error::malformed("ticket claim"))?;
+            let authority = org_authority(runtime).await?;
+            let approval = endpoint
+                .redeem_enrollment_ticket(claim, authority.clone())
+                .await
+                .map_err(domain)?;
+            publish_principal(
+                runtime,
+                &authority,
+                approval.credential.statement.principal_id,
+            )
+            .await?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    approval: Some(artifact(&approval, "enrollment approval")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::RecoverWithKey {
+            certificate,
+            rotation,
+        } => {
+            let certificate = certificate
+                .decode()
+                .map_err(|_| Error::malformed("recovered device certificate"))?;
+            let rotation = rotation
+                .decode()
+                .map_err(|_| Error::malformed("recovery signer rotation"))?;
+            let admission = endpoint
+                .prepare_recovery_admission(certificate, rotation)
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    admission: Some(artifact(&admission, "recovery admission")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::AdmitRecovery { admission } => {
+            let admission = admission
+                .decode()
+                .map_err(|_| Error::malformed("recovery admission"))?;
+            let authority = org_authority(runtime).await?;
+            let principal = admission.certificate.statement.principal;
+            let approval = endpoint
+                .admit_recovered_device(admission, authority.verifying_key())
+                .await
+                .map_err(domain)?;
+            publish_principal(runtime, &authority, principal).await?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    approval: Some(artifact(&approval, "recovery approval")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::RecoveryCode {
+            confirmation,
+            recipient,
+        } => {
+            let confirmation = confirmation
+                .decode()
+                .map_err(|_| Error::malformed("ceremony confirmation"))?;
+            let sealed = endpoint
+                .seal_recovery_handoff(
+                    confirmation,
+                    rtk_crypto::X25519Public::from_bytes(recipient),
+                )
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    recovery_code: Some(artifact(&sealed, "recovery code")?),
+                    ..result(runtime)
+                },
+            )
         }
         EnrollLink::Install { approval } => {
             let approval = approval
