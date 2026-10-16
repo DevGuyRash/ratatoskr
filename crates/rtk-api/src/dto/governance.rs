@@ -275,6 +275,40 @@ pub enum EnrollLink {
         )]
         confirmation: Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
     },
+    /// At a principal's org identity authority, after its re-identification procedure for the
+    /// controller set (§4.6, §12.9): re-establish the contested controller set of `principal`.
+    /// The authority journals the re-establishment for the principal; it takes effect after its
+    /// objection window.
+    Reestablish {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        #[schemars(
+            description = "Canonical RCE artifact: ControllerSet. Its version must exceed the contested set's."
+        )]
+        controller_set: Rce<rtk_proto::ControllerSet>,
+    },
+    /// At a principal's org identity authority (§12.9): veto the pending change of a one-key
+    /// controller set shown under `proposal`; nobody else can veto it.
+    AuthorityVeto {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        #[schemars(with = "Via<ProposalId>")]
+        proposal: ProposalId,
+    },
+    /// At a principal's org identity authority, after its re-identification procedure (§4.6):
+    /// re-issue `principal`, whose devices were all lost, as a new principal without continuity.
+    /// The authority journals the re-issuance for `principal`, where a surviving device or its
+    /// recovery signer can veto it, and returns the ticket the new principal enrolls with once
+    /// that window closed unvetoed, its bearer token sealed to `recipient`.
+    Reissue {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        #[serde(with = "super::intent::hex32")]
+        #[schemars(schema_with = "super::intent::hex32::schema")]
+        recipient: [u8; 32],
+        /// The kind of principal the new one is.
+        kind: TicketPrincipal,
+    },
 }
 
 /// The kind of principal an enrollment ticket creates (§4.2).

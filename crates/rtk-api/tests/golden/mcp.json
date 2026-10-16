@@ -19124,6 +19124,79 @@
                 "confirmation"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At a principal's org identity authority, after its re-identification procedure for the\ncontroller set (§4.6, §12.9): re-establish the contested controller set of `principal`.\nThe authority journals the re-establishment for the principal; it takes effect after its\nobjection window.",
+              "properties": {
+                "controller_set": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: ControllerSet. Its version must exceed the contested set's."
+                },
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "step": {
+                  "const": "reestablish",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "principal",
+                "controller_set"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At a principal's org identity authority (§12.9): veto the pending change of a one-key\ncontroller set shown under `proposal`; nobody else can veto it.",
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "proposal": {
+                  "$ref": "#/$defs/ProposalId"
+                },
+                "step": {
+                  "const": "authority-veto",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "principal",
+                "proposal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At a principal's org identity authority, after its re-identification procedure (§4.6):\nre-issue `principal`, whose devices were all lost, as a new principal without continuity.\nThe authority journals the re-issuance for `principal`, where a surviving device or its\nrecovery signer can veto it, and returns the ticket the new principal enrolls with once\nthat window closed unvetoed, its bearer token sealed to `recipient`.",
+              "properties": {
+                "kind": {
+                  "$ref": "#/$defs/TicketPrincipal",
+                  "description": "The kind of principal the new one is."
+                },
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "recipient": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "reissue",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "principal",
+                "recipient",
+                "kind"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -19181,6 +19254,10 @@
         },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ProposalId": {
+          "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "Rce": {
