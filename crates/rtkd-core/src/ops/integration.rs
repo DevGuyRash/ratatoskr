@@ -148,7 +148,7 @@ async fn directory(
             .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
     }) {
         let owner = card.statement.owner;
-        let subject = card.statement.subject.clone();
+        let subject = card.statement.subject;
         match endpoint.endpoint().verify_directory_cards(vec![card]).await {
             Ok(cards) => verified.extend(cards),
             Err(error) if error.outcome() == Outcome::TargetUnavailable => {
