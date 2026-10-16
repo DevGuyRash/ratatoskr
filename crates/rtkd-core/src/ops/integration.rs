@@ -147,28 +147,13 @@ async fn directory(
             .space
             .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
     }) {
-        let owner = card.statement.owner;
-        let subject = card.statement.subject;
         match endpoint.endpoint().verify_directory_cards(vec![card]).await {
             Ok(cards) => verified.extend(cards),
             Err(error) if error.outcome() == Outcome::TargetUnavailable => {
                 unresolved += 1;
-                // Do not let one missing KT/device-set lookup suppress verified listings.
-                // The current public page schema has no per-entry error field.
-                use std::io::Write;
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "directory.search: skipped {subject:?} owned by {owner}: target-unavailable (owner/device authority cannot be resolved)"
-                );
             }
             Err(error) => return Err(domain(error)),
         }
-    }
-    if verified.is_empty() && unresolved != 0 {
-        return Err(Error::refused(
-            Outcome::TargetUnavailable,
-            "directory entries require authenticated owner/device resolution",
-        ));
     }
     let items = verified
         .into_iter()
@@ -179,5 +164,21 @@ async fn directory(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    crate::api::completed(operation, super::thread::page(items, &input.page)?)
+    let page = super::thread::page(items, &input.page)?;
+    if unresolved != 0 {
+        // Preserve verified cards and report incomplete resolution to the caller. Until
+        // non-member KT lookup is assembled, this also describes an outsider's empty page.
+        return serde_json::to_value(rtk_api::dto::Response {
+            operation,
+            schema: operation.spec().schema_id(),
+            reply: rtk_api::dto::Reply::Reported {
+                outcome: Outcome::TargetUnavailable,
+                result: Some(page),
+                proposal_id: None,
+                retry_after: None,
+                reason: Some(format!("{unresolved} directory cards skipped: authenticated owner/device resolution unavailable")),
+            },
+        }).map_err(|_| Error::malformed("directory partial response"));
+    }
+    crate::api::completed(operation, page)
 }

@@ -201,7 +201,21 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         ])
         .unwrap(),
     );
-    let cards = completed(api.call::<ops::DirectorySearch>(&search).await).items;
+    let partial = api.call::<ops::DirectorySearch>(&search).await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(page),
+        reason: Some(reason),
+        ..
+    } = partial.reply
+    else {
+        panic!("directory search must report skipped owners with its verified cards: {partial:?}");
+    };
+    assert_eq!(
+        reason,
+        "1 directory cards skipped: authenticated owner/device resolution unavailable"
+    );
+    let cards = page.items;
     assert_eq!(
         cards
             .iter()
@@ -223,13 +237,18 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         http::StatusCode::OK,
         rtk_codec::to_vec(&vec![unresolved]).unwrap(),
     );
-    assert!(matches!(
-        api.call::<ops::DirectorySearch>(&search).await.reply,
-        Reply::Reported {
-            outcome: Outcome::TargetUnavailable,
-            ..
-        }
-    ));
+    let unavailable = api.call::<ops::DirectorySearch>(&search).await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(page),
+        reason: Some(reason),
+        ..
+    } = unavailable.reply
+    else {
+        panic!("unresolved owner must be reported to the searcher: {unavailable:?}");
+    };
+    assert!(page.items.is_empty());
+    assert!(reason.contains("1 directory cards skipped"));
     *response.lock().unwrap() = (http::StatusCode::INTERNAL_SERVER_ERROR, vec![]);
     assert!(matches!(
         api.call::<ops::DirectorySearch>(&search).await.reply,
