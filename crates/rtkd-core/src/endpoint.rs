@@ -443,6 +443,16 @@ impl EndpointRuntime {
         Ok(session.client.clone())
     }
 
+    /// The attached broker session's client status, or `None` while no session is attached.
+    /// A client that stopped at an item it could not apply reports
+    /// [`rtk_sdk::ClientStatus::DeliveryHeld`] here until the daemon attaches a new one.
+    pub async fn broker_status(&self) -> Option<rtk_sdk::ClientStatus> {
+        let broker = self.broker.lock().await;
+        let status = broker.as_ref()?.client.status();
+        let current = status.borrow().clone();
+        Some(current)
+    }
+
     /// Stop only the broker child and session this endpoint started.
     pub async fn stop_embedded_broker(&self) -> Result<()> {
         let mut slot = self.broker.lock().await;

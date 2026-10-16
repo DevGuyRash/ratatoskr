@@ -1888,6 +1888,17 @@
           "classes": {
             "$ref": "#/components/schemas/ClassReport"
           },
+          "held": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HeldDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sequenced item the endpoint's broker client stopped at because it could not apply it.\nAbsent while no item is held."
+          },
           "running": {
             "items": {
               "$ref": "#/components/schemas/DaemonRole"
@@ -3464,6 +3475,28 @@
       "HeaderDigest": {
         "pattern": "^header:[a-z2-7]{51}[aq]$",
         "type": "string"
+      },
+      "HeldDelivery": {
+        "description": "A sequenced item this endpoint could not apply. Applying it failed in the endpoint's own\nstorage or runtime in every one of the broker client's bounded attempts (§10.1), or the\nendpoint's MLS state is corrupt, so the client stopped reconnecting. A failure to apply is\nnever silent (P8, §21.3: no message is lost silently). The cursor stays before the item:\nneither it nor anything after it in the space is applied, nothing is denied, and a mandatory\ncontrol such as an andon is never skipped. A broker client started again resumes from the\ncursor and tries the item again.",
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome",
+            "description": "The typed outcome of the last failed attempt."
+          },
+          "seq": {
+            "$ref": "#/components/schemas/Seq",
+            "description": "The item's position in the space's sequence."
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "seq",
+          "outcome"
+        ],
+        "type": "object"
       },
       "HistoryPolicy": {
         "enum": [
@@ -21619,7 +21652,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.start/2"
+                          "const": "cli.json.daemon.start/3"
                         }
                       }
                     }
@@ -21644,7 +21677,7 @@
         },
         "summary": "Start a daemon role through the supervisor.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.start/2",
+        "x-rtk-json-capability": "cli.json.daemon.start/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21771,7 +21804,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.status/2"
+                          "const": "cli.json.daemon.status/3"
                         }
                       }
                     }
@@ -21794,9 +21827,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read daemon roles and earned platform classes.",
+        "summary": "Read daemon roles, earned platform classes and any delivery the broker client holds.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.status/2",
+        "x-rtk-json-capability": "cli.json.daemon.status/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -21915,7 +21948,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.stop/2"
+                          "const": "cli.json.daemon.stop/3"
                         }
                       }
                     }
@@ -21940,7 +21973,7 @@
         },
         "summary": "Stop a daemon role with owned-task cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.stop/2",
+        "x-rtk-json-capability": "cli.json.daemon.stop/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

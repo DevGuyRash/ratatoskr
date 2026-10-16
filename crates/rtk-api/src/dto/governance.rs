@@ -65,6 +65,29 @@ pub struct DaemonRequest {
 pub struct DaemonStatus {
     pub running: Vec<DaemonRole>,
     pub classes: ClassReport,
+    /// The sequenced item the endpoint's broker client stopped at because it could not apply it.
+    /// Absent while no item is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldDelivery>,
+}
+
+/// A sequenced item this endpoint could not apply. Applying it failed in the endpoint's own
+/// storage or runtime in every one of the broker client's bounded attempts (§10.1), or the
+/// endpoint's MLS state is corrupt, so the client stopped reconnecting. A failure to apply is
+/// never silent (P8, §21.3: no message is lost silently). The cursor stays before the item:
+/// neither it nor anything after it in the space is applied, nothing is denied, and a mandatory
+/// control such as an andon is never skipped. A broker client started again resumes from the
+/// cursor and tries the item again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HeldDelivery {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// The item's position in the space's sequence.
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// The typed outcome of the last failed attempt.
+    #[schemars(with = "Via<Outcome>")]
+    pub outcome: Outcome,
 }
 
 /// Inspect a registered, capability-identified space template.

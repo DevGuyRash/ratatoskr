@@ -190,16 +190,32 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         }
     }
     running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
-    if let Some(endpoint) = &context.endpoint
-        && endpoint.sequencer().await.is_ok()
-    {
-        running.push(rtk_api::dto::DaemonRole::Broker);
+    let mut held = None;
+    if let Some(endpoint) = &context.endpoint {
+        if endpoint.sequencer().await.is_ok() {
+            running.push(rtk_api::dto::DaemonRole::Broker);
+        }
+        // A broker client that stopped at an item it could not apply is the operator's to see
+        // (PRD P8, §21.3): the retry is bounded, and the bound ends in this report, not in silence.
+        if let Some(rtk_sdk::ClientStatus::DeliveryHeld {
+            space,
+            seq,
+            outcome,
+        }) = endpoint.broker_status().await
+        {
+            held = Some(rtk_api::dto::HeldDelivery {
+                space,
+                seq,
+                outcome,
+            });
+        }
     }
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
             running,
             classes: context.classes.clone(),
+            held,
         },
     )
 }

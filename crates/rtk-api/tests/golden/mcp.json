@@ -1022,7 +1022,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.start/2:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.start/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -1074,7 +1074,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.stop/2:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.stop/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -1094,14 +1094,14 @@
   },
   {
     "name": "daemon_status",
-    "description": "Read daemon roles and earned platform classes.",
+    "description": "Read daemon roles, earned platform classes and any delivery the broker client holds.",
     "inputSchema": {
       "$defs": {
         "Empty": {
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status/2:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },

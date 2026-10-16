@@ -1,5 +1,6 @@
 #![cfg(unix)]
-//! Daemon explain and preflight contracts over a native broker (PRD §21.1, §21.5).
+//! Daemon explain and preflight contracts over a native broker (PRD §21.1, §21.5), and the
+//! daemon status that makes a delivery its broker client could not apply visible (P8, §21.3).
 #[path = "support/governance.rs"]
 mod governance;
 #[path = "support/ops_l_api.rs"]
@@ -573,5 +574,83 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     assert!(result.mermaid.is_some());
     api.close().await;
     drop(runtime);
+    fixture.close().await;
+}
+
+async fn held_delivery(api: &Api) -> Option<HeldDelivery> {
+    completed(api.call::<ops::DaemonStatus>(&Empty {}).await).held
+}
+
+/// The broker client of an endpoint that cannot apply a sequenced item stops after its bounded
+/// retries (§10.1); the operator sees which item and why in the daemon status, and only for the
+/// member that holds it (P8: failures are typed outcomes visible to the party that needs them;
+/// §21.3: no message is lost silently). The item is not applied or denied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_status_reports_the_delivery_its_broker_client_holds() {
+    let fixture = governance::Fixture::new().await;
+    let space = fixture.space;
+    let (alice, bob) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let a = Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let b = Api::start(fixture.dirs[1].path(), bob.clone()).await;
+    assert_eq!(held_delivery(&a).await, None);
+    assert_eq!(held_delivery(&b).await, None);
+
+    // Bob's stored MLS state stops being readable (a medium that returns the wrong bytes). The
+    // next message Alice sends is one his endpoint cannot apply, and retrying cannot mend it.
+    let database = rtk_store::EndpointStore::open(fixture.dirs[1].path().join("endpoint.db"))
+        .expect("Bob's endpoint database");
+    database
+        .with_txn(|tx| {
+            tx.execute_batch("UPDATE mls_kv SET v = x'7b'")
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
+        })
+        .expect("corrupt Bob's MLS state");
+    let thread = alice
+        .endpoint()
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = alice
+        .endpoint()
+        .send_text(space, thread, "Bob cannot apply this".into())
+        .await
+        .unwrap();
+    alice
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(id, governance::WAIT)
+        .await
+        .unwrap();
+    let sent = alice.endpoint().sent_ref(id).await.unwrap();
+
+    let reported = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            if let Some(reported) = held_delivery(&b).await {
+                break reported;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the daemon status reports the held delivery");
+    assert_eq!(
+        reported,
+        HeldDelivery {
+            space,
+            seq: sent.seq,
+            outcome: Outcome::Failed,
+        }
+    );
+    // It stays reported, only Bob's status carries it, and the item was neither applied nor
+    // denied: his cursor is still before it.
+    assert_eq!(held_delivery(&b).await, Some(reported));
+    assert_eq!(held_delivery(&a).await, None);
+    assert!(bob.endpoint().space_info(space).await.unwrap().cursor < sent.seq);
+    assert!(bob.endpoint().history_entry(sent).await.unwrap().is_none());
+    a.close().await;
+    b.close().await;
+    drop((alice, bob));
     fixture.close().await;
 }
