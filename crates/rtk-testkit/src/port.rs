@@ -1,4 +1,4 @@
-//! Free loopback TCP ports for servers that must be told their port up front.
+//! Free loopback TCP ports for real-process fixtures (PRD §21.4).
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, TcpListener};
@@ -24,7 +24,12 @@ use std::sync::{Mutex, PoisonError};
 pub fn free_port() -> u16 {
     #[cfg(target_os = "linux")]
     {
-        leased_port().unwrap_or_else(unleased_port)
+        leased_port().unwrap_or_else(|| {
+            eprintln!(
+                "rtk-testkit: port leases unavailable; using process-local allocation in the client-port range"
+            );
+            unleased_port()
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -86,6 +91,10 @@ fn leased_port() -> Option<u16> {
     let uid = std::fs::metadata("/proc/self").ok()?.uid();
     let directory = std::path::Path::new("/tmp").join(format!("rtk-testkit-port-leases-{uid}"));
     std::fs::create_dir_all(&directory).ok()?;
+    let metadata = std::fs::symlink_metadata(&directory).ok()?;
+    if !metadata.is_dir() || metadata.uid() != uid {
+        return None;
+    }
 
     let mut rng = OsRng;
     let mut random = [0u8; 4];
