@@ -62,7 +62,8 @@ type Body = UnsyncBoxBody<Bytes, Infallible>;
 type Incoming = UnsyncBoxBody<Bytes, hyper::Error>;
 
 /// The TLS exporter label binding a session proof to its connection (§4.9).
-pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
+pub const RELAY_RATE_MULTIPLIER: u32 = 50;
+const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
 /// The header carrying an HTTPS request's proof of possession.
 pub const PROOF_HEADER: &str = "rtk-proof";
 
@@ -922,13 +923,22 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = &server.shared;
-    if !relayed
-        && !shared.limiter.allow(
-            "directory-search",
-            &[(Subject::Address(ip), shared.rates.directory_searches)],
-            shared.now(),
-        )
-    {
+    let rate = shared.rates.directory_searches;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
+    if !shared.limiter.allow(
+        if relayed {
+            "ohttp-directory-search"
+        } else {
+            "directory-search"
+        },
+        &[(Subject::Address(ip), rate)],
+        shared.now(),
+    ) {
         return respond(
             StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
@@ -1017,7 +1027,7 @@ where
         &[(
             Subject::Address(conn.ip),
             crate::config::Rate {
-                count: rate.count.saturating_mul(50),
+                count: rate.count.saturating_mul(RELAY_RATE_MULTIPLIER),
                 per_ms: rate.per_ms,
             },
         )],
@@ -1133,13 +1143,22 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
-    if !relayed
-        && !shared.limiter.allow(
-            "kt-lookup",
-            &[(Subject::Address(ip), shared.rates.lookups)],
-            shared.now(),
-        )
-    {
+    let rate = shared.rates.lookups;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
+    if !shared.limiter.allow(
+        if relayed {
+            "ohttp-kt-lookup"
+        } else {
+            "kt-lookup"
+        },
+        &[(Subject::Address(ip), rate)],
+        shared.now(),
+    ) {
         return respond(
             StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
@@ -1250,13 +1269,18 @@ where
     {
         return not_found();
     }
-    if !relayed
-        && !shared.limiter.allow(
-            "links",
-            &[(Subject::Address(ip), shared.rates.link_fetches)],
-            shared.now(),
-        )
-    {
+    let rate = shared.rates.link_fetches;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
+    if !shared.limiter.allow(
+        if relayed { "ohttp-links" } else { "links" },
+        &[(Subject::Address(ip), rate)],
+        shared.now(),
+    ) {
         return respond(
             StatusCode::TOO_MANY_REQUESTS,
             "text/plain",

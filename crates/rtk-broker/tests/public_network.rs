@@ -82,6 +82,7 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
     config.operator.gateway_configs[0].key_config_digest = valid_digest;
     config.rate.link_fetches.count = 1;
     config.rate.directory_searches.count = 1;
+    config.rate.lookups.count = 0;
     let broker = rtk_broker::launch(&config, false).await.unwrap();
     let https = Https::new(broker.local_addr, &env.ca);
     assert_eq!(
@@ -120,6 +121,30 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
         assert_eq!(response.status, 404);
         assert_eq!(response.body, baseline.body);
     }
+    let (encrypted, context) = encapsulate(
+        gateway.configuration(),
+        "POST",
+        "/v1/kt/lookup",
+        false,
+        false,
+    );
+    let response = https
+        .request(
+            "POST",
+            "/v1/ohttp",
+            encrypted,
+            &[("content-type", "message/ohttp-req".into())],
+        )
+        .await;
+    requests += 1;
+    assert_eq!(response.status, 200);
+    let plain = context.decapsulate(&response.body).unwrap();
+    let inner = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(plain)).unwrap();
+    assert_eq!(
+        inner.control().status().map(u16::from),
+        Some(429),
+        "a disabled public read stays disabled through the relay"
+    );
     while requests < 50 {
         let (encrypted, context) = encapsulate(
             gateway.configuration(),
