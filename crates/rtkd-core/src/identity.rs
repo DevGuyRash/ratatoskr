@@ -13,7 +13,9 @@ use rtk_api::dto::{EnrollLink, EnrollmentResult, Rce, TicketPrincipal};
 use rtk_broker::wire::{KtCurrent, KtPublication, KtPublish, KtPublished, KtRead, kt_entry_digest};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::Signed;
-use rtk_sdk::{BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal};
+use rtk_sdk::{
+    BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketPresented,
+};
 use rtk_types::{Outcome, ProposalId};
 use serde_json::Value;
 use std::sync::Arc;
@@ -347,21 +349,50 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
-        EnrollLink::PresentTicket { ticket } => {
+        EnrollLink::PresentTicket {
+            ticket,
+            recipient,
+            confirmation,
+            authentication,
+        } => {
             let ticket = ticket
                 .decode()
                 .map_err(|_| Error::malformed("enrollment ticket"))?;
-            let presentation = endpoint
-                .present_enrollment_ticket(ticket, controller_set(runtime)?)
+            let confirmation = confirmation
+                .map(|confirmation| confirmation.decode())
+                .transpose()
+                .map_err(|_| Error::malformed("ceremony confirmation"))?;
+            let authentication = authentication
+                .map(|authentication| authentication.decode())
+                .transpose()
+                .map_err(|_| Error::malformed("enrollment authentication"))?;
+            match endpoint
+                .present_enrollment_ticket(
+                    ticket,
+                    controller_set(runtime)?,
+                    recipient.map(rtk_crypto::X25519Public::from_bytes),
+                    confirmation,
+                    authentication,
+                )
                 .await
-                .map_err(domain)?;
-            completed(
-                operation,
-                EnrollmentResult {
-                    presentation: Some(artifact(&presentation, "ticket presentation")?),
-                    ..result(runtime)
-                },
-            )
+                .map_err(domain)?
+            {
+                TicketPresented::Ceremony(proposal) => reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(
+                        "PRD §4.2, §20.1: confirm the first-device enrollment on a separated channel and authenticate",
+                    ),
+                ),
+                TicketPresented::Presentation(presentation) => completed(
+                    operation,
+                    EnrollmentResult {
+                        presentation: Some(artifact(&*presentation, "ticket presentation")?),
+                        ..result(runtime)
+                    },
+                ),
+            }
         }
         EnrollLink::RedeemTicket { claim } => {
             let claim = claim
@@ -427,18 +458,24 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
-        EnrollLink::RecoveryCode {
-            confirmation,
-            recipient,
-        } => {
+        EnrollLink::RecoverySetup { recipient } => {
+            let proposal = endpoint
+                .prepare_recovery_handoff_to(rtk_crypto::X25519Public::from_bytes(recipient))
+                .await
+                .map_err(domain)?;
+            reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal),
+                Some("PRD §4.6, §20.1: confirm releasing the recovery code on a separated channel"),
+            )
+        }
+        EnrollLink::RecoveryCode { confirmation } => {
             let confirmation = confirmation
                 .decode()
                 .map_err(|_| Error::malformed("ceremony confirmation"))?;
             let sealed = endpoint
-                .seal_recovery_handoff(
-                    confirmation,
-                    rtk_crypto::X25519Public::from_bytes(recipient),
-                )
+                .seal_recovery_handoff(confirmation)
                 .await
                 .map_err(domain)?;
             completed(

@@ -11,17 +11,19 @@ mod identity;
 #[path = "support/governance.rs"]
 mod support;
 
-use identity::{confirmation, enroll, install, new_device, new_device_with_key, reported};
+use identity::{
+    confirmation, enroll, install, new_device, new_device_with_key, proposed, reported,
+};
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
-use rtk_crypto::{KeyClass, SeededRng, SigningKey, X25519Secret};
+use rtk_crypto::{HpkeEnvelope, KeyClass, SeededRng, SigningKey, X25519Secret};
 use rtk_identity::{
     EnrollmentProof, EnrollmentTicket, RecoveryCode, RecoveryKeyRotation, RecoveryState,
     TicketClaim, TicketGrant, TicketPresentation,
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, KeyMaterial, PrincipalKind, Signed};
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId};
-use std::time::Duration;
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
+use std::{sync::Arc, time::Duration};
 use support::{Fixture, until};
 
 const REQUEST: Duration = Duration::from_secs(20);
@@ -101,7 +103,89 @@ fn other_presentation(
             .unwrap(),
         recovery: None,
         proof: EnrollmentProof::sign_ticket(ticket.id, device, &key).unwrap(),
+        ceremony: None,
+        authentication: None,
     }
+}
+
+fn present(
+    ticket: &EnrollmentTicket,
+    recipient: Option<&X25519Secret>,
+    confirmation: Option<Rce<Signed<rtk_proto::CeremonyConfirmation>>>,
+    authentication: Option<&rtk_identity::EnrollmentAuthentication>,
+) -> EnrollRequest {
+    enroll(EnrollLink::PresentTicket {
+        ticket: Rce::new(ticket).unwrap(),
+        recipient: recipient.map(|key| key.public_key().to_bytes()),
+        confirmation,
+        authentication: authentication.map(|authentication| Rce::new(authentication).unwrap()),
+    })
+}
+
+/// A stand-in for the adopted WebAuthn verifier: an assertion verifies when its signature is
+/// the digest of the challenge under the credential's key.
+struct TestWebAuthn;
+
+impl rtk_identity::WebAuthnVerifier for TestWebAuthn {
+    fn verify(
+        &self,
+        _credential_id: &[u8],
+        cose_key: &[u8],
+        challenge: [u8; 32],
+        _authenticator_data: &[u8],
+        _client_data_json: &[u8],
+        signature: &[u8],
+    ) -> Result<(), rtk_identity::IdentityError> {
+        (signature == rtk_crypto::sha256(&[challenge.as_slice(), cose_key].concat()))
+            .then_some(())
+            .ok_or(rtk_identity::IdentityError::SignatureInvalid)
+    }
+}
+
+/// The human's passkey assertion over the first-device enrollment that `proposal` shows.
+fn authenticate(proposal: &rtk_proto::Proposal) -> rtk_identity::EnrollmentAuthentication {
+    let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
+        rtk_codec::from_slice(&proposal.decision).unwrap()
+    else {
+        panic!("not a first-device enrollment");
+    };
+    let challenge = rtk_identity::FirstDeviceAuthentication {
+        ticket: decision.ticket,
+        principal: proposal.principal,
+        device: decision.device,
+        device_key: decision.device_key,
+        controllers: decision.controllers.clone(),
+        recovery_key: decision.recovery_key,
+        proposal: proposal.id,
+    }
+    .challenge()
+    .unwrap();
+    let cose_key = vec![7; 32];
+    rtk_identity::EnrollmentAuthentication {
+        assertion: rtk_proto::ControllerSignature::WebAuthn {
+            authenticator_data: vec![0; 37],
+            client_data_json: b"{}".to_vec(),
+            signature: rtk_crypto::sha256(&[challenge.as_slice(), &cose_key].concat()).to_vec(),
+        },
+        key: KeyMaterial::Passkey {
+            credential_id: vec![1],
+            cose_key,
+        },
+    }
+}
+
+/// The recovery code a native client opens from its sealed handoff.
+fn open_code(native: &X25519Secret, proposal: ProposalId, sealed: &HpkeEnvelope) -> RecoveryCode {
+    RecoveryCode::from_bytes(
+        &rtk_crypto::hpke_open(
+            native,
+            rtk_sdk::RECOVERY_CODE_CONTEXT,
+            proposal.as_bytes(),
+            sealed,
+        )
+        .unwrap(),
+    )
+    .unwrap()
 }
 
 async fn kt_devices(f: &Fixture, principal: PrincipalId) -> Vec<DeviceCertificate> {
@@ -144,10 +228,8 @@ async fn an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_o
     // The agent presents the ticket with its locally generated key, as the first device of
     // the principal the ticket names.
     let presentation = api::completed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::PresentTicket {
-            ticket: Rce::new(&grant.ticket).unwrap(),
-        }))
-        .await,
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
     )
     .presentation
     .unwrap()
@@ -297,12 +379,12 @@ fn posture(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_human_keeps_the_recovery_code_of_enrollment_and_recovers_with_it_once() {
+async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_code_once() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
 
-    // §4.2: a human's first device enrolls with an invitation from the org. During enrollment
-    // it generates the human's recovery signer and a second controller key.
+    // §4.2: a human's first device enrolls with an invitation from the org, in a ceremony that
+    // names every key it generates and the native client its recovery code is released to.
     let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let native = native_key();
@@ -316,10 +398,40 @@ async fn a_human_keeps_the_recovery_code_of_enrollment_and_recovers_with_it_once
     .unwrap();
     let token = open(&native, &grant);
     let principal = grant.ticket.principal.unwrap();
+    let human = native_key();
+    let ceremony = proposed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, Some(&human), None, None))
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    let shown = d_runtime.endpoint().proposal(ceremony).await.unwrap();
+    for warning in [
+        "can phish it",
+        "Losing every device and the recovery code loses this identity",
+        "cannot be recovered",
+        "the second controller key and the recovery signer are part of this enrollment",
+    ] {
+        assert!(shown.text.contains(warning), "{}", shown.text);
+    }
+    let recipient: String = human
+        .public_key()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert!(
+        shown.text.contains(&recipient),
+        "the ceremony names the client"
+    );
+    let confirmed = confirmation(&d, d_runtime.endpoint(), &d_key, ceremony).await;
+    let authentication = authenticate(&shown.proposal);
     let presentation = api::completed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::PresentTicket {
-            ticket: Rce::new(&grant.ticket).unwrap(),
-        }))
+        d.call::<ops::Enroll>(&present(
+            &grant.ticket,
+            Some(&human),
+            Some(confirmed.clone()),
+            Some(&authentication),
+        ))
         .await,
     )
     .presentation
@@ -327,14 +439,35 @@ async fn a_human_keeps_the_recovery_code_of_enrollment_and_recovers_with_it_once
     .decode()
     .unwrap();
     let recovery_key = presentation.recovery.as_ref().unwrap().key;
-    let approval = api::completed(
-        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+
+    // Without the adopted WebAuthn verifier, the org's identity authority enrolls no human; the
+    // invitation is not spent.
+    let redeem = || {
+        enroll(EnrollLink::RedeemTicket {
             claim: claim(&grant, &token, presentation.clone()),
+        })
+    };
+    reported(
+        a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::CapabilityAbsent,
+    );
+    // An enrollment the human did not confirm is refused.
+    let mut unconfirmed = presentation.clone();
+    unconfirmed.ceremony = None;
+    f.members[0]
+        .endpoint()
+        .set_webauthn_verifier(Arc::new(TestWebAuthn))
+        .unwrap();
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &token, unconfirmed),
         }))
         .await,
-    )
-    .approval
-    .unwrap();
+        Outcome::PolicyDenied,
+    );
+    let approval = api::completed(a.call::<ops::Enroll>(&redeem()).await)
+        .approval
+        .unwrap();
     let credential = approval.decode().unwrap().credential.statement;
     assert_eq!(credential.kind, PrincipalKind::Human);
     let controllers = credential.controller_set.clone().unwrap();
@@ -353,24 +486,8 @@ async fn a_human_keeps_the_recovery_code_of_enrollment_and_recovers_with_it_once
         Some(recovery_key)
     );
 
-    // The recovery code is handed to the human only through a separated ceremony whose screen
-    // warns that it is a bearer secret that can be phished and what is lost without it.
-    let setup = api::completed(
-        d.call::<ops::Enroll>(&EnrollRequest {
-            new_device: false,
-            principal: None,
-            display_name: "Alice".into(),
-            org: None,
-            link: None,
-        })
-        .await,
-    )
-    .proposal
-    .unwrap();
-    let rendered = d_runtime.endpoint().proposal(setup).await.unwrap().text;
-    assert!(rendered.contains("can phish it"), "{rendered}");
-    assert!(rendered.contains("Losing every device and this code loses this identity"));
-    assert!(rendered.contains("cannot be recovered"));
+    // The enrollment's own confirmation releases the recovery code, once, to the client it
+    // names; a shared shell releases nothing.
     d_runtime
         .endpoint()
         .record_posture(posture(
@@ -382,15 +499,9 @@ async fn a_human_keeps_the_recovery_code_of_enrollment_and_recovers_with_it_once
         ))
         .await
         .unwrap();
-    let code_request = |confirmation| {
-        enroll(EnrollLink::RecoveryCode {
-            confirmation,
-            recipient: native.public_key().to_bytes(),
-        })
-    };
-    let separated = confirmation(&d, d_runtime.endpoint(), &d_key, setup).await;
-    let mut shell = separated.decode().unwrap().statement;
+    let mut shell = confirmed.decode().unwrap().statement;
     shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let code_request = |confirmation| enroll(EnrollLink::RecoveryCode { confirmation });
     reported(
         d.call::<ops::Enroll>(&code_request(
             Rce::new(&Signed::sign(shell, &d_key).unwrap()).unwrap(),
@@ -399,29 +510,129 @@ async fn a_human_keeps_the_recovery_code_of_enrollment_and_recovers_with_it_once
         Outcome::SeparationRequired,
     );
     let sealed = api::completed(
-        d.call::<ops::Enroll>(&code_request(separated.clone()))
+        d.call::<ops::Enroll>(&code_request(confirmed.clone()))
             .await,
     )
     .recovery_code
     .unwrap()
     .decode()
     .unwrap();
-    let code = RecoveryCode::from_bytes(
-        &rtk_crypto::hpke_open(
-            &native,
-            rtk_sdk::RECOVERY_CODE_CONTEXT,
-            setup.as_bytes(),
-            &sealed,
-        )
-        .unwrap(),
+    assert_eq!(
+        open_code(&human, ceremony, &sealed).verifying_key(),
+        recovery_key
+    );
+    // Any client repeating the request receives the same envelope, sealed to the named client:
+    // no request names another.
+    let another = api::completed(
+        d.call::<ops::Enroll>(&code_request(confirmed.clone()))
+            .await,
     )
+    .recovery_code
+    .unwrap()
+    .decode()
     .unwrap();
-    assert_eq!(code.verifying_key(), recovery_key);
-    // It is released once.
+    assert_eq!(another, sealed);
+    let attacker = native_key();
+    assert!(
+        rtk_crypto::hpke_open(
+            &attacker,
+            rtk_sdk::RECOVERY_CODE_CONTEXT,
+            ceremony.as_bytes(),
+            &sealed
+        )
+        .is_err()
+    );
+    // With the code released, there is nothing left to propose releasing to another client.
     reported(
-        d.call::<ops::Enroll>(&code_request(separated)).await,
+        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup {
+            recipient: attacker.public_key().to_bytes(),
+        }))
+        .await,
         Outcome::NotFound,
     );
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_window() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+
+    // An agent enrolled by ticket; its device generated the recovery signer, which the org's
+    // identity authority recorded at redemption.
+    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let principal = grant.ticket.principal.unwrap();
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let recovery_key = presentation.recovery.as_ref().unwrap().key;
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &open(&native, &grant), presentation.clone()),
+        }))
+        .await,
+    )
+    .approval
+    .unwrap();
+    let controllers = approval
+        .decode()
+        .unwrap()
+        .credential
+        .statement
+        .controller_set
+        .unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+
+    // The operator's native client receives the recovery code through a ceremony that names it.
+    let operator = native_key();
+    let setup = proposed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup {
+            recipient: operator.public_key().to_bytes(),
+        }))
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    d_runtime
+        .endpoint()
+        .record_posture(posture(
+            &f,
+            principal,
+            d_runtime.device(),
+            &controllers,
+            d_runtime.endpoint().now(),
+        ))
+        .await
+        .unwrap();
+    let sealed = api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoveryCode {
+            confirmation: confirmation(&d, d_runtime.endpoint(), &d_key, setup).await,
+        }))
+        .await,
+    )
+    .recovery_code
+    .unwrap()
+    .decode()
+    .unwrap();
+    let code = open_code(&operator, setup, &sealed);
+    assert_eq!(code.verifying_key(), recovery_key);
 
     // §4.6, second loss case: on a new device the native client derives the recovery signer
     // from the code and signs the device's certificate and the rotation to a fresh code. The
