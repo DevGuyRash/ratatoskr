@@ -52,6 +52,12 @@ pub(crate) struct AuthorityData {
     pub(crate) card: Option<crate::authority::StoredCard>,
     pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
     pub(crate) delivery: Option<crate::delivery_outcome::DeliveryHistory>,
+    pub(crate) burn_proof: Option<
+        Box<(
+            rtk_proto::Signed<rtk_proto::Tombstone>,
+            rtk_proto::SignedAnnotation,
+        )>,
+    >,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -178,6 +178,9 @@ pub struct NoticeDeliver {
     pub annotation: SignedAnnotation,
     /// The notice.
     pub notice: Notice,
+    /// Checkable burn authorization and the target's sequencing evidence (§8.6).
+    #[serde(default)]
+    pub burn_proof: Option<Box<(Signed<rtk_proto::Tombstone>, SignedAnnotation)>>,
 }
 
 /// What a notice tells members.
@@ -676,6 +679,9 @@ pub struct NoticeRecord {
     pub epoch: u64,
     /// The notice.
     pub notice: Notice,
+    /// Retained with a burn so live delivery and catch-up carry the same evidence (§8.6).
+    #[serde(default)]
+    pub burn_proof: Option<Box<(Signed<rtk_proto::Tombstone>, SignedAnnotation)>>,
 }
 
 impl LogRecord {
@@ -970,6 +976,7 @@ pub(crate) fn frame(
             &NoticeDeliver {
                 annotation: signer.annotation(space, seq, generation, record, WakeLevel::None)?,
                 notice: n.notice.clone(),
+                burn_proof: n.burn_proof.clone(),
             },
         )?,
         _ => return Err(BrokerError::Failed("view class does not fit the record")),

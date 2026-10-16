@@ -421,7 +421,33 @@ async fn burn_after_queueing(env: Env) {
         );
         for frame in https.poll(1_000).await {
             match Item::from_frame(&frame) {
-                Some(Item::Notice(_)) => notices += 1,
+                Some(Item::Notice(delivered)) => {
+                    if let rtk_broker::wire::Notice::Burn(burn) = &delivered.notice {
+                        let (tombstone, annotation) = delivered.burn_proof.as_deref().expect(
+                            "every burn remains independently checkable after ciphertext deletion",
+                        );
+                        assert_eq!(
+                            tombstone.verify(&broker.key).unwrap().notice().unwrap(),
+                            *burn
+                        );
+                        let target = annotation.verify(&broker.key).unwrap().message_ref();
+                        assert_eq!(target.seq, burn.seq);
+                        assert_eq!(target.header_digest, burn.header_digest);
+                        let rtk_proto::BurnAuthorization::Explicit(request) =
+                            &tombstone.statement.burn_authorization
+                        else {
+                            panic!("explicit burn authorization");
+                        };
+                        assert_eq!(
+                            request
+                                .verify(&alice_id.key.verifying_key())
+                                .unwrap()
+                                .target,
+                            target
+                        );
+                    }
+                    notices += 1;
+                }
                 Some(item) => bodies.extend(item.body()),
                 None => {}
             }

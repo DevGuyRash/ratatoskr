@@ -109,6 +109,9 @@ pub(crate) fn apply_notice(
             if !crate::receive::item_error(&error) {
                 return Err(error);
             }
+            if let SdkError::Retention(rtk_retention::Error::Contradicted(reason)) = &error {
+                crate::space::contradict_with(ctx, annotation.space, reason)?;
+            }
             let outcome = error.outcome();
             tracing::warn!(target: "rtk_sdk", space = %annotation.space, seq = annotation.seq.0, %outcome, "broker notice rejected; continuing the session");
             ctx.tx
@@ -146,10 +149,30 @@ fn apply_notice_payload(
             if let Some(held) = crate::receive::message(ctx.tx, burn.space, burn.seq)?
                 && held.reference().header_digest != burn.header_digest
             {
-                return Err(Outcome::TargetMismatch.into());
+                return Err(
+                    rtk_retention::Error::Contradicted("burn-notice-header-conflict").into(),
+                );
             }
-            // §8.5 makes the authenticated sequencer's global burn apply to every member.
-            // Use the same controlled-copy and derivative erasure as the full burn feed.
+            // A sequencer signature alone cannot authorize suppression (§8.6). Reuse the
+            // full feed's retention verifier before deleting any controlled copy or excerpt.
+            let (tombstone, target_annotation) = notice
+                .burn_proof
+                .as_deref()
+                .ok_or(Outcome::PolicyInputStale)?;
+            let verified =
+                crate::facts::verify_tombstone_with(ctx, tombstone, Some(target_annotation))?
+                    .ok_or(Outcome::PolicyInputStale)?;
+            if verified.notice()? != *burn {
+                return Err(rtk_retention::Error::Contradicted(
+                    "burn-notice-authorization-conflict",
+                )
+                .into());
+            }
+            ctx.tx.put(
+                "burn-tombstone",
+                &crate::store::seq_key(burn.space, burn.seq),
+                tombstone,
+            )?;
             crate::receive::apply_burn_notice(ctx, burn)?;
             ctx.tx.put(
                 crate::store::kind::BURN,

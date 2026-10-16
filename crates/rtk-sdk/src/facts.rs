@@ -652,7 +652,7 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
 /// annotation and signed header: the held copy's when this endpoint holds it, otherwise the
 /// annotation the feed carried. The target's author, and holders of `burn` in the space, may
 /// burn it; the space's envelope bounds when. `Ok(None)`: the space is not held here.
-fn verify_tombstone_with(
+pub(crate) fn verify_tombstone_with(
     ctx: &Ctx<'_>,
     tombstone: &Signed<Tombstone>,
     annotation: Option<&rtk_proto::SignedAnnotation>,

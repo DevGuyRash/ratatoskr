@@ -30,8 +30,8 @@ use rtk_delivery::{
 };
 use rtk_proto::{
     AncestryDigest, AttemptAck, Audience, BurnAuthorization, BurnNotice, BurnRequest,
-    BurnTriggerClass, EvidenceEvent, Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts,
-    Scope, SendAccepted, SendMessage, SessionId, Signed, StateChange,
+    EvidenceEvent, Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts, Scope,
+    SendAccepted, SendMessage, SessionId, Signed, StateChange,
 };
 use rtk_store::{
     JournalApplier, JournalKind, JournalStore, PrimaryStore, QueuePointer, SeqClaim, SequencedTxn,
@@ -1551,6 +1551,7 @@ where
         let record = LogRecord::Notice(NoticeRecord {
             accepted_at: now,
             epoch: state.epoch,
+            burn_proof: None,
             notice: Notice::BudgetSettled {
                 request: settle.request,
                 ledger: settle.ledger.clone(),
@@ -2682,16 +2683,38 @@ where
         let found = items
             .into_iter()
             .find(|item| item.seq == target.seq)
-            .map(|item| LogRecord::decode(&item.ciphertext))
+            .map(|item| LogRecord::decode(&item.ciphertext).map(|record| (item.generation, record)))
             .transpose()?;
-        let notice = match found {
-            Some(record) if record.digest()? == target.header_digest => BurnNotice {
-                space: self.space,
-                seq: target.seq,
-                header_digest: target.header_digest,
-                trigger_class: BurnTriggerClass::Explicit,
-                authorization_ref: BurnAuthorization::Explicit(request).digest()?,
-            },
+        let (notice, burn_proof) = match found {
+            Some((generation, record)) if record.digest()? == target.header_digest => {
+                let header = match &record {
+                    LogRecord::Message(message) => message.header.clone(),
+                    LogRecord::Commit(commit) => commit.header.clone(),
+                    LogRecord::Notice(_) => {
+                        return Err(BrokerError::refused(Outcome::PolicyDenied));
+                    }
+                };
+                let tombstone = Signed::sign(
+                    rtk_proto::Tombstone {
+                        seq: target.seq,
+                        signed_header: header,
+                        burn_authorization: BurnAuthorization::Explicit(request),
+                        time: now,
+                    },
+                    shared.keys.signing(),
+                )?;
+                let annotation = shared.signer().annotation(
+                    self.space,
+                    target.seq,
+                    generation,
+                    &record,
+                    WakeLevel::None,
+                )?;
+                (
+                    tombstone.statement.notice()?,
+                    Some(Box::new((tombstone, annotation))),
+                )
+            }
             Some(_) => return Err(BrokerError::not_found()),
             None => {
                 // Already burned (or never existed). The first burn decided it (a serial
@@ -2709,7 +2732,7 @@ where
                 if first.header_digest != target.header_digest {
                     return Err(BrokerError::not_found());
                 }
-                first
+                (first, None)
             }
         };
         let seq = notice.seq;
@@ -2754,6 +2777,7 @@ where
                 event.dedup_key()?,
                 crate::journal::AuthorityData {
                     delivery: Some(history),
+                    burn_proof,
                     ..Default::default()
                 },
                 move |tx| {
@@ -3012,7 +3036,20 @@ where
             "ratatoskr.broker.join-request",
             &notice,
         )?);
-        let seq = self.sequence_notices(vec![(key, notice)], None).await?;
+        let seq = self
+            .sequence_notices(
+                vec![(
+                    key,
+                    NoticeRecord {
+                        accepted_at: self.now(),
+                        epoch: self.state.epoch,
+                        notice,
+                        burn_proof: None,
+                    },
+                )],
+                None,
+            )
+            .await?;
         Ok(Accepted {
             seq: seq.first().copied(),
             data: None,
@@ -3155,7 +3192,8 @@ where
             let mut last = from;
             for entry in entries.iter().take_while(|e| e.position() <= applied) {
                 last = entry.position();
-                let notice = match crate::journal::authority_record(entry.body())?.0 {
+                let (event, data) = crate::journal::authority_record(entry.body())?;
+                let notice = match event {
                     rtk_proto::AuthorityEvent::PolicyGeneration { policy, .. } => {
                         Some(Notice::Policy(Box::new(decode(&policy)?)))
                     }
@@ -3167,7 +3205,15 @@ where
                     _ => None,
                 };
                 if let Some(notice) = notice {
-                    notices.push((notice_dedup_key(entry.position())?, notice));
+                    notices.push((
+                        notice_dedup_key(entry.position())?,
+                        NoticeRecord {
+                            accepted_at: self.now(),
+                            epoch: self.state.epoch,
+                            notice,
+                            burn_proof: data.burn_proof,
+                        },
+                    ));
                 }
             }
             if last == from {
@@ -3183,7 +3229,7 @@ where
     /// `noticed_through` with them), then fan them out.
     async fn sequence_notices(
         &mut self,
-        notices: Vec<(rtk_proto::DedupKey, Notice)>,
+        notices: Vec<(rtk_proto::DedupKey, NoticeRecord)>,
         noticed_through: Option<u64>,
     ) -> BrokerResult<Vec<Seq>> {
         let lease = self.writable().await?;
@@ -3191,12 +3237,10 @@ where
         let mut txn = self.begin(lease).await?;
         let mut state = self.sync(&mut txn).await?;
         let mut sequenced = Vec::new();
-        for (key, notice) in notices {
-            let record = LogRecord::Notice(NoticeRecord {
-                accepted_at: now,
-                epoch: state.epoch,
-                notice,
-            });
+        for (key, mut notice) in notices {
+            notice.accepted_at = now;
+            notice.epoch = state.epoch;
+            let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;
             if item.seq == state.next_seq {
                 state.next_seq = Seq(item.seq.0 + 1);

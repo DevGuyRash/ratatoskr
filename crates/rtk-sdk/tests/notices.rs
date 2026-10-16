@@ -4,6 +4,7 @@ mod common;
 
 use common::{Member, WAIT, eventually};
 use rtk_broker::wire::{AuthorityAck, BurnSubmit, Notice, NoticeDeliver};
+use rtk_crypto::KeyStore;
 use rtk_proto::{DeliveryAnnotation, Frame, FrameTransport, Signed, TransportError};
 use rtk_sdk::{BrokerClient, Connector, SessionBatch};
 use rtk_types::{Generation, HasOutcome, Outcome, PrincipalId, RequestId, Seq, SpaceId, WakeLevel};
@@ -98,7 +99,15 @@ fn notice(pki: &common::Pki, space: SpaceId, seq: u64, notice: Notice) -> Frame 
         &pki.broker,
     )
     .unwrap();
-    Frame::wrap(0, &NoticeDeliver { annotation, notice }).unwrap()
+    Frame::wrap(
+        0,
+        &NoticeDeliver {
+            annotation,
+            notice,
+            burn_proof: None,
+        },
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -293,7 +302,11 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
     client.close().await;
 }
 
-async fn check_burn_correlation(header_matches: bool, authorization_matches: bool) {
+async fn check_burn_correlation(
+    header_matches: bool,
+    authorization_matches: bool,
+    authorized: bool,
+) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let member = Member::enroll(&pki, 175, rtk_proto::PrincipalKind::Human).await;
@@ -323,32 +336,77 @@ async fn check_burn_correlation(header_matches: bool, authorization_matches: boo
         .unwrap();
     assert_eq!(client.wait_accepted(id, WAIT).await.unwrap(), Seq(1));
     let target = member.endpoint.sent_ref(id).await.unwrap();
-    let request = member.endpoint.request_burn(target).await.unwrap();
-    let mut header_digest = target.header_digest;
-    let mut authorization_ref = rtk_proto::BurnAuthorization::Explicit(request.clone())
-        .digest()
-        .unwrap();
+    let mut request = member.endpoint.request_burn(target).await.unwrap();
+    let proof_request = if authorized {
+        request.clone()
+    } else {
+        let stranger = Member::enroll(&pki, 176, rtk_proto::PrincipalKind::Human).await;
+        member
+            .endpoint
+            .record_principal(stranger.facts.clone())
+            .await
+            .unwrap();
+        Signed::sign(
+            rtk_proto::BurnRequest {
+                target,
+                requester: stranger.device,
+                requested_at: pki.now(),
+            },
+            &stranger
+                .keystore
+                .signing_key(rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
     if !authorization_matches {
-        authorization_ref[0] ^= 1;
+        // Both authorizations are valid, but only the submitted one can complete this call.
+        // Distinct signed timestamps keep this test independent of apply-time validation.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        request = member.endpoint.request_burn(target).await.unwrap();
+        assert_ne!(request, proof_request);
     }
+    let delivery = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|delivery| delivery.annotation.statement.message_ref() == target)
+        .unwrap();
+    let tombstone = Signed::sign(
+        rtk_proto::Tombstone {
+            seq: target.seq,
+            signed_header: delivery.header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(proof_request),
+            time: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let mut header_digest = target.header_digest;
+    let authorization_ref = tombstone.statement.burn_authorization.digest().unwrap();
     if !header_matches {
         let mut bytes = *header_digest.as_bytes();
         bytes[0] ^= 1;
         header_digest = rtk_types::HeaderDigest::from_bytes(bytes);
     }
-    frames
-        .send(notice(
-            &pki,
+    let mut delivered: NoticeDeliver = notice(
+        &pki,
+        space,
+        2,
+        Notice::Burn(rtk_proto::BurnNotice {
             space,
-            2,
-            Notice::Burn(rtk_proto::BurnNotice {
-                space,
-                seq: target.seq,
-                header_digest,
-                trigger_class: rtk_proto::BurnTriggerClass::Explicit,
-                authorization_ref,
-            }),
-        ))
+            seq: target.seq,
+            header_digest,
+            trigger_class: rtk_proto::BurnTriggerClass::Explicit,
+            authorization_ref,
+        }),
+    )
+    .open()
+    .unwrap();
+    delivered.burn_proof = Some(Box::new((tombstone, delivery.annotation)));
+    frames
+        .send(Frame::wrap(0, &delivered).unwrap())
         .await
         .unwrap();
     // Establish that the signed notice was consumed before starting the request:
@@ -358,16 +416,29 @@ async fn check_burn_correlation(header_matches: bool, authorization_matches: boo
     })
     .await;
     let erasure = member.endpoint.erasure(target).await.unwrap();
-    if header_matches {
+    if header_matches && authorized {
         assert!(
             matches!(erasure, rtk_sdk::Erasure::Burned | rtk_sdk::Erasure::Erased),
             "a global notice erases proactively, before any read or local burn request"
         );
     } else {
         assert_eq!(erasure, rtk_sdk::Erasure::Held);
+        assert_eq!(
+            member.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Contradicted
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .send_text(space, info.main_thread, "must stop sending".into())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
     }
     let result = client.burn(request).await;
-    if header_matches && authorization_matches {
+    if header_matches && authorization_matches && authorized {
         assert_eq!(result.unwrap().statement.seq, Seq(2));
         assert_eq!(
             member.endpoint.body(target).await.unwrap_err().outcome(),
@@ -384,15 +455,20 @@ async fn check_burn_correlation(header_matches: bool, authorization_matches: boo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burn_does_not_accept_a_notice_for_another_authorization() {
-    check_burn_correlation(true, false).await;
+    check_burn_correlation(true, false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burn_does_not_accept_a_notice_for_another_header() {
-    check_burn_correlation(false, true).await;
+    check_burn_correlation(false, true, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_session_burn_completes_after_its_correlated_notice() {
-    check_burn_correlation(true, true).await;
+    check_burn_correlation(true, true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unauthorized_burn_notice_preserves_the_copy_and_contradicts_the_space() {
+    check_burn_correlation(true, true, false).await;
 }
