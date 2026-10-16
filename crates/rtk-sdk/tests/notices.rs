@@ -8,12 +8,13 @@ use rtk_crypto::KeyStore;
 use rtk_proto::{DeliveryAnnotation, Frame, FrameTransport, Signed, TransportError};
 use rtk_sdk::{BrokerClient, Connector, SessionBatch};
 use rtk_types::{Generation, HasOutcome, Outcome, PrincipalId, RequestId, Seq, SpaceId, WakeLevel};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 struct InjectConnector<C> {
     inner: C,
     frames: Option<mpsc::Receiver<Frame>>,
     acknowledge_burn: bool,
+    connect_calls: Option<watch::Sender<usize>>,
 }
 
 struct InjectTransport<T> {
@@ -27,6 +28,9 @@ impl<C: Connector> Connector for InjectConnector<C> {
     type Transport = InjectTransport<C::Transport>;
 
     async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        if let Some(calls) = &self.connect_calls {
+            calls.send_modify(|count| *count += 1);
+        }
         let frames = self
             .frames
             .take()
@@ -223,6 +227,7 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
             inner: broker.connector(),
             frames: Some(receiver),
             acknowledge_burn: false,
+            connect_calls: None,
         },
     );
     client.connected(WAIT).await.unwrap();
@@ -574,6 +579,7 @@ async fn check_burn_correlation(
             inner: broker.connector(),
             frames: Some(receiver),
             acknowledge_burn: true,
+            connect_calls: None,
         },
     );
     client.connected(WAIT).await.unwrap();
@@ -737,6 +743,7 @@ async fn recipient_notice_erases_proactively_without_queuing_an_epoch_update() {
             inner: broker.connector(),
             frames: Some(receiver),
             acknowledge_burn: false,
+            connect_calls: None,
         },
     );
     a.connected(WAIT).await.unwrap();
@@ -1134,16 +1141,17 @@ async fn ordinary_sessions_refuse_initial_policy_epoch_and_lower_generations() {
             .unwrap();
         let info = member.endpoint.space_info(space).await.unwrap();
         let (frames, receiver) = mpsc::channel(8);
+        let (connect_calls, mut calls) = watch::channel(0);
         let client = BrokerClient::start(
             member.endpoint.clone(),
             InjectConnector {
                 inner: broker.connector(),
                 frames: Some(receiver),
                 acknowledge_burn: false,
+                connect_calls: Some(connect_calls),
             },
         );
         client.connected(WAIT).await.unwrap();
-        let mut status = client.status();
         let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
         policy.visibility = info.discoverability;
         policy.confidentiality = info.confidentiality;
@@ -1179,7 +1187,12 @@ async fn ordinary_sessions_refuse_initial_policy_epoch_and_lower_generations() {
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(WAIT, status.wait_for(|s| matches!(s, rtk_sdk::ClientStatus::Disconnected(Some(reason)) if *reason == outcome))).await.unwrap().unwrap();
+        // The refusal status can be replaced before this task is polled. A second connect
+        // persists as evidence that the driver ended the refused session and tried again.
+        tokio::time::timeout(WAIT, calls.wait_for(|count| *count >= 2))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             member.endpoint.space_info(space).await.unwrap().cursor,
             if outcome == Outcome::Fenced {
