@@ -215,6 +215,21 @@ pub enum EnrollLink {
             description = "Canonical RCE artifact: EnrollmentTicket. Its expiry and mode are checked by the executor."
         )]
         ticket: Rce<rtk_identity::EnrollmentTicket>,
+        /// For a human's first device: the X25519 key of the native client its recovery code
+        /// is released to, which the enrollment ceremony names.
+        #[serde(default, with = "super::intent::hex32_option")]
+        #[schemars(schema_with = "super::intent::hex32_option::schema")]
+        recipient: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<CeremonyConfirmation> of the first-device enrollment proposal, signed on a separated channel."
+        )]
+        confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(
+            description = "Canonical RCE artifact: EnrollmentAuthentication. The human's authenticator assertion over the enrollment."
+        )]
+        authentication: Option<Rce<rtk_identity::EnrollmentAuthentication>>,
     },
     /// On the issuing device: redeem the ticket once; returns the approval to carry back.
     RedeemTicket {
@@ -244,17 +259,21 @@ pub enum EnrollLink {
         )]
         admission: Rce<rtk_identity::RecoveryAdmission>,
     },
-    /// On a human's first device (§4.2, §4.6): release the recovery code its enrollment
-    /// generated, once, to the native client that confirmed the recovery-setup proposal on a
-    /// separated channel, sealed to that client's X25519 key `recipient`.
-    RecoveryCode {
-        #[schemars(
-            description = "Canonical RCE artifact: Signed<CeremonyConfirmation> of the recovery-setup proposal, signed on a separated channel."
-        )]
-        confirmation: Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
+    /// Propose releasing this principal's recovery code to the native client whose X25519 key
+    /// is `recipient`: the key is part of what the human confirms (§20.1).
+    RecoverySetup {
         #[serde(with = "super::intent::hex32")]
         #[schemars(schema_with = "super::intent::hex32::schema")]
         recipient: [u8; 32],
+    },
+    /// Release the recovery code (§4.2, §4.6), once, to the native client a confirmed
+    /// recovery-setup or first-device enrollment proposal names, sealed to its key. A repeated
+    /// request receives the same envelope.
+    RecoveryCode {
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<CeremonyConfirmation> of the proposal, signed on a separated channel."
+        )]
+        confirmation: Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
     },
 }
 

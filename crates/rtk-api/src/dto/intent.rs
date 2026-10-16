@@ -495,6 +495,29 @@ mod hex16 {
     }
 }
 
+/// An optional 32-byte value as lowercase hex.
+pub(super) mod hex32_option {
+    use serde::{Deserialize, Serialize};
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Hex(#[serde(with = "super::hex32")] [u8; 32]);
+    pub fn serialize<S: serde::Serializer>(
+        bytes: &Option<[u8; 32]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        bytes.map(Hex).serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        Ok(Option::<Hex>::deserialize(d)?.map(|hex| hex.0))
+    }
+    pub fn schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let _ = generator;
+        schemars::json_schema!({"type":["string","null"],"pattern":"^[0-9a-f]{64}$"})
+    }
+}
+
 pub(super) mod hex32 {
     use serde::Deserialize;
     pub fn serialize<S: serde::Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {

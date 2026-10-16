@@ -2322,6 +2322,37 @@
             "additionalProperties": false,
             "description": "On the enrolling device: present the ticket with this device's locally generated key,\nas the first device of the principal it names. The native client seals the ticket's\nbearer token to the ticket's claim key, bound to the returned presentation, and carries\nboth to the issuing device.",
             "properties": {
+              "authentication": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Rce"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Canonical RCE artifact: EnrollmentAuthentication. The human's authenticator assertion over the enrollment."
+              },
+              "confirmation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Rce"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Canonical RCE artifact: Signed<CeremonyConfirmation> of the first-device enrollment proposal, signed on a separated channel."
+              },
+              "recipient": {
+                "default": null,
+                "description": "For a human's first device: the X25519 key of the native client its recovery code\nis released to, which the enrollment ceremony names.",
+                "pattern": "^[0-9a-f]{64}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "step": {
                 "const": "present-ticket",
                 "type": "string"
@@ -2401,15 +2432,30 @@
           },
           {
             "additionalProperties": false,
-            "description": "On a human's first device (§4.2, §4.6): release the recovery code its enrollment\ngenerated, once, to the native client that confirmed the recovery-setup proposal on a\nseparated channel, sealed to that client's X25519 key `recipient`.",
+            "description": "Propose releasing this principal's recovery code to the native client whose X25519 key\nis `recipient`: the key is part of what the human confirms (§20.1).",
             "properties": {
-              "confirmation": {
-                "$ref": "#/components/schemas/Rce",
-                "description": "Canonical RCE artifact: Signed<CeremonyConfirmation> of the recovery-setup proposal, signed on a separated channel."
-              },
               "recipient": {
                 "pattern": "^[0-9a-f]{64}$",
                 "type": "string"
+              },
+              "step": {
+                "const": "recovery-setup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "recipient"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Release the recovery code (§4.2, §4.6), once, to the native client a confirmed\nrecovery-setup or first-device enrollment proposal names, sealed to its key. A repeated\nrequest receives the same envelope.",
+            "properties": {
+              "confirmation": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: Signed<CeremonyConfirmation> of the proposal, signed on a separated channel."
               },
               "step": {
                 "const": "recovery-code",
@@ -2418,8 +2464,7 @@
             },
             "required": [
               "step",
-              "confirmation",
-              "recipient"
+              "confirmation"
             ],
             "type": "object"
           }
