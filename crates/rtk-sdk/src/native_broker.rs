@@ -11,6 +11,7 @@ pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
 const NOTICE_RETRY: &str = "native-broker-join-retry";
 const MAX_NOTICE_RETRIES: u8 = 3;
 const MAX_PENDING_NOTICES: usize = 64;
+const MAX_PENDING_NOTICES_PER_KIND: usize = MAX_PENDING_NOTICES / 2;
 
 pub(crate) async fn outbox_frame(
     endpoint: &Endpoint,
@@ -123,9 +124,24 @@ pub(crate) fn apply_notice(
                     rtk_broker::wire::Notice::JoinRequest { .. }
                         | rtk_broker::wire::Notice::Burn(_)
                 )
-                && ctx.tx.scan::<u8>(NOTICE_RETRY, &[])?.len() < MAX_PENDING_NOTICES
             {
-                ctx.tx.put(NOTICE_RETRY, &key, &0u8)?;
+                let pending = ctx.tx.scan::<u8>(NOTICE_RETRY, &[])?;
+                let mut same_kind = 0;
+                for (pending_key, _) in &pending {
+                    if let Some(parked) = ctx.tx.get::<rtk_broker::wire::NoticeDeliver>(
+                        "native-broker-notice",
+                        pending_key,
+                    )? && std::mem::discriminant(&parked.notice)
+                        == std::mem::discriminant(&notice.notice)
+                    {
+                        same_kind += 1;
+                    }
+                }
+                // Reserve half the shared budget for each kind so admission traffic cannot
+                // crowd out burns, or burns crowd out admission (§8.5, §13.9).
+                if pending.len() < MAX_PENDING_NOTICES && same_kind < MAX_PENDING_NOTICES_PER_KIND {
+                    ctx.tx.put(NOTICE_RETRY, &key, &0u8)?;
+                }
             }
         }
     }
@@ -134,7 +150,8 @@ pub(crate) fn apply_notice(
 
 /// Retry transient admission and burn failures when feeds or identity facts change
 /// (§5.1, §8.5–§8.6, §13.9).
-/// The original notice is already durable; at most 64 wait, each for three further attempts.
+/// The original notice is already durable; at most 32 of each kind wait (64 total), each for
+/// three further attempts.
 pub(crate) fn retry_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
     for (key, attempts) in ctx.tx.scan::<u8>(NOTICE_RETRY, &[])? {
         let Some(notice) = ctx

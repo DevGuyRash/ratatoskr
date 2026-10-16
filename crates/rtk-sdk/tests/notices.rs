@@ -1044,11 +1044,13 @@ async fn burn_proof_conflicts_missing_proofs_and_forged_signatures_never_erase()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transient_notice_queue_keeps_only_its_first_sixty_four_requests() {
+async fn transient_join_flood_preserves_the_burn_retry_budget() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let owner = Member::enroll(&pki, 191, rtk_proto::PrincipalKind::Human).await;
     let requester = Member::enroll(&pki, 192, rtk_proto::PrincipalKind::Human).await;
+    let mut author = Member::enroll(&pki, 196, rtk_proto::PrincipalKind::Human).await;
+    common::introduce(&owner, &author).await;
     let space = owner
         .endpoint
         .create_space(
@@ -1058,7 +1060,10 @@ async fn transient_notice_queue_keeps_only_its_first_sixty_four_requests() {
         .await
         .unwrap();
     let client = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let author_client = BrokerClient::start(author.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    author_client.connected(WAIT).await.unwrap();
+    common::join(&pki, &owner, &client, &author, space).await;
     let receiver = owner
         .endpoint
         .publish_admission_receiver(space)
@@ -1067,7 +1072,25 @@ async fn transient_notice_queue_keeps_only_its_first_sixty_four_requests() {
     client.wait_accepted(receiver, WAIT).await.unwrap();
     let rotation = owner.endpoint.rotate_admission_key(space).await.unwrap();
     client.wait_accepted(rotation, WAIT).await.unwrap();
+    let info = author.endpoint.space_info(space).await.unwrap();
+    let sent = author
+        .endpoint
+        .send_text(space, info.main_thread, "burn survives join flood".into())
+        .await
+        .unwrap();
+    author_client.wait_accepted(sent, WAIT).await.unwrap();
+    let target = author.endpoint.sent_ref(sent).await.unwrap();
+    eventually(&owner.endpoint, || async {
+        owner
+            .endpoint
+            .history_entry(target)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
     client.close().await;
+    author_client.close().await;
     let key = owner.endpoint.admission_public_key(space).await.unwrap();
     let last = owner.endpoint.space_info(space).await.unwrap().cursor.0;
     let mut requests = Vec::new();
@@ -1110,19 +1133,77 @@ async fn transient_notice_queue_keeps_only_its_first_sixty_four_requests() {
             .unwrap()
             .is_empty()
     );
+    // The burn is initially unverifiable too: its author's new device is not known here.
+    let device = author.link_device(&pki, 197).await;
+    let delivery = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|delivery| delivery.annotation.statement.message_ref() == target)
+        .unwrap();
+    let request = Signed::sign(
+        rtk_proto::BurnRequest {
+            target,
+            requester: device.device,
+            requested_at: pki.now(),
+        },
+        &device
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let tombstone = Signed::sign(
+        rtk_proto::Tombstone {
+            seq: target.seq,
+            signed_header: delivery.header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+            time: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let mut burn: NoticeDeliver = notice(
+        &pki,
+        space,
+        last + 67,
+        Notice::Burn(tombstone.statement.notice().unwrap()),
+    )
+    .open()
+    .unwrap();
+    burn.burn_proof = Some(Box::new((tombstone, delivery.annotation)));
+    owner
+        .endpoint
+        .apply_initial_broker_notice(burn)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner.endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    owner.endpoint.record_principal(author.facts).await.unwrap();
+    // There is no session or feed refresh that could erase the copy outside notice retry.
+    assert_eq!(
+        owner.endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Burned
+    );
     owner
         .endpoint
         .record_principal(requester.facts)
         .await
         .unwrap();
     let recovered = owner.endpoint.join_requests(space).await.unwrap();
-    assert_eq!(recovered.len(), 64);
+    assert_eq!(recovered.len(), 32);
     for (i, request) in requests.into_iter().enumerate() {
         assert_eq!(
             owner.endpoint.join_request_info(request).await.is_ok(),
-            i < 64
+            i < 32
         );
     }
+    let info = owner.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.cursor, Seq(last + 67));
+    assert_eq!(info.state, rtk_sdk::SpaceState::Active);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
