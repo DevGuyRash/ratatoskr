@@ -17,11 +17,11 @@ fn signer(seed: u8, class: KeyClass) -> SigningKey {
     SigningKey::generate(&mut SeededRng::from_seed([seed; 32]), class)
 }
 
-fn log_key() -> TransparencySigningKey {
+pub fn log_key() -> TransparencySigningKey {
     TransparencySigningKey::from_seed("release-log", NoteRole::Log, &[100; 32]).unwrap()
 }
 
-fn witness_key(seed: u8) -> TransparencySigningKey {
+pub fn witness_key(seed: u8) -> TransparencySigningKey {
     TransparencySigningKey::from_seed(format!("w{seed}"), NoteRole::Witness, &[seed; 32]).unwrap()
 }
 
