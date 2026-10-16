@@ -1,3 +1,4 @@
+//! Real broker membership and fork publication (PRD §4.3, §4.7, §6.6, §12.4).
 #![cfg(unix)]
 #[path = "ops_identity_tokens.rs"]
 #[allow(dead_code, unused_imports)]
@@ -15,8 +16,60 @@ fn main() {
             .unwrap()
             .block_on(broker(&args));
     } else {
-        tokio::runtime::Runtime::new().unwrap().block_on(members());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            members().await;
+            sibling_revocation().await;
+        });
     }
+}
+
+async fn sibling_revocation() {
+    use rtk_types::HasOutcome;
+    let (alice, sibling, _) = fixture::member_pair_with_sibling(true).await;
+    let a = alice.runtime.endpoint();
+    let b = sibling.runtime.endpoint();
+    assert_eq!(alice.runtime.principal(), sibling.runtime.principal());
+    assert_ne!(a.device(), b.device());
+    let mut create = fixture::support_create();
+    create.history_policy = HistoryPolicy::None;
+    let space = completed(alice.call::<ops::SpaceCreate>(&create).await).space;
+    let rtk_sdk::JoinDecision::Offer(offer) = b
+        .consider_invitation(a.invite(space, sibling.runtime.principal()).await.unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("sibling consents to its own principal's space")
+    };
+    let pending = a.admit(*offer).await.unwrap();
+    a.bind_native_admission(pending).await.unwrap();
+    alice.runtime.start_embedded_broker().await.unwrap();
+    let client = alice.runtime.sequencer().await.unwrap();
+    a.commit_native_change(&client, pending.commit)
+        .await
+        .unwrap();
+    b.accept_welcome(a.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    let epoch = a.space_info(space).await.unwrap().epoch;
+    a.acknowledge_membership(space, None).await.unwrap();
+    let revoked = completed(
+        alice
+            .call::<ops::DeviceRevoke>(&DeviceRequest { device: b.device() })
+            .await,
+    );
+    assert!(revoked.seq.0 > 0);
+    assert_eq!(a.space_info(space).await.unwrap().epoch, epoch + 1);
+    assert_eq!(
+        a.remove_device(space, b.device())
+            .await
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::NotFound,
+        "the revoked leaf is no longer in the MLS roster"
+    );
+    alice.runtime.stop_embedded_broker().await.unwrap();
+    alice.close().await;
+    sibling.close().await;
 }
 async fn broker(args: &[String]) {
     let index = args.iter().position(|arg| arg == "--config").unwrap();
@@ -84,6 +137,88 @@ async fn members() {
         .await
         .unwrap();
     assert_eq!(a.space_info(space.space).await.unwrap().members.len(), 2);
+    // A fork with a live broker must publish the new MLS space before its queued copies send.
+    let mut rights = a
+        .authority_view(space.space, alice.runtime.principal())
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("project").unwrap());
+    let authority = a
+        .publish_authority(
+            space.space,
+            alice.runtime.principal(),
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .wait_accepted(authority, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    let consent = a
+        .publish_derivative_consent(space.space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    client
+        .wait_accepted(consent, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space.space,
+        a.space_info(space.space).await.unwrap().main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "fork published through the embedded broker".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+    let selected = a.send(compose).await.unwrap();
+    client
+        .wait_accepted(selected, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    let reference = a.sent_ref(selected).await.unwrap();
+    create.name = "published fork".into();
+    let fork = completed(
+        alice
+            .call::<ops::SpaceFork>(&ForkRequest {
+                create,
+                sources: vec![reference],
+            })
+            .await,
+    );
+    assert_ne!(fork.space, space.space);
+    assert_eq!(
+        a.space_info(fork.space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    let copied = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let entries = a.history(fork.space).await.unwrap();
+            if let Some(entry) = entries
+                .into_iter()
+                .find(|entry| entry.kind == rtk_types::Kind::External)
+            {
+                break entry.message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the published fork sends its re-encrypted content");
+    assert_eq!(
+        a.projection_manifest(copied)
+            .await
+            .unwrap()
+            .statement
+            .selection
+            .sources,
+        vec![reference]
+    );
     let removed = completed(
         alice
             .call::<ops::SpaceRemove>(&MemberRequest {

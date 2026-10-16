@@ -1151,6 +1151,10 @@ pub(crate) fn support_create() -> SpaceCreateRequest {
 }
 
 pub(crate) async fn member_pair() -> (Api, Api, OrderedReceipts) {
+    member_pair_with_sibling(false).await
+}
+
+pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, OrderedReceipts) {
     use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
     use rtk_proto::{
         ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
@@ -1186,8 +1190,54 @@ pub(crate) async fn member_pair() -> (Api, Api, OrderedReceipts) {
     keys.remove(rtk_sdk::DEVICE_KEY).unwrap();
     keys.remove(rtk_sdk::WRAP_KEY).unwrap();
     let root = keys.signing_key("daemon-org-root").unwrap().unwrap();
+    let release = keys.signing_key("daemon-release-signer").unwrap().unwrap();
     drop(keys);
-    let runtime = Arc::new(EndpointRuntime::open(directory.path()).await.unwrap());
+    let mut runtime = Arc::new(EndpointRuntime::open(directory.path()).await.unwrap());
+    if sibling {
+        let a = alice.runtime.endpoint();
+        let identity = a.identity().await.unwrap();
+        let certificate = a
+            .certify_device(rtk_proto::DeviceCertificate {
+                device: runtime.device(),
+                principal: alice.runtime.principal(),
+                device_key: runtime.endpoint().device_key(),
+                client_class: identity.certificate.statement.client_class,
+                key_custody: identity.certificate.statement.key_custody.clone(),
+                issued_at: a.now(),
+                admitted_by: rtk_proto::Admitter::Device(a.device()),
+            })
+            .await
+            .unwrap();
+        let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
+        facts.chain.push(rtk_sdk::ChainEntry {
+            certificate: certificate.clone(),
+            signer: a.device_key(),
+        });
+        for endpoint in [a, runtime.endpoint()] {
+            endpoint.record_principal(facts.clone()).await.unwrap();
+        }
+        runtime
+            .endpoint()
+            .install_identity(rtk_sdk::Identity {
+                certificate,
+                certificate_signer: a.device_key(),
+                credential: identity.credential,
+                authority: identity.authority,
+            })
+            .await
+            .unwrap();
+        runtime = Arc::new(
+            EndpointRuntime::from_endpoint(
+                runtime.endpoint().clone(),
+                release,
+                root.verifying_key(),
+                directory.path().to_owned(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+    }
     let bob = Api::with_runtime(directory, runtime).await;
     let a = alice.runtime.endpoint();
     let b = bob.runtime.endpoint();
