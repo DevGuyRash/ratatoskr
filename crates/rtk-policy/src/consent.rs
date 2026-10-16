@@ -1003,6 +1003,80 @@ pub fn compare_and_set_loosen(
     Ok(replacement)
 }
 
+/// The manifest a compromised controller key's suspect range reverts `current` to (§4.11,
+/// P11). `floor` is the manifest in force when the range began. The result is no more
+/// permissive than `current`, so every later restriction survives, and no more permissive than
+/// `floor`, so every loosening in the range is undone: the deny and ask rules of both stand, an
+/// allow of either stands where it narrows an allow of the other, and any other allow that
+/// carries a ceiling becomes a deny of its domain, because dropping it could restore an
+/// unbounded default. The version advances past `current`'s, so no earlier version becomes a
+/// compare-and-set base again.
+pub fn revert_consent_to_floor(
+    current: &ConsentManifest,
+    floor: &ConsentManifest,
+    now: Timestamp,
+) -> Result<ConsentManifest, PolicyError> {
+    if current.principal != floor.principal {
+        return Err(PolicyError::NonMonotoneConsent);
+    }
+    let mut rules: Vec<ConsentRule> = Vec::new();
+    let mut keep = |rule: ConsentRule| {
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    };
+    for rule in current.rules.iter().chain(&floor.rules) {
+        if rule.decision() != ConsentDecision::Allow {
+            keep(rule.clone());
+        }
+    }
+    let allows = |manifest: &ConsentManifest| -> Vec<ConsentRule> {
+        manifest
+            .rules
+            .iter()
+            .filter(|rule| rule.decision() == ConsentDecision::Allow)
+            .cloned()
+            .collect()
+    };
+    let (current_allows, floor_allows) = (allows(current), allows(floor));
+    for (mine, other) in [
+        (&current_allows, &floor_allows),
+        (&floor_allows, &current_allows),
+    ] {
+        for rule in mine {
+            if other.iter().any(|wider| narrowing_candidate(wider, rule)) {
+                keep(rule.clone());
+            } else if rule.ceiling().is_some()
+                && !other
+                    .iter()
+                    .any(|narrower| narrowing_candidate(rule, narrower))
+            {
+                keep(
+                    ConsentRule::new(
+                        rule.subject().clone(),
+                        rule.action(),
+                        ConsentDecision::Deny,
+                        None,
+                        rule.scope(),
+                        None,
+                        false,
+                        rule.bridge().cloned(),
+                        rule.derivative().cloned(),
+                    )
+                    .map_err(|_| PolicyError::NonMonotoneConsent)?,
+                );
+            }
+        }
+    }
+    Ok(ConsentManifest {
+        principal: current.principal,
+        version: current.version.saturating_add(1),
+        base_version: Some(current.version),
+        rules,
+        issued_at: now,
+    })
+}
+
 /// Combine executor responses for anycast dispatch.
 pub fn combine_executor_results(results: &[ConsentResult]) -> Result<(), PolicyError> {
     if results.iter().any(ConsentResult::is_allow) {
