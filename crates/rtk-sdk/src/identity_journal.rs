@@ -1077,6 +1077,7 @@ impl Endpoint {
                         principal,
                         after,
                         authority: None,
+                        space: None,
                     },
                     SUBMIT_TIMEOUT,
                 )
@@ -1172,6 +1173,7 @@ impl Endpoint {
                         principal,
                         after,
                         authority: Some(access.clone()),
+                        space: None,
                     },
                     SUBMIT_TIMEOUT,
                 )

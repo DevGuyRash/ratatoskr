@@ -321,6 +321,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
             principal: s.principal,
             after: 5,
             authority: None,
+            space: None,
         }
     );
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), legacy);
@@ -335,6 +336,18 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
         Some(access(&s))
     );
     vectors.push(("identity-log-read-authority", bytes));
+    // A member reads another principal's journal through a space they share.
+    let space = rtk_types::SpaceId::from_bytes([3; 16]);
+    let bytes = rtk_codec::to_vec(&IdentityLogRead {
+        space: Some(space),
+        ..decoded
+    })
+    .unwrap();
+    assert_eq!(
+        decode::<IdentityLogRead>(&bytes).unwrap().space,
+        Some(space)
+    );
+    vectors.push(("identity-log-read-space", bytes));
 
     // A KT publication signed before journal positions reflects the empty journal, and its
     // signature still verifies over the shape it was signed in.

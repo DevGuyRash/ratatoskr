@@ -813,11 +813,14 @@ pub struct IdentityReceipt {
     pub receipt: Signed<IdentitySequenced>,
 }
 
-/// Read a principal's identity journal after a position: the caller's own principal's, or, with
-/// its identity authority's access, a principal of the authority's org.
+/// Read a principal's identity journal after a position: the caller's own principal's; with
+/// its identity authority's access, a principal of the authority's org; or, through a space the
+/// caller and the principal are both members of, a principal of that space, whose identity
+/// events are broadcast to every space it belongs to (§4.6, §12.9).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdentityLogRead {
-    /// The principal; only its own devices and its org's identity authority may read it.
+    /// The principal; only its own devices, its org's identity authority and the members of its
+    /// spaces may read it.
     pub principal: PrincipalId,
     /// The last position the reader holds.
     pub after: u64,
@@ -825,6 +828,10 @@ pub struct IdentityLogRead {
     /// without one keeps the shape written before authority access existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<AuthorityAccess>,
+    /// The space the caller shares with the principal, when a member reads another principal's
+    /// journal. A read without one keeps the shape written before member reads existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
 }
 
 impl<'de> Deserialize<'de> for IdentityLogRead {
@@ -836,12 +843,15 @@ impl<'de> Deserialize<'de> for IdentityLogRead {
             after: u64,
             #[serde(default)]
             authority: compat::Newer<Option<AuthorityAccess>>,
+            #[serde(default)]
+            space: compat::Newer<Option<SpaceId>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(IdentityLogRead {
             principal: fields.principal,
             after: fields.after,
             authority: fields.authority.0,
+            space: fields.space.0,
         })
     }
 }

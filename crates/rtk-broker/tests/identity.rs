@@ -115,6 +115,7 @@ async fn identity_journal(env: Env) {
                 principal: alice.principal,
                 after: 0,
                 authority: None,
+                space: None,
             })
             .await,
     )
@@ -130,23 +131,42 @@ async fn identity_journal(env: Env) {
                 principal: alice.principal,
                 after: log.through,
                 authority: None,
+                space: None,
             })
             .await,
     )
     .unwrap();
     assert!(rest.entries.is_empty());
     assert_eq!(rest.through, log.through);
-    // Nobody else reads it.
+    // Nobody else reads it, but a member of a space Alice belongs to, through that space: her
+    // identity events are broadcast to every space she belongs to (§4.6, §12.9), and she may
+    // have no device left to broadcast them.
+    let through = |space| IdentityLogRead {
+        principal: alice.principal,
+        after: 0,
+        authority: None,
+        space,
+    };
     assert_eq!(
-        refused(
-            &mallory
-                .call(&IdentityLogRead {
-                    principal: alice.principal,
-                    after: 0,
-                    authority: None,
-                })
-                .await
-        ),
+        refused(&mallory.call(&through(None)).await),
+        Outcome::NotFound
+    );
+    let (shared, _) = space_with(&mut mallory, &mut [&mut laptop]).await;
+    let (apart, _) = space_with(&mut mallory, &mut []).await;
+    let eve = env.org.identity();
+    let mut eve = Client::connect(broker.addr, &env.ca, &eve).await;
+    let (eves, _) = space_with(&mut eve, &mut [&mut laptop]).await;
+    let read: IdentityLog = open_or_refusal(&mallory.call(&through(Some(shared))).await).unwrap();
+    assert_eq!(read, log);
+    // Not through a space without her, nor one the reader is not a member of.
+    for space in [apart, eves] {
+        assert_eq!(
+            refused(&mallory.call(&through(Some(space))).await),
+            Outcome::NotFound
+        );
+    }
+    assert_eq!(
+        refused(&eve.call(&through(Some(shared))).await),
         Outcome::NotFound
     );
     broker.stop().await;
@@ -362,6 +382,7 @@ async fn authority_journal(env: Env) {
         principal: alice.principal,
         after: 0,
         authority,
+        space: None,
     };
     let log: IdentityLog = open_or_refusal(
         &operator

@@ -13,6 +13,10 @@
 //! there (a re-issuance, the re-establishment of a contested controller set, its veto of a
 //! one-key set's change), under an access its identity-authority key signs for that principal.
 //!
+//! The principal's identity events are broadcast to every space it belongs to (§4.6, §12.9),
+//! also when it has no device left to broadcast them: a member of one of its spaces reads its
+//! journal through that space, which the space's roster here must show both belong to.
+//!
 //! KT publications come from the principal's org identity authority: a KT entry signed by an
 //! identity-authority key the pinned org root certifies, replacing exactly the entry it names
 //! (compare-and-set) and reflecting the principal's identity journal through its head, so an
@@ -22,7 +26,9 @@
 use std::sync::Arc;
 
 use rtk_proto::{AuthorityEvent, ControllerStatementBody, Scope, Signed};
-use rtk_store::{AppendOutcome, JournalApplier, JournalKind, JournalStore, PrimaryStore};
+use rtk_store::{
+    AppendOutcome, ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable,
+};
 use rtk_types::Outcome;
 
 use crate::context::{Caller, Shared};
@@ -242,7 +248,41 @@ where
     })
 }
 
-/// Read the caller's own principal identity journal, with a receipt for every identity event.
+/// Whether the caller's device and a device of `principal` are both members of `space`, as
+/// this broker's roster of the space holds them; refused as not found otherwise, so a read
+/// learns nothing about a space or a principal the caller does not share.
+async fn co_member<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: rtk_types::SpaceId,
+    principal: rtk_types::PrincipalId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let scope = Scope::Space(space);
+    shared.journals.settle(scope).await?;
+    let mut tx = shared
+        .journals
+        .primary
+        .begin_apply(JournalKind::Authority, scope, None)
+        .await?;
+    let bytes = tx
+        .get_sequenced(StateTable::Registers, crate::space::roster_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let roster: crate::wire::Roster = decode(&bytes)?;
+    if !roster.members.contains_key(&caller.device) || roster.devices_of(principal).next().is_none()
+    {
+        return Err(BrokerError::not_found());
+    }
+    Ok(())
+}
+
+/// Read a principal's identity journal, with a receipt for every identity event: the caller's
+/// own principal's, another principal's under its org identity authority's access, or that of
+/// a principal of a space the caller is a member of, through that space.
 pub(crate) async fn log<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
@@ -253,8 +293,11 @@ where
     J: JournalStore + Clone + 'static,
 {
     if read.principal != caller.principal {
-        let access = read.authority.as_ref().ok_or_else(BrokerError::not_found)?;
-        authority_access(shared, access, read.principal).await?;
+        match (&read.authority, read.space) {
+            (Some(access), _) => authority_access(shared, access, read.principal).await?,
+            (None, Some(space)) => co_member(shared, caller, space, read.principal).await?,
+            (None, None) => return Err(BrokerError::not_found()),
+        }
     }
     let scope = Scope::Principal(read.principal);
     shared.journals.settle(scope).await?;
