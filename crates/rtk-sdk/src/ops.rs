@@ -1313,6 +1313,24 @@ impl Endpoint {
             .await
     }
 
+    /// Resolve a request retry before minting a fresh capability or checking its deadline
+    /// (§10.1). Replays keep their first request; changed intent is always `cas-conflict`.
+    pub async fn request_submission(
+        &self,
+        space: SpaceId,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<Option<(OutboxId, RequestId)>> {
+        self.run(move |ctx| {
+            let Some(id) = outbox::replay_idempotent(ctx, space, key, intent)? else {
+                return Ok(None);
+            };
+            let entry = outbox::load(ctx.tx, id)?.ok_or(SdkError::Invalid("submission outbox"))?;
+            Ok(Some((id, entry.meta.request_id)))
+        })
+        .await
+    }
+
     /// Bind a surface retry key atomically while preserving its first caller-selected request
     /// ID (§10.1). A replay returns that original ID even if the retry suggests another one;
     /// changed intent is refused with `cas-conflict` before another request can be queued.

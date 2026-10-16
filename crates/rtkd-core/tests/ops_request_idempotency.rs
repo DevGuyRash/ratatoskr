@@ -25,11 +25,12 @@ async fn request_retries_survive_restart_and_never_create_a_second_request() {
         capability_ref: None,
         parent_request: None,
         deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(DurationMs::from_hours(1)),
+            .saturating_add(DurationMs::from_mins(1)),
         wake: WakeLevel::None,
         targets: vec![],
         idempotency_key: RequestId::from_bytes([162; 16]),
     };
+    let original = input.clone();
     let first = completed(daemon.call::<ops::RequestSubmit>(&input).await);
     assert_eq!(first.request, input.request);
     assert_eq!(
@@ -63,6 +64,35 @@ async fn request_retries_survive_restart_and_never_create_a_second_request() {
     outcome(
         daemon.call::<ops::RequestSubmit>(&input).await,
         Outcome::CasConflict,
+    );
+    let mut changed = original.clone();
+    changed.deadline = rtk_types::Timestamp::from_millis(0);
+    outcome(
+        daemon.call::<ops::RequestSubmit>(&changed).await,
+        Outcome::CasConflict,
+    );
+    // Expiry prevents new work; it cannot turn a retry of an accepted send into a new
+    // request or a fresh capability-issuance failure (§10.1).
+    tokio::time::timeout(std::time::Duration::from_secs(65), async {
+        loop {
+            let remaining = original
+                .deadline
+                .saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
+            if remaining == DurationMs::ZERO {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                remaining.as_millis().min(1000),
+            ))
+            .await;
+        }
+    })
+    .await
+    .expect("the original request deadline elapses");
+    assert_eq!(
+        completed(daemon.call::<ops::RequestSubmit>(&original).await),
+        first,
+        "an identical replay still returns the original request after its deadline"
     );
     daemon.stop();
     // The inbox excludes the sender's own requests. Reopen the stopped daemon's durable

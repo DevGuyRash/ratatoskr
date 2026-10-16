@@ -38,6 +38,39 @@ struct Submission {
     outbox: OutboxId,
 }
 
+const SUBMISSIONS: &str = "surface-submission";
+
+fn submission_key(ctx: &Ctx<'_>, space: SpaceId, key: RequestId) -> Vec<u8> {
+    let mut at = ctx.inner.device.as_bytes().to_vec();
+    at.extend_from_slice(space.as_bytes());
+    at.extend_from_slice(key.as_bytes());
+    at
+}
+
+/// Look up the first submission before validation or token issuance for a retry. Queueing
+/// still repeats this check inside its write transaction to serialize concurrent callers.
+pub(crate) fn replay_idempotent(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    key: RequestId,
+    intent: [u8; 32],
+) -> Result<Option<OutboxId>> {
+    let Some(previous) = ctx
+        .tx
+        .get::<Submission>(SUBMISSIONS, &submission_key(ctx, space, key))?
+    else {
+        return Ok(None);
+    };
+    if previous.intent != intent {
+        return Err(Outcome::CasConflict.into());
+    }
+    let entry = load(ctx.tx, previous.outbox)?.ok_or(SdkError::Invalid("submission outbox"))?;
+    if let EntryState::Failed(outcome) = entry.state {
+        return Err(outcome.into());
+    }
+    Ok(Some(previous.outbox))
+}
+
 /// Atomically bind a surface retry key to the original outbox entry. The surface hashes its
 /// complete canonical intent, so a changed retry cannot silently reuse the first message.
 pub(crate) fn submit_idempotent(
@@ -47,23 +80,15 @@ pub(crate) fn submit_idempotent(
     intent: [u8; 32],
     submit: impl FnOnce(&mut Ctx<'_>) -> Result<OutboxId>,
 ) -> Result<OutboxId> {
-    let mut at = ctx.inner.device.as_bytes().to_vec();
-    at.extend_from_slice(space.as_bytes());
-    at.extend_from_slice(key.as_bytes());
-    const SUBMISSIONS: &str = "surface-submission";
-    if let Some(previous) = ctx.tx.get::<Submission>(SUBMISSIONS, &at)? {
-        if previous.intent != intent {
-            return Err(Outcome::CasConflict.into());
-        }
-        let entry = load(ctx.tx, previous.outbox)?.ok_or(SdkError::Invalid("submission outbox"))?;
-        if let EntryState::Failed(outcome) = entry.state {
-            return Err(outcome.into());
-        }
-        return Ok(previous.outbox);
+    if let Some(previous) = replay_idempotent(ctx, space, key, intent)? {
+        return Ok(previous);
     }
     let outbox = submit(ctx)?;
-    ctx.tx
-        .put(SUBMISSIONS, &at, &Submission { intent, outbox })?;
+    ctx.tx.put(
+        SUBMISSIONS,
+        &submission_key(ctx, space, key),
+        &Submission { intent, outbox },
+    )?;
     Ok(outbox)
 }
 
