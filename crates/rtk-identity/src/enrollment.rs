@@ -123,7 +123,11 @@ pub struct TicketGrant {
 /// it generated for the principal, the recovery signer it generated, its proof of possession of
 /// the device key for this ticket and, for a human's first device, the enrollment ceremony the
 /// human confirmed and the authenticator the human authenticated with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A presentation without a ceremony and an authentication keeps the encoding presentations had
+/// before them, so its digest, which the sealed bearer token is bound to, is the same; both
+/// shapes are read, and either field written empty is refused as not canonical.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TicketPresentation {
     /// The device's self-signed first certificate.
     pub certificate: Signed<DeviceCertificate>,
@@ -134,9 +138,71 @@ pub struct TicketPresentation {
     /// The proof of possession.
     pub proof: EnrollmentProof,
     /// A human's first-device enrollment ceremony.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ceremony: Option<FirstDeviceCeremony>,
     /// A human's authentication to the identity authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub authentication: Option<EnrollmentAuthentication>,
+}
+
+impl<'de> Deserialize<'de> for TicketPresentation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        const FIELDS: &[&str] = &[
+            "authentication",
+            "ceremony",
+            "certificate",
+            "controllers",
+            "proof",
+            "recovery",
+        ];
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TicketPresentation;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a ticket presentation, with or without a ceremony and authentication")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<TicketPresentation, M::Error> {
+                // A newer field is written only when it holds a value.
+                fn present<T, E: serde::de::Error>(value: Option<T>) -> Result<Option<T>, E> {
+                    value
+                        .map(Some)
+                        .ok_or_else(|| E::custom("a newer field written empty"))
+                }
+                let mut certificate = None;
+                let mut controllers = None;
+                let mut recovery = None;
+                let mut proof = None;
+                let mut ceremony = None;
+                let mut authentication = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "certificate" => certificate = Some(map.next_value()?),
+                        "controllers" => controllers = Some(map.next_value()?),
+                        "recovery" => recovery = Some(map.next_value()?),
+                        "proof" => proof = Some(map.next_value()?),
+                        "ceremony" => ceremony = present(map.next_value()?)?,
+                        "authentication" => authentication = present(map.next_value()?)?,
+                        _ => return Err(M::Error::unknown_field(&key, FIELDS)),
+                    }
+                }
+                Ok(TicketPresentation {
+                    certificate: certificate
+                        .ok_or_else(|| M::Error::missing_field("certificate"))?,
+                    controllers: controllers
+                        .ok_or_else(|| M::Error::missing_field("controllers"))?,
+                    recovery: recovery.ok_or_else(|| M::Error::missing_field("recovery"))?,
+                    proof: proof.ok_or_else(|| M::Error::missing_field("proof"))?,
+                    ceremony,
+                    authentication,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 /// The class a human's authenticator signs a first device's enrollment under (§4.2, §4.11).

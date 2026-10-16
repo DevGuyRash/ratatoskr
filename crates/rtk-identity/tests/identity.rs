@@ -1744,6 +1744,80 @@ fn with_ceremony(
     presentation
 }
 
+/// Architecture §4.2: a presentation without a ceremony and an authentication keeps the
+/// encoding presentations had before them, so the claim sealed to its digest still redeems,
+/// and one with them reads back with them.
+#[test]
+fn a_presentation_without_a_ceremony_keeps_its_earlier_encoding() {
+    #[derive(serde::Serialize)]
+    struct Earlier<'a> {
+        certificate: &'a Signed<DeviceCertificate>,
+        controllers: &'a ControllerSet,
+        recovery: &'a Option<RecoverySignerBinding>,
+        proof: &'a EnrollmentProof,
+    }
+    #[derive(serde::Serialize)]
+    struct Emptied<'a> {
+        certificate: &'a Signed<DeviceCertificate>,
+        controllers: &'a ControllerSet,
+        recovery: &'a Option<RecoverySignerBinding>,
+        proof: &'a EnrollmentProof,
+        ceremony: Option<FirstDeviceCeremony>,
+        authentication: Option<EnrollmentAuthentication>,
+    }
+    let mut rng = SeededRng::from_u64(11);
+    let (principal, device, _) = ids(98);
+    let (mut ticket, token) = EnrollmentTicket::issue_default(
+        TicketIssuer::Principal(PrincipalId::from_bytes([94; 16])),
+        rtk_types::OrgId::from_bytes([94; 16]),
+        Some(principal),
+        EnrollmentMode::AgentTicket,
+        Timestamp::from_millis(100),
+        &mut rng,
+    )
+    .unwrap();
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let current = presentation(&ticket, device, &key, &mut rng, false);
+    let earlier = rtk_codec::to_vec(&Earlier {
+        certificate: &current.certificate,
+        controllers: &current.controllers,
+        recovery: &current.recovery,
+        proof: &current.proof,
+    })
+    .unwrap();
+    assert_eq!(rtk_codec::to_vec(&current).unwrap(), earlier);
+    let decoded: TicketPresentation = rtk_codec::from_slice(&earlier).unwrap();
+    assert_eq!(decoded, current);
+    assert_eq!(decoded.digest().unwrap(), current.digest().unwrap());
+    ticket
+        .redeem_presentation(&token, &decoded, None, None, Timestamp::from_millis(102))
+        .unwrap();
+
+    // A human's presentation carries its ceremony and authentication.
+    let human = with_ceremony(
+        presentation(&ticket, device, &key, &mut rng, true),
+        &key,
+        "Enroll the first device.",
+    );
+    let bytes = rtk_codec::to_vec(&human).unwrap();
+    assert_ne!(bytes.len(), earlier.len());
+    assert_eq!(
+        rtk_codec::from_slice::<TicketPresentation>(&bytes).unwrap(),
+        human
+    );
+    // The newer fields written empty are not the canonical encoding.
+    let emptied = rtk_codec::to_vec(&Emptied {
+        certificate: &current.certificate,
+        controllers: &current.controllers,
+        recovery: &current.recovery,
+        proof: &current.proof,
+        ceremony: None,
+        authentication: None,
+    })
+    .unwrap();
+    assert!(rtk_codec::from_slice::<TicketPresentation>(&emptied).is_err());
+}
+
 #[test]
 fn a_ticket_is_redeemed_only_by_a_native_first_device_of_its_principal() {
     let mut rng = SeededRng::from_u64(9);
