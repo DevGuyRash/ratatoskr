@@ -1,7 +1,6 @@
 //! Handle-only launch contracts for §7.11. These are plans, not authorization receipts. The
 //! custodian must validate policy, ceremony, passport and journaling before attaching its gate.
 use crate::{Error, Result, sandbox::SandboxRequest};
-use rand_core::CryptoRngCore;
 use rtk_types::{MraClass, SecretHandleId, UseClass};
 
 #[derive(Debug)]
@@ -14,14 +13,15 @@ pub struct PassThroughPlan {
     pub requires_creator_ceremony: bool,
 }
 impl PassThroughPlan {
-    /// The tool gets a fresh per-run placeholder. This does not bypass D4: the custodian must
-    /// authorize a ceremony reveal, reject high-value/F2 secrets, pin the origin, audit and scrub.
+    /// Validate the mount before any process starts. The variable's per-run placeholder is the
+    /// custodian's: its egress proxy mints one for each run, substitutes only that one and
+    /// scrubs it. This does not bypass D4: the custodian must authorize a ceremony reveal,
+    /// reject high-value/F2 secrets, pin the origin, audit and scrub.
     pub fn new(
         handle: SecretHandleId,
         origin: &str,
         variable: &str,
-        mut sandbox: SandboxRequest,
-        rng: &mut dyn CryptoRngCore,
+        sandbox: SandboxRequest,
     ) -> Result<Self> {
         let origin =
             url::Url::parse(origin).map_err(|_| Error::malformed("pass-through origin"))?;
@@ -44,15 +44,6 @@ impl PassThroughPlan {
         {
             return Err(Error::malformed("placeholder environment name"));
         }
-        let mut random = [0; 32];
-        rng.try_fill_bytes(&mut random)
-            .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "placeholder entropy"))?;
-        use std::fmt::Write;
-        let mut placeholder = String::from("rtk-placeholder-");
-        for b in random {
-            let _ = write!(placeholder, "{b:02x}");
-        }
-        sandbox.environment.insert(variable.into(), placeholder);
         sandbox.validate()?;
         Ok(Self {
             handle,

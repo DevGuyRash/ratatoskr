@@ -507,6 +507,64 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
     );
 }
 
+/// §7.11 advisory scrubbing of a confined tool's stdout and stderr: the value and its common
+/// encodings are replaced by the handle, the echo is `secret-echo-detected` in the use ledger and
+/// the secret is to be rotated at its source. Clean output passes unchanged and unrecorded.
+#[tokio::test]
+async fn tool_output_is_scrubbed_and_an_echo_is_recorded() {
+    use rtk_custodian::protocol::MAX_TOOL_OUTPUT;
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let now = env.now();
+    let policy = policy_for_token(&creator, key, now);
+    let value = bearer();
+    import(&custodian, &creator, &policy, &value, now).await;
+    let rotate = |advice: &[String]| {
+        advice
+            .iter()
+            .any(|advice| advice.starts_with(rtk_custodian::lifecycle::ROTATE_AT_SOURCE))
+    };
+    let clean = b"{\"authorized\":true}\n".to_vec();
+    assert_eq!(
+        custodian
+            .scrub_output(policy.handle, "use".into(), clean.clone())
+            .await
+            .unwrap(),
+        (clean, None)
+    );
+    assert!(!rotate(
+        &custodian.explain(policy.handle).await.unwrap().advice
+    ));
+    let mut echoed = b"token=".to_vec();
+    echoed.extend_from_slice(&value);
+    echoed.extend_from_slice(b" hex=");
+    echoed.extend(data_encoding::HEXUPPER.encode(&value).bytes());
+    let (output, echo) = custodian
+        .scrub_output(policy.handle, "use".into(), echoed)
+        .await
+        .unwrap();
+    let handle = policy.handle.to_string();
+    assert_eq!(output, format!("token={handle} hex={handle}").into_bytes());
+    let echo = echo
+        .expect("an echo is recorded in the use ledger")
+        .statement;
+    assert!(echo.echo_detected);
+    assert!(matches!(echo.event, rtk_custodian::LedgerEvent::Echo));
+    assert!(rotate(
+        &custodian.explain(policy.handle).await.unwrap().advice
+    ));
+    assert_eq!(
+        custodian
+            .scrub_output(policy.handle, "use".into(), vec![b'x'; MAX_TOOL_OUTPUT + 1])
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::Overloaded
+    );
+}
+
 /// §20.1 "what is shown is what is signed": a pass-through (MRA-4) use is granted at activation,
 /// so such a policy activates only with a confirmation over the whole policy and the controller
 /// grants, never with the bare activation digest, which covers neither destinations, uses nor

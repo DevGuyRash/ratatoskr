@@ -1111,7 +1111,7 @@
   },
   {
     "name": "run",
-    "description": "Launch an agent with scoped per-process secret mounts.",
+    "description": "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.",
     "inputSchema": {
       "$defs": {
         "EnforcementClass": {
@@ -1175,7 +1175,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.run/2:request",
+      "$id": "urn:ratatoskr:cli.json.run/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",

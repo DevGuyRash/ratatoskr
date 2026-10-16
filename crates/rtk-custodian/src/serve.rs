@@ -299,6 +299,17 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
                     }
                 })
         }
+        GateCall::ScrubOutput {
+            handle,
+            use_name,
+            output,
+        } => custodian
+            .scrub_output(handle, use_name, output)
+            .await
+            .map_or_else(refused, |(output, echo)| GateAnswer::Scrubbed {
+                output,
+                echo,
+            }),
         GateCall::Reveal(call) => {
             custodian
                 .reveal(*call)

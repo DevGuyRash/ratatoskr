@@ -8263,11 +8263,13 @@
     "reply": {
       "result": {
         "enforcement": "X1",
+        "exit": 0,
+        "output": "",
         "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.run/2"
+    "schema": "cli.json.run/3"
   },
   "secret.get": {
     "operation": "secret.get",

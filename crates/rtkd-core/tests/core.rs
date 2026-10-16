@@ -520,45 +520,28 @@ fn bridge_roles_are_limited_to_the_specified_platforms() {
 }
 
 #[test]
-fn process_form_contracts_use_fresh_placeholders_and_refuse_namespace_veiling() {
-    let mut rng = rand_chacha::ChaCha20Rng::from_seed([1; 32]);
+fn process_form_contracts_leave_the_placeholder_to_the_custodian_and_refuse_namespace_veiling() {
     let handle = SecretHandleId::from_bytes([3; 16]);
-    let a = PassThroughPlan::new(
-        handle,
-        "https://service.example",
-        "API_KEY",
-        rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
-        &mut rng,
-    )
-    .unwrap();
-    let b = PassThroughPlan::new(
-        handle,
-        "https://service.example",
-        "API_KEY",
-        rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
-        &mut rng,
-    )
-    .unwrap();
-    assert_ne!(
-        a.sandbox.environment["API_KEY"],
-        b.sandbox.environment["API_KEY"]
-    );
+    let plan = |origin: &str, variable: &str| {
+        PassThroughPlan::new(
+            handle,
+            origin,
+            variable,
+            rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
+        )
+    };
+    let a = plan("https://service.example", "API_KEY").unwrap();
+    // The custodian's egress proxy mints, substitutes and scrubs each run's placeholder; the
+    // launch plan holds none of its own.
+    assert!(!a.sandbox.environment.contains_key("API_KEY"));
     assert_eq!(a.label, "reveal-equivalent if your agent tries.");
     assert!(a.requires_creator_ceremony);
     assert_eq!(
         a.class,
         rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
     );
-    assert!(
-        PassThroughPlan::new(
-            handle,
-            "https://service.example/a",
-            "API_KEY",
-            rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
-            &mut rng
-        )
-        .is_err()
-    );
+    assert!(plan("https://service.example/a", "API_KEY").is_err());
+    assert!(plan("https://service.example", "1API_KEY").is_err());
     assert_eq!(
         require_veiled_launch_support().unwrap_err().outcome(),
         Outcome::CapabilityAbsent

@@ -245,6 +245,9 @@ pub enum LedgerEvent {
     Revocation,
     /// Burn: the envelope was deleted.
     Burn,
+    /// The value or one of its common encodings was in a confined tool's output and was
+    /// replaced by the handle there (`secret-echo-detected`).
+    Echo,
     /// A ceremony-confirmed reveal: the value was sealed to this device of the recipient.
     Reveal {
         /// The recipient.

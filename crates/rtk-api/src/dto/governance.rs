@@ -543,13 +543,19 @@ pub struct SecretMount {
     pub destination: String,
 }
 
-/// Started agent run and its earned class, not a claim of tool completion.
+/// A finished confined run: its earned class, the tool's exit status and its output after
+/// advisory scrubbing (§7.11). Nothing else of the output is kept.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunResult {
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
     #[schemars(with = "Via<EnforcementClass>")]
     pub enforcement: EnforcementClass,
+    /// The tool's exit code; absent when a signal ended it.
+    pub exit: Option<i32>,
+    /// The tool's stdout and stderr as one stream, with the value and its common encodings
+    /// replaced by the handle, decoded as UTF-8 with replacement characters.
+    pub output: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

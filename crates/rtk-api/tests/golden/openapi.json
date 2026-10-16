@@ -12774,10 +12774,24 @@
         "type": "object"
       },
       "RunResult": {
-        "description": "Started agent run and its earned class, not a claim of tool completion.",
+        "description": "A finished confined run: its earned class, the tool's exit status and its output after\nadvisory scrubbing (§7.11). Nothing else of the output is kept.",
         "properties": {
           "enforcement": {
             "$ref": "#/components/schemas/EnforcementClass"
+          },
+          "exit": {
+            "description": "The tool's exit code; absent when a signal ended it.",
+            "format": "int32",
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output": {
+            "description": "The tool's stdout and stderr as one stream, with the value and its common encodings\nreplaced by the handle, decoded as UTF-8 with replacement characters.",
+            "type": "string"
           },
           "request": {
             "$ref": "#/components/schemas/RequestId"
@@ -12785,7 +12799,8 @@
         },
         "required": [
           "request",
-          "enforcement"
+          "enforcement",
+          "output"
         ],
         "type": "object"
       },
@@ -33428,7 +33443,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.run/2"
+                          "const": "cli.json.run/3"
                         }
                       }
                     }
@@ -33451,9 +33466,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Launch an agent with scoped per-process secret mounts.",
+        "summary": "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.run/2",
+        "x-rtk-json-capability": "cli.json.run/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

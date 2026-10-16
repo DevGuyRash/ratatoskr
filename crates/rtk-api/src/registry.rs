@@ -574,7 +574,7 @@ catalogue! {
     DaemonStart: "daemon.start", 2, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
     DaemonStop: "daemon.stop", 2, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
     DaemonStatus: "daemon.status", 2, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles and earned platform classes.";
-    Run: "run", 2, RunRequest => RunResult, Secret, false, "Launch an agent with scoped per-process secret mounts.";
+    Run: "run", 3, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 3, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 2, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
     SpaceGet: "space.get", 2, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";

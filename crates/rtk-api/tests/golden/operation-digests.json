@@ -715,9 +715,9 @@
   },
   "run": {
     "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
-    "request": "a341cc0699509cdcbeac05ff8620a2d3a7f2d1b1016962e734f31a85c734a9b7",
-    "response": "24612fb77561f0f58ff65ddfbd5fdde0c6307ee53b8ee08b55f3ba07c1955314",
-    "schema": "cli.json.run/2"
+    "request": "06a9448b0df17680eb33e6d6d6e0d6cc05a9f4c9e206aefd511985b64ad391f1",
+    "response": "822688c1930d53d2a1018d50ec77797e70488d3b0bb8509b4936fd617355f063",
+    "schema": "cli.json.run/3"
   },
   "secret.get": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",

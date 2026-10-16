@@ -236,47 +236,41 @@ async fn run_secret(backend: common::Backend) {
         }
     };
     let ((status, response), observed) = tokio::join!(request, observer);
-    let mut diagnostics = String::new();
-    if let Ok(files) = std::fs::read_dir(fixture.daemon.state.path().join("secret-runs")) {
-        for file in files {
-            let bytes = std::fs::read(file.unwrap().path()).unwrap();
-            assert!(
-                scanner.scan(&bytes).is_empty(),
-                "canary reached tool output"
-            );
-            diagnostics.push_str(&String::from_utf8_lossy(&bytes));
-        }
-    }
     assert!(
         status.success(),
-        "confined run must complete: {response}; tool output: {diagnostics}; daemon diagnostics: {}; broker diagnostics: {}",
+        "confined run must complete: {response}; daemon diagnostics: {}; broker diagnostics: {}",
         String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr()),
         String::from_utf8_lossy(&fixture.broker.as_ref().unwrap().stderr())
     );
     assert!(observed, "the pinned fake must see the credential");
-    assert_eq!(response["reply"]["result"]["enforcement"], "X2");
     assert_eq!(fixture.api.authorized(), 1);
     assert_eq!(fixture.api.refused(), 0);
     assert_eq!(fixture.other.authorized(), 0);
     assert_eq!(fixture.other.refused(), 0);
+    // The run returns the tool's exit status and its scrubbed stdout and stderr (§7.11), and
+    // keeps none of it.
     let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
-    let capture = std::fs::read(
-        fixture
-            .daemon
-            .state
-            .path()
-            .join("secret-runs")
-            .join(format!("{}.out", run.request)),
-    )
-    .unwrap();
-    let text = std::str::from_utf8(&capture).unwrap();
-    assert!(text.contains("CREDENTIAL=rtk-placeholder-"));
-    assert!(text.contains("{\"authorized\":true}"));
+    assert_eq!(run.enforcement, EnforcementClass::X2);
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    let placeholder = |output: &str| {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("CREDENTIAL="))
+            .map(str::to_owned)
+    };
+    let first = placeholder(&run.output).expect("the tool's environment holds a placeholder");
+    assert!(first.starts_with("rtk-placeholder-"));
+    assert!(run.output.contains("{\"authorized\":true}"));
     assert!(
-        text.contains("UNPINNED_CONNECT=403"),
-        "the sidecar refuses the unpinned origin at CONNECT: {text}"
+        run.output.contains("UNPINNED_CONNECT=403"),
+        "the sidecar refuses the unpinned origin at CONNECT: {}",
+        run.output
     );
-    assert!(scanner.scan(&capture).is_empty());
+    assert!(
+        !fixture.daemon.state.path().join("secret-runs").exists(),
+        "no tool output is kept"
+    );
     let view = completed(
         fixture
             .daemon
@@ -298,11 +292,13 @@ async fn run_secret(backend: common::Backend) {
     assert_eq!(page.items[0].handle.decode().unwrap().id(), handle);
     // The second use spends the slice's last unit. The third is refused by the custodian and
     // the run reports that exact outcome, not a generic failure (§7.11 partitioned budgets).
-    let use_once = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+    let use_once = "printf 'CREDENTIAL=%s\\n' \"$CREDENTIAL\"; curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
     let once = [
         "run",
         "--secret",
         &mount,
+        "--enforcement",
+        "X2",
         "--",
         "/usr/bin/sh",
         "-c",
@@ -313,6 +309,12 @@ async fn run_secret(backend: common::Backend) {
     let (status, response) = fixture.daemon.cli(&once, None).await;
     assert!(status.success(), "second use: {response}");
     assert_eq!(fixture.api.authorized(), 2);
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    // Each run's placeholder is fresh: the custodian's proxy mints it for that run only.
+    let second = placeholder(&run.output).expect("the second run's placeholder");
+    assert!(second.starts_with("rtk-placeholder-"));
+    assert_ne!(second, first);
     let (status, response) = fixture.daemon.cli(&once, None).await;
     assert!(!status.success());
     assert_eq!(
@@ -494,6 +496,7 @@ async fn revoke_then_run(backend: common::Backend) {
     ];
     let (status, response) = fixture.daemon.cli(&once, None).await;
     assert!(status.success(), "use before revocation: {response}");
+    assert_eq!(response["reply"]["result"]["exit"], 0, "{response}");
     assert_eq!(fixture.api.authorized(), 1);
     let revoked = fixture
         .daemon

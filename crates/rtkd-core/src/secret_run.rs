@@ -69,7 +69,7 @@ mod implementation {
     };
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::{
-        protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
+        protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, MAX_TOOL_OUTPUT, UseCall},
         sidecar::{HttpOutput, HttpUse},
     };
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
@@ -510,7 +510,6 @@ mod implementation {
             &format!("{}/", origin.as_str()),
             &mount.environment_name,
             request,
-            &mut OsRng,
         )?;
         let launcher = SandboxLauncher::new(std::env::current_exe()?);
         let (gate, child_gate) = std::os::unix::net::UnixStream::pair()?;
@@ -534,6 +533,13 @@ mod implementation {
             },
         );
         report.require_s2()?;
+        // The caller's floor: a run never starts below the enforcement class it asked for.
+        if report.x.class < input.enforcement {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "requested enforcement class",
+            ));
+        }
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let expires = record.policy.expires.min(
             endpoint
@@ -568,10 +574,8 @@ mod implementation {
             gate.write_all(&bootstrap)?;
             gate.set_nonblocking(true)?;
             let mut output = tokio::net::UnixStream::from_std(gate)?;
-            let capture_dir = context.state_dir.join("secret-runs");
-            rtk_ipc::ensure_secure_socket_dir(&capture_dir)?;
-            let mut capture = std::fs::File::create(capture_dir.join(format!("{run_id}.out")))?;
-            let mut captured = 0usize;
+            // Held only until the custodian has scrubbed it; none of it is written anywhere.
+            let mut captured = zeroize::Zeroizing::new(Vec::new());
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let mut buffer = [0; 8192];
             let mut pending = next_request(proxy.clone());
@@ -587,20 +591,28 @@ mod implementation {
                     bytes = output.read(&mut buffer) => {
                         let count = bytes?;
                         if count == 0 { break; }
-                        captured += count;
-                        if captured > 1024 * 1024 { return Err(Error::refused(Outcome::Overloaded, "tool output bounds")); }
-                        capture.write_all(&buffer[..count])?;
+                        if captured.len() + count > MAX_TOOL_OUTPUT { return Err(Error::refused(Outcome::Overloaded, "tool output bounds")); }
+                        captured.extend_from_slice(&buffer[..count]);
                     },
                 }
             }
-            capture.sync_all()?;
             let status = child.wait()?;
-            if !status.success() { return Err(Error::refused(Outcome::Failed, "tool exit")); }
-            Ok(())
+            // §7.11 advisory scrubbing: stdout and stderr return only through the custodian,
+            // which replaces the value and its common encodings and records an echo.
+            let scrub = GateCall::ScrubOutput { handle: mount.handle, use_name: binding.clause.name.clone(), output: std::mem::take(&mut *captured) };
+            let output = match peer.gate(scrub).await? {
+                GateAnswer::Scrubbed { output, echo } => {
+                    if let Some(ledger) = echo { binding.ledger(ledger, &client).await?; }
+                    output
+                }
+                GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "tool output scrubbing")),
+                _ => return Err(Error::malformed("tool output scrubbing")),
+            };
+            Ok((status.code(), String::from_utf8_lossy(&output).into_owned()))
         }.await;
         let terminated = child.terminate();
         let destroyed = peer.gate(GateCall::DestroyCell { cell }).await;
-        result?;
+        let (exit, output) = result?;
         terminated?;
         match destroyed? {
             GateAnswer::Done => {}
@@ -614,6 +626,8 @@ mod implementation {
             rtk_api::dto::RunResult {
                 request: run_id,
                 enforcement: report.x.class,
+                exit,
+                output,
             },
         )
     }
