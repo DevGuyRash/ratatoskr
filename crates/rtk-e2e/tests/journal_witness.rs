@@ -253,3 +253,104 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     s1.shutdown().await.unwrap();
     s2.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regression_or_origin_reset()
+ {
+    use common::peers::{FakePeer, PeerCa, Site, wait_peered};
+    use rtk_broker::federation::{Peer, PeerMessage};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let ca = PeerCa::new();
+    let other = Org::new(false);
+    let site = Site::main(&env, &ca, "mirror.peers.test", env.org.id, "mirror.example");
+    let key = FakePeer::key_below(site.id());
+    let certificate = ca.issue("publisher.peers.test");
+    let scope = rtk_proto::Scope::Principal(rtk_types::PrincipalId::from_bytes([193; 16]));
+    let entry = rtk_proto::JournalEntry::after(
+        &rtk_proto::JournalHead::genesis(scope),
+        rtk_types::Generation(1),
+        rtk_proto::DedupKey([194; 32]),
+        b"retained metadata".to_vec(),
+    )
+    .unwrap();
+    let snapshot = witnessed(&[entry.head()], &log_key(7));
+    let mut kt = peer_kt([other.id]);
+    // Fixture calls issue fresh declaration keys. Pin the exact declarations this publisher
+    // uses; its checkpoint is signed by the same independently pinned witness note keys.
+    for trust in kt.values_mut() {
+        trust.witnesses = snapshot.policy.clone();
+    }
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "publisher.peers.test".into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        roots: vec![ca.root()],
+        orgs: [other.id].into(),
+        handle_domains: Default::default(),
+        kt,
+    };
+    let options = || Start {
+        trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+        ..Start::default()
+    };
+    let receiver = site.start(&env, vec![pin.clone()], options()).await;
+    let mut peer = FakePeer::connect(&site, &ca, &certificate, key.clone(), None).await;
+    wait_peered(&receiver, peer.id).await;
+    let path = env.path("state/peer-heads").join(format!(
+        "{}.rce",
+        data_encoding::HEXLOWER.encode(peer.id.as_bytes())
+    ));
+    peer.send(&PeerMessage::JournalHeads(Box::new(snapshot.clone())))
+        .await;
+    tokio::time::timeout(WAIT, async {
+        while !path.is_file() {
+            assert!(
+                receiver.running.peered(peer.id),
+                "the authenticated receiver refused a valid initial mirror"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let retained = std::fs::read(&path).unwrap();
+    assert_eq!(
+        rtk_codec::from_slice::<rtk_broker::WitnessedHeads>(&retained).unwrap(),
+        snapshot
+    );
+    receiver.stop().await;
+    drop(peer);
+    let receiver = site.start(&env, vec![pin], options()).await;
+    let mut switched = snapshot.clone();
+    switched.origin = "another.example/reset-witness-history".into();
+    let alternate = cosigned_log(
+        &switched.origin,
+        &[rtk_kt::encode_journal_head(&entry.head()).unwrap()],
+        &log_key(7),
+    );
+    switched.authority[0].checkpoint = alternate.note;
+    switched.authority[0].inclusion_proof = alternate.proofs[0].clone();
+    let mut substituted = snapshot.clone();
+    substituted.authority[0].journal_head.hash = rtk_proto::EntryHash([195; 32]);
+    let mut regressed = witnessed(&[rtk_proto::JournalHead::genesis(scope)], &log_key(7));
+    regressed.policy = snapshot.policy.clone();
+    for rejected in [regressed, switched, substituted] {
+        let mut peer = FakePeer::connect(&site, &ca, &certificate, key.clone(), None).await;
+        wait_peered(&receiver, peer.id).await;
+        peer.send(&PeerMessage::JournalHeads(Box::new(rejected)))
+            .await;
+        tokio::time::timeout(WAIT, async {
+            while receiver.running.peered(peer.id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an invalid mirror closes the authenticated peer link");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            retained,
+            "rejection must preserve the independently retained head"
+        );
+    }
+    receiver.stop().await;
+}

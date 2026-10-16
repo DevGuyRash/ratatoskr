@@ -1809,6 +1809,14 @@ where
                     let old: crate::WitnessedHeads = crate::wire::decode(
                         &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
                     )?;
+                    // A different log origin has its own witness history. Reusing the same
+                    // signing key there cannot reset the retained journal's trust anchor.
+                    if snapshot.origin != old.origin
+                        || snapshot.log_key != old.log_key
+                        || snapshot.policy != old.policy
+                    {
+                        return Err(BrokerError::refused(Outcome::PolicyDenied));
+                    }
                     for (prior, next) in [
                         (&old.authority, &snapshot.authority),
                         (&old.evidence, &snapshot.evidence),
