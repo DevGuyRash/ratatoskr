@@ -782,6 +782,7 @@ async fn join_requests(env: Env) {
                 requester, sealed, ..
             },
             annotation,
+            ..
         }) = frame.open::<NoticeDeliver>()
         {
             annotation.verify(&broker.key).unwrap();

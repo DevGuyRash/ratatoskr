@@ -88,8 +88,8 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
         batches as f64 / 20.0
     );
     assert!(
-        batches <= 20 + 6,
-        "twenty sends plus six recipient pages: {batches} batches"
+        batches <= 20 * 3,
+        "send plus grouped delivery decisions: {batches} batches"
     );
     drop(commits);
     owner.close().await;

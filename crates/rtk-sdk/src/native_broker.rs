@@ -1,12 +1,17 @@
-//! Additive native broker frame binding for the gateway. Domain wire shapes stay in their
-//! owning service; this small adapter is interoperability-tested against rtk-broker.
+//! Broker frame and notice binding (§5, §8.5, §13.9). Both SDK session bindings apply
+//! authenticated notices here, in sequence, using the owning SDK admission and burn paths.
 use crate::SdkError;
 use crate::{Endpoint, OutboxId, Result};
 use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
-use rtk_types::Outcome;
+use rtk_types::{HasOutcome, Outcome};
 
 pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
+// Keep the persisted retry key used by earlier admission-only builds.
+const NOTICE_RETRY: &str = "native-broker-join-retry";
+const MAX_NOTICE_RETRIES: u8 = 3;
+const MAX_PENDING_NOTICES: usize = 64;
+const MAX_PENDING_NOTICES_PER_KIND: usize = MAX_PENDING_NOTICES / 2;
 
 pub(crate) async fn outbox_frame(
     endpoint: &Endpoint,
@@ -74,6 +79,21 @@ pub(crate) fn apply_notice(
     {
         return Err(Outcome::SignatureInvalid.into());
     }
+    crate::receive::observe_generation(ctx.tx, annotation.space, annotation.generation)?;
+    if let rtk_broker::wire::Notice::Policy(policy) = &notice.notice
+        && annotation.seq == rtk_types::Seq(1)
+    {
+        let record = crate::space::load(ctx.tx, annotation.space)?;
+        if record.cursor != rtk_types::Seq(0)
+            || record.policy.generation != rtk_types::Generation(1)
+            || **policy != crate::local_broker::initial_policy(&record)?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if annotation.epoch != crate::space::info(ctx, annotation.space)?.epoch {
+            return Err(Outcome::EpochStale.into());
+        }
+    }
     let key = crate::store::seq_key(annotation.space, annotation.seq);
     if let Some(old) = ctx
         .tx
@@ -82,15 +102,110 @@ pub(crate) fn apply_notice(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    // A notice's sealed payload is untrusted airlock data. Roll back item failures without
+    // blocking the authenticated log; retain transient admission and burn failures for retry.
+    ctx.tx.raw().execute_batch("SAVEPOINT rtk_notice")?;
+    match apply_notice_payload(ctx, &notice) {
+        Ok(()) => ctx.tx.raw().execute_batch("RELEASE rtk_notice")?,
+        Err(error) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO rtk_notice; RELEASE rtk_notice")?;
+            if !crate::receive::item_error(&error) {
+                return Err(error);
+            }
+            if let SdkError::Retention(rtk_retention::Error::Contradicted(reason)) = &error {
+                crate::space::contradict_with(ctx, annotation.space, reason)?;
+            }
+            let outcome = error.outcome();
+            if outcome == Outcome::PolicyInputStale
+                && matches!(
+                    notice.notice,
+                    rtk_broker::wire::Notice::JoinRequest { .. }
+                        | rtk_broker::wire::Notice::Burn(_)
+                )
+            {
+                let pending = ctx.tx.scan::<u8>(NOTICE_RETRY, &[])?;
+                let mut same_kind = 0;
+                for (pending_key, _) in &pending {
+                    if let Some(parked) = ctx.tx.get::<rtk_broker::wire::NoticeDeliver>(
+                        "native-broker-notice",
+                        pending_key,
+                    )? && std::mem::discriminant(&parked.notice)
+                        == std::mem::discriminant(&notice.notice)
+                    {
+                        same_kind += 1;
+                    }
+                }
+                // Reserve half the shared budget for each kind so admission traffic cannot
+                // crowd out burns, or burns crowd out admission (§8.5, §13.9).
+                if pending.len() < MAX_PENDING_NOTICES && same_kind < MAX_PENDING_NOTICES_PER_KIND {
+                    ctx.tx.put(NOTICE_RETRY, &key, &0u8)?;
+                }
+            }
+        }
+    }
+    ctx.tx.put("native-broker-notice", &key, &notice)
+}
+
+/// Retry transient admission and burn failures when feeds or identity facts change
+/// (§5.1, §8.5–§8.6, §13.9).
+/// The original notice is already durable; at most 32 of each kind wait (64 total), each for
+/// three further attempts.
+pub(crate) fn retry_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
+    for (key, attempts) in ctx.tx.scan::<u8>(NOTICE_RETRY, &[])? {
+        let Some(notice) = ctx
+            .tx
+            .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
+        else {
+            ctx.tx.delete(NOTICE_RETRY, &key)?;
+            continue;
+        };
+        ctx.tx.raw().execute_batch("SAVEPOINT rtk_notice_retry")?;
+        match apply_notice_payload(ctx, &notice) {
+            Ok(()) => {
+                ctx.tx.raw().execute_batch("RELEASE rtk_notice_retry")?;
+                ctx.tx.delete(NOTICE_RETRY, &key)?;
+            }
+            Err(error) => {
+                ctx.tx
+                    .raw()
+                    .execute_batch("ROLLBACK TO rtk_notice_retry; RELEASE rtk_notice_retry")?;
+                if !crate::receive::item_error(&error) {
+                    return Err(error);
+                }
+                let attempts = attempts.saturating_add(1);
+                if let SdkError::Retention(rtk_retention::Error::Contradicted(reason)) = &error {
+                    crate::space::contradict_with(ctx, notice.annotation.statement.space, reason)?;
+                }
+                if error.outcome() == Outcome::PolicyInputStale && attempts < MAX_NOTICE_RETRIES {
+                    ctx.tx.put(NOTICE_RETRY, &key, &attempts)?;
+                } else {
+                    ctx.tx.delete(NOTICE_RETRY, &key)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_notice_payload(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    notice: &rtk_broker::wire::NoticeDeliver,
+) -> Result<()> {
+    let annotation = &notice.annotation.statement;
     match &notice.notice {
         rtk_broker::wire::Notice::Policy(policy) => {
             policy
                 .validate(annotation.space)
                 .map_err(|_| SdkError::from(Outcome::Malformed))?;
+            // Policy changes require a new generation (§12.2); one generation cannot
+            // authenticate two different policies (§7.7).
             if let Some(old) = ctx.tx.get::<rtk_broker::SpacePolicy>(
                 "native-broker-policy",
                 annotation.space.as_bytes(),
-            )? && policy.generation < old.generation
+            )? && (policy.generation < old.generation
+                || (policy.generation == old.generation && **policy != old))
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
@@ -98,11 +213,44 @@ pub(crate) fn apply_notice(
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
         }
         rtk_broker::wire::Notice::Burn(burn) => {
-            if burn.space != annotation.space {
+            // The burned message must precede its notice in the ordered log (§8.5).
+            if burn.space != annotation.space || burn.seq >= annotation.seq {
                 return Err(Outcome::Malformed.into());
             }
-            // Hold further gateway disclosures immediately. Erasure itself still needs the
-            // independently validated tombstone/author proof supplied by apply_burn_feed.
+            if let Some(held) = crate::receive::message(ctx.tx, burn.space, burn.seq)?
+                && held.reference().header_digest != burn.header_digest
+            {
+                return Err(
+                    rtk_retention::Error::Contradicted("burn-notice-header-conflict").into(),
+                );
+            }
+            // A sequencer signature alone cannot authorize suppression (§8.6). Reuse the
+            // full feed's retention verifier before deleting any controlled copy or excerpt.
+            let (tombstone, target_annotation) = notice
+                .burn_proof
+                .as_deref()
+                .ok_or(Outcome::PolicyInputStale)?;
+            let verified =
+                crate::facts::verify_tombstone_with(ctx, tombstone, Some(target_annotation))?
+                    .ok_or(Outcome::PolicyInputStale)?;
+            if verified.notice()? != *burn {
+                return Err(rtk_retention::Error::Contradicted(
+                    "burn-notice-authorization-conflict",
+                )
+                .into());
+            }
+            ctx.tx.put(
+                "burn-tombstone",
+                &crate::store::seq_key(burn.space, burn.seq),
+                tombstone,
+            )?;
+            crate::receive::apply_burn_notice(ctx, burn)?;
+            ctx.tx.put(
+                crate::store::kind::BURN,
+                &crate::store::seq_key(burn.space, burn.seq),
+                burn,
+            )?;
+            // A notice does not attest a complete, fresh feed for gateway disclosures.
             ctx.tx.put(
                 "native-burn-pending",
                 &crate::store::seq_key(burn.space, burn.seq),
@@ -127,5 +275,5 @@ pub(crate) fn apply_notice(
             sealed,
         } => crate::join::receive_join_notice(ctx, annotation.space, *requester, *request, sealed)?,
     }
-    ctx.tx.put("native-broker-notice", &key, &notice)
+    Ok(())
 }

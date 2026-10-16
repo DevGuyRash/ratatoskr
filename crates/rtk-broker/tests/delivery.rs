@@ -21,6 +21,7 @@ on_both! {
     a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
     a_batch_of_reads_cannot_amplify_its_response => response_budget;
     nothing_queued_is_delivered_after_its_burn => burn_after_queueing;
+    an_explicit_burn_cannot_bypass_the_signed_retention_floor => burn_retention_floor;
     https_long_poll_and_events_deliver_the_same_frames => https_fallback;
     a_flood_gets_overloaded_and_nothing_is_lost => backpressure;
     a_lagging_recipient_catches_up_by_cursor_with_burns_first => lagging_recipient;
@@ -347,6 +348,82 @@ fn burn_of(by: &Identity, space: rtk_types::SpaceId, accepted: &SendAccepted) ->
     }
 }
 
+/// A modified client cannot turn an early explicit burn into authenticated suppression
+/// (§8.3, §8.5). Both recipients keep receiving, and the exact floor boundary permits burn.
+async fn burn_retention_floor(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let floor = DurationMs::from_mins(1);
+    let header = altered_header(&alice_id, space, &Spec::text(), b"retained", |h| {
+        h.retention_class = rtk_types::RetentionClass::new(floor, None).unwrap();
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &alice
+            .call(&message_with(header, space, 1, b"retained"))
+            .await,
+    )
+    .unwrap();
+    for client in [&mut alice, &mut bob] {
+        assert_eq!(
+            items_through(client, added + 1, WAIT)
+                .await
+                .iter()
+                .filter_map(Item::body)
+                .collect::<Vec<_>>(),
+            vec![b"retained".to_vec()]
+        );
+    }
+    let request = burn_of(&alice_id, space, &accepted);
+    for elapsed in [
+        DurationMs::ZERO,
+        DurationMs::from_millis(floor.as_millis() - 1),
+    ] {
+        clock.set(
+            accepted
+                .annotation
+                .statement
+                .delivered_at
+                .checked_add(elapsed)
+                .unwrap(),
+        );
+        assert_eq!(
+            refused(&alice.call(&request).await),
+            Outcome::BurnConflictsRetentionFloor
+        );
+    }
+    let later = send_text(&mut alice, space, 1, b"still working").await;
+    for client in [&mut alice, &mut bob] {
+        let got = items_through(client, later.annotation.statement.seq.0, WAIT).await;
+        assert_eq!(
+            got.iter().filter_map(Item::body).collect::<Vec<_>>(),
+            vec![b"still working".to_vec()]
+        );
+        assert!(!got.iter().any(|item| matches!(item, Item::Notice(n) if matches!(n.notice, rtk_broker::wire::Notice::Burn(_)))));
+    }
+    clock.set(
+        accepted
+            .annotation
+            .statement
+            .delivered_at
+            .checked_add(floor)
+            .unwrap(),
+    );
+    open_or_refusal::<AuthorityAck>(&alice.call(&request).await).unwrap();
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
 /// Nothing is delivered after its burn is decided (§8.5, SEC-8.5-SEQUENCER-BURN): a recipient
 /// whose session holds messages it has not fetched yet (an HTTPS session between polls) never
 /// gets the ciphertext of one burned in the meantime, only the burn notice, whether the burn is
@@ -421,7 +498,33 @@ async fn burn_after_queueing(env: Env) {
         );
         for frame in https.poll(1_000).await {
             match Item::from_frame(&frame) {
-                Some(Item::Notice(_)) => notices += 1,
+                Some(Item::Notice(delivered)) => {
+                    if let rtk_broker::wire::Notice::Burn(burn) = &delivered.notice {
+                        let (tombstone, annotation) = delivered.burn_proof.as_deref().expect(
+                            "every burn remains independently checkable after ciphertext deletion",
+                        );
+                        assert_eq!(
+                            tombstone.verify(&broker.key).unwrap().notice().unwrap(),
+                            *burn
+                        );
+                        let target = annotation.verify(&broker.key).unwrap().message_ref();
+                        assert_eq!(target.seq, burn.seq);
+                        assert_eq!(target.header_digest, burn.header_digest);
+                        let rtk_proto::BurnAuthorization::Explicit(request) =
+                            &tombstone.statement.burn_authorization
+                        else {
+                            panic!("explicit burn authorization");
+                        };
+                        assert_eq!(
+                            request
+                                .verify(&alice_id.key.verifying_key())
+                                .unwrap()
+                                .target,
+                            target
+                        );
+                    }
+                    notices += 1;
+                }
                 Some(item) => bodies.extend(item.body()),
                 None => {}
             }

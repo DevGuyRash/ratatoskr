@@ -206,103 +206,19 @@ pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<W
 }
 
 impl Endpoint {
-    /// Apply the sequencer's initial policy notice without treating it as an MLS message.
-    /// The notice must exactly match the locally authenticated initial policy; a broker cannot
-    /// use this bootstrap path to change rights, visibility or membership. Later authority
-    /// changes require their owning SDK operation and are refused here.
+    /// Apply an authenticated broker notice through the ordered receive pipeline (§5, §8.5,
+    /// §13.9). A notice past a gap is held until earlier positions arrive; `Ok` also covers
+    /// that durable buffering. Kept under its original name for bootstrap callers.
     pub async fn apply_initial_broker_notice(
         &self,
         delivery: rtk_broker::wire::NoticeDeliver,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let annotation = delivery.annotation.verify(&ctx.inner.trust.broker)?;
-            if annotation.header_digest != delivery.notice.digest().map_err(domain)? {
-                return Err(Outcome::SignatureInvalid.into());
-            }
-            let key = crate::store::seq_key(annotation.space, annotation.seq);
-            if let Some(prior) = ctx
-                .tx
-                .get::<rtk_broker::wire::NoticeDeliver>("broker-notice", &key)?
-            {
-                return if prior == delivery {
-                    Ok(())
-                } else {
-                    Err(Outcome::PolicyDenied.into())
-                };
-            }
-            let mut record = crate::space::load(ctx.tx, annotation.space)?;
-            match &delivery.notice {
-                rtk_broker::wire::Notice::Policy(policy) => {
-                    if annotation.seq != rtk_types::Seq(1) {
-                        policy.validate(annotation.space).map_err(domain)?;
-                        let prior: rtk_broker::SpacePolicy = ctx
-                            .tx
-                            .get("native-broker-policy", annotation.space.as_bytes())?
-                            .unwrap_or(initial_policy(&record)?);
-                        if policy.generation < prior.generation
-                            || (policy.generation == prior.generation && **policy != prior)
-                        {
-                            return Err(Outcome::PolicyInputStale.into());
-                        }
-                        ctx.tx.put(
-                            "native-broker-policy",
-                            annotation.space.as_bytes(),
-                            &**policy,
-                        )?;
-                        record.cursor = record.cursor.max(annotation.seq);
-                        crate::space::store(ctx.tx, &record)?;
-                        return ctx.tx.put("broker-notice", &key, &delivery);
-                    }
-                    if annotation.seq != rtk_types::Seq(1)
-                        || record.cursor != rtk_types::Seq(0)
-                        || record.policy.generation != rtk_types::Generation(1)
-                        || **policy != initial_policy(&record)?
-                    {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
-                    let info = crate::space::info(ctx, record.space)?;
-                    if annotation.epoch != info.epoch {
-                        return Err(Outcome::EpochStale.into());
-                    }
-                    crate::receive::observe_generation(
-                        ctx.tx,
-                        record.space,
-                        annotation.generation,
-                    )?;
-                    record.cursor = annotation.seq;
-                    crate::space::store(ctx.tx, &record)?;
-                    ctx.tx.put(
-                        "native-broker-policy",
-                        annotation.space.as_bytes(),
-                        &**policy,
-                    )?;
-                    ctx.tx.put("broker-notice", &key, &delivery)
-                }
-                rtk_broker::wire::Notice::JoinRequest {
-                    requester,
-                    request,
-                    sealed,
-                } => {
-                    crate::join::receive_join_notice(
-                        ctx,
-                        annotation.space,
-                        *requester,
-                        *request,
-                        sealed,
-                    )?;
-                    record.cursor = record.cursor.max(annotation.seq);
-                    crate::space::store(ctx.tx, &record)?;
-                    ctx.tx.put("broker-notice", &key, &delivery)
-                }
-                _ => {
-                    // Burn, budget and later policy notices belong to their normal feed/control
-                    // paths. Recording and advancing them here keeps an ordinary daemon session
-                    // live when this bootstrap helper does not own the notice.
-                    record.cursor = record.cursor.max(annotation.seq);
-                    crate::space::store(ctx.tx, &record)?;
-                    ctx.tx.put("broker-notice", &key, &delivery)
-                }
-            }
+            crate::receive::take(
+                ctx,
+                crate::receive::Sequenced::BrokerNotice(Box::new(delivery)),
+            )?;
+            Ok(())
         })
         .await
     }

@@ -326,8 +326,8 @@ pub(crate) fn receive_join_notice(
     if !holder || requester == record.policy.creator {
         return Ok(());
     }
-    // Invalid ciphertext or missing authority must leave the cursor unacknowledged
-    // so the broker can redeliver after the admission inputs are repaired.
+    // Rejected airlock items do not hold the ordered cursor. The shared notice handler
+    // retains transient authority failures for retry when feeds or identity facts change.
     let sealed_request = rtk_codec::from_slice::<SealedJoinRequest>(sealed)
         .map_err(|_| SdkError::from(Outcome::Malformed))?;
     if sealed_request.request != request
@@ -335,6 +335,10 @@ pub(crate) fn receive_join_notice(
         || sealed_request.sealed.requester != requester
     {
         return Err(Outcome::Malformed.into());
+    }
+    let facts = crate::facts::load(ctx.tx, requester)?.ok_or(Outcome::PolicyInputStale)?;
+    if facts.entry(sealed_request.sealed.device).is_none() {
+        return Err(Outcome::PolicyInputStale.into());
     }
     open_and_store_join_request(ctx, sealed_request)
 }

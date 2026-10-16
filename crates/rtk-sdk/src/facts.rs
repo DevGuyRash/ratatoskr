@@ -652,7 +652,7 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
 /// annotation and signed header: the held copy's when this endpoint holds it, otherwise the
 /// annotation the feed carried. The target's author, and holders of `burn` in the space, may
 /// burn it; the space's envelope bounds when. `Ok(None)`: the space is not held here.
-fn verify_tombstone_with(
+pub(crate) fn verify_tombstone_with(
     ctx: &Ctx<'_>,
     tombstone: &Signed<Tombstone>,
     annotation: Option<&rtk_proto::SignedAnnotation>,
@@ -766,7 +766,13 @@ pub(crate) fn apply_burn_feed(
         };
         if let Some(effects) = feed.apply(&item.entry, verified.as_ref(), true)? {
             let target = effects.target;
-            if let Some(notice) = verified.as_ref().map(|v| v.notice()).transpose()? {
+            if let Some(verified) = &verified {
+                let notice = verified.notice()?;
+                ctx.tx.put(
+                    "burn-tombstone",
+                    &seq_key(target.space, target.seq),
+                    verified.record(),
+                )?;
                 crate::receive::apply_burn_notice(ctx, &notice)?;
                 ctx.tx
                     .put(kind::BURN, &seq_key(target.space, target.seq), &notice)?;

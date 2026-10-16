@@ -188,7 +188,7 @@ pub(crate) async fn refresh_authority(
                 ctx.tx
                     .put("native-secret-revoked", handle.as_bytes(), &true)?;
             }
-            Ok(())
+            crate::receive::retry_waiting(ctx)
         })
         .await?;
     if endpoint.resync_pending().await? {

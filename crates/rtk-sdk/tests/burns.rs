@@ -487,10 +487,12 @@ async fn a_burned_register_write_falls_back_and_no_copy_of_it_is_left() {
     let value = p.bob.endpoint.register(p.space, "status".into()).await;
     assert_eq!(value.unwrap().unwrap().value, b"red");
 
-    // The author's burn, as the burn feed carries it, applied at each endpoint in turn.
+    // The author's burn is applied everywhere; its one MLS update erases the epoch for all.
     let feeds = p.pki.global_burn(&p.broker, &p.alice, red, 2).await;
     for member in [&p.bob, &p.alice] {
         member.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+    }
+    for member in [&p.bob, &p.alice] {
         let value = member
             .endpoint
             .register(p.space, "status".into())
@@ -505,6 +507,96 @@ async fn a_burned_register_write_falls_back_and_no_copy_of_it_is_left() {
         // Erased only once nothing derived from it is left here (the author's outbox copy
         // included) and the epoch it was sealed under is gone.
         erased(member, red).await;
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incident_floor_refuses_an_explicit_burn_and_both_members_keep_sending() {
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 506, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 507, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_audited_space(pki.template(SpaceTemplate::Incident), bob.principal)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    let sent = alice
+        .endpoint
+        .send_text(space, info.main_thread, "incident evidence".into())
+        .await
+        .unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(sent).await.unwrap();
+    held(&bob, target).await;
+    assert_eq!(
+        alice
+            .endpoint
+            .request_burn(target)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    for (sender, client, recipient) in [(&alice, &a, &bob), (&bob, &b, &alice)] {
+        assert_eq!(
+            sender.endpoint.erasure(target).await.unwrap(),
+            Erasure::Held
+        );
+        assert_eq!(
+            sender.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+        let sent = sender
+            .endpoint
+            .send_text(space, info.main_thread, "still working".into())
+            .await
+            .unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        held(recipient, sender.endpoint.sent_ref(sent).await.unwrap()).await;
+    }
+    // Incident's floor is exactly 30 days (§6.15), inclusive at the boundary (§8.3).
+    clock.advance(DurationMs::from_days(30));
+    assert!(alice.endpoint.request_burn(target).await.is_ok());
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn global_burn_uses_one_update_from_its_requester() {
+    let p = Pair::new(Arc::new(SystemClock), 505).await;
+    let target = p
+        .alice_sends(text(p.space, p.thread, "one epoch update per global burn"))
+        .await;
+    let epoch = p.bob.endpoint.space_info(p.space).await.unwrap().epoch;
+    assert!(p.bob.endpoint.outbox_batch(128).await.unwrap().is_empty());
+    let feeds = p.pki.global_burn(&p.broker, &p.alice, target, 2).await;
+    p.bob.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+    assert_eq!(
+        p.bob.endpoint.erasure(target).await.unwrap(),
+        Erasure::Burned
+    );
+    assert!(
+        p.bob.endpoint.outbox_batch(128).await.unwrap().is_empty(),
+        "a recipient erases its copy without proposing another MLS update"
+    );
+    p.alice.endpoint.apply_feeds(feeds).await.unwrap();
+    for member in [&p.alice, &p.bob] {
+        erased(member, target).await;
+        assert_eq!(
+            member.endpoint.space_info(p.space).await.unwrap().epoch,
+            epoch + 1
+        );
+        assert!(member.endpoint.outbox_batch(128).await.unwrap().is_empty());
     }
     p.close().await;
 }

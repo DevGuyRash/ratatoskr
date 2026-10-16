@@ -1443,6 +1443,15 @@ async fn native_startup(env: Env) {
     );
     let reply = client.call_frame(register(7)).await;
     rtk_codec::from_slice::<()>(&reply.body).unwrap();
+    let reply = client.call_frame(register(2)).await;
+    rtk_codec::from_slice::<()>(&reply.body).unwrap();
+    let response = client.call_frame(query()).await;
+    let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&response.body).unwrap();
+    assert_eq!(
+        evidence.verify(&broker.key).unwrap().generation,
+        7,
+        "registration alone must remain monotone, before any send can mask a downgrade"
+    );
     let mut sent = message(&id, space, 0, &Spec::text(), b"monotonic startup evidence");
     sent.device_generation = 9;
     open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();

@@ -421,7 +421,8 @@ impl BrokerClient {
 
     /// Submit a signed burn request, then wait for its independently authenticated sequence
     /// annotation. The broker returns an authority-journal acknowledgment, not `Accepted`.
-    /// Only after both observations does this endpoint erase its controlled local copy.
+    /// Applying a verified global notice erases the receiving endpoint's controlled copy. This call reports
+    /// completion only after both observations correlate to the request.
     pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_proto::SignedAnnotation> {
         let target = request.statement.target;
         let authorization = rtk_proto::BurnAuthorization::Explicit(request.clone()).digest()?;
@@ -442,7 +443,6 @@ impl BrokerClient {
                         )? && let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
                             && burn.space == target.space
                             && burn.seq == target.seq
-                            && burn.header_digest == target.header_digest
                             && (ack.deduplicated || burn.authorization_ref == authorization)
                         {
                             return Ok(Some(notice.annotation));
@@ -824,7 +824,7 @@ async fn run_session<T: FrameTransport>(
                         return Ok(SessionEnd::Lost(Some(error.outcome())));
                     }
                 };
-                if let Some(end) = handle_frame(endpoint, &mut inflight, status, frame, native).await? {
+                if let Some(end) = handle_frame(endpoint, &mut inflight, status, frame).await? {
                     fail_evidence(&mut inflight);
                     return Ok(end);
                 }
@@ -1077,7 +1077,6 @@ async fn handle_frame(
     inflight: &mut Inflight,
     status: &watch::Sender<ClientStatus>,
     frame: Frame,
-    native: bool,
 ) -> Result<Option<SessionEnd>> {
     if let Some(reply) = inflight
         .control
@@ -1095,16 +1094,6 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        if native {
-            let notice = frame.open::<rtk_broker::wire::NoticeDeliver>()?;
-            endpoint
-                .run_changed(move |ctx| {
-                    receive::take(ctx, receive::Sequenced::BrokerNotice(Box::new(notice)))?;
-                    Ok(())
-                })
-                .await?;
-            return Ok(None);
-        }
         endpoint.apply_initial_broker_notice(frame.open()?).await?;
     } else if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;

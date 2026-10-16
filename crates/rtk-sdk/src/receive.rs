@@ -839,7 +839,7 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
     for record in space::all(ctx.tx)? {
         drain(ctx, record.space, &mut Vec::new())?;
     }
-    Ok(())
+    crate::native_broker::retry_notices(ctx)
 }
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
@@ -1470,8 +1470,23 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
         // A burn is rollback-sensitive: a snapshot from before it is detected at startup.
         ctx.next_generation()?;
-        // The epoch keys it was sealed under go only when the epoch advances (§8.1).
-        if let Some(mut space_record) = space::find(ctx.tx, space)?
+        // One update ends the epoch for every member (§8.1, §8.5). For a global burn,
+        // its explicit requester (otherwise the original sender) drives that update;
+        // recipients only erase their copies. A recipient-local burn is driven here.
+        let initiates_update = match ctx
+            .tx
+            .get::<rtk_proto::Signed<rtk_proto::Tombstone>>("burn-tombstone", &key)?
+        {
+            Some(tombstone) => match tombstone.statement.burn_authorization {
+                rtk_proto::BurnAuthorization::Explicit(request) => {
+                    request.statement.requester == ctx.inner.device
+                }
+                _ => record.header.statement.sender_device == ctx.inner.device,
+            },
+            None => true,
+        };
+        if initiates_update
+            && let Some(mut space_record) = space::find(ctx.tx, space)?
             && space_record.is_operational()
             && space_record
                 .policy
