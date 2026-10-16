@@ -164,6 +164,7 @@ impl Daemon {
         .expect("daemon reaches the crash boundary");
         assert_eq!(status.signal(), Some(nix::libc::SIGABRT));
         let mut child = self.child.take().unwrap();
+        child.wait().unwrap();
         let mut error = String::new();
         child
             .stderr
