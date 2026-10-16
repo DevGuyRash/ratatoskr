@@ -40,11 +40,6 @@ pub mod thread;
 pub mod transfer;
 pub mod up;
 
-type JoinSession = (
-    tokio_util::sync::CancellationToken,
-    tokio::task::JoinSet<()>,
-);
-
 /// Shared state made available to every family module.
 #[derive(Clone)]
 pub struct DispatchContext {
@@ -57,8 +52,9 @@ pub struct DispatchContext {
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
     pub gateway: Arc<gateway::Manager>,
-    pub join_driver:
-        Arc<tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, JoinSession>>>,
+    pub join_driver: Arc<
+        tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, rtk_sdk::JoinDriver>>,
+    >,
     pub changes: watch::Sender<u64>,
     /// The daemon-owned registry is retained for the lifetime of the local API.  Keeping the
     /// registry here lets operation code mint and revoke distinct agent credentials without
@@ -74,9 +70,8 @@ pub struct DispatchContext {
 impl DispatchContext {
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
-        for (_, (stop, mut tasks)) in drivers {
-            stop.cancel();
-            while tasks.join_next().await.is_some() {}
+        for (_, driver) in drivers {
+            driver.close().await;
         }
     }
     pub async fn resume_joins(&self) {
@@ -88,30 +83,11 @@ impl DispatchContext {
             return;
         }
         let device = endpoint.device();
-        let stop = tokio_util::sync::CancellationToken::new();
-        let cancel = stop.clone();
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tick.tick() => {
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            result = async {
-                                let client = endpoint.sequencer().await?;
-                                endpoint.endpoint().drive_pending_joins(&client).await.map_err(domain)
-                            } => if let Err(error) = result {
-                                tracing::warn!(outcome = %error.outcome(), "join progress could not be stored");
-                            }
-                        }
-                    }
-                }
-            }
+        let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
+            let endpoint = endpoint.clone();
+            async move { endpoint.sequencer().await.ok() }
         });
-        drivers.insert(device, (stop, tasks));
+        drivers.insert(device, driver);
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;

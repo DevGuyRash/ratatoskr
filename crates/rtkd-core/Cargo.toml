@@ -64,7 +64,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tracing.workspace = true
 toml = { workspace = true, features = ["display"] }
 rand_core.workspace = true
 zeroize.workspace = true

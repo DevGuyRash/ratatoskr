@@ -471,7 +471,7 @@ impl EndpointRuntime {
                     .map_err(domain);
             }
             if let Some(session) = slot.take() {
-                session.client.stop().await.map_err(domain)?;
+                let _ = session.client.stop().await;
             }
         }
         let identity = self.endpoint.identity().await.map_err(domain)?;
@@ -557,7 +557,12 @@ impl EndpointRuntime {
         }
         let mut slot = self.broker.lock().await;
         if let Some(session) = slot.as_mut() {
-            if session.child.is_none() && session.remote.as_deref() == Some(endpoint) {
+            let running = match session.child.as_mut() {
+                Some(child) => child.try_wait()?.is_none(),
+                None => true,
+            };
+            if running && (session.remote.is_none() || session.remote.as_deref() == Some(endpoint))
+            {
                 return session
                     .client
                     .connected(std::time::Duration::from_secs(15))
@@ -565,7 +570,7 @@ impl EndpointRuntime {
                     .map_err(domain);
             }
             if let Some(session) = slot.take() {
-                session.client.stop().await.map_err(domain)?;
+                let _ = session.client.stop().await;
             }
         }
         let connector =

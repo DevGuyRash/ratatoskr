@@ -1,4 +1,5 @@
-//! Durable requester and approver handoffs. The database owns progress; a service owns polling.
+//! Durable requester and approver handoffs (PRD §13.9, §17.5). The database owns progress;
+//! a service owns polling and supplies its current broker session.
 use crate::endpoint::Ctx;
 use crate::space::{self, PendingAdmission};
 use crate::{BrokerClient, Endpoint, JoinHandoff, Result};
@@ -417,7 +418,13 @@ pub struct JoinDriver {
     tasks: JoinSet<()>,
 }
 impl JoinDriver {
-    pub fn start(endpoint: Endpoint, client: Arc<BrokerClient>) -> Self {
+    /// Reacquire the service's current client on every tick. An unavailable session pauses
+    /// polling; replacing a session does not strand the endpoint's durable exchanges.
+    pub fn start<F, Fut>(endpoint: Endpoint, mut client: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Option<Arc<BrokerClient>>> + Send,
+    {
         let (stop, mut receiver) = watch::channel(false);
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
@@ -429,7 +436,12 @@ impl JoinDriver {
                     _ = tick.tick() => {
                         tokio::select! {
                             _ = receiver.changed() => break,
-                            result = endpoint.drive_pending_joins(&client) => if let Err(error) = result {
+                            result = async {
+                                match client().await {
+                                    Some(client) => endpoint.drive_pending_joins(&client).await,
+                                    None => Ok(()),
+                                }
+                            } => if let Err(error) = result {
                                 tracing::warn!(outcome = %error.outcome(), "join progress could not be stored");
                             }
                         }
