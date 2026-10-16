@@ -81,7 +81,7 @@ pub(crate) fn compose(
     Ok(result)
 }
 
-pub(crate) fn check(ctx: &Ctx<'_>, opened: &rtk_proto::Opened) -> std::result::Result<(), Outcome> {
+pub(crate) fn check(ctx: &Ctx<'_>, opened: &rtk_proto::Opened, sender: &rtk_proto::DeviceCertificate) -> std::result::Result<(), Outcome> {
     let body = opened.body();
     if body.lineage.derived_from.len() > 1024 {
         return Err(Outcome::Malformed);
