@@ -109,6 +109,16 @@ pub(crate) fn record(
 ) -> Result<()> {
     let statement = &header.statement;
     let message = annotation.statement.message_ref();
+    if payload.independently_reproducible_evidence {
+        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check(
+            &rtk_retention::policy::Envelope {
+                retention: statement.retention_class,
+                generation: statement.policy_generation,
+            },
+            &statement.burn_class,
+            annotation.statement.delivered_at,
+        )?;
+    }
     if let Some(existing) = load(tx, statement.space, statement.request_id)? {
         if existing.message() != message {
             return Err(SdkError::Outcome(Outcome::CasConflict));
@@ -127,6 +137,15 @@ pub(crate) fn record(
         history_only,
     };
     crate::outbound::record(tx, statement.space, statement.request_id, &payload.args)?;
+    if payload.independently_reproducible_evidence {
+        // Keep the established request-record schema readable across upgrades. The contract
+        // is authenticated by the sealed request, and persists independently of its content.
+        tx.put(
+            "request-evidence-contract",
+            &key(statement.space, statement.request_id),
+            &true,
+        )?;
+    }
     tx.put_with_secret(
         kind::REQUEST,
         &key(statement.space, statement.request_id),

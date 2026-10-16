@@ -235,3 +235,144 @@ async fn native_acceptance_contract_refuses_evidence_that_expires_before_dispute
     );
     daemon.stop();
 }
+
+fn text_request(space: rtk_types::SpaceId, key: u8, text: &str) -> MessageSendRequest {
+    MessageSendRequest {
+        space,
+        thread: None,
+        text: text.into(),
+        idempotency_key: RequestId::from_bytes([key; 16]),
+        reply_to: None,
+        quote: None,
+        mentions: vec![],
+        refs: vec![],
+        attachments: vec![],
+        wake: WakeLevel::None,
+        wake_targets: vec![],
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    }
+}
+
+async fn sent(daemon: &Daemon, input: &MessageSendRequest) -> rtk_types::MessageRef {
+    outcome(
+        daemon.call::<ops::MessageSend>(input).await,
+        Outcome::DurablyQueued,
+    );
+    let search = SearchRequest {
+        space: Some(input.space),
+        query: input.text.clone(),
+        page: support::page(Some(input.space), 10),
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Some(item) = completed(daemon.call::<ops::MessageSearch>(&search).await)
+                .items
+                .first()
+            {
+                return item.message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_reproducible_contract_survives_restart_and_checks_each_citation() {
+    let mut daemon = Daemon::start().await;
+    let space = daemon.up().await.solo.space;
+    let mut short = text_request(space, 127, "short lived proposed acceptance evidence");
+    short.retention = RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)));
+    let short_ref = sent(&daemon, &short).await;
+    let retained = sent(
+        &daemon,
+        &text_request(space, 128, "retained acceptance evidence"),
+    )
+    .await;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space), 10))
+            .await,
+    )
+    .items[0]
+        .thread;
+    let request = RequestId::from_bytes([129; 16]);
+    completed(
+        daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: true,
+                space,
+                thread,
+                request,
+                operation: "send".into(),
+                args: serde_json::json!({"text":"reproducible work"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(10)),
+                wake: WakeLevel::None,
+                targets: vec![],
+                idempotency_key: request,
+            })
+            .await,
+    );
+    let claim = completed(
+        daemon
+            .call::<ops::Claim>(&ClaimRequest {
+                space,
+                request,
+                generation: None,
+                lease: rtk_sdk::CLAIM_LEASE,
+            })
+            .await,
+    );
+    completed(
+        daemon
+            .call::<ops::Result>(&ResultRequest {
+                space,
+                generation: claim.generation,
+                result: ResultInput {
+                    request,
+                    status: rtk_proto::ResultStatus::Completed,
+                    output: serde_json::json!({"text":"finished"}),
+                },
+            })
+            .await,
+    );
+    daemon.restart().await;
+    daemon.up().await;
+    outcome(
+        daemon
+            .call::<ops::Accept>(&AcceptRequest {
+                space,
+                request,
+                evidence: vec![EvidenceRef::Message(short_ref)],
+            })
+            .await,
+        Outcome::BurnConflictsAcceptanceContract,
+    );
+    assert!(
+        !completed(
+            daemon
+                .call::<ops::RequestGet>(&RequestRef { space, request })
+                .await
+        )
+        .accepted
+    );
+    assert!(
+        completed(
+            daemon
+                .call::<ops::Accept>(&AcceptRequest {
+                    space,
+                    request,
+                    evidence: vec![EvidenceRef::Message(retained)]
+                })
+                .await
+        )
+        .accepted
+    );
+    daemon.stop();
+}

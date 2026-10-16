@@ -93,7 +93,7 @@ pub async fn dispatch(
                 };
                 endpoint
                     .endpoint()
-                    .request_with_id_idempotent(
+                    .request_with_contract_idempotent(
                         RequestSpec {
                             space: input.space,
                             thread: input.thread,
@@ -109,6 +109,7 @@ pub async fn dispatch(
                         Some(input.request),
                         input.idempotency_key,
                         intent,
+                        input.independently_reproducible_evidence,
                     )
                     .await
                     .map_err(domain)?

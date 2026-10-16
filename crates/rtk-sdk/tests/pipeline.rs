@@ -94,6 +94,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     let header_template = header.clone();
     let body = SealedBody::new(
         Payload::Request(RequestPayload {
+            independently_reproducible_evidence: false,
             op: "send".into(),
             args: Vec::new(),
             deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
@@ -149,6 +150,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     };
     let mut body = SealedBody::new(
         Payload::Request(RequestPayload {
+            independently_reproducible_evidence: false,
             op: common::CHARGE_E2.into(),
             args: Vec::new(),
             deadline: pki.now().saturating_add(DurationMs::from_hours(1)),

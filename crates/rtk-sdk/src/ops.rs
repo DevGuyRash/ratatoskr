@@ -1296,7 +1296,7 @@ impl Endpoint {
         spec: RequestSpec,
         request_id: RequestId,
     ) -> Result<(OutboxId, RequestId)> {
-        self.run_changed(move |ctx| queue_request(ctx, spec, None, Some(request_id)))
+        self.run_changed(move |ctx| queue_request(ctx, spec, None, Some(request_id), false))
             .await
     }
 
@@ -1307,7 +1307,7 @@ impl Endpoint {
         spec: RequestSpec,
         budget: Option<rtk_proto::BudgetClaim>,
     ) -> Result<(OutboxId, RequestId)> {
-        self.run_changed(move |ctx| queue_request(ctx, spec, budget, None))
+        self.run_changed(move |ctx| queue_request(ctx, spec, budget, None, false))
             .await
     }
 
@@ -1350,9 +1350,30 @@ impl Endpoint {
         key: RequestId,
         intent: [u8; 32],
     ) -> Result<(OutboxId, RequestId)> {
+        self.request_with_contract_idempotent(spec, requested_id, key, intent, false)
+            .await
+    }
+
+    /// Persist the PRD §8.4 evidence contract inside the signed, sealed request, with the
+    /// same atomic admission and idempotency decision as an ordinary request.
+    pub async fn request_with_contract_idempotent(
+        &self,
+        spec: RequestSpec,
+        requested_id: Option<RequestId>,
+        key: RequestId,
+        intent: [u8; 32],
+        independently_reproducible_evidence: bool,
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
-                queue_request(ctx, spec, None, requested_id).map(|(id, _)| id)
+                queue_request(
+                    ctx,
+                    spec,
+                    None,
+                    requested_id,
+                    independently_reproducible_evidence,
+                )
+                .map(|(id, _)| id)
             })?;
             let entry = outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             Ok((id, entry.meta.request_id))
@@ -2781,11 +2802,19 @@ fn queue_request(
     spec: RequestSpec,
     budget: Option<rtk_proto::BudgetClaim>,
     requested_id: Option<RequestId>,
+    independently_reproducible_evidence: bool,
 ) -> Result<(OutboxId, RequestId)> {
     let descriptor = ctx.inner.registry.resolve(&spec.op);
     if spec.deadline <= ctx.now {
         return Err(SdkError::Outcome(Outcome::TimedOut));
     }
+    crate::acceptance::check_creation(
+        ctx,
+        spec.space,
+        spec.thread,
+        spec.deadline,
+        independently_reproducible_evidence,
+    )?;
     let request_id = requested_id
         .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
         .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
@@ -2814,6 +2843,7 @@ fn queue_request(
             op: spec.op.clone(),
             args: spec.args,
             deadline: spec.deadline,
+            independently_reproducible_evidence,
         }),
     );
     compose.budget_claim = budget;
