@@ -294,20 +294,22 @@ async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
             a.call::<ops::Andon>(&andon(control, raised)).await,
             Outcome::DurablyQueued,
         );
-        until(async || {
-            f.members[1]
-                .endpoint()
-                .andons(f.space)
-                .await
-                .unwrap()
-                .iter()
-                .any(|(_, held)| {
-                    held.stop_execution
-                        && held.pause_dispatch
-                            == (control == rtk_proto::AndonControl::PauseDispatch && raised)
-                })
-        })
-        .await;
+        for member in &f.members[..2] {
+            until(async || {
+                member
+                    .endpoint()
+                    .andons(f.space)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, held)| {
+                        held.stop_execution
+                            && held.pause_dispatch
+                                == (control == rtk_proto::AndonControl::PauseDispatch && raised)
+                    })
+            })
+            .await;
+        }
     }
     let held = f.members[0].endpoint().andons(f.space).await.unwrap();
     assert!(
