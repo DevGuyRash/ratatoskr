@@ -227,7 +227,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         }
         TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
         TypedDecision::RecoverySetup { key } => {
-            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity. The code is a bearer secret; anyone holding it can recover the identity. It is never returned through the agent API.\n", proposal.principal, hex(&key.to_bytes())));
+            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered. The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. It is released once, only to the native client that confirms this, sealed to that client's key, and never through an agent's API answer.\n", proposal.principal, hex(&key.to_bytes())));
         }
         TypedDecision::MentionPull {
             space,

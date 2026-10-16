@@ -129,6 +129,7 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
+pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
 mod reinitialize;
 mod rejoin;
 mod reporting;
