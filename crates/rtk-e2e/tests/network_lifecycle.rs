@@ -179,7 +179,7 @@ async fn shipped_servers_keep_valid_tls_after_a_renewal_alert_then_swap_and_rest
             std::fs::write(&config, text).unwrap();
             drop(reserved);
         }
-        let (mut process, address) = spawn(&config, state.path(), daemon_role).await;
+        let (mut process, mut address) = spawn(&config, state.path(), daemon_role).await;
         let mut existing = connect(&pki, address).await;
         let original = existing.get_ref().1.peer_certificates().unwrap()[0].to_vec();
         page(&mut existing).await;
@@ -207,7 +207,40 @@ async fn shipped_servers_keep_valid_tls_after_a_renewal_alert_then_swap_and_rest
                 1,
                 "renewals have one bounded owner and a retry delay"
             );
+            ca.mode.store(acme_ca::WRONG_NAME, Ordering::SeqCst);
+            ca.event("issued").await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if String::from_utf8_lossy(&process.stderr())
+                        .contains("InvalidTlsConfiguration")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let current = connect(&pki, address).await;
+            assert_eq!(
+                current.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+                original,
+                "an unusable issued identity must not replace the valid certificate"
+            );
+            ca.mode.store(acme_ca::HOLD, Ordering::SeqCst);
+            process.signal(nix::sys::signal::Signal::SIGINT);
+            assert!(process.wait().await.success());
+            drop(process);
+            drop(existing);
+            (process, address) = spawn(&config, state.path(), daemon_role).await;
+            existing = connect(&pki, address).await;
+            ca.event("challenged").await;
             ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+            assert_eq!(
+                ca.orders.load(Ordering::SeqCst),
+                3,
+                "a terminal bad certificate is retried with a fresh order after restart"
+            );
         }
         if daemon_role {
             ca.event("challenged").await;
@@ -231,6 +264,7 @@ async fn shipped_servers_keep_valid_tls_after_a_renewal_alert_then_swap_and_rest
         page(&mut existing).await;
         process.signal(nix::sys::signal::Signal::SIGINT);
         assert!(process.wait().await.success());
+        drop(process);
         drop(existing);
         let bound = tokio::net::TcpListener::bind(challenge_address)
             .await

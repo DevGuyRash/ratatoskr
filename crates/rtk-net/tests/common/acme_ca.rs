@@ -1,6 +1,6 @@
 //! PRD §4.9/§5 test CA: adopted ACME requests, actual HTTP-01 probes and signed CSRs.
 #![allow(dead_code)]
-use crate::common::*;
+use super::common::*;
 use std::sync::Arc;
 use std::{
     net::SocketAddr,
@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 pub const FAIL: u8 = 0;
 pub const ISSUE: u8 = 1;
 pub const HOLD: u8 = 2;
+pub const WRONG_NAME: u8 = 3;
 
 pub struct AcmeCa {
     pub directory: String,
@@ -75,6 +76,8 @@ impl AcmeCa {
                                         let _ = try_write_http(&mut tls, 503, &[("content-type","application/problem+json"),("replay-nonce","nonce")], br#"{"type":"urn:ietf:params:acme:error:serverInternal","detail":"CA unavailable"}"#).await;
                                         return;
                                     }
+                                    ready = false;
+                                    pem.clear();
                                     status = 201;
                                     location = Some(format!("{origin}/order"));
                                 }
@@ -95,6 +98,12 @@ impl AcmeCa {
                                     .unwrap();
                                     csr.params.not_before = rcgen::date_time_ymd(2026, 1, 1);
                                     csr.params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+                                    if mode.load(Ordering::SeqCst) == WRONG_NAME {
+                                        csr.params.subject_alt_names =
+                                            vec![rcgen::SanType::DnsName(
+                                                "wrong.invalid".try_into().unwrap(),
+                                            )];
+                                    }
                                     let cert = csr.signed_by(&issuer).unwrap();
                                     pem = cert.pem();
                                     *issued.lock().unwrap() = cert.der().to_vec();

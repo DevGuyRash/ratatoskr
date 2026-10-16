@@ -1,0 +1,91 @@
+//! PRD §4.9/§5: the shipped gateway reloads a renewed TLS identity on new accepts.
+#[path = "../../../rtk-net/tests/common/acme_ca.rs"]
+mod acme_ca;
+#[path = "../../../rtk-net/tests/common/mod.rs"]
+mod common;
+use std::{
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
+
+async fn connect(
+    pki: &common::Ca,
+    address: std::net::SocketAddr,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(pki.root.clone()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(
+            "sink.test".try_into().unwrap(),
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+        )
+        .await
+        .unwrap()
+}
+pub async fn exercise(original: &super::GatewayConfig, config_file: &Path) {
+    let pki = common::Ca::new();
+    let mut config = original.clone();
+    config.origin = format!("https://sink.test:{}", config.listen.port());
+    config.delegates.clear();
+    config.links.clear();
+    config.tls_certificate = config.state.join("renewal-bootstrap.crt");
+    config.tls_key = config.state.join("renewal-bootstrap.key");
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["sink.test".into()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2027, 1, 1);
+    let cert = params.signed_by(&key, &pki.issuer).unwrap();
+    std::fs::write(&config.tls_certificate, cert.pem()).unwrap();
+    super::private(&config.tls_key, key.serialize_pem().as_bytes());
+    let listener = common::listener().await;
+    let challenge_address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut ca = acme_ca::AcmeCa::start(&pki, challenge_address, acme_ca::HOLD).await;
+    config.acme = Some(acme_ca::config(&ca, &config.state, challenge_address, &pki));
+    super::json(config_file, &config);
+    let child = super::start(config_file).await;
+    let old = connect(&pki, config.listen).await;
+    assert_eq!(
+        old.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+        cert.der().as_ref()
+    );
+    drop(old);
+    ca.event("challenged").await;
+    ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+    ca.event("issued").await;
+    let issued = ca.issued.lock().unwrap().clone();
+    let mut current = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let tls = connect(&pki, config.listen).await;
+            if tls.get_ref().1.peer_certificates().unwrap()[0].as_ref() == issued {
+                break tls;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    current
+        .write_all(
+            format!(
+                "GET / HTTP/1.1\r\nHost: sink.test:{}\r\nConnection: close\r\n\r\n",
+                config.listen.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert!(super::raw_reply(current).await.starts_with("HTTP/1.1 200"));
+    super::stop(child).await;
+    ca.shutdown().await;
+    super::json(config_file, original);
+}
