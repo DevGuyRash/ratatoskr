@@ -399,7 +399,8 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 
 /// Queue a composed message. The body is sealed into the outbox's secret column; nothing is
 /// encrypted to the group until the entry is prepared.
-pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
+pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+    crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
     }

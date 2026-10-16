@@ -484,7 +484,7 @@ async fn notice_cancellation_is_independent_of_the_receivers_clock() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fabricated_quote_is_refused_before_a_validated_receipt() {
+async fn a_fabricated_quote_is_refused_before_queueing() {
     let p = Pair::direct(3401).await;
     let target = p.text(&p.alice, &p.bob, "actual words").await;
     let excerpt = rtk_proto::Excerpt::Text("fabricated words".into());
@@ -501,15 +501,9 @@ async fn a_fabricated_quote_is_refused_before_a_validated_receipt() {
         excerpt_digest: rtk_retention::derivatives::excerpt_digest(&excerpt).unwrap(),
         excerpt,
     });
-    let id = p.bob.endpoint.send(compose).await.unwrap();
-    let message = p.delivered(&p.bob, id, &p.alice).await;
-    let refusal = p.alice.endpoint.refusal(message).await.unwrap();
     assert_eq!(
-        refusal,
-        Some(rtk_sdk::Refusal {
-            step: 3,
-            outcome: Outcome::QuoteNotInTarget
-        })
+        p.bob.endpoint.send(compose).await.unwrap_err().outcome(),
+        Outcome::QuoteNotInTarget
     );
     p.close().await;
 }

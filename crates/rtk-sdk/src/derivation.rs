@@ -895,3 +895,41 @@ pub(crate) fn author_consent(
     }
     Ok(())
 }
+
+/// Check ordinary in-space quote consent without requiring permission to export outside
+/// the space (PRD §6.7, §8.8, §12.9). A published narrowing remains effective at creation.
+pub(crate) fn quote_consent(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    author: PrincipalId,
+    body: &SealedBody,
+) -> Result<()> {
+    if body.derivative_policy.quote == DerivativeValue::Deny {
+        return Err(Outcome::QuoteDeniedByAuthor.into());
+    }
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
+        .ok_or(Outcome::NotFound)?;
+    crate::governance::derivative_narrowing_gate(
+        ctx,
+        &record,
+        author,
+        held.header.statement.thread,
+    )?;
+    if let Some(projection) = ctx.tx.get::<rtk_policy::ConsentProjection>(
+        CONSENT,
+        &rtk_codec::to_vec(&(reference.space, author))?,
+    )? {
+        if ctx
+            .now
+            .checked_since(projection.published_at)
+            .is_none_or(|age| age > rtk_types::defaults::CONSENT_FRESHNESS)
+        {
+            return Err(Outcome::PolicyStaleSyncRequired.into());
+        }
+        if projection.value == DerivativeValue::Deny {
+            return Err(Outcome::QuoteDeniedByAuthor.into());
+        }
+    }
+    Ok(())
+}

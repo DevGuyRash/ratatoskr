@@ -834,6 +834,67 @@ fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
     Ok(Some(depth))
 }
 
+/// Prepare a managed quote through the same checks for every composition surface
+/// (PRD §6.7, §8.8). Absolute deadlines prevent an outbox wait from renewing its source.
+pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
+    let Some(quote) = &compose.quote else {
+        return Ok(());
+    };
+    let target = compose.reply_to.ok_or(Outcome::HeaderMismatch)?;
+    if target.space != compose.space {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let held = receive::message(ctx.tx, target.space, target.seq)?
+        .filter(|held| held.reference() == target && held.has_content())
+        .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+    if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
+        return Err(outcome.into());
+    }
+    let bytes = receive::message_body(ctx.tx, target.space, target.seq)?
+        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+    let body = SealedBody::from_plaintext(&bytes)?;
+    let member = match (&body.payload, &quote.excerpt) {
+        (Payload::Text(text), Excerpt::Text(excerpt)) => text.text.contains(excerpt),
+        (Payload::Secret(secret), Excerpt::SecretHandle(handle)) => secret.handle.id() == *handle,
+        _ => false,
+    };
+    if !member
+        || quote.excerpt_digest != rtk_retention::derivatives::excerpt_digest(&quote.excerpt)?
+    {
+        return Err(Outcome::QuoteNotInTarget.into());
+    }
+    crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
+    let (triggers, retention) = rtk_retention::derivatives::inherit(
+        &[rtk_retention::derivatives::SourceClass {
+            source: target,
+            sequenced_at: held.annotation.statement.delivered_at,
+            burn: held.header.statement.burn_class,
+            retention: held.header.statement.retention_class,
+        }],
+        ctx.now,
+    )?;
+    let mut triggers = triggers.triggers().to_vec();
+    if let Some(ceiling) = retention.ceiling() {
+        triggers.push(rtk_types::BurnTrigger::AtTime {
+            at: ctx.now.checked_add(ceiling).ok_or(Outcome::Malformed)?,
+        });
+    }
+    let inherited = rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(triggers),
+        hide_until_floor: false,
+    };
+    let policy = space::load(ctx.tx, compose.space)?;
+    let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
+    compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
+    compose.retention = Some(rtk_retention::policy::tighten_retention(
+        compose.retention.unwrap_or(retention),
+        retention,
+    )?);
+    compose.reply_depth = u32::try_from(derived_depth(ctx.tx, target)?.unwrap_or(1))
+        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+    Ok(())
+}
+
 fn locator_aad(id: &LocatorKeyId) -> Vec<u8> {
     let mut aad = b"ratatoskr.locator".to_vec();
     aad.extend_from_slice(&id.0);
@@ -927,18 +988,13 @@ impl Endpoint {
                 let excerpt = match &body.payload {
                     // A secret envelope is never quoted: only its handle.
                     Payload::Secret(secret) => Excerpt::SecretHandle(secret.handle.id()),
-                    Payload::Text(t) if t.text.contains(&excerpt) => Excerpt::Text(excerpt),
-                    _ => return Err(SdkError::Outcome(Outcome::QuoteNotInTarget)),
+                    _ => Excerpt::Text(excerpt),
                 };
-                if body.derivative_policy.quote == rtk_proto::DerivativeValue::Deny {
-                    return Err(SdkError::Outcome(Outcome::QuoteDeniedByAuthor));
-                }
                 let excerpt_digest = rtk_retention::derivatives::excerpt_digest(&excerpt)?;
                 compose.quote = Some(Quote {
                     excerpt,
                     excerpt_digest,
                 });
-                compose.burn = Some(held.header.statement.burn_class.clone());
             }
             outbox::queue(ctx, compose).map(Ok)
         })

@@ -23,9 +23,6 @@ pub async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::MessageSend, Request::MessageSend(input)) => {
-            if input.quote.is_some() {
-                return unavailable(operation, "SDK composed quote creation is not assembled");
-            }
             let intent = intent_digest(operation, &input)?;
             let info = endpoint
                 .endpoint()
@@ -41,6 +38,15 @@ pub async fn dispatch(
                 }),
             );
             compose.reply_to = input.reply_to;
+            compose.quote = input
+                .quote
+                .map(|quote| {
+                    Ok::<_, Error>(rtk_proto::Quote {
+                        excerpt_digest: rtk_sdk::excerpt_digest(&quote.excerpt).map_err(domain)?,
+                        excerpt: quote.excerpt,
+                    })
+                })
+                .transpose()?;
             compose.retention = input.retention;
             if !input.attachments.is_empty() {
                 let blobs = endpoint.sequencer().await?;

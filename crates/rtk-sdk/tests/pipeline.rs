@@ -188,6 +188,63 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 .is_none()
         );
     }
+    // The public sender API refuses fabricated quotes. A hostile member can still seal one
+    // directly; the recipient must independently check it before issuing validation receipts.
+    let source_id = alice
+        .endpoint
+        .send_text(space, info.main_thread, "actual source words".into())
+        .await
+        .unwrap();
+    a.wait_accepted(source_id, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(source_id).await.unwrap();
+    let quote_request = RequestId::from_bytes([44; 16]);
+    let quote_header = PublicHeader {
+        request_id: quote_request,
+        ancestry_digest: AncestryDigest::root(&space, &quote_request),
+        idempotency_key: IdempotencyKey([44; 16]),
+        ..header_template.clone()
+    };
+    let mut quote_body = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: "forged quote".into(),
+            supersedes: None,
+        }),
+        raw.franking(),
+    );
+    quote_body.reply_to = Some(source);
+    let excerpt = rtk_proto::Excerpt::Text("fabricated source words".into());
+    quote_body.quote = Some(rtk_proto::Quote {
+        excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    });
+    let send = raw.seal(&pki, space, quote_header, &quote_body);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let quote_ref = accepted.annotation.statement.message_ref();
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.refusal(quote_ref).await.unwrap().is_some()
+        })
+        .await;
+        assert_eq!(
+            member
+                .endpoint
+                .refusal(quote_ref)
+                .await
+                .unwrap()
+                .unwrap()
+                .outcome,
+            Outcome::QuoteNotInTarget
+        );
+        assert!(
+            member
+                .endpoint
+                .inbox_entry(quote_ref)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     // A malicious member bypasses the sender's projection checks. The receiver must
     // bound even a validly signed manifest before writing its per-source indexes.
     for variant in 0..5u8 {

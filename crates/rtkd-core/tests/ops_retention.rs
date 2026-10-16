@@ -281,6 +281,65 @@ async fn sent(daemon: &Daemon, input: &MessageSendRequest) -> rtk_types::Message
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_quotes_check_source_membership_and_keep_the_sources_absolute_expiry() {
+    let mut daemon = Daemon::start().await;
+    let space = daemon.up().await.solo.space;
+    let mut source = text_request(space, 125, "quote source has actual words");
+    source.retention = RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(10)));
+    let source_ref = sent(&daemon, &source).await;
+    let source_at = completed(
+        daemon
+            .call::<ops::MessageRead>(&MessageRequest {
+                message: source_ref,
+            })
+            .await,
+    )
+    .at;
+    let mut reply = text_request(space, 126, "a reply whose lifetime cannot restart");
+    reply.reply_to = Some(source_ref);
+    reply.quote = Some(QuoteInput {
+        excerpt: rtk_proto::Excerpt::Text("fabricated words".into()),
+    });
+    outcome(
+        daemon.call::<ops::MessageSend>(&reply).await,
+        Outcome::QuoteNotInTarget,
+    );
+    reply.quote = Some(QuoteInput {
+        excerpt: rtk_proto::Excerpt::Text("actual words".into()),
+    });
+    let reply_ref = sent(&daemon, &reply).await;
+    assert!(
+        completed(
+            daemon
+                .call::<ops::MessageRead>(&MessageRequest { message: reply_ref })
+                .await
+        )
+        .text
+        .is_some()
+    );
+    daemon.restart().await;
+    daemon.up().await;
+    let expires = source_at.saturating_add(DurationMs::from_secs(10));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if rtk_env::Clock::now(&rtk_env::SystemClock) >= expires {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    outcome(
+        daemon
+            .call::<ops::MessageRead>(&MessageRequest { message: reply_ref })
+            .await,
+        Outcome::TargetBurned,
+    );
+    daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_reproducible_contract_survives_restart_and_checks_each_citation() {
     let mut daemon = Daemon::start().await;
     let space = daemon.up().await.solo.space;

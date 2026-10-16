@@ -282,7 +282,7 @@ async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() 
 }
 
 #[tokio::test]
-async fn absent_attachment_and_composed_quote_transports_refuse_before_queueing() {
+async fn native_attachment_and_retention_controls_queue_and_incomplete_quotes_refuse() {
     let daemon = Daemon::start().await;
     let up = daemon.up().await;
     let mut request = send(up.solo.space);
@@ -295,22 +295,24 @@ async fn absent_attachment_and_composed_quote_transports_refuse_before_queueing(
     }];
     outcome(
         daemon.call::<MessageSend>(&request).await,
-        Outcome::TargetUnavailable,
+        Outcome::DurablyQueued,
     );
     request.attachments.clear();
+    request.idempotency_key = RequestId::from_bytes([18; 16]);
     request.quote = Some(QuoteInput {
         excerpt: rtk_proto::Excerpt::Text("quote".into()),
     });
     outcome(
         daemon.call::<MessageSend>(&request).await,
-        Outcome::TargetUnavailable,
+        Outcome::HeaderMismatch,
     );
     request.quote = None;
     request.retention = Some(Default::default());
     outcome(
         daemon.call::<MessageSend>(&request).await,
-        Outcome::TargetUnavailable,
+        Outcome::DurablyQueued,
     );
+    request.idempotency_key = RequestId::from_bytes([19; 16]);
     request.retention = None;
     outcome(
         daemon.call::<MessageSend>(&request).await,
