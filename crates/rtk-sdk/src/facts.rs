@@ -676,7 +676,11 @@ pub(crate) fn verify_tombstone_with(
         None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
     };
     let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
-    let envelope = record.policy.envelope()?;
+    let mut envelope = record.policy.envelope()?;
+    envelope.retention = rtk_retention::policy::live_retention(
+        envelope.retention,
+        statement.signed_header.statement.retention_class,
+    )?;
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     burners.extend(
         record
@@ -708,6 +712,19 @@ pub(crate) fn verify_tombstone_with(
 
 fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
     let statement = &tombstone.statement;
+    // A native authority refresh follows full ordered replay. Reuse the already verified
+    // proof, including for a target outside the audience or a compacted historical range.
+    if ctx
+        .tx
+        .get::<Signed<Tombstone>>(
+            "burn-tombstone",
+            &seq_key(statement.signed_header.statement.space, statement.seq),
+        )?
+        .as_ref()
+        == Some(tombstone)
+    {
+        return Ok(Some(statement.notice()?));
+    }
     let held = crate::receive::message(
         ctx.tx,
         statement.signed_header.statement.space,

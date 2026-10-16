@@ -1,0 +1,149 @@
+//! Sequenced native time/ceiling burns and retained trigger proofs (PRD §8.3–§8.6).
+use super::*;
+use rtk_retention::{
+    copy::RecipientCopy,
+    policy::{BurnCause, BurnDecision, Envelope, TriggerFacts},
+};
+
+impl<P, J> Actor<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    pub(super) async fn expire_content(&mut self) -> BrokerResult<()> {
+        if !self.exists() {
+            return Ok(());
+        }
+        let shared = self.shared.clone();
+        let now = self.now();
+        let current = shared
+            .journals
+            .authority_state(Scope::Space(self.space), crate::retention_policy::key())
+            .await?
+            .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+            .transpose()?;
+
+        let mut from = Seq(1);
+        // Each page is bounded. The space actor owns the full scan so sends, delivery and
+        // burns cannot interleave between a decision and its journal-first commit.
+        loop {
+            let page = shared
+                .journals
+                .primary
+                .read_space_from(self.space, from, 128)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for item in page {
+                from = Seq(item
+                    .seq
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| BrokerError::refused(Outcome::Overloaded))?);
+                let record = LogRecord::decode(&item.ciphertext)?;
+                let LogRecord::Message(message) = &record else {
+                    continue;
+                };
+                let header = &message.header.statement;
+                let target = MessageRef {
+                    space: self.space,
+                    seq: item.seq,
+                    header_digest: message.header.digest()?,
+                };
+                let envelope = match current {
+                    Some((generation, retention)) => Envelope {
+                        retention: rtk_retention::policy::live_retention(
+                            retention,
+                            header.retention_class,
+                        )
+                        .map_err(|e| BrokerError::from_outcome(&e))?,
+                        generation,
+                    },
+                    None => Envelope {
+                        retention: header.retention_class,
+                        generation: header.policy_generation,
+                    },
+                };
+                let mut copy = RecipientCopy::new(
+                    target,
+                    self.roster
+                        .members
+                        .get(&header.sender_device)
+                        .map_or(PrincipalId::from_bytes([0; 16]), |member| member.principal),
+                    record.accepted_at(),
+                );
+                let decision = copy
+                    .evaluate(&envelope, &header.burn_class, now, TriggerFacts::default())
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let authorization = match decision.burn {
+                    BurnDecision::Delete(BurnCause::Ceiling) => BurnAuthorization::Ceiling {
+                        policy_generation: envelope.generation,
+                    },
+                    BurnDecision::Delete(BurnCause::Trigger(
+                        rtk_types::BurnTrigger::AtTime { .. }
+                        | rtk_types::BurnTrigger::AfterDuration { .. },
+                    )) => BurnAuthorization::TimeBased {
+                        sequenced_at: record.accepted_at(),
+                        fired_at: now,
+                    },
+                    _ => continue,
+                };
+                let lease = self.writable().await?;
+                let tombstone = Signed::sign(
+                    rtk_proto::Tombstone {
+                        seq: item.seq,
+                        signed_header: message.header.clone(),
+                        burn_authorization: authorization,
+                        time: now,
+                    },
+                    shared.keys.signing(),
+                )?;
+                let annotation = shared.signer().annotation(
+                    self.space,
+                    item.seq,
+                    item.generation,
+                    &record,
+                    WakeLevel::None,
+                )?;
+                let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
+                let history_key = crate::delivery_outcome::key(item.seq);
+                let mut tx = self.begin(lease).await?;
+                let (prior, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                drop(tx);
+                shared
+                    .journals
+                    .commit_authority_data(
+                        lease,
+                        &event,
+                        event.dedup_key()?,
+                        crate::journal::AuthorityData {
+                            delivery: Some(history),
+                            burn_proof: Some(Box::new((tombstone, annotation))),
+                            ..Default::default()
+                        },
+                        move |tx| {
+                            Box::pin(async move {
+                                if rtk_store::ApplyTxn::get_sequenced(
+                                    tx,
+                                    StateTable::Registers,
+                                    history_key,
+                                )
+                                .await?
+                                    != prior
+                                {
+                                    return Err(rtk_store::StoreError::Refused(
+                                        Outcome::CasConflict,
+                                    ));
+                                }
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await?;
+                self.burns.burn(item.seq);
+            }
+        }
+        self.publish_notices().await
+    }
+}

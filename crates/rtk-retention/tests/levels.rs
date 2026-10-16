@@ -1,0 +1,45 @@
+//! Five-level envelope tightening (PRD §8.2–§8.4), independent numerical examples.
+use rtk_retention::policy::{AcceptanceContract, Ceiling, Envelope, tighten_retention};
+use rtk_types::{DurationMs as D, Generation, HasOutcome, Outcome, RetentionClass, Timestamp};
+#[test]
+fn an_inner_level_can_only_raise_the_floor_or_shorten_the_ceiling() {
+    let outer = RetentionClass::new(D::from_secs(10), Some(D::from_secs(100))).unwrap();
+    let inner = RetentionClass::new(D::from_secs(20), Some(D::from_secs(80))).unwrap();
+    let result = tighten_retention(outer, inner).unwrap();
+    assert_eq!(result.floor(), D::from_secs(20));
+    assert_eq!(result.ceiling(), Some(D::from_secs(80)));
+    assert_eq!(
+        tighten_retention(result, RetentionClass::new(D::ZERO, None).unwrap()).unwrap(),
+        result
+    );
+    let conflicting = RetentionClass::new(D::from_secs(101), None).unwrap();
+    assert_eq!(
+        tighten_retention(outer, conflicting).unwrap_err().outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    let now = Timestamp::from_millis(1_000_000);
+    let contract = AcceptanceContract::c1(now.saturating_add(D::from_mins(1)));
+    let envelope = Envelope::new(
+        D::ZERO,
+        Ceiling::Finite(D::from_mins(1)),
+        false,
+        Generation(1),
+    )
+    .unwrap();
+    assert_eq!(
+        contract
+            .check(&envelope, &Default::default(), now)
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsAcceptanceContract
+    );
+}
+
+#[test]
+fn a_later_hold_raises_the_old_ceiling() {
+    let sent = RetentionClass::new(D::ZERO, Some(D::from_secs(5))).unwrap();
+    let hold = RetentionClass::new(D::from_secs(10), Some(D::from_secs(10))).unwrap();
+    let effective = rtk_retention::policy::live_retention(hold, sent).unwrap();
+    assert_eq!(effective.floor(), D::from_secs(10));
+    assert_eq!(effective.ceiling(), Some(D::from_secs(10)));
+}

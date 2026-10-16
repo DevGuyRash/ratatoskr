@@ -61,6 +61,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.register"
                 | "endpoint.startup"
                 | "endpoint.feeds"
+                | "burn.sync"
+                | "retention.policy"
                 | "endpoint.evidence"
                 | core_ops::SEND_ACCEPTED
                 | core_ops::DELIVER
@@ -1561,6 +1563,9 @@ where
         (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
             crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, "burn.sync") => Ok(vec![
+            crate::burn_feed::handle(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),
@@ -1807,12 +1812,26 @@ where
             session.closer.close(Outcome::Failed);
             Ok(Vec::new())
         }
+        (caps::SIGNATURE_BINDING, "retention.policy") => {
+            let signed: Signed<crate::retention_policy::Change> = crate::wire::decode(&frame.body)?;
+            let change = signed.verify(&caller.key)?.clone();
+            let space = handle(shared, change.policy.space);
+            let ack = ask_session(session, retry, space, |reply| Command::Policy {
+                caller,
+                change: change.policy,
+                retention: Some(change.retention),
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
         (caps::SIGNATURE_BINDING, wire::ops::POLICY) => {
             let change: wire::PolicyChange = frame.open()?;
             let space = handle(shared, change.space);
             let ack = ask_session(session, retry, space, |reply| Command::Policy {
                 caller,
                 change,
+                retention: None,
                 reply,
             })
             .await?;
@@ -2232,6 +2251,13 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => frame.open::<Denial>().ok()?.message.space,
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
+        (caps::SIGNATURE_BINDING, "retention.policy") => {
+            crate::wire::decode::<Signed<crate::retention_policy::Change>>(&frame.body)
+                .ok()?
+                .statement
+                .policy
+                .space
+        }
         (caps::SIGNATURE_BINDING, wire::ops::POLICY) => {
             frame.open::<wire::PolicyChange>().ok()?.space
         }

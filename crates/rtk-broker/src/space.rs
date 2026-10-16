@@ -59,9 +59,12 @@ use crate::wire::{
     NoticeRecord, PolicyChange, Recipient, Roster, RosterEntry, SpaceCreate, SpaceCreated, classes,
     decode, encode, frame, notice_dedup_key, send_dedup_key, state_key,
 };
+#[path = "retention.rs"]
+mod retention;
 
 /// What a space actor is asked to do.
 pub(crate) enum Command {
+    RetentionTick,
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
@@ -141,6 +144,7 @@ pub(crate) enum Command {
     Policy {
         caller: Caller,
         change: PolicyChange,
+        retention: Option<rtk_types::RetentionClass>,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
     Burn {
@@ -299,12 +303,18 @@ where
         }
     };
     let mut pending = None;
+    if actor.exists()
+        && let Err(error) = actor.expire_content().await
+    {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "retention startup refused");
+    }
     loop {
         let idle = if actor.exists() { IDLE } else { PHANTOM_IDLE };
         let command = match pending.take() {
             Some(command) => Some(command),
             None => tokio::select! {
                 command = rx.recv() => command,
+                () = tokio::time::sleep(std::time::Duration::from_secs(1)), if actor.exists() => Some(Command::RetentionTick),
                 () = tokio::time::sleep(idle), if actor.idle() => None,
             },
         };
@@ -347,7 +357,10 @@ where
                     _ => break,
                 }
             }
-            let result = actor.deliver_batch(&requests).await;
+            let result = match actor.expire_content().await {
+                Ok(()) => actor.deliver_batch(&requests).await,
+                Err(error) => Err(error),
+            };
             let result = actor.fenced(result).await;
             match result {
                 Ok(results) => {
@@ -408,6 +421,7 @@ where
 
 fn refuse(command: Command, error: BrokerError) {
     match command {
+        Command::RetentionTick => {}
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
@@ -819,6 +833,10 @@ where
             }
         }
         match command {
+            Command::RetentionTick => {
+                let result = self.expire_content().await;
+                let _ = self.fenced(result).await;
+            }
             Command::SecretRevocation {
                 credential,
                 event,
@@ -945,9 +963,10 @@ where
             Command::Policy {
                 caller,
                 change,
+                retention,
                 reply,
             } => {
-                let result = self.change_policy(caller, change).await;
+                let result = self.change_policy(caller, change, retention).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -2492,6 +2511,7 @@ where
         &mut self,
         caller: Caller,
         change: PolicyChange,
+        retention: Option<rtk_types::RetentionClass>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -2532,21 +2552,30 @@ where
         let validate = self.session_validation();
         let outcome = shared
             .journals
-            .commit_authority(lease, &event, move |tx| {
-                Box::pin(async move {
-                    validate()?;
-                    let stored = rtk_store::ApplyTxn::get(tx, policy_key()).await?;
-                    let generation = stored
-                        .map(|bytes| rtk_codec::from_slice::<SpacePolicy>(&bytes))
-                        .transpose()
-                        .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?
-                        .map(|p| p.generation);
-                    if generation != Some(expected) {
-                        return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
-                    }
-                    crate::budget::validate_slices(tx, &budget_slices).await
-                })
-            })
+            .commit_authority_data(
+                lease,
+                &event,
+                event.dedup_key()?,
+                crate::journal::AuthorityData {
+                    retention,
+                    ..Default::default()
+                },
+                move |tx| {
+                    Box::pin(async move {
+                        validate()?;
+                        let stored = rtk_store::ApplyTxn::get(tx, policy_key()).await?;
+                        let generation = stored
+                            .map(|bytes| rtk_codec::from_slice::<SpacePolicy>(&bytes))
+                            .transpose()
+                            .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?
+                            .map(|p| p.generation);
+                        if generation != Some(expected) {
+                            return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
+                        }
+                        crate::budget::validate_slices(tx, &budget_slices).await
+                    })
+                },
+            )
             .await?;
         self.policy = policy;
         self.state.policy_generation = self.policy.generation;
@@ -2697,9 +2726,25 @@ where
                 };
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
-                let envelope = rtk_retention::policy::Envelope {
-                    retention: header.statement.retention_class,
-                    generation: header.statement.policy_generation,
+                let current = shared
+                    .journals
+                    .authority_state(Scope::Space(self.space), crate::retention_policy::key())
+                    .await?
+                    .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+                    .transpose()?;
+                let envelope = match current {
+                    Some((generation, retention)) => rtk_retention::policy::Envelope {
+                        retention: rtk_retention::policy::live_retention(
+                            retention,
+                            header.statement.retention_class,
+                        )
+                        .map_err(|e| BrokerError::from_outcome(&e))?,
+                        generation,
+                    },
+                    None => rtk_retention::policy::Envelope {
+                        retention: header.statement.retention_class,
+                        generation: header.statement.policy_generation,
+                    },
                 };
                 if now
                     < envelope
@@ -2752,35 +2797,7 @@ where
         let seq = notice.seq;
         let history_key = crate::delivery_outcome::key(seq);
         let mut tx = self.begin(lease).await?;
-        let prior = tx.get(StateTable::Registers, history_key).await?;
-        let mut history = prior
-            .as_ref()
-            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(bytes))
-            .transpose()?
-            .unwrap_or_else(|| crate::delivery_outcome::DeliveryHistory::new(target));
-        let candidates: Vec<DeviceId> = tx
-            .get(
-                StateTable::Registers,
-                crate::delivery_outcome::candidates_key(seq),
-            )
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
-            .unwrap_or_default();
-        for device in candidates {
-            let decision = tx
-                .get(
-                    StateTable::Registers,
-                    crate::delivery_outcome::recipient_key(seq, device),
-                )
-                .await?
-                .map(|bytes| decode::<rtk_types::MessageRef>(&bytes))
-                .transpose()?;
-            if decision == Some(target) {
-                history.delivered.insert(device);
-            }
-        }
-        history.burned = true;
+        let (prior, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
         let outcome = shared

@@ -82,6 +82,7 @@ mod backup;
 mod budget;
 mod bundle;
 mod burn;
+mod burn_sync;
 mod ceremony;
 mod chain;
 mod client;

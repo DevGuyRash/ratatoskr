@@ -460,10 +460,9 @@ fn prepare(
         payloads.push(body.payload);
     }
     let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, ctx.now)?;
-    if dest.policy.retention_floor < retention.floor()
-        || retention
-            .ceiling()
-            .is_some_and(|c| dest.policy.retention_floor > c)
+    if retention
+        .ceiling()
+        .is_some_and(|c| dest.policy.retention_floor > c)
     {
         return Err(Outcome::BurnConflictsRetentionFloor.into());
     }
@@ -566,6 +565,7 @@ impl ExternalSystem for ExportSystem {
                     }),
                 );
                 compose.attachments = attachments;
+                compose.retention = Some(retained);
                 compose.burn = Some(burn);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
                 // cannot reset the source's lifetime.

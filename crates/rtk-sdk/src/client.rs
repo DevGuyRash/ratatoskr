@@ -155,6 +155,7 @@ impl BrokerClient {
     /// Fetch a nonce-bound authority snapshot from the live native broker, then apply its
     /// signature and monotonic-head checks through the SDK's existing feed evaluator.
     pub async fn refresh_authority(&self) -> Result<()> {
+        self.synchronize_burns().await?;
         crate::secret_gate::refresh_authority(&self.endpoint, self).await
     }
     /// Send a device-signed domain request inside the authenticated session. The domain

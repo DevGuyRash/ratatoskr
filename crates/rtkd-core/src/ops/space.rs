@@ -122,6 +122,15 @@ pub async fn dispatch(
             .await
         }
         (OperationId::SpacePolicySetEnvelope, Request::SpacePolicySetEnvelope(input)) => {
+            // Complete envelope edits include trigger/auditor options and therefore use the
+            // SDK's freshness gate. The dedicated protective legal-hold path remains usable
+            // before feeds are available (PRD §8.3).
+            endpoint
+                .sequencer()
+                .await?
+                .refresh_authority()
+                .await
+                .map_err(domain)?;
             use rtk_sdk::space_management::{RetentionOptions, TriggerKind};
             let allowed_triggers = input
                 .allowed_triggers

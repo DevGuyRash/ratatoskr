@@ -109,10 +109,26 @@ impl BurnFeed {
         tombstone: Option<&VerifiedTombstone>,
         force_mls_update: bool,
     ) -> Result<Option<BurnEffects>, Error> {
+        self.apply_with_decoder(entry, tombstone, force_mls_update, |bytes| {
+            Ok(rtk_codec::from_slice_with_limits(
+                bytes,
+                crate::DECODE_LIMITS,
+            )?)
+        })
+    }
+
+    /// Infrastructure domains decode their journal envelope through its owning crate.
+    /// The decoder sees the exact chained body, and must validate its domain bindings.
+    pub fn apply_with_decoder(
+        &mut self,
+        entry: &JournalEntry,
+        tombstone: Option<&VerifiedTombstone>,
+        force_mls_update: bool,
+        decode: impl FnOnce(&[u8]) -> Result<AuthorityEvent, Error>,
+    ) -> Result<Option<BurnEffects>, Error> {
         let next = rtk_proto::verify_chain(&self.head, std::slice::from_ref(entry))
             .map_err(|_| Error::Contradicted("authority feed gap or fork"))?;
-        let event: AuthorityEvent =
-            rtk_codec::from_slice_with_limits(entry.body(), crate::DECODE_LIMITS)?;
+        let event = decode(entry.body())?;
         if event.scope() != self.head.scope {
             return Err(Error::Invalid("authority event belongs to another scope"));
         }

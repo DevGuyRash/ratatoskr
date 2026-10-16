@@ -14,6 +14,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 
 on_both! {
+    automatic_time_triggers_retain_checkable_proofs => automatic_time_burn;
     send_commit_ambiguity_is_typed_and_retries_preserve_the_result => send_commit_ambiguity;
     acknowledged_queues_remain_bounded_across_batches_and_restart => acknowledged_queues;
     two_clients_send_and_receive_in_order_with_dedup => send_receive_in_order;
@@ -1393,4 +1394,135 @@ async fn send_commit_ambiguity(env: Env) {
         client.close().await;
         process.stop().await;
     }
+}
+
+/// The production maintenance path emits an independently checkable time authorization and
+/// serves it in the native journal feed; no explicit burn request is sent (PRD §8.4–§8.6).
+async fn automatic_time_burn(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(
+        &owner_id,
+        space,
+        &Spec::text(),
+        b"expires without an explicit request",
+        |h| {
+            h.burn_class = rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+                    after: DurationMs::from_secs(5),
+                }]),
+                hide_until_floor: false,
+            };
+        },
+    );
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(
+                header,
+                space,
+                0,
+                b"expires without an explicit request",
+            ))
+            .await,
+    )
+    .unwrap();
+    let target = accepted.annotation.statement.message_ref();
+    clock.advance(DurationMs::from_secs(5));
+    let page = tokio::time::timeout(WAIT, async {
+        loop {
+            let query = rtk_broker::burn_feed::Query {
+                space,
+                after: 0,
+                nonce: [33; 32],
+            };
+            let frame = Frame {
+                cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                op: "burn.sync".into(),
+                corr: 900,
+                body: rtk_codec::to_vec(&Signed::sign(query, &owner_id.key).unwrap()).unwrap(),
+            };
+            let response = owner.call_frame(frame).await;
+            let signed: Signed<rtk_broker::burn_feed::Page> =
+                rtk_codec::from_slice(&response.body).unwrap();
+            let page = signed.verify(&broker.key).unwrap().clone();
+            if page.entries.iter().any(|e| {
+                matches!(
+                    rtk_broker::burn_feed::event(e.body()),
+                    Ok(rtk_proto::AuthorityEvent::Burn(_))
+                )
+            }) {
+                break page;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let entry = page
+        .entries
+        .iter()
+        .find(|entry| {
+            matches!(
+                rtk_broker::burn_feed::event(entry.body()),
+                Ok(rtk_proto::AuthorityEvent::Burn(_))
+            )
+        })
+        .unwrap();
+    let (tombstone, annotation) = rtk_broker::burn_feed::proof(entry.body()).unwrap().unwrap();
+    assert_eq!(tombstone.statement.seq, target.seq);
+    assert_eq!(
+        tombstone.statement.signed_header.digest().unwrap(),
+        target.header_digest
+    );
+    let envelope = rtk_retention::policy::Envelope {
+        retention: tombstone.statement.signed_header.statement.retention_class,
+        generation: tombstone
+            .statement
+            .signed_header
+            .statement
+            .policy_generation,
+    };
+    let devices = [(
+        owner_id.device,
+        rtk_retention::integrity::DeviceAuthority {
+            principal: owner_id.principal,
+            key: owner_id.key.verifying_key(),
+        },
+    )]
+    .into();
+    let burners = Default::default();
+    let recipients = Default::default();
+    rtk_retention::integrity::verify_tombstone(
+        &tombstone,
+        &rtk_retention::integrity::BurnVerification {
+            broker_key: &broker.key,
+            devices: &devices,
+            annotation: &annotation,
+            envelope: &envelope,
+            effective_burn: &tombstone.statement.signed_header.statement.burn_class,
+            recipient_endpoints: &recipients,
+            receipts: &[],
+            authorized_burners: &burners,
+            own_copy_principal: None,
+            secret_body: None,
+            request_closure: None,
+            state_messages: &[],
+            authorized_space_close: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        tombstone.statement.burn_authorization,
+        rtk_proto::BurnAuthorization::TimeBased { .. }
+    ));
+    owner.close().await;
+    broker.stop().await;
 }

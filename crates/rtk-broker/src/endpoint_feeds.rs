@@ -98,6 +98,7 @@ where
     let mut position = 0u64;
     let mut heads = Vec::new();
     let mut revoked_secrets = BTreeSet::new();
+    let mut tombstones = Vec::new();
     for scope in scopes {
         let head = shared.journals.authority.head(scope).await?;
         position = position
@@ -122,7 +123,7 @@ where
                     .position()
                     .checked_add(1)
                     .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-                let (event, _) = crate::journal::authority_record(entry.body())?;
+                let (event, data) = crate::journal::authority_record(entry.body())?;
                 match event {
                     AuthorityEvent::Revocation {
                         target: rtk_proto::RevocationTarget::Secret { handle, .. },
@@ -130,10 +131,25 @@ where
                     } => {
                         revoked_secrets.insert(handle);
                     }
-                    // Native legacy burns retain only a notice, not the full authenticated
-                    // tombstone. Such a feed cannot truthfully claim complete burn freshness.
-                    AuthorityEvent::Burn(_) => {
-                        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+                    AuthorityEvent::Burn(notice) => {
+                        let (tombstone, annotation) = data
+                            .burn_proof
+                            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?
+                            .as_ref()
+                            .clone();
+                        tombstone.verify(&shared.keys.verifying_key())?;
+                        annotation.verify(&shared.keys.verifying_key())?;
+                        if tombstone.statement.notice()? != notice
+                            || annotation.statement.message_ref()
+                                != (rtk_types::MessageRef {
+                                    space: notice.space,
+                                    seq: notice.seq,
+                                    header_digest: notice.header_digest,
+                                })
+                        {
+                            return Err(BrokerError::refused(Outcome::PolicyDenied));
+                        }
+                        tombstones.push(tombstone);
                     }
                     _ => {}
                 }
@@ -150,7 +166,7 @@ where
             revocation_head: Some((head, at)),
             revoked_tokens: Vec::new(),
             burn_head: Some((head, at)),
-            tombstones: Vec::new(),
+            tombstones,
             kt_head: Some(KtTreeHead {
                 tree_size: kt.size,
                 root_hash: kt.root,

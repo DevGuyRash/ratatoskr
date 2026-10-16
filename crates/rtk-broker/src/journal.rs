@@ -49,6 +49,7 @@ use crate::wire::{decode, encode, state_key};
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
     pub(crate) legacy_encoding: bool,
+    pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
     pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
     pub(crate) delivery: Option<crate::delivery_outcome::DeliveryHistory>,
@@ -65,16 +66,20 @@ pub(crate) struct AuthorityData {
 impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let legacy = self.legacy_encoding && self.burn_proof.is_none();
+        let legacy = self.legacy_encoding && self.burn_proof.is_none() && self.retention.is_none();
         let mut fields = match legacy {
             true => serializer.serialize_struct("AuthorityDataV1", 3)?,
-            false => serializer.serialize_struct("AuthorityDataV2", 4)?,
+            false => serializer
+                .serialize_struct("AuthorityDataV2", 4 + usize::from(self.retention.is_some()))?,
         };
         fields.serialize_field("card", &self.card)?;
         fields.serialize_field("credential", &self.credential)?;
         fields.serialize_field("delivery", &self.delivery)?;
         if !legacy {
             fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        if self.retention.is_some() {
+            fields.serialize_field("retention", &self.retention)?;
         }
         fields.end()
     }
@@ -98,22 +103,31 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut credential = None;
                 let mut delivery = None;
                 let mut burn_proof = None;
+                let mut retention = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
                         "burn_proof" => burn_proof = Some(map.next_value()?),
+                        "retention" => {
+                            let value = map.next_value::<Option<rtk_types::RetentionClass>>()?;
+                            if value.is_none() {
+                                return Err(serde::de::Error::custom("empty retention extension"));
+                            }
+                            retention = value;
+                        }
                         _ => {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
-                                &["card", "credential", "delivery", "burn_proof"],
+                                &["card", "credential", "delivery", "burn_proof", "retention"],
                             ));
                         }
                     }
                 }
                 Ok(AuthorityData {
                     legacy_encoding: burn_proof.is_none(),
+                    retention,
                     card: card.ok_or_else(|| serde::de::Error::missing_field("card"))?,
                     credential: credential
                         .ok_or_else(|| serde::de::Error::missing_field("credential"))?,
@@ -1171,6 +1185,18 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             return tx.put(key, store_encode(&record.status)?).await;
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+        if let Some(retention) = data.retention {
+            let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
+                return Err(StoreError::Refused(Outcome::Malformed));
+            };
+            tx.put_sequenced(
+                StateTable::Registers,
+                crate::retention_policy::key(),
+                store_encode(&(*generation, retention))?,
+            )
+            .await?;
+        }
+
         if let Some(card) = data.card {
             tx.put(card_key(), store_encode(&card)?).await?;
         }

@@ -48,3 +48,36 @@ pub(crate) fn recipient_key(seq: Seq, device: DeviceId) -> rtk_proto::DedupKey {
 pub(crate) fn candidates_key(seq: Seq) -> rtk_proto::DedupKey {
     crate::wire::state_key("delivery-candidates", &seq.0.to_be_bytes())
 }
+
+/// Snapshot all committed handoffs under the space fence before a global burn erases queues.
+/// Explicit and automatic triggers use this same snapshot; journal replay retains the result.
+pub(crate) async fn for_burn<T: rtk_store::SequencedTxn>(
+    tx: &mut T,
+    target: MessageRef,
+) -> crate::BrokerResult<(Option<Vec<u8>>, DeliveryHistory)> {
+    use rtk_store::StateTable;
+    let prior = tx.get(StateTable::Registers, key(target.seq)).await?;
+    let mut history = prior
+        .as_ref()
+        .map(|bytes| crate::wire::decode::<DeliveryHistory>(bytes))
+        .transpose()?
+        .unwrap_or_else(|| DeliveryHistory::new(target));
+    let candidates: Vec<DeviceId> = tx
+        .get(StateTable::Registers, candidates_key(target.seq))
+        .await?
+        .map(|bytes| crate::wire::decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    for device in candidates {
+        let decision = tx
+            .get(StateTable::Registers, recipient_key(target.seq, device))
+            .await?
+            .map(|bytes| crate::wire::decode::<MessageRef>(&bytes))
+            .transpose()?;
+        if decision == Some(target) {
+            history.delivered.insert(device);
+        }
+    }
+    history.burned = true;
+    Ok((prior, history))
+}
