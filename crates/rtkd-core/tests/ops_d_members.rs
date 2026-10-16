@@ -586,8 +586,9 @@ fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
 
 fn refused<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
     assert!(
-        matches!(response.reply, Reply::Reported { outcome, result: None, proposal_id: None, .. } if outcome == expected),
-        "expected {expected}"
+        matches!(&response.reply, Reply::Reported { outcome, result: None, proposal_id: None, .. } if outcome == &expected),
+        "expected {expected}, got {:?}",
+        response.reply
     );
 }
 
@@ -643,7 +644,12 @@ async fn notice_replacement_is_active_and_another_author_cannot_replace_it() {
                 .into_iter()
                 .find(|notice| notice.text.as_deref() == Some("first maintenance"))
             {
-                break notice.message;
+                // Replacing a notice reads the author's local pin, independently of Bob's
+                // receive path. Both endpoints must have applied the original first.
+                let own = completed(a.call::<ops::NoticeList>(&page(team.space)).await);
+                if own.items.iter().any(|own| own.message == notice.message) {
+                    break notice.message;
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
