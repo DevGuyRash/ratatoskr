@@ -957,6 +957,17 @@ async fn a_rejected_join_offer_notifies_the_requester() {
     drop(client);
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    // The approver marks the exchange failed once the broker has taken the decline for the
+    // requester, so the requester can see the result first: wait for the approver's own record.
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .join_progress(request)
+            .await
+            .unwrap()
+            .is_some_and(|progress| progress.status != rtk_sdk::JoinStatus::Pending)
+    })
+    .await;
     let progress = f.members[0]
         .endpoint()
         .join_progress(request)
@@ -1068,6 +1079,17 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
         Outcome::DurablyQueued,
     );
     until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    // The approver records the decline after the broker has taken it for the requester, so the
+    // requester can see it first: wait for the approver's own record before reading both views.
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .join_progress(first.request)
+            .await
+            .unwrap()
+            .is_some_and(|progress| progress.status != rtk_sdk::JoinStatus::Pending)
+    })
+    .await;
     for viewer in [&a, &c] {
         let result = api::completed(
             viewer
