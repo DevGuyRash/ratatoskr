@@ -94,7 +94,14 @@ pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
     std::fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
+/// The policy-issuer key store holds an exclusive lock while open: uses running at once in this
+/// process take turns opening it, rather than finding it in use.
+static AUTHORITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn wrap(state: &Path, handle: SecretHandleId, seed: &[u8; 32]) -> Result<HpkeEnvelope> {
+    let _authority = AUTHORITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let keys = super::custody::key_store(&state.join("secret-authority"))?;
     let key = match keys.agreement_key(WRAP).map_err(super::custody::domain)? {
         Some(key) => key,
@@ -114,6 +121,9 @@ pub(crate) fn credential(
     holder: [u8; 32],
     now: Timestamp,
 ) -> Result<Vec<u8>> {
+    let _authority = AUTHORITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let keys = super::custody::key_store(&state.join("secret-authority"))?;
     let key = keys
         .agreement_key(WRAP)
