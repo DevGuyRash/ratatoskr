@@ -928,3 +928,266 @@ async fn burn_notices_retry_unknown_devices_but_exhaust_after_three_refreshes() 
         Seq(last + 3)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burn_proof_conflicts_missing_proofs_and_forged_signatures_never_erase() {
+    for case in ["notice conflict", "missing proof", "forged signature"] {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        let member = Member::enroll(&pki, 190, rtk_proto::PrincipalKind::Human).await;
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let space = member
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        let info = member.endpoint.space_info(space).await.unwrap();
+        let id = member
+            .endpoint
+            .send_text(space, info.main_thread, case.into())
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        let target = member.endpoint.sent_ref(id).await.unwrap();
+        client.close().await;
+        let delivery = broker
+            .log(space)
+            .await
+            .into_iter()
+            .find(|d| d.annotation.statement.message_ref() == target)
+            .unwrap();
+        let request = member.endpoint.request_burn(target).await.unwrap();
+        let tombstone = rtk_proto::Tombstone {
+            seq: target.seq,
+            signed_header: delivery.header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+            time: pki.now(),
+        };
+        let mut burn = tombstone.notice().unwrap();
+        if case == "notice conflict" {
+            // Same target and valid authorization, but a different authorization reference.
+            // This can only be detected by comparing the verified proof with the notice.
+            burn.authorization_ref[0] ^= 1;
+        }
+        let foreign_key = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(195),
+            rtk_crypto::KeyClass::Broker,
+        );
+        let tombstone = Signed::sign(
+            tombstone,
+            if case == "forged signature" {
+                &foreign_key
+            } else {
+                &pki.broker
+            },
+        )
+        .unwrap();
+        let mut delivered: NoticeDeliver =
+            notice(&pki, space, target.seq.0 + 1, Notice::Burn(burn))
+                .open()
+                .unwrap();
+        if case != "missing proof" {
+            delivered.burn_proof = Some(Box::new((tombstone, delivery.annotation)));
+        }
+        member
+            .endpoint
+            .apply_initial_broker_notice(delivered)
+            .await
+            .unwrap();
+        assert_eq!(
+            member.endpoint.space_info(space).await.unwrap().cursor,
+            Seq(target.seq.0 + 1),
+            "{case}"
+        );
+        assert_eq!(
+            member.endpoint.erasure(target).await.unwrap(),
+            rtk_sdk::Erasure::Held,
+            "{case}"
+        );
+        let contradicted = case == "notice conflict";
+        assert_eq!(
+            member.endpoint.space_info(space).await.unwrap().state,
+            if contradicted {
+                rtk_sdk::SpaceState::Contradicted
+            } else {
+                rtk_sdk::SpaceState::Active
+            },
+            "{case}"
+        );
+        assert!(
+            member.endpoint.outbox_batch(128).await.unwrap().is_empty(),
+            "{case}"
+        );
+        if contradicted {
+            assert_eq!(
+                member
+                    .endpoint
+                    .send_text(space, info.main_thread, "blocked".into())
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_notice_queue_keeps_only_its_first_sixty_four_requests() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 191, rtk_proto::PrincipalKind::Human).await;
+    let requester = Member::enroll(&pki, 192, rtk_proto::PrincipalKind::Human).await;
+    let space = owner
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let client = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let receiver = owner
+        .endpoint
+        .publish_admission_receiver(space)
+        .await
+        .unwrap();
+    client.wait_accepted(receiver, WAIT).await.unwrap();
+    let rotation = owner.endpoint.rotate_admission_key(space).await.unwrap();
+    client.wait_accepted(rotation, WAIT).await.unwrap();
+    client.close().await;
+    let key = owner.endpoint.admission_public_key(space).await.unwrap();
+    let last = owner.endpoint.space_info(space).await.unwrap().cursor.0;
+    let mut requests = Vec::new();
+    for i in 0..66u128 {
+        let request = RequestId::from_bytes((9_000 + i).to_be_bytes());
+        let sealed = requester
+            .endpoint
+            .prepare_join_request_with_key(space, request, key.clone(), "bounded recovery".into())
+            .await
+            .unwrap();
+        owner
+            .endpoint
+            .apply_initial_broker_notice(
+                notice(
+                    &pki,
+                    space,
+                    last + i as u64 + 1,
+                    Notice::JoinRequest {
+                        requester: requester.principal,
+                        request,
+                        sealed,
+                    },
+                )
+                .open()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        requests.push(request);
+    }
+    assert_eq!(
+        owner.endpoint.space_info(space).await.unwrap().cursor,
+        Seq(last + 66)
+    );
+    assert!(
+        owner
+            .endpoint
+            .join_requests(space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    owner
+        .endpoint
+        .record_principal(requester.facts)
+        .await
+        .unwrap();
+    let recovered = owner.endpoint.join_requests(space).await.unwrap();
+    assert_eq!(recovered.len(), 64);
+    for (i, request) in requests.into_iter().enumerate() {
+        assert_eq!(
+            owner.endpoint.join_request_info(request).await.is_ok(),
+            i < 64
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_sessions_refuse_initial_policy_epoch_and_lower_generations() {
+    for outcome in [Outcome::PolicyDenied, Outcome::EpochStale, Outcome::Fenced] {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        let member = Member::enroll(&pki, 193, rtk_proto::PrincipalKind::Human).await;
+        let space = member
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        let info = member.endpoint.space_info(space).await.unwrap();
+        let (frames, receiver) = mpsc::channel(8);
+        let client = BrokerClient::start(
+            member.endpoint.clone(),
+            InjectConnector {
+                inner: broker.connector(),
+                frames: Some(receiver),
+                acknowledge_burn: false,
+            },
+        );
+        client.connected(WAIT).await.unwrap();
+        let mut status = client.status();
+        let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
+        policy.visibility = info.discoverability;
+        policy.confidentiality = info.confidentiality;
+        if outcome == Outcome::PolicyDenied {
+            policy.visibility = rtk_types::Discoverability::Unlisted;
+        }
+        let mut initial: NoticeDeliver = notice(&pki, space, 1, Notice::Policy(Box::new(policy)))
+            .open()
+            .unwrap();
+        initial.annotation.statement.generation = Generation(7);
+        initial.annotation.statement.epoch = info.epoch + u64::from(outcome == Outcome::EpochStale);
+        initial.annotation = Signed::sign(initial.annotation.statement, &pki.broker).unwrap();
+        frames
+            .send(Frame::wrap(0, &initial).unwrap())
+            .await
+            .unwrap();
+        if outcome == Outcome::Fenced {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(space).await.unwrap().cursor == Seq(1)
+            })
+            .await;
+            frames
+                .send(notice(
+                    &pki,
+                    space,
+                    2,
+                    Notice::BudgetSettled {
+                        request: RequestId::from_bytes([194; 16]),
+                        ledger: "stale-generation".into(),
+                        settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(WAIT, status.wait_for(|s| matches!(s, rtk_sdk::ClientStatus::Disconnected(Some(reason)) if *reason == outcome))).await.unwrap().unwrap();
+        assert_eq!(
+            member.endpoint.space_info(space).await.unwrap().cursor,
+            if outcome == Outcome::Fenced {
+                Seq(1)
+            } else {
+                Seq(0)
+            }
+        );
+        client.close().await;
+    }
+}
