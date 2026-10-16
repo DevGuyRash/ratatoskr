@@ -784,8 +784,7 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
     let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         connection.await.unwrap();
     }));
-    let mut value = zeroize::Zeroizing::new([0; 32]);
-    OsRng.fill_bytes(&mut *value);
+    let value = token_value();
     let response = sender
         .send_request(
             http::Request::builder()
@@ -800,10 +799,11 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
     let answer = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(matches!(
-        serde_json::from_slice::<IngestAnswer>(&answer).unwrap(),
-        IngestAnswer::PendingActivation { .. }
-    ));
+    let answer = serde_json::from_slice::<IngestAnswer>(&answer).unwrap();
+    assert!(
+        matches!(answer, IngestAnswer::PendingActivation { .. }),
+        "{answer:?}"
+    );
     drop(sender);
     drop(driver);
     let Reply::Completed { result } = daemon
@@ -824,6 +824,17 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
     rtk_codec::from_slice::<UsePolicy>(&proposal.decision)
         .unwrap()
         .handle
+}
+
+/// A random 32-byte token on one line. The custodian estimates a token with a line break (a
+/// compound encoding) at zero entropy, which no `q_l` fits: one value in nine had one.
+fn token_value() -> zeroize::Zeroizing<[u8; 32]> {
+    let mut value = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *value);
+    for byte in value.iter_mut().filter(|byte| **byte == b'\n') {
+        *byte = b' ';
+    }
+    value
 }
 
 fn import_metadata(up: &UpResult) -> SecretMetadataInput {
@@ -901,8 +912,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         connection.await.unwrap();
     }));
-    let mut value = zeroize::Zeroizing::new([0; 32]);
-    OsRng.fill_bytes(&mut *value);
+    let value = token_value();
     let request = http::Request::builder()
         .method("PUT")
         .uri(format!("/v1/imports/{}", plan.request))
@@ -913,10 +923,11 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
     let response = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(matches!(
-        serde_json::from_slice::<IngestAnswer>(&response).unwrap(),
-        IngestAnswer::PendingActivation { .. }
-    ));
+    let answer = serde_json::from_slice::<IngestAnswer>(&response).unwrap();
+    assert!(
+        matches!(answer, IngestAnswer::PendingActivation { .. }),
+        "{answer:?}"
+    );
     drop(sender);
     drop(driver);
     daemon.stop().await;
