@@ -54,6 +54,8 @@ pub struct Fixture {
     pub devices: Vec<SigningKey>,
     pub broker_signer: SigningKey,
     pub feeds: AuthorityFeeds,
+    /// The org keys every member's daemon holds: its root, identity authority and release signer.
+    pub shared_keys: Vec<(&'static str, SigningKey)>,
 }
 impl Fixture {
     pub async fn new() -> Self {
@@ -412,6 +414,7 @@ impl Fixture {
             devices,
             broker_signer,
             feeds,
+            shared_keys,
         }
     }
     pub async fn publish_card(&self) {
