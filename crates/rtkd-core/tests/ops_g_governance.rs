@@ -484,6 +484,16 @@ async fn controller_change_veto_revert_and_statement_types_are_guarded() {
         .await,
     );
     assert_eq!(set.pending.len(), 1);
+    let pending = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Controller(f.members[0].principal()),
+            diagram: false,
+        })
+        .await,
+    )
+    .controller
+    .unwrap();
+    assert_eq!(pending.pending, set.pending);
     let own_veto = controller(
         &f,
         Body::Veto {
@@ -522,6 +532,18 @@ async fn controller_change_veto_revert_and_statement_types_are_guarded() {
         .pending
         .is_empty()
     );
+    let explained = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Controller(f.members[0].principal()),
+            diagram: true,
+        })
+        .await,
+    )
+    .controller
+    .unwrap();
+    assert!(explained.pending.is_empty());
+    assert_eq!(explained.vetoes.len(), 1);
+    assert_eq!(explained.vetoes[0].decode().unwrap(), veto);
     reported(
         a.call::<ops::ConsentLoosen>(&statement(&change)).await,
         Outcome::Malformed,
@@ -905,6 +927,20 @@ async fn a_rejected_join_offer_notifies_the_requester() {
             .members
             .contains(&f.members[2].principal())
     );
+    for viewer in [&a, &c] {
+        let result = api::completed(
+            viewer
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::JoinRequest(request),
+                    diagram: false,
+                })
+                .await,
+        );
+        assert_eq!(
+            result.detail.unwrap()["join-request"]["status"],
+            "not-admitted"
+        );
+    }
     a.close().await;
     c.close().await;
     f.close().await;
@@ -941,6 +977,21 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
             .is_empty()
     })
     .await;
+    for viewer in [&a, &c] {
+        let result = api::completed(
+            viewer
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::JoinRequest(first.request),
+                    diagram: true,
+                })
+                .await,
+        );
+        assert_eq!(
+            result.detail.as_ref().unwrap()["join-request"]["status"],
+            "pending"
+        );
+        assert!(!serde_json::to_string(&result).unwrap().contains(&join.note));
+    }
     reported(
         b.call::<ops::JoinApprove>(&JoinDecisionRequest {
             request: first.request,
@@ -960,6 +1011,20 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
         Outcome::DurablyQueued,
     );
     until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    for viewer in [&a, &c] {
+        let result = api::completed(
+            viewer
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::JoinRequest(first.request),
+                    diagram: true,
+                })
+                .await,
+        );
+        assert_eq!(
+            result.detail.unwrap()["join-request"]["status"],
+            "not-admitted"
+        );
+    }
     assert!(
         f.members[0]
             .endpoint()
@@ -1097,7 +1162,139 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
             .members
             .contains(&f.members[2].principal())
     );
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .join_progress(second.request)
+            .await
+            .unwrap()
+            .is_some_and(|progress| progress.status == rtk_sdk::JoinStatus::Admitted)
+    })
+    .await;
+    for viewer in [&a, &c] {
+        let result = api::completed(
+            viewer
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::JoinRequest(second.request),
+                    diagram: true,
+                })
+                .await,
+        );
+        assert_eq!(result.detail.unwrap()["join-request"]["status"], "admitted");
+        let declined = api::completed(
+            viewer
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::JoinRequest(first.request),
+                    diagram: false,
+                })
+                .await,
+        );
+        assert_eq!(
+            declined.detail.unwrap()["join-request"]["status"],
+            "not-admitted"
+        );
+    }
     a.close().await;
     c.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retained_records() {
+    use rtk_proto::{ControllerSetChange, ControllerStatementBody as Body};
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let principal = f.members[0].principal();
+    let signer =
+        rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::Controller);
+    let material = rtk_proto::KeyMaterial::ExternalEd25519(signer.verifying_key());
+    let key = material.id().unwrap();
+    let now = f.members[0].endpoint().now();
+    let change = controller(
+        &f,
+        Body::ControllerChange {
+            base_version: 1,
+            change: ControllerSetChange::AddKey(material.clone()),
+            proposed_at: now,
+        },
+        true,
+    );
+    f.members[0]
+        .endpoint()
+        .apply_controller_statement(change)
+        .await
+        .unwrap();
+    let binding = rtk_proto::RoleBinding {
+        role: rtk_proto::BindingRole::Controller,
+        key: material,
+        validity_start: now,
+        expiry: now.saturating_add(DurationMs::from_hours(1)),
+        status_sources: vec!["https://example.org/key-status".into()],
+    };
+    let statement = controller(&f, Body::RoleBinding(binding.clone()), true);
+    f.members[0]
+        .endpoint()
+        .apply_controller_statement(statement)
+        .await
+        .unwrap();
+    let response = a
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Key(key.into()),
+            diagram: true,
+        })
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(result),
+        reason: Some(reason),
+        ..
+    } = response.reply
+    else {
+        panic!("missing fresh external status must be explicit: {response:?}");
+    };
+    assert!(reason.contains("fresh KT"));
+    let observed = result.key.unwrap();
+    assert_eq!(observed.bindings.len(), 1);
+    assert_eq!(observed.bindings[0].decode().unwrap(), binding);
+    assert!(!observed.revoked);
+    let revocation = rtk_identity::RevocationRecord {
+        id: rtk_proto::RevocationId::from_bytes([108; 16]),
+        target: rtk_proto::RevocationTarget::ExternalBinding { principal, key },
+        sequenced_at: f.members[0].endpoint().now(),
+        compromised_since: Some(now),
+        journal_position: None,
+    };
+    f.members[0]
+        .endpoint()
+        .publish_device_revocation(&f.members[0].sequencer().await.unwrap(), &revocation)
+        .await
+        .unwrap();
+    let result = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Controller(principal),
+            diagram: true,
+        })
+        .await,
+    )
+    .controller
+    .unwrap();
+    assert_eq!(
+        result.suspect_ranges,
+        vec![SuspectRange {
+            key: key.into(),
+            start: now,
+            end: Some(revocation.sequenced_at)
+        }]
+    );
+    let response = a
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Key(key.into()),
+            diagram: false,
+        })
+        .await;
+    assert!(
+        matches!(response.reply, Reply::Reported { outcome: Outcome::TargetUnavailable, result: Some(result), .. } if result.key.as_ref().unwrap().revoked)
+    );
+    a.close().await;
     f.close().await;
 }

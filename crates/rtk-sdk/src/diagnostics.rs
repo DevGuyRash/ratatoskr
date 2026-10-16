@@ -128,6 +128,9 @@ impl Endpoint {
                         None,
                     ))
                 }
+                Target::JoinRequest(id) => {
+                    Item::JoinRequest(crate::join_flow::explain_request(ctx, id)?)
+                }
                 Target::Consent(principal) => {
                     let mut selected = None;
                     for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
@@ -637,6 +640,36 @@ impl Endpoint {
             }
             ancestors.reverse();
             Ok(ancestors)
+        })
+        .await
+    }
+    /// Controller-authorized role-binding records retained for this endpoint's own key (§4.11, §21.1).
+    pub async fn controller_key_bindings(
+        &self,
+        key: rtk_proto::ControllerKeyId,
+    ) -> Result<Vec<rtk_proto::RoleBinding>> {
+        self.run(move |ctx| {
+            if !crate::governance::current_controller_set(ctx)?
+                .keys()
+                .iter()
+                .any(|material| material.id().is_ok_and(|id| id == key))
+            {
+                return Err(Outcome::NotFound.into());
+            }
+            let mut bindings = Vec::new();
+            for (_, record) in ctx.tx.scan::<rtk_proto::SignedControllerStatement>(
+                crate::store::kind::CONTROLLER_STATEMENT,
+                &[],
+            )? {
+                if record.statement.principal == ctx.principal()?
+                    && let rtk_proto::ControllerStatementBody::RoleBinding(binding) =
+                        record.statement.body
+                    && binding.key.id()? == key
+                {
+                    bindings.push(binding);
+                }
+            }
+            Ok(bindings)
         })
         .await
     }

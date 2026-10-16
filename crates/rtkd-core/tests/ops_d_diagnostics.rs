@@ -515,12 +515,26 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         .publish_device_revocation(&runtime.sequencer().await.unwrap(), &revocation)
         .await
         .unwrap();
-    let result = completed(
-        api.call::<ops::Explain>(&ExplainRequest {
+    let response = api
+        .call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::Revocation(revocation.id.into()),
             diagram: true,
         })
-        .await,
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(result),
+        reason: Some(reason),
+        ..
+    } = response.reply
+    else {
+        panic!("incomplete revocation observations must be typed as partial: {response:?}");
+    };
+    assert!(
+        reason.contains("token expiries")
+            && reason.contains("readable epochs")
+            && reason.contains("contained uses")
+            && reason.contains("disclosures")
     );
     assert_eq!(result.authority.len(), 1);
     let head = result.authority[0].decode().unwrap();

@@ -309,10 +309,80 @@ async fn explain(
                 (effects.end_links, "owned links"), (effects.remove_registrations, "owned registrations"), (effects.fence_secret_policies, "owned secret policies")].into_iter().filter(|(stopped,_)| *stopped).map(|(_,name)| name.into()).collect(),
                 outstanding_tokens_until: None, stops_at_expiry: vec![], suspect_range_actions: vec![], readable_epochs: vec![], custodian_held_secrets: vec![], contained_use_secrets: vec![], disclosures: vec![],
                 advice: vec!["Commit position is observed; token expiries and prior escaped disclosures require their issuer's retained records, and absence here is not proof of erasure.".into()] });
+            if let Some(trace) = result.revocation.as_mut() {
+                if let rtk_proto::RevocationTarget::Secret { handle, .. } = target
+                    && context.custodian.is_some()
+                {
+                    let panel = secret_panel(context, *handle).await?;
+                    if !panel.burned {
+                        trace.custodian_held_secrets.push(*handle);
+                    }
+                    if panel.policy.uses.iter().any(|clause| {
+                        matches!(clause.form, rtk_secrets::policy::UseForm::Contained { .. })
+                    }) {
+                        trace.contained_use_secrets.push(*handle);
+                    }
+                    if panel.revoked {
+                        trace
+                            .stopped_immediately
+                            .push("secret uses at this custodian".into());
+                    }
+                    trace.advice.extend(panel.advice);
+                }
+                if let rtk_proto::RevocationTarget::Device { device, .. } = target {
+                    for space in endpoint.spaces().await.map_err(domain)? {
+                        // This public reader yields only metadata already visible locally.
+                        // Keep possible exposures, but exclude definite pre-exposure failures.
+                        let authority = endpoint
+                            .authority_view(space, runtime.principal())
+                            .await
+                            .map_err(domain)?;
+                        if !authority.rights.iter().any(|right| {
+                            right.as_str() == "read" || right.as_str() == "inspect:disclosure"
+                        }) {
+                            continue;
+                        }
+                        let mut after = None;
+                        loop {
+                            let page = endpoint
+                                .disclosures(space, after, 128)
+                                .await
+                                .map_err(domain)?;
+                            for entry in &page {
+                                if entry.intent.statement.actor == *device
+                                    && entry.intent.statement.time <= *at
+                                    && !entry.outcome.as_ref().is_some_and(|outcome| {
+                                        outcome.statement.status
+                                            == rtk_proto::OutcomeStatus::FailedDefinite
+                                    })
+                                {
+                                    trace
+                                        .disclosures
+                                        .push(entry.intent.statement.ledger_id.into());
+                                }
+                            }
+                            if page.len() < 128 {
+                                break;
+                            }
+                            after = page.last().map(|entry| entry.intent.statement.ledger_id);
+                        }
+                    }
+                }
+            }
             if input.diagram {
                 result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
             }
-            crate::api::completed(operation, result)?
+            serde_json::to_value(rtk_api::dto::Response {
+                operation,
+                schema: operation.spec().schema_id(),
+                reply: rtk_api::dto::Reply::Reported {
+                    outcome: Outcome::TargetUnavailable,
+                    result: Some(result),
+                    proposal_id: None,
+                    retry_after: None,
+                    reason: Some("Partial revocation trace (PRD §4.7): token expiries, historical readable epochs, remote custodian holdings, contained uses, disclosures and suspect-range actions are not completely observed.".into()),
+                },
+            }).map_err(|_| Error::malformed("revocation partial response"))?
         }
         rtk_api::dto::ExplainTarget::Notify(id) => {
             let (view, revoked) = super::notify::diagnostic(context, *id).await?;
@@ -509,6 +579,46 @@ async fn explain(
         }
         _ => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
     };
+    if matches!(
+        target,
+        rtk_api::dto::ExplainTarget::Controller(_) | rtk_api::dto::ExplainTarget::Key(_)
+    ) {
+        let client = runtime.sequencer().await?;
+        let entries =
+            authority_pages(&client, rtk_proto::Scope::Principal(runtime.principal())).await?;
+        if let rtk_api::dto::ExplainTarget::Controller(principal) = target {
+            let ranges = entries
+                .iter()
+                .filter_map(|(_, event)| match event {
+                    Some(rtk_proto::AuthorityEvent::Revocation {
+                        target:
+                            rtk_proto::RevocationTarget::ExternalBinding {
+                                principal: owner,
+                                key,
+                            },
+                        compromised_since: Some(start),
+                        at,
+                        ..
+                    }) if *owner == principal => Some(rtk_api::dto::SuspectRange {
+                        key: (*key).into(),
+                        start: *start,
+                        end: Some(*at),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            value["reply"]["result"]["controller"]["suspect_ranges"] = serde_json::to_value(ranges)
+                .map_err(|_| Error::malformed("controller suspect ranges"))?;
+        }
+        if let rtk_api::dto::ExplainTarget::Key(key) = target {
+            let revoked = entries.iter().any(|(_, event)| {
+                matches!(event, Some(rtk_proto::AuthorityEvent::Revocation {
+                target: rtk_proto::RevocationTarget::ExternalBinding { principal, key: held }, ..
+            }) if *principal == runtime.principal() && *held == key.into())
+            });
+            value["reply"]["result"]["key"]["revoked"] = Value::Bool(revoked);
+        }
+    }
     let space = match target {
         rtk_api::dto::ExplainTarget::Message(message)
         | rtk_api::dto::ExplainTarget::Wake(message) => Some(message.space),
@@ -639,6 +749,9 @@ async fn explain_endpoint(
     }
 
     let metadata = match &input.target {
+        rtk_api::dto::ExplainTarget::JoinRequest(id) => {
+            Some(rtk_explain::explain::Target::JoinRequest(*id))
+        }
         rtk_api::dto::ExplainTarget::Device(id) => Some(rtk_explain::explain::Target::Device(*id)),
         rtk_api::dto::ExplainTarget::Controller(id) => {
             Some(rtk_explain::explain::Target::Controller(*id))
@@ -694,7 +807,16 @@ async fn explain_endpoint(
                     .pending_controller_changes()
                     .await
                     .map_err(domain)?,
-                vetoes: vec![],
+                vetoes: endpoint
+                    .controller_veto_records()
+                    .await
+                    .map_err(domain)?
+                    .iter()
+                    .map(|record| {
+                        rtk_api::dto::Rce::new(record)
+                            .map_err(|_| Error::malformed("controller veto"))
+                    })
+                    .collect::<Result<_>>()?,
                 suspect_ranges: vec![],
             });
         }
@@ -709,64 +831,39 @@ async fn explain_endpoint(
                 key: id,
                 material: rtk_api::dto::Rce::new(key)
                     .map_err(|_| Error::malformed("controller key"))?,
-                bindings: vec![],
+                bindings: endpoint
+                    .controller_key_bindings(id.into())
+                    .await
+                    .map_err(domain)?
+                    .iter()
+                    .map(|binding| {
+                        rtk_api::dto::Rce::new(binding).map_err(|_| Error::malformed("key binding"))
+                    })
+                    .collect::<Result<_>>()?,
                 revoked: false,
                 external_status_checked_at: None,
             });
         }
+        let external_key = result.key.as_ref().is_some_and(|key| {
+            key.material
+                .decode()
+                .is_ok_and(|material| !matches!(material, rtk_proto::KeyMaterial::Ed25519(_)))
+        });
         if input.diagram {
             result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
         }
-        return crate::api::completed(operation, result);
-    }
-    if let rtk_api::dto::ExplainTarget::JoinRequest(id) = input.target {
-        let held = endpoint.join_request_info(id).await.map_err(|error| {
-            Error::refused(
-                if matches!(error.outcome(), Outcome::NotFound | Outcome::NotVisible) {
-                    Outcome::NotAdmitted
-                } else {
-                    error.outcome()
+        if external_key {
+            return serde_json::to_value(rtk_api::dto::Response {
+                operation,
+                schema: operation.spec().schema_id(),
+                reply: rtk_api::dto::Reply::Reported {
+                    outcome: Outcome::TargetUnavailable,
+                    result: Some(result),
+                    proposal_id: None,
+                    retry_after: None,
+                    reason: Some("Partial external-key trace: retained controller bindings are shown; fresh KT role and external-status observations are unavailable (PRD §4.11).".into()),
                 },
-                "join request metadata",
-            )
-        })?;
-        let me = endpoint
-            .identity()
-            .await
-            .map_err(domain)?
-            .credential
-            .statement
-            .principal_id;
-        let authority = endpoint
-            .authority_view(held.space, me)
-            .await
-            .map_err(domain)?;
-        if held.requester != me
-            && !authority
-                .rights
-                .iter()
-                .any(|right| matches!(right.as_str(), "admit" | "invite"))
-        {
-            return Err(Error::refused(
-                Outcome::NotAdmitted,
-                "join request metadata",
-            ));
-        }
-        let item =
-            rtk_explain::explain::Item::JoinRequest(rtk_explain::explain::JoinRequestReport {
-                id,
-                requester: held.requester,
-                status: rtk_explain::explain::JoinRequestStatus::Pending,
-            });
-        let report = assemble_metadata(endpoint, &item)?;
-        let mut result = metadata_result(input.target.clone());
-        result.detail = Some(
-            serde_json::to_value(report.detail())
-                .map_err(|_| Error::malformed("join request metadata"))?,
-        );
-        result.generation = Some(authority.generation);
-        if input.diagram {
-            result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
+            }).map_err(|_| Error::malformed("key partial response"));
         }
         return crate::api::completed(operation, result);
     }
