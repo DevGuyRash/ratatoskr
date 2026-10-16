@@ -828,12 +828,15 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         use rtk_env::Clock;
         while let Some(job) = pending.recv().await {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(job.content_digest, rtk_crypto::sha256(&job.content));
+            assert_eq!(
+                job.content_digest,
+                job.content.as_deref().map(rtk_crypto::sha256)
+            );
             let permit = if job.credential_required {
                 // The gate signs the digest only; the session adds the content in custody.
                 let arguments = params(&[(
                     "content_sha256",
-                    text(&data_encoding::HEXLOWER.encode(&job.content_digest)),
+                    text(&data_encoding::HEXLOWER.encode(&job.content_digest.unwrap())),
                 )]);
                 let mut call = cell.call(
                     &creator,
@@ -975,10 +978,13 @@ async fn output_session(
 }
 
 /// A live proxy session for `clause` whose gate permits each credential request with a fresh
-/// journaled passport over the content digest the session hands it, as `rtk run`'s gate does.
+/// passport over the content digest the session hands it, and a typed use's own parameters,
+/// as `rtk run`'s gate does.
 struct LiveSession {
     info: rtk_custodian::sidecar::ProxyInfo,
     collector: rtk_custodian::sidecar::OutputCollector,
+    /// Requests the session handed its gate.
+    emitted: Arc<std::sync::atomic::AtomicUsize>,
     tasks: tokio::task::JoinSet<()>,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -1019,21 +1025,30 @@ impl LiveSession {
                 .await;
         });
         let (clock, p, clause) = (env.clock.clone(), p.clone(), clause.clone());
+        let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = emitted.clone();
         tasks.spawn(async move {
             use rtk_env::Clock;
             let creator = Creator::new(creator);
             while let Some(job) = pending.recv().await {
-                let mut arguments = fixed_parameters.clone();
-                arguments.insert(
-                    "content_sha256".into(),
-                    text(&data_encoding::HEXLOWER.encode(&job.content_digest)),
-                );
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut arguments = job.parameters.unwrap_or_else(|| fixed_parameters.clone());
+                if let Some(digest) = &job.content_digest {
+                    arguments.insert(
+                        "content_sha256".into(),
+                        text(&data_encoding::HEXLOWER.encode(digest)),
+                    );
+                }
                 let mut call = cell.call(
                     &creator,
                     &p,
                     &clause.name,
                     &arguments,
-                    effect(),
+                    if clause.effect == EffectClass::E1 {
+                        UseEffect::Internal
+                    } else {
+                        effect()
+                    },
                     None,
                     clock.now(),
                 );
@@ -1047,9 +1062,33 @@ impl LiveSession {
         Self {
             info,
             collector,
+            emitted,
             tasks,
             _stop: stop,
         }
+    }
+    /// One typed `secret.use` the tool sends to its session's own address: the status and body
+    /// the tool saw.
+    async fn typed(&self, body: &str) -> (u16, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(self.info.address)
+            .await
+            .unwrap();
+        let request = format!(
+            "POST {} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            rtk_custodian::sidecar::TYPED_USE_PATH,
+            self.info.address,
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let status = std::str::from_utf8(&response[9..12])
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, response[split + 4..].to_vec())
     }
     /// One tool request to `origin` through the session; the status the tool saw.
     async fn request(&mut self, origin: &str, path: &str) -> u16 {
@@ -1239,6 +1278,102 @@ async fn tool_output_leaves_custody_only_with_an_admitted_use_charged_once() {
         "expired, revoked or burned handle"
     );
     session.tasks.shutdown().await;
+}
+
+/// §7.11 "Using a secret": a reveal-equivalent bound use that routes none of the tool's own
+/// requests is typed. The confined tool sends `secret.use{use, parameters}` to its session; the
+/// gate signs exactly those parameters, the custodian signs the JWT the adapter builds from them,
+/// and the tool receives the projection. A typed use carrying the value, naming another use or
+/// naming its own document digest is refused before anything reaches the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typed_session_performs_typed_uses_and_keeps_the_value_in_custody() {
+    use ed25519_dalek::Verifier;
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "jwt",
+        "sign_jwt",
+        "jwt",
+        executable(),
+        MraClass::Mra4,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([
+        ("iss".into(), fixed("https://issuer.test")),
+        ("aud".into(), fixed("api.test")),
+        ("kid".into(), fixed("k1")),
+        ("sub".into(), ParameterRule::Text { max_bytes: 256 }),
+        ("scope".into(), ParameterRule::Text { max_bytes: 512 }),
+        (
+            "lifetime_s".into(),
+            ParameterRule::Integer { min: 1, max: 600 },
+        ),
+    ]);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    p.acknowledgments.same_host_custody = true;
+    let seed = random32();
+    import(&custodian, &creator, &p, &seed, env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let session =
+        LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
+    let typed = |sub: &str, extra: serde_json::Value| {
+        let mut body = json!({
+            "use": clause.name,
+            "parameters": {"iss": "https://issuer.test", "aud": "api.test", "kid": "k1",
+                           "sub": sub, "scope": "read", "lifetime_s": 60}
+        });
+        if let serde_json::Value::Object(extra) = extra {
+            body.as_object_mut().unwrap().extend(extra);
+        }
+        body.to_string()
+    };
+    let (status, body) = session.typed(&typed("agent-2", json!(null))).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let token: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let token = token["token"].as_str().unwrap();
+    let (signed, signature) = token.rsplit_once('.').unwrap();
+    let signature = ed25519_dalek::Signature::from_slice(
+        &data_encoding::BASE64URL_NOPAD
+            .decode(signature.as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .verify(signed.as_bytes(), &signature)
+        .unwrap();
+    assert_eq!(session.emitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The value, in any common encoding, never rides a typed use to the gate.
+    let leaked = typed(&data_encoding::HEXLOWER.encode(&seed), json!(null));
+    let other_use = typed("agent-2", json!({"use": "bound:jwt:other"}));
+    let mut digest =
+        serde_json::from_str::<serde_json::Value>(&typed("agent-2", json!(null))).unwrap();
+    digest["parameters"]["content_sha256"] = json!("00".repeat(32));
+    for (body, refused) in [
+        (leaked, "secret-use-denied"),
+        (other_use, "secret-use-denied: outside adapter"),
+        (digest.to_string(), "secret-use-denied: outside adapter"),
+    ] {
+        let (status, answer) = session.typed(&body).await;
+        assert_eq!(
+            (status, String::from_utf8(answer).unwrap()),
+            (403, refused.to_owned())
+        );
+    }
+    assert_eq!(session.emitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The output of the admitted use leaves custody; the leaked request was an echo.
+    let collected = session.collector.collect(token.as_bytes()).await.unwrap();
+    assert_eq!(collected.output, token.as_bytes());
+    assert!(collected.echo.is_some());
 }
 
 /// §7.11 Tier L: scrubbing compares the tool's output with the whole value at every place it

@@ -26,6 +26,7 @@ rtk-types.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
+ed25519-dalek.workspace = true
 rtk-proto.workspace = true
 rtk-identity.workspace = true
 rtk-policy.workspace = true

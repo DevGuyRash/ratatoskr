@@ -6128,6 +6128,7 @@ dependencies = [
  "ct-merkle",
  "data-encoding",
  "deadpool-postgres",
+ "ed25519-dalek 2.2.0",
  "futures",
  "h2",
  "http",

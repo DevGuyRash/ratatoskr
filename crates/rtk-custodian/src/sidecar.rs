@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 mod server;
 pub use server::{
-    EgressProxy, OutputCollector, PendingUse, ProxyInfo, ProxyPermit, ToolOutput,
+    EgressProxy, OutputCollector, PendingUse, ProxyInfo, ProxyPermit, TYPED_USE_PATH, ToolOutput,
     authorization_channel,
 };
 

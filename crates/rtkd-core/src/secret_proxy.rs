@@ -27,11 +27,12 @@ pub(crate) struct ProxyRequest {
 }
 /// A tool request awaiting the gate's decision. The request itself stays in custody (§17.5):
 /// the gate learns its origin and the digest of the use's content, which it signs into the
-/// passport and journals.
+/// passport and journals, and for a typed use the parameters the tool asked for.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ProxyUse {
     pub origin: String,
-    pub content_digest: [u8; 32],
+    pub content_digest: Option<[u8; 32]>,
+    pub parameters: Option<rtk_custodian::adapter::ParamMap>,
     pub credential_required: bool,
 }
 /// The tool's stdout and stderr as its session scrubbed them, and the use-ledger record of an
@@ -251,6 +252,7 @@ impl ProxyServer {
                     &ProxyEvent::Use(ProxyUse {
                         origin: pending.origin.clone(),
                         content_digest: pending.content_digest,
+                        parameters: pending.parameters.clone(),
                         credential_required: pending.credential_required,
                     }),
                 )
@@ -264,7 +266,7 @@ impl ProxyServer {
                                 && call.passport.statement.use_name == pending.use_name
                                 && call.content.is_none()
                             {
-                                call.content = Some(pending.content.clone().into());
+                                call.content = pending.content.clone().map(Into::into);
                                 custodian
                                     .preflight_reserve(*call)
                                     .await

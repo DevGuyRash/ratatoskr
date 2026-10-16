@@ -27,19 +27,23 @@ type Body = Full<Bytes>;
 /// A pending credential use. The receiver belongs to the daemon's gate, which checks the
 /// caller, journals through EffectRunner, signs the exact content digest and replies once.
 /// The tool's request itself never leaves custody (§17.5): only its origin and the digest of
-/// the use's content reach the gate.
+/// the use's content reach the gate, and for a typed use its parameters.
 pub struct PendingUse {
     pub handle: SecretHandleId,
     pub use_name: String,
     pub cell_key: VerifyingKey,
-    /// The intercepted origin.
+    /// The intercepted origin; empty for a typed use.
     pub origin: String,
     /// The use's exact `content`: the credential-free request for a pass-through use, the
-    /// adapter's own request for an adapter-backed one. It stays in custody: the custodian
-    /// side of the gate channel uses it, and never forwards it.
-    pub content: Vec<u8>,
+    /// adapter's own request for an adapter-backed one, a typed use's document if it has one.
+    /// It stays in custody: the custodian side of the gate channel uses it, and never forwards
+    /// it.
+    pub content: Option<Vec<u8>>,
     /// SHA-256 of `content`, the only form of it the gate signs into the passport and journals.
-    pub content_digest: [u8; 32],
+    pub content_digest: Option<[u8; 32]>,
+    /// A typed use's parameters, as the confined tool asked (§7.11 `secret.use{handle, use,
+    /// parameters}`); `None` for an intercepted request, whose parameters are the gate's.
+    pub parameters: Option<crate::adapter::ParamMap>,
     pub credential_required: bool,
     pub authorize: oneshot::Sender<Result<ProxyPermit>>,
     /// Receive the signed use-ledger result so the gate can finish EffectRunner's outcome.
@@ -73,7 +77,14 @@ enum Route {
     /// within the pinned S3 model, and returns the adapter's projection.
     #[cfg(feature = "adapter-aws")]
     Resign,
+    /// Any other reveal-equivalent bound use: the tool sends typed uses to the session's own
+    /// address ([`TYPED_USE_PATH`]), and none of its own requests carries the credential.
+    Typed,
 }
+
+/// Where the confined tool of a typed session sends `secret.use{use, parameters}`: a `POST` to
+/// its session's own address, which only the tool's network namespace reaches.
+pub const TYPED_USE_PATH: &str = "/secret.use";
 
 struct Session {
     custodian: Custodian,
@@ -312,19 +323,31 @@ impl EgressProxy {
                     UseForm::Bound {
                         adapter, operation, ..
                     } if adapter == "aws-sigv4" && operation == "request" => Route::Resign,
+                    // A session's tool output leaves scrubbed, which a reveal-equivalent use
+                    // alone admits; `rtk run` mounts no other.
+                    UseForm::Bound { .. }
+                        if clause.class
+                            == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4) =>
+                    {
+                        Route::Typed
+                    }
                     _ => return Err(crate::adapter::schema::outside()),
                 };
-                let Destination::Origin { origin, .. } = &clause.destination else {
-                    return Err(crate::adapter::schema::outside());
+                // A typed session routes none of the tool's own requests to the credential.
+                let origin = match (&clause.destination, route) {
+                    (_, Route::Typed) => None,
+                    (Destination::Origin { origin, .. }, _) => {
+                        Some(rtk_net::Origin::parse(origin)?)
+                    }
+                    _ => return Err(crate::adapter::schema::outside()),
                 };
-                Ok((
-                    rtk_net::Origin::parse(origin)?.as_str().to_owned(),
-                    record.clone(),
-                    route,
-                ))
+                Ok((origin, record.clone(), route))
             })
             .await?;
-        let mut intercept = std::collections::BTreeSet::from([rtk_net::Origin::parse(&origin)?]);
+        let mut intercept: std::collections::BTreeSet<_> = origin.iter().cloned().collect();
+        let origin = origin
+            .map(|origin| origin.as_str().to_owned())
+            .unwrap_or_default();
         if let Some(network) = &custodian.inner.network {
             intercept.extend(network.policy.allowed_origins.iter().cloned());
             intercept.extend(
@@ -473,6 +496,18 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
         let tx = upgrade_tx.clone();
         let session = connection_session.clone();
         async move {
+            if request.method() == http::Method::POST
+                && request.uri().authority().is_none()
+                && request.uri().path() == TYPED_USE_PATH
+            {
+                let result =
+                    tokio::time::timeout(REQUEST_DEADLINE, typed_use(request, session)).await;
+                return Ok::<_, Infallible>(match result {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => refusal(error.outcome),
+                    Err(_) => refusal(Outcome::OutcomeUnknown { reason: None }),
+                });
+            }
             let origin = request
                 .uri()
                 .authority()
@@ -482,7 +517,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
                     && !o.as_str().contains(&session.placeholder)
                     && session.intercept.contains(o)
             }) else {
-                return Ok::<_, Infallible>(refusal(Outcome::SecretUseDenied { reason: None }));
+                return Ok(refusal(Outcome::SecretUseDenied { reason: None }));
             };
             let Some(network) = session.custodian.network(None) else {
                 return Ok(refusal(Outcome::CapabilityAbsent));
@@ -585,7 +620,7 @@ async fn request_use(
     if session.custodian.now() >= session.expires {
         return Err(Outcome::PolicyInputStale.into());
     }
-    let (parts, mut incoming) = request.into_parts();
+    let (parts, incoming) = request.into_parts();
     let host = parts
         .headers
         .get(http::header::HOST)
@@ -597,16 +632,7 @@ async fn request_use(
     {
         return Err(crate::adapter::schema::outside());
     }
-    let mut body = Vec::new();
-    while let Some(frame) = incoming.frame().await {
-        let frame = frame.map_err(|_| Error::malformed("proxy body"))?;
-        if let Ok(bytes) = frame.into_data() {
-            if bytes.len() > MAX_HTTP_BYTES.saturating_sub(body.len()) {
-                return Err(Outcome::Malformed.into());
-            }
-            body.extend_from_slice(&bytes);
-        }
-    }
+    let body = read_body(incoming).await?;
     let headers = parts
         .headers
         .iter()
@@ -667,8 +693,9 @@ async fn request_use(
             use_name: session.use_name.clone(),
             cell_key: session.cell_key,
             origin: origin.clone(),
-            content: content.clone(),
-            content_digest,
+            content: Some(content.clone()),
+            content_digest: Some(content_digest),
+            parameters: None,
             credential_required,
             authorize,
             completed,
@@ -737,6 +764,146 @@ async fn request_use(
         .body(Full::new(Bytes::from(output.body)))
         .map_err(|_| Error::malformed("proxy output headers"))
 }
+/// A request body, at most [`MAX_HTTP_BYTES`].
+async fn read_body(mut incoming: Incoming) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.map_err(|_| Error::malformed("proxy body"))?;
+        if let Ok(bytes) = frame.into_data() {
+            if bytes.len() > MAX_HTTP_BYTES.saturating_sub(body.len()) {
+                return Err(Outcome::Malformed.into());
+            }
+            body.extend_from_slice(&bytes);
+        }
+    }
+    Ok(body)
+}
+
+/// A typed use as the confined tool sends it (JSON): the session's use, its parameters and, for
+/// an operation that consumes a document, the document.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypedUse {
+    #[serde(rename = "use")]
+    use_name: String,
+    parameters: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    content_base64: Option<String>,
+}
+
+/// `secret.use{handle, use, parameters}` from a typed session's confined tool (§7.11 "Using a
+/// secret"). Like an intercepted request it reaches the gate only as its parameters and the
+/// digest of its document, which stays in custody, and is refused here if it carries the value;
+/// the gate journals and authorizes it, and the reply is the adapter's typed projection.
+async fn typed_use(
+    request: hyper::Request<Incoming>,
+    session: Arc<Session>,
+) -> Result<hyper::Response<Body>> {
+    use rtk_secrets::policy::Parameter;
+    if session.route != Route::Typed {
+        return Err(crate::adapter::schema::outside());
+    }
+    if session.custodian.now() >= session.expires {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let body = read_body(request.into_body()).await?;
+    if session.output_scrubber.scrub(&body, b"").1 {
+        session
+            .echoed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(Error::new(
+            Outcome::SecretUseDenied { reason: None },
+            "the request carries the secret value",
+        ));
+    }
+    let typed: TypedUse =
+        serde_json::from_slice(&body).map_err(|_| Error::malformed("typed secret use"))?;
+    if typed.use_name != session.use_name {
+        return Err(crate::adapter::schema::outside());
+    }
+    let mut parameters = crate::adapter::ParamMap::new();
+    for (name, value) in typed.parameters {
+        let value = match value {
+            serde_json::Value::String(text) => Parameter::Text(text),
+            serde_json::Value::Bool(flag) => Parameter::Boolean(flag),
+            serde_json::Value::Number(number) => Parameter::Integer(
+                number
+                    .as_i64()
+                    .ok_or_else(|| Error::malformed("typed secret use parameter"))?,
+            ),
+            _ => return Err(Error::malformed("typed secret use parameter")),
+        };
+        // The gate binds the document by its digest; the tool names none.
+        if name == "content_sha256" {
+            return Err(crate::adapter::schema::outside());
+        }
+        parameters.insert(name, value);
+    }
+    let content = typed
+        .content_base64
+        .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
+        .transpose()
+        .map_err(|_| Error::malformed("typed secret use content"))?;
+    let content_digest = content.as_deref().map(rtk_crypto::sha256);
+    let mut signed = parameters.clone();
+    if let Some(digest) = &content_digest {
+        signed.insert(
+            "content_sha256".into(),
+            Parameter::Text(data_encoding::HEXLOWER.encode(digest)),
+        );
+    }
+    let (authorize, permit) = oneshot::channel();
+    let (completion, completed) = oneshot::channel();
+    session
+        .authorize
+        .try_send(PendingUse {
+            handle: session.handle,
+            use_name: session.use_name.clone(),
+            cell_key: session.cell_key,
+            origin: String::new(),
+            content: content.clone(),
+            content_digest,
+            parameters: Some(parameters),
+            credential_required: true,
+            authorize,
+            completed,
+        })
+        .map_err(|_| Error::from(Outcome::Overloaded))?;
+    let ProxyPermit::Credential(mut call) = permit
+        .await
+        .map_err(|_| Error::from(Outcome::JournalUnavailable))??
+    else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    // The gate signed exactly the tool's parameters and the document's digest; the document
+    // joins the call in custody.
+    let statement = &call.passport.statement;
+    if statement.cell_key != session.cell_key
+        || statement.handle != session.handle
+        || statement.use_name != session.use_name
+        || call.content.is_some()
+        || rtk_codec::from_slice::<crate::adapter::ParamMap>(&statement.parameters).ok()
+            != Some(signed)
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    call.content = content.map(Into::into);
+    let answer = session.custodian.use_secret(*call).await;
+    if matches!(answer.result, UseResult::Done { .. }) {
+        session
+            .admitted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let _ = completion.send(answer.clone());
+    match answer.result {
+        UseResult::Done { output, .. } => hyper::Response::builder()
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(output)))
+            .map_err(|_| Error::malformed("typed secret use output")),
+        UseResult::Refused(outcome) => Err(outcome.into()),
+    }
+}
+
 /// The value and its common encodings, and a structured credential's components on their own:
 /// what the session scrubs from what it returns and refuses in what it forwards.
 fn credential_scrubber(
@@ -746,7 +913,7 @@ fn credential_scrubber(
 ) -> Result<crate::scrub::Scrubber> {
     let scrubber = crate::scrub::Scrubber::for_kind(value.expose(), kind);
     match route {
-        Route::Substitute => Ok(scrubber),
+        Route::Substitute | Route::Typed => Ok(scrubber),
         #[cfg(feature = "adapter-aws")]
         Route::Resign => {
             let mut scrubber = scrubber;

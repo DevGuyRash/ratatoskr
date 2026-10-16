@@ -117,10 +117,13 @@ mod implementation {
         enforcement: EnforcementClass,
     }
     impl Binding {
+        /// A passport for one use: the mount's fixed parameters, or a typed use's own, and the
+        /// digest of the content that stays in custody.
         async fn call(
             &self,
             request: RequestId,
             effect: UseEffect,
+            typed: Option<&BTreeMap<String, Parameter>>,
             content_digest: Option<[u8; 32]>,
         ) -> Result<UseCall> {
             if self
@@ -141,7 +144,7 @@ mod implementation {
                 .map_err(domain)?;
             let mut nonce = [0; 32];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
-            let mut parameters = self.parameters.clone();
+            let mut parameters = typed.unwrap_or(&self.parameters).clone();
             if let Some(digest) = &content_digest {
                 parameters.insert("content_sha256".to_owned(), Parameter::Text(hex(digest)));
             }
@@ -400,9 +403,11 @@ mod implementation {
     struct ProxyEffect<'a> {
         binding: &'a Binding,
         proxy: ProxyConnection,
-        /// SHA-256 of the use's content, which stays in custody; it is also the journaled
-        /// request's arguments.
-        content_digest: [u8; 32],
+        /// SHA-256 of the use's content, which stays in custody.
+        content_digest: Option<[u8; 32]>,
+        /// A typed use's parameters.
+        parameters: Option<BTreeMap<String, Parameter>>,
+        /// The journaled request's arguments: the content digest, and a typed use's parameters.
         arguments: Vec<u8>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
@@ -435,7 +440,8 @@ mod implementation {
                 .call(
                     permit.request,
                     permit.custodian_effect(),
-                    Some(self.content_digest),
+                    self.parameters.as_ref(),
+                    self.content_digest,
                 )
                 .await
             {
@@ -519,21 +525,34 @@ mod implementation {
         }
     }
 
-    /// One intercepted request of a confined run: journal it, ask the custodian through the
-    /// proxy and return the custodian's typed outcome. The proxy gets exactly one decision for
-    /// the request: the custodian's answer once the use was permitted, otherwise this refusal.
+    /// One intercepted request or typed use of a confined run: journal it, ask the custodian
+    /// through the proxy and return the custodian's typed outcome. The proxy gets exactly one
+    /// decision for the request: the custodian's answer once the use was permitted, otherwise
+    /// this refusal.
     async fn execute_request(
         binding: &Binding,
         proxy: ProxyConnection,
         request: crate::secret_proxy::ProxyUse,
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
-        // The journal holds the digest of the use's content, never the request (§7.11 step 4).
-        let arguments = request.content_digest.to_vec();
+        if binding.clause.effect == rtk_types::EffectClass::E1 {
+            return Box::pin(execute_internal(binding, proxy, request, client)).await;
+        }
+        // The journal holds the digest of the use's content and a typed use's parameters, never
+        // the request or the value (§7.11 step 4).
+        let arguments = match &request.parameters {
+            None => request
+                .content_digest
+                .map_or_else(Vec::new, |digest| digest.to_vec()),
+            Some(parameters) => {
+                rtk_codec::to_vec(&(parameters, request.content_digest)).map_err(domain)?
+            }
+        };
         let system = ProxyEffect {
             binding,
             proxy: proxy.clone(),
             content_digest: request.content_digest,
+            parameters: request.parameters,
             arguments: arguments.clone(),
             target: request.origin,
             client,
@@ -543,6 +562,73 @@ mod implementation {
         let result = Box::pin(perform_request(binding, &system, arguments, client)).await;
         if let Err(error) = &result
             && !system.decided.load(Ordering::SeqCst)
+        {
+            let _ = proxy.refuse(error.outcome()).await;
+        }
+        result
+    }
+
+    /// A typed E1 use: no external effect to journal (§7.11 step 4). The gate checks the
+    /// caller's current authority, wins a sequenced slot first, and gives the pending request its
+    /// one decision; the custodian records the use in the use ledger.
+    async fn execute_internal(
+        binding: &Binding,
+        proxy: ProxyConnection,
+        request: crate::secret_proxy::ProxyUse,
+        client: &rtk_sdk::BrokerClient,
+    ) -> Result<()> {
+        let decided = AtomicBool::new(false);
+        let result = async {
+            client
+                .refresh_authority()
+                .await
+                .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
+            binding
+                .endpoint
+                .secret_gate_state(binding.record.space, "secret:use".into())
+                .await
+                .and_then(|state| state.require())
+                .map_err(|error| Error::refused(error.outcome(), "secret use authority"))?;
+            let call = binding
+                .call(
+                    random_id(),
+                    UseEffect::Internal,
+                    request.parameters.as_ref(),
+                    request.content_digest,
+                )
+                .await?;
+            let answer = match binding.record.policy.budget.mode {
+                rtk_secrets::budget::BudgetMode::Sequenced => {
+                    binding.reserve(&call, &proxy, client).await?
+                }
+                _ => None,
+            };
+            decided.store(true, Ordering::SeqCst);
+            let answer = match answer {
+                // The custodian refused before performing anything.
+                Some(answer) => {
+                    let outcome = match &answer.result {
+                        UseResult::Refused(outcome) => outcome.clone(),
+                        UseResult::Done { .. } => Outcome::Malformed,
+                    };
+                    proxy.refuse(outcome).await?;
+                    answer
+                }
+                None => proxy.authorize(call).await?,
+            };
+            if let Some(ledger) = answer.ledger.clone() {
+                binding.ledger(ledger, client).await?;
+            }
+            match answer.result {
+                UseResult::Done { .. } => Ok(()),
+                UseResult::Refused(outcome) => {
+                    Err(Error::refused(outcome, "custodian refused the secret use"))
+                }
+            }
+        }
+        .await;
+        if let Err(error) = &result
+            && !decided.load(Ordering::SeqCst)
         {
             let _ = proxy.refuse(error.outcome()).await;
         }
@@ -741,19 +827,28 @@ mod implementation {
             .insert("PATH".into(), "/usr/bin:/bin".into());
         request.environment.insert("LANG".into(), "C".into());
         // Validates the environment name and origin before any process is started.
-        let plan = crate::forms::PassThroughPlan::new(
-            mount.handle,
-            &format!("{}/", origin.as_str()),
-            &mount.environment_name,
-            request,
-        )?;
+        let sandbox = match &origin {
+            Some(origin) => {
+                crate::forms::PassThroughPlan::new(
+                    mount.handle,
+                    &format!("{}/", origin.as_str()),
+                    &mount.environment_name,
+                    request,
+                )?
+                .sandbox
+            }
+            None => {
+                crate::forms::check_variable(&mount.environment_name)?;
+                request
+            }
+        };
         let launcher = SandboxLauncher::new(std::env::current_exe()?);
         let (gate, child_gate) = std::os::unix::net::UnixStream::pair()?;
         gate.set_read_timeout(Some(WAIT))?;
         gate.set_write_timeout(Some(WAIT))?;
         let (host, mut child, listener) = tokio::task::spawn_blocking(move || {
             let host = probe_host(&launcher)?;
-            let child = launcher.launch_proxy(plan.sandbox, child_gate)?;
+            let child = launcher.launch_proxy(sandbox, child_gate)?;
             let listener = crate::descriptor::receive(&gate)
                 .map_err(|error| Error::refused(error.outcome(), "sandbox proxy listener"))?;
             Ok::<_, Error>((host, child, (listener, gate)))
@@ -795,7 +890,7 @@ mod implementation {
         let result = async {
             peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
             let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters, enforcement: report.x.class };
-            let grant_call = binding.call(run_id, UseEffect::Internal, None).await?;
+            let grant_call = binding.call(run_id, UseEffect::Internal, None, None).await?;
             match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
                 GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
                 GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
@@ -806,7 +901,13 @@ mod implementation {
             let proxy = peer.proxy(ProxyRequest { handle: mount.handle, use_name: binding.clause.name.clone(), cell_key: binding.key.verifying_key(), expires }, listener, gate.try_clone()?).await?;
             let ca = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", data_encoding::BASE64.encode(&proxy.info.ca_der));
             let address = format!("http://{}", proxy.info.address);
-            let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), proxy.info.placeholder.clone()), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
+            // A typed mount's variable names where the tool sends `secret.use`: its session's
+            // own address. Otherwise it holds the session's placeholder.
+            let mounted = match &origin {
+                Some(_) => proxy.info.placeholder.clone(),
+                None => format!("{address}{}", rtk_custodian::sidecar::TYPED_USE_PATH),
+            };
+            let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
             let bootstrap = serde_json::to_vec(&ToolBootstrap { environment, ca_pem: ca }).map_err(|_| Error::malformed("tool bootstrap"))?;
             gate.write_all(&(bootstrap.len() as u32).to_be_bytes())?;
             gate.write_all(&bootstrap)?;
@@ -855,14 +956,19 @@ mod implementation {
         )
     }
     /// The clause a mount names (§7.11 "Routing a credential-bearing tool"): an origin selects
-    /// its pass-through use, and an adapter (`<handle>@<adapter>`) its adapter-backed use, whose
-    /// grammar then decides what reaches the adapter's origin. In this build the adapter that
-    /// routes a tool's own requests is the AWS SigV4 re-signer; its fixed parameters are the
-    /// creator's single enumerated values.
+    /// its pass-through use, and an adapter (`<handle>@<adapter>`) its adapter-backed use. The
+    /// adapter that routes a tool's own requests to its origin is the AWS SigV4 re-signer,
+    /// whose grammar decides what reaches that origin; its fixed parameters are the creator's
+    /// single enumerated values. Every other built adapter's use is typed: the tool sends
+    /// `secret.use{use, parameters}` to its session (no origin, no fixed parameters).
     fn mount_clause(
         policy: &rtk_secrets::policy::UsePolicy,
         destination: &str,
-    ) -> Result<(UseClause, rtk_net::Origin, BTreeMap<String, Parameter>)> {
+    ) -> Result<(
+        UseClause,
+        Option<rtk_net::Origin>,
+        BTreeMap<String, Parameter>,
+    )> {
         let unknown = || {
             Error::refused(
                 Outcome::SecretUseDenied { reason: None },
@@ -880,7 +986,7 @@ mod implementation {
                 })
                 .cloned()
                 .ok_or_else(unknown)?;
-            return Ok((clause, origin, BTreeMap::new()));
+            return Ok((clause, Some(origin), BTreeMap::new()));
         }
         let clause = policy
             .uses
@@ -897,12 +1003,7 @@ mod implementation {
         if !matches!(&clause.form, UseForm::Bound { adapter, operation, .. }
             if adapter == "aws-sigv4" && operation == "request")
         {
-            return Err(Error::refused(
-                Outcome::SecretUseDenied {
-                    reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
-                },
-                "the adapter does not route a tool's own requests",
-            ));
+            return Ok((clause, None, BTreeMap::new()));
         }
         let Destination::Origin { origin, .. } = &clause.destination else {
             return Err(unknown());
@@ -921,7 +1022,7 @@ mod implementation {
             };
             parameters.insert(name.clone(), Parameter::Text(value.clone()));
         }
-        Ok((clause, origin, parameters))
+        Ok((clause, Some(origin), parameters))
     }
 
     fn next_event(

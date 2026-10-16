@@ -1185,6 +1185,131 @@ async fn an_adapter_mount_signs_only_modeled_requests_in_custody_postgres() {
     adapter_mount(common::Backend::Postgres).await;
 }
 
+/// §7.11 "Using a secret": the confined tool of `rtk run` sends a typed `secret.use{use,
+/// parameters}` for a built non-AWS adapter to its session. The custodian builds and signs a
+/// JWT from the typed claims with the imported key; the tool receives only the adapter's
+/// projection, the key never reaches the endpoint, and a use outside the creator's grammar is
+/// refused with nothing signed.
+#[cfg(target_os = "linux")]
+async fn typed_bound_use(backend: common::Backend) {
+    use ed25519_dalek::Verifier;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed[..]);
+    let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_features(backend, &canary, &["adapter-crypto"]).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let (handle, proposal) = fixture
+        .import_value(&seed[..], |metadata| {
+            metadata["kind"] = "signing-key".into();
+            metadata["policy"]["acknowledgments"] = serde_json::json!([
+                "acknowledged: reveal-equivalent",
+                "acknowledged: same-host-custody"
+            ]);
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["bound_uses"] = serde_json::json!([{
+                "adapter": "jwt",
+                "operation": "sign_jwt",
+                "parameters": {
+                    "iss": {"kind": "enumeration", "values": ["https://issuer.test"]},
+                    "aud": {"kind": "enumeration", "values": ["api.test"]},
+                    "kid": {"kind": "enumeration", "values": ["k1"]},
+                    "sub": {"kind": "text", "max_bytes": 256},
+                    "scope": {"kind": "text", "max_bytes": 512},
+                    "lifetime_s": {"kind": "integer", "min": 1, "max": 600}
+                },
+                "charged": false,
+                "twin": null,
+                "destination": {"kind": "executable", "digest": "05".repeat(32), "arguments": []},
+                "rate": {"uses": 10, "per": 60_000}
+            }]);
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("JWT_GATE={handle}@jwt");
+    let run = |body: String| {
+        let mount = mount.clone();
+        let fixture = &fixture;
+        async move {
+            let arguments = [
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                "curl --fail --silent --show-error --data \"$1\" \"$JWT_GATE\"",
+                "tool",
+                &body,
+            ];
+            fixture.daemon.cli(&arguments, None).await.1
+        }
+    };
+    let use_body = |iss: &str| {
+        serde_json::json!({
+            "use": "bound:jwt:sign_jwt",
+            "parameters": {"iss": iss, "aud": "api.test", "kid": "k1", "sub": "agent-2",
+                           "scope": "read", "lifetime_s": 60}
+        })
+        .to_string()
+    };
+    let response = run(use_body("https://issuer.test")).await;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("typed use run: {response}"));
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    let projection: serde_json::Value = serde_json::from_str(&result.output)
+        .unwrap_or_else(|_| panic!("the tool sees the adapter's projection: {}", result.output));
+    let token = projection["token"].as_str().unwrap();
+    let parts: Vec<_> = token.split('.').collect();
+    assert_eq!(parts.len(), 3, "{token}");
+    let decode = |part: &str| {
+        data_encoding::BASE64URL_NOPAD
+            .decode(part.as_bytes())
+            .unwrap()
+    };
+    let signature = ed25519_dalek::Signature::from_slice(&decode(parts[2])).unwrap();
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
+        .expect("signed with the imported key");
+    let claims: serde_json::Value = serde_json::from_slice(&decode(parts[1])).unwrap();
+    assert_eq!(
+        (
+            &claims["iss"],
+            &claims["aud"],
+            &claims["sub"],
+            &claims["scope"]
+        ),
+        (
+            &serde_json::json!("https://issuer.test"),
+            &serde_json::json!("api.test"),
+            &serde_json::json!("agent-2"),
+            &serde_json::json!("read")
+        )
+    );
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    // An issuer the creator did not pin is outside the adapter: refused, nothing signed.
+    let response = run(use_body("https://other.test")).await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-use-denied: outside adapter",
+        "forged issuer: {response}"
+    );
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typed_bound_use_signs_in_custody_sqlite() {
+    typed_bound_use(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typed_bound_use_signs_in_custody_postgres() {
+    typed_bound_use(common::Backend::Postgres).await;
+}
+
 /// A fixture holding an activated secret with a sequenced budget of `uses`.
 #[cfg(target_os = "linux")]
 async fn sequenced_fixture(

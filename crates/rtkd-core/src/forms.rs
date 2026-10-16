@@ -35,15 +35,7 @@ impl PassThroughPlan {
         {
             return Err(Error::denied("exact HTTPS origin required"));
         }
-        if variable.is_empty()
-            || variable.len() > 128
-            || !variable
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || variable.as_bytes()[0].is_ascii_digit()
-        {
-            return Err(Error::malformed("placeholder environment name"));
-        }
+        check_variable(variable)?;
         sandbox.validate()?;
         Ok(Self {
             handle,
@@ -54,6 +46,19 @@ impl PassThroughPlan {
             requires_creator_ceremony: true,
         })
     }
+}
+/// A mount's environment variable name: a portable shell identifier.
+pub fn check_variable(variable: &str) -> Result<()> {
+    if variable.is_empty()
+        || variable.len() > 128
+        || !variable
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || variable.as_bytes()[0].is_ascii_digit()
+    {
+        return Err(Error::malformed("placeholder environment name"));
+    }
+    Ok(())
 }
 /// A Linux X2 namespace sandbox is not a T-CELL hardware-virtualized L cell. This build has
 /// no hypervisor backend and must refuse before accepting a launch plan or value delivery.
