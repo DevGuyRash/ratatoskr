@@ -62,6 +62,59 @@ fn rtk(socket: &Path) -> Command {
     command
 }
 
+/// PRD §6.12: both locator URL forms resolve through the existing authenticated local API.
+#[tokio::test]
+async fn native_and_web_locators_reach_the_local_resolver() {
+    use rtk_api::dto::LocatorResolveRequest;
+    use rtk_proto::{Locator, LocatorKeyId};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let locator = Locator {
+        key_id: LocatorKeyId([42; 16]),
+        sealed: vec![1, 2, 3, 4],
+    };
+    let expected = locator.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let bytes = request(&mut stream).await;
+            let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let headers = String::from_utf8_lossy(&bytes[..end]);
+            assert!(headers.starts_with(&format!(
+                "POST {} HTTP/1.1\r\n",
+                rtk_api::OperationId::LocatorResolve.spec().path()
+            )));
+            let input: LocatorResolveRequest = serde_json::from_slice(&bytes[end..]).unwrap();
+            assert_eq!(input.locator.decode().unwrap(), expected);
+            answer(
+                &mut stream,
+                &rtk_cli::reported(
+                    rtk_api::OperationId::LocatorResolve,
+                    rtk_types::Outcome::NotVisible,
+                    None,
+                ),
+            )
+            .await;
+        }
+    });
+    let native = rtk_sdk::native_locator(&locator);
+    for url in [
+        native.clone(),
+        rtk_sdk::web_locator(&native, "https://broker.example").unwrap(),
+    ] {
+        let output = tokio::time::timeout(WAIT, rtk(&path).args(["--json", "open", &url]).output())
+            .await
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{value}");
+        assert_eq!(value["operation"], "locator.resolve");
+        assert_eq!(value["reply"]["outcome"], "not-visible");
+    }
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn real_watch_emits_a_response_while_the_stream_remains_open() {
     let dir = tempfile::tempdir().unwrap();

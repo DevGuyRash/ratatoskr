@@ -1,5 +1,9 @@
 #![cfg(unix)]
 
+#[doc = "Real daemon fixture for PRD §§6.12 and 21.4 locator opening."]
+#[path = "../../rtkd-core/tests/support/ops_daemon.rs"]
+mod support;
+
 use rtk_api::{
     Operation,
     dto::{Reply, UpRequest},
@@ -31,4 +35,87 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
         serde_json::from_slice(&response).unwrap();
     assert!(matches!(response.reply, Reply::Completed { .. }));
     lease.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_opens_a_members_locator_against_the_real_daemon() {
+    use rtk_api::dto::*;
+    use support::{Daemon, completed, outcome};
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    outcome(
+        daemon
+            .call::<ops::MessageSend>(&MessageSendRequest {
+                space: up.solo.space,
+                thread: None,
+                text: "native locator content".into(),
+                idempotency_key: rtk_types::RequestId::from_bytes([97; 16]),
+                reply_to: None,
+                quote: None,
+                mentions: vec![],
+                refs: vec![],
+                attachments: vec![],
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: vec![],
+                retention: None,
+                burn: None,
+                derivative_policy: None,
+            })
+            .await,
+        rtk_types::Outcome::DurablyQueued,
+    );
+    let delivered = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let found = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(up.solo.space),
+                        query: "native locator content".into(),
+                        page: support::page(Some(up.solo.space), 10),
+                    })
+                    .await,
+            );
+            if let Some(message) = found.items.into_iter().next() {
+                break message;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("message reaches the local endpoint");
+    let located = completed(
+        daemon
+            .call::<ops::Locate>(&LocateRequest {
+                target: rtk_proto::LocatorTarget {
+                    space: delivered.message.space,
+                    kind: rtk_proto::LocatorKind::Message,
+                    seq: delivered.message.seq,
+                    header_digest: delivered.message.header_digest,
+                },
+                web: true,
+            })
+            .await,
+    );
+    let native = rtk_sdk::native_locator(&located.locator.decode().unwrap());
+    for url in [native, located.url.unwrap()] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args(["open", &url])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{value}");
+        assert_eq!(value["operation"], "locator.resolve");
+        assert_eq!(value["reply"]["result"]["text"], "native locator content");
+        assert_eq!(
+            value["reply"]["result"]["message"],
+            serde_json::to_value(delivered.message).unwrap()
+        );
+    }
+    daemon.stop();
 }

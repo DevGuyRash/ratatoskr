@@ -295,17 +295,23 @@ async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
             Outcome::DurablyQueued,
         );
         until(async || {
-            f.members[1]
-                .endpoint()
-                .andons(f.space)
-                .await
-                .unwrap()
-                .iter()
-                .any(|(_, held)| {
-                    held.stop_execution
-                        && held.pause_dispatch
-                            == (control == rtk_proto::AndonControl::PauseDispatch && raised)
-                })
+            for member in &f.members[..2] {
+                if !member
+                    .endpoint()
+                    .andons(f.space)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, held)| {
+                        held.stop_execution
+                            && held.pause_dispatch
+                                == (control == rtk_proto::AndonControl::PauseDispatch && raised)
+                    })
+                {
+                    return false;
+                }
+            }
+            true
         })
         .await;
     }

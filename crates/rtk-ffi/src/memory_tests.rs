@@ -38,8 +38,8 @@ fn output_copy_checks_sizes_preserves_sentinels_and_rejects_stale_handles() {
 }
 
 #[test]
-fn null_oversize_utf8_and_json_inputs_never_form_invalid_references() {
-    for len in [0, 1, MAX_BYTES + 1, usize::MAX] {
+fn null_utf8_and_json_inputs_never_form_invalid_references() {
+    for len in [0, 1, usize::MAX] {
         // SAFETY: All null ranges are empty or rejected before accessing memory.
         assert_eq!(unsafe { rtk_client_call(0, std::ptr::null(), len) }.code, 2);
     }

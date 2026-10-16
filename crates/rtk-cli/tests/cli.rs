@@ -22,6 +22,11 @@ fn json_help_and_version_keep_clap_output() {
         .unwrap();
     assert_eq!(help.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: rtk"));
+    let help_text = String::from_utf8_lossy(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help_text.contains("watches bound setup and each idle read"));
 
     let version = Command::new(binary)
         .args(["--json", "--version"])
@@ -45,6 +50,8 @@ fn clap_failures_name_the_requested_catalogue_operation() {
             "state.watch",
         ),
         (vec!["link", "open", "--unknown"], "link.open"),
+        (vec!["open", "--redeem", "--unknown"], "link.redeem"),
+        (vec!["link", "open", "--redeem", "--unknown"], "link.redeem"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
             .arg("--json")

@@ -57,7 +57,7 @@ pub struct Cli {
     /// Start an owned daemon when no API token is configured.
     #[arg(long, global = true)]
     pub start_daemon: bool,
-    /// Bound the complete local API exchange.
+    /// Bound each local API exchange; watches bound setup and each idle read.
     #[arg(long, global = true, default_value_t = 60)]
     pub timeout_seconds: u64,
     #[command(subcommand)]
@@ -995,14 +995,23 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             LinkCommand::Revoke(a) => generic(OperationId::LinkRevoke, &a),
         }
         .map(Some),
-        Command::Open(args) => open_invocation(
-            &args,
-            if args.redeem {
-                OperationId::LinkRedeem
+        Command::Open(args) => {
+            if let Ok(locator) = rtk_sdk::parse_locator(&args.url) {
+                if args.redeem || args.passphrase_file.is_some() || args.passphrase_stdin {
+                    Err(SurfaceError::Malformed)
+                } else {
+                    let request = LocatorResolveRequest {
+                        locator: Rce::new(&locator)
+                            .map_err(|_| (OperationId::LocatorResolve, SurfaceError::Malformed))?,
+                    };
+                    serde_json::to_vec(&request)
+                        .map(|bytes| Invocation::new(OperationId::LocatorResolve, bytes))
+                        .map_err(|_| SurfaceError::Malformed)
+                }
             } else {
-                OperationId::LinkOpen
-            },
-        )
+                open_invocation(&args, operation)
+            }
+        }
         .map(Some),
         Command::Paste(args) => generic(OperationId::Paste, &args).map(Some),
         Command::Locate(args) => generic(OperationId::Locate, &args).map(Some),
@@ -1185,7 +1194,9 @@ fn operation_hint(command: &Command) -> OperationId {
             LinkCommand::Revoke(_) => OperationId::LinkRevoke,
         },
         Command::Open(args) => {
-            if args.redeem {
+            if rtk_sdk::parse_locator(&args.url).is_ok() {
+                OperationId::LocatorResolve
+            } else if args.redeem {
                 OperationId::LinkRedeem
             } else {
                 OperationId::LinkOpen
@@ -1505,8 +1516,10 @@ fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
     }
     let operation = match command_path.as_slice() {
         ["send"] => "message.send".to_owned(),
+        ["open"] | ["link", "open"] if args.iter().any(|arg| arg == "--redeem") => {
+            "link.redeem".to_owned()
+        }
         ["open"] => "link.open".to_owned(),
-        ["link", "open"] if args.iter().any(|arg| arg == "--redeem") => "link.redeem".to_owned(),
         ["webhook", "challenge"] => "webhook.verify".to_owned(),
         _ => command_path.join("."),
     };

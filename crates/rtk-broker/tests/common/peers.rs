@@ -259,7 +259,7 @@ pub async fn wait_peered(broker: &TestBroker, peer: BrokerId) {
             tokio::time::Instant::now() < deadline,
             "the peer link came up"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -417,31 +417,37 @@ impl FakePeer {
             return Some(peer);
         }
         peer.send(&PeerMessage::AuthoritySynced).await;
+        peer.finish_sync().await?;
+        Some(peer)
+    }
+
+    /// Complete the §18.6 authority replay handshake before waiting for link readiness.
+    pub async fn finish_sync(&mut self) -> Option<()> {
         loop {
-            let frame = tokio::time::timeout(WAIT, peer.ws.next())
+            let frame = tokio::time::timeout(WAIT, self.ws.next())
                 .await
-                .unwrap()?
+                .expect("authority replay handshake")?
                 .ok()?;
             let Message::Binary(bytes) = frame else {
                 continue;
             };
             match PeerMessage::decode(&bytes).unwrap() {
                 PeerMessage::AuthoritySynced => {
-                    peer.send(&PeerMessage::AuthorityReady).await;
+                    self.send(&PeerMessage::AuthorityReady).await;
                     break;
                 }
                 PeerMessage::AuthorityReady | PeerMessage::Ping => {}
                 PeerMessage::AuthorityPosition { positions } => {
-                    peer.checkpoints.extend(positions);
-                    peer.checkpoint_batches += 1;
+                    self.checkpoints.extend(positions);
+                    self.checkpoint_batches += 1;
                 }
                 PeerMessage::AuthorityResume { positions } => {
-                    peer.resumed = positions;
+                    self.resumed = positions;
                 }
-                message => peer.pending.push_back(message),
+                message => self.pending.push_back(message),
             }
         }
-        Some(peer)
+        Some(())
     }
 
     /// This peer's signed hello to `to` over a connection with `exporter`.

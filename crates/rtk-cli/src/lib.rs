@@ -265,23 +265,6 @@ impl SurfaceClient {
             .map_err(|_| SurfaceError::TimedOut)?
     }
 
-    /// Execute a streaming catalogue operation and collect each validated response envelope.
-    /// The stream ends only on the catalogue's explicit `end` event; EOF before that is unknown.
-    pub async fn call_stream(
-        &self,
-        spec: &'static OperationSpec,
-        arguments: &[u8],
-        deadline: Duration,
-    ) -> Result<Vec<Vec<u8>>, SurfaceError> {
-        let mut responses = Vec::new();
-        self.call_stream_to(spec, arguments, deadline, async |response| {
-            responses.push(response.to_owned());
-            Ok(())
-        })
-        .await?;
-        Ok(responses)
-    }
-
     /// Execute a streaming operation and deliver each validated response before waiting for the
     /// next event. `deadline` bounds setup and each idle interval; a live stream therefore keeps
     /// already delivered responses when the caller's idle deadline expires.
@@ -295,7 +278,7 @@ impl SurfaceClient {
     where
         F: AsyncFnMut(&[u8]) -> Result<(), SurfaceError>,
     {
-        if !spec.streaming {
+        if !spec.streaming || spec.build_refusal().is_some() {
             let body = self.call(spec, arguments, deadline).await?;
             return on_response(&body).await;
         }
@@ -889,11 +872,16 @@ mod tests {
             after: None,
             limit: 1,
         };
-        let responses = client
-            .call_stream(
+        let mut responses = Vec::new();
+        client
+            .call_stream_to(
                 rtk_api::ops::StateWatch::spec(),
                 &serde_json::to_vec(&request).unwrap(),
                 Duration::from_secs(2),
+                async |response| {
+                    responses.push(response.to_owned());
+                    Ok(())
+                },
             )
             .await
             .unwrap();
@@ -1006,10 +994,11 @@ mod tests {
         };
         assert_eq!(
             streaming
-                .call_stream(
+                .call_stream_to(
                     rtk_api::ops::StateWatch::spec(),
                     &serde_json::to_vec(&request).unwrap(),
                     Duration::from_secs(1),
+                    async |_| panic!("an unauthenticated stream cannot emit a response"),
                 )
                 .await
                 .unwrap_err(),

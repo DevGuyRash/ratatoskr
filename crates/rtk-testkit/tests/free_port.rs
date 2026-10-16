@@ -1,4 +1,4 @@
-//! Free ports are distinct within the process and bindable.
+//! Real-process port isolation for PRD §21.4: pending servers must not share leases.
 
 use std::collections::BTreeSet;
 use std::net::TcpListener;
@@ -70,7 +70,10 @@ fn pending_server_ports_are_distinct_across_processes() {
     }
     let mut children = Vec::new();
     let mut tempdirs = Vec::new();
-    let mut ports: Vec<_> = (0..32).map(|_| free_port()).collect();
+    // Across five independent lease directories, 1280 random choices would collide about
+    // 24 times in the usual Linux server range. A TMPDIR-keyed regression cannot hide behind
+    // the sparse 160-port sample this test originally used.
+    let mut ports: Vec<_> = (0..256).map(|_| free_port()).collect();
     for _ in 0..4 {
         let tempdir = tempfile::tempdir().unwrap();
         let mut child = Probe(
@@ -95,7 +98,7 @@ fn pending_server_ports_are_distinct_across_processes() {
                     .split(',')
                     .map(|port| port.parse().unwrap())
                     .collect();
-                assert_eq!(values.len(), 32);
+                assert_eq!(values.len(), 256);
                 ports.extend(values);
                 break;
             }
@@ -116,7 +119,7 @@ fn pending_server_ports_are_distinct_across_processes() {
         let eligible =
             (u32::from(first.saturating_sub(10_000)) + u32::from(u16::MAX - last)).min(55_536);
         // With at least 8192 eligible ports, a 512-port window has at most 1/16 of them.
-        // Allow a quarter of the 160 samples there: ample margin for real random draws, but
+        // Allow a quarter of the 1280 samples there: ample margin for real random draws, but
         // starting inside the client range and skipping forward clumps about half the draws
         // at this boundary on a host with the usual 32768..60999 client range.
         if eligible >= 8192 {
@@ -144,10 +147,45 @@ fn pending_server_ports_are_distinct_across_processes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires unprivileged user/mount namespaces and the mount utility"]
+fn an_untrusted_lease_directory_falls_back_with_a_diagnostic() {
+    // Keep the shared host coordination directory untouched, including during mutation runs.
+    // unshare must create both namespaces successfully before the isolated /tmp is mounted.
+    let output = std::process::Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+            "sh",
+            "-ec",
+            r#"mount -t tmpfs tmpfs /tmp
+mkdir /tmp/lease-target
+ln -s /tmp/lease-target "/tmp/rtk-testkit-port-leases-$(id -u)"
+"$1" --exact lease_probe --ignored --nocapture"#,
+            "lease-directory-probe",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("leased:"),
+        "the public allocator still returns usable ports"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("port leases unavailable"),
+        "an untrusted lease directory must visibly degrade: {output:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "run by pending_server_ports_are_distinct_across_processes"]
 fn lease_probe() {
     use std::io::{Read, Write};
-    let ports: Vec<_> = (0..32).map(|_| free_port().to_string()).collect();
+    let ports: Vec<_> = (0..256).map(|_| free_port().to_string()).collect();
     println!("leased:{}", ports.join(","));
     std::io::stdout().flush().unwrap();
     let _ = std::io::stdin().read(&mut [0]);

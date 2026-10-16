@@ -5995,6 +5995,7 @@ dependencies = [
  "rtk-links",
  "rtk-net",
  "rtk-proto",
+ "rtk-sdk",
  "rtk-testkit",
  "rtk-types",
  "rtkd-core",
