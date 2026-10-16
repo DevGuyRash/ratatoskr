@@ -661,10 +661,6 @@ pub(crate) fn apply_sequenced(
             }
         }
         Payload::Interrupt(payload) if !history_only => {
-            if matches!(&header.statement.audience, Audience::Principals(principals) if !principals.contains(&ctx.principal()?))
-            {
-                return Ok(None);
-            }
             if let Err(error) = crate::safety::notify(ctx, message, sender, payload) {
                 return Ok(Some(error.outcome()));
             }
@@ -1908,6 +1904,25 @@ impl Endpoint {
         .await
     }
 
+    /// Release a claim by an authenticated, fenced decline (§6.6, §14.2).
+    pub async fn release_claim(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+    ) -> Result<OutboxId> {
+        self.progress_change(
+            space,
+            thread,
+            request,
+            "declined-by-executor".into(),
+            StateChange::Decline,
+            generation,
+        )
+        .await
+    }
+
     /// Report progress on a claimed request; it renews the claim's lease and never wakes.
     pub async fn progress(
         &self,
@@ -1954,6 +1969,12 @@ impl Endpoint {
             let held = crate::request::require(ctx.tx, space, request)?;
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
+            }
+            let andon = crate::andon::in_force(ctx.tx, space, ctx.principal()?)?;
+            if (change == StateChange::Claim && andon.engaged())
+                || (change == StateChange::Renew && andon.stop_execution)
+            {
+                return Err(Outcome::PolicyDenied.into());
             }
             if change == StateChange::Renew {
                 let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;

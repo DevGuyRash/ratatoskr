@@ -101,6 +101,17 @@ pub(crate) fn apply(
         return Err(Outcome::PolicyDenied.into());
     }
     match command {
+        Command::HandlingPolicy {
+            max_attempts,
+            poison_after,
+        } => {
+            if !record.policy.holds(sender, "space:admin") {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let policy = rtk_delivery::RetryPolicy::webhook(max_attempts, poison_after)?;
+            ctx.tx
+                .put("space-handling-policy", space.as_bytes(), &policy)?;
+        }
         Command::CreateRound {
             round,
             participants,
@@ -177,6 +188,10 @@ pub(crate) fn apply(
             generation,
             resume,
         } => {
+            let andon = crate::andon::in_force(ctx.tx, space, sender)?;
+            if andon.stop_execution || (!resume && andon.pause_dispatch) {
+                return Err(Outcome::PolicyDenied.into());
+            }
             let mut graph = workflow(ctx, space, id)?;
             let held = crate::request::require(ctx.tx, space, request)?;
             let authority = crate::dispatch::revalidate(ctx, &record, held.message()).map(|_| ());
@@ -215,7 +230,21 @@ pub(crate) fn apply(
         } => {
             owner(ctx, space, id, sender)?;
             let mut graph = workflow(ctx, space, id)?;
-            graph.cancel(request)?;
+            let affected = graph.cancel(request)?;
+            for request in affected {
+                crate::safety::apply(
+                    ctx,
+                    space,
+                    sender,
+                    device,
+                    rtk_delivery::SafetyCommand::Cancel {
+                        request,
+                        cleanup: Vec::new(),
+                        reason: "workflow cancellation".into(),
+                    },
+                    at,
+                )?;
+            }
             ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
         }
         Command::Compensated {
@@ -287,7 +316,14 @@ pub(crate) fn wait_gate(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
                     rtk_delivery::Dependency::Burned
                 }
                 Some(_) => rtk_delivery::Dependency::Arrived,
-                None => rtk_delivery::Dependency::Pending,
+                None if ctx.tx.exists(
+                    crate::store::kind::AHEAD,
+                    &crate::store::seq_key(reference.space, reference.seq),
+                )? =>
+                {
+                    rtk_delivery::Dependency::Pending
+                }
+                None => rtk_delivery::Dependency::Unknown,
             }
         };
         ready &= rtk_delivery::wait_for(ctx.now, wait.deadline, state)?;

@@ -7,6 +7,11 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CoordinationCommand {
+    /// Operator-selected handling bounds for this space (§10.1).
+    HandlingPolicy {
+        max_attempts: u32,
+        poison_after: u32,
+    },
     CreateRound {
         round: RequestId,
         participants: BTreeSet<PrincipalId>,

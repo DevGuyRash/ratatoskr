@@ -11,7 +11,10 @@ use rtk_types::{DurationMs, EffectClass, HasOutcome, MessageRef, Outcome, Reques
 
 const ROW: &str = "delivery-handling";
 const POLICY: &[u8] = b"handling-retry-policy";
-fn policy(ctx: &Ctx<'_>) -> Result<RetryPolicy> {
+fn policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<RetryPolicy> {
+    if let Some(policy) = ctx.tx.get("space-handling-policy", space.as_bytes())? {
+        return Ok(policy);
+    }
     Ok(ctx
         .tx
         .get(kind::SINGLETON, POLICY)?
@@ -21,7 +24,11 @@ fn queue(ctx: &Ctx<'_>, message: MessageRef) -> Result<DeliveryQueue> {
     let entry: Option<DeliveryEntry> = ctx
         .tx
         .get(ROW, &crate::store::seq_key(message.space, message.seq))?;
-    Ok(DeliveryQueue::from_stored(policy(ctx)?, 1, entry)?)
+    Ok(DeliveryQueue::from_stored(
+        policy(ctx, message.space)?,
+        1,
+        entry,
+    )?)
 }
 fn save(ctx: &Ctx<'_>, queue: &DeliveryQueue, message: MessageRef) -> Result<()> {
     let entry = queue
@@ -55,7 +62,11 @@ fn classification(
 fn checks(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<DeliveryChecks> {
     let record = crate::space::load(ctx.tx, held.space)?;
     let authority = crate::dispatch::revalidate(ctx, &record, held.message()).map(|_| ());
-    let burn = crate::dispatch::retention_gate(ctx, held.message())?;
+    let burn =
+        crate::dispatch::retention_gate(ctx, held.message())?.map_err(|outcome| match outcome {
+            Outcome::TargetBurned => Outcome::BurnedBeforeDelivery,
+            other => other,
+        });
     let effect = if held.header.statement.effect_class != Some(EffectClass::E1)
         && !crate::effect::unresolved_attempts(ctx, held.space, held.request_id())?.is_empty()
     {
@@ -130,6 +141,9 @@ impl Endpoint {
     /// Claim the local handling slot only after every current delivery guard succeeds.
     pub async fn begin_handling(&self, space: SpaceId, request: RequestId) -> Result<()> {
         self.run_changed(move |ctx| {
+            if crate::andon::in_force(ctx.tx, space, ctx.principal()?)?.engaged() {
+                return Err(Outcome::PolicyDenied.into());
+            }
             let held = crate::request::require(ctx.tx, space, request)?;
             if !begin(ctx, held.message())? {
                 return Err(Outcome::PolicyDenied.into());
@@ -147,6 +161,12 @@ impl Endpoint {
     ) -> Result<DeliveryEntry> {
         self.run_changed(move |ctx| {
             let held = crate::request::require(ctx.tx, space, request)?;
+            if held.claim.is_none_or(|claim| {
+                claim.device != ctx.inner.device
+                    || claim.at.saturating_add(crate::CLAIM_LEASE) <= ctx.now
+            }) {
+                return Err(Outcome::Fenced.into());
+            }
             let message = held.message();
             let mut queue = queue(ctx, message)?;
             if let Some(reason) = failure {
