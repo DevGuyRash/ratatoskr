@@ -12,7 +12,8 @@ mod identity;
 mod support;
 
 use identity::{
-    confirmation, enroll, install, new_device, new_device_with_key, posture, proposed, reported,
+    confirmation, enroll, install, new_device, new_device_with_key, new_device_with_keys, posture,
+    proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -863,7 +864,8 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
 
     // A prospective device starts with the org's public trust only: no key of the org.
-    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
+    let (d_dir, d_runtime, keys) = new_device_with_keys(&f).await;
+    let d_key = keys.device.clone();
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let native = native_key();
     let grant = api::completed(
@@ -952,6 +954,225 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
     // The org's identity authority reads the principal's journal and publishes the change.
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
     assert!(kt_devices(&f, principal).await.contains(&linked));
+
+    // The principal binds an external key to the controller role, changes its controller set
+    // with it, renews it and revokes it as compromised. Each reaches KT through the authority,
+    // which installs the binding from the principal's journal and evaluates the principal's
+    // statements with it (§4.11).
+    let mut feeds = f.feeds.clone();
+    feeds.kt_at = Some(d_runtime.endpoint().now());
+    d_runtime
+        .endpoint()
+        .apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
+        .await
+        .unwrap();
+    let confirm = async |proposal| {
+        reported(
+            d.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(confirmation(&d, d_runtime.endpoint(), &d_key, proposal).await),
+                proposal,
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+    };
+    let external = SigningKey::generate(&mut SeededRng::from_u64(79), KeyClass::Controller);
+    let material = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let key_id = material.id().unwrap();
+    let both = [&keys.working, &keys.recovery];
+    let bind = |from: rtk_types::Timestamp, expiry: rtk_types::Timestamp| {
+        let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal,
+                body: rtk_proto::ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                    role: rtk_proto::BindingRole::Controller,
+                    key: material.clone(),
+                    validity_start: from,
+                    expiry,
+                    status_sources: vec![],
+                }),
+                signed_at: from,
+            },
+            &both,
+        )
+        .unwrap();
+        let evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+            principal,
+            material.clone(),
+            from,
+            expiry,
+            &keys.working,
+            &external,
+            None,
+        )
+        .unwrap()
+        .evidence(None, None);
+        KeyBindRequest {
+            statement: Rce::new(&statement).unwrap(),
+            evidence: Rce::new(&evidence).unwrap(),
+        }
+    };
+    let change = |base_version, change, signers: &[&SigningKey], external_signs: bool| {
+        let now = d_runtime.endpoint().now();
+        let statement = rtk_proto::ControllerStatement {
+            principal,
+            body: rtk_proto::ControllerStatementBody::ControllerChange {
+                base_version,
+                change,
+                proposed_at: now,
+            },
+            signed_at: now,
+        };
+        let mut signed =
+            rtk_proto::SignedControllerStatement::sign_ed25519(statement.clone(), signers).unwrap();
+        if external_signs {
+            signed.signatures.push((
+                key_id,
+                rtk_proto::ControllerSignature::Ed25519(
+                    external
+                        .sign(
+                            rtk_proto::Statement::statement_class(&statement),
+                            &statement,
+                        )
+                        .unwrap(),
+                ),
+            ));
+        }
+        ControllerStatementRequest {
+            statement: Rce::new(&signed).unwrap(),
+        }
+    };
+    let client = f.members[0].sequencer().await.unwrap();
+    let published = async || {
+        rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+        let entry = client
+            .request::<_, KtCurrent>(&KtRead { principal }, REQUEST)
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        let binding = entry
+            .attributes
+            .into_iter()
+            .find_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint == key_id.as_bytes().to_vec() =>
+                {
+                    Some(binding)
+                }
+                _ => None,
+            });
+        (binding, entry.controller_set.unwrap().version())
+    };
+
+    // Bound: the binding is in KT.
+    let now = d_runtime.endpoint().now();
+    confirm(proposed(
+        d.call::<ops::KeyBind>(&bind(now, now.saturating_add(DurationMs::from_days(1))))
+            .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    assert_eq!(
+        d_runtime
+            .endpoint()
+            .external_bindings()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let (binding, version) = published().await;
+    let binding = binding.expect("the binding is recorded in KT");
+    assert_eq!(binding.role, "controller");
+    assert_eq!(
+        binding.expires_at,
+        Some(now.saturating_add(DurationMs::from_days(1)))
+    );
+    assert_eq!(binding.revoked_at, None);
+    assert_eq!(version, 1);
+
+    // The key joins the controller set, and then signs a change of it with the working key: the
+    // authority counts its signature through the binding.
+    reported(
+        d.call::<ops::ControllerChange>(&change(
+            1,
+            rtk_proto::ControllerSetChange::AddKey(material.clone()),
+            &both,
+            false,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let compromised_since = d_runtime.endpoint().now();
+    let added = KeyMaterial::Ed25519(
+        SigningKey::generate(&mut SeededRng::from_u64(81), KeyClass::Controller).verifying_key(),
+    );
+    reported(
+        d.call::<ops::ControllerChange>(&change(
+            2,
+            rtk_proto::ControllerSetChange::AddKey(added),
+            &[&keys.working],
+            true,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert_eq!(published().await.1, 3);
+
+    // Renewed before it expires: KT carries the new expiry.
+    let renewed = d_runtime.endpoint().now();
+    confirm(proposed(
+        d.call::<ops::KeyBind>(&bind(
+            renewed,
+            renewed.saturating_add(DurationMs::from_days(2)),
+        ))
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    let (binding, _) = published().await;
+    assert_eq!(
+        binding.unwrap().expires_at,
+        Some(renewed.saturating_add(DurationMs::from_days(2)))
+    );
+
+    // Revoked as compromised since before it signed the set change: KT records the revocation
+    // and the set returns to its version before the range.
+    let revocation = rtk_identity::BindingRevocation {
+        principal,
+        binding: d_runtime.endpoint().external_bindings().await.unwrap()[0]
+            .binding_id()
+            .unwrap(),
+        compromised_since: Some(compromised_since),
+    };
+    let sign = |key: &SigningKey| {
+        (
+            KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                key.sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                    .unwrap(),
+            ),
+        )
+    };
+    let proof = rtk_identity::BindingRevocationProof::Controllers {
+        statement: revocation.clone(),
+        signatures: vec![sign(&keys.working), sign(&keys.recovery)],
+    };
+    confirm(proposed(
+        d.call::<ops::KeyRevoke>(&KeyRequest {
+            principal,
+            key: key_id.into(),
+            proof: Rce::new(&proof).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    let (binding, version) = published().await;
+    assert!(binding.unwrap().revoked_at.is_some());
+    assert_eq!(version, 2);
     e.close().await;
     d.close().await;
     a.close().await;

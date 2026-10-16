@@ -196,10 +196,22 @@ fn rebuild(
     Ok(built)
 }
 
-fn records(ctx: &Ctx<'_>) -> Result<Vec<BindingRecord>> {
+/// Where the installed bindings of `principal` are kept here, and the key prefix they share:
+/// this endpoint's own principal's by binding ID, those of another principal it is the org
+/// identity authority of by `principal ‖ binding ID`.
+fn store_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<(&'static str, Vec<u8>)> {
+    Ok(if principal == ctx.principal()? {
+        (kind::BINDING, Vec::new())
+    } else {
+        (kind::PEER_BINDING, principal.as_bytes().to_vec())
+    })
+}
+
+fn records(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<BindingRecord>> {
+    let (store, prefix) = store_of(ctx, principal)?;
     let mut records: Vec<BindingRecord> = ctx
         .tx
-        .scan::<BindingRecord>(kind::BINDING, &[])?
+        .scan::<BindingRecord>(store, &prefix)?
         .into_iter()
         .map(|(_, record)| record)
         .collect();
@@ -208,14 +220,12 @@ fn records(ctx: &Ctx<'_>) -> Result<Vec<BindingRecord>> {
 }
 
 /// The role bindings of `principal` this endpoint can verify: its own principal's installed
-/// bindings. Another principal's external controller keys verify only through bindings this
-/// endpoint holds, so without them its statements by external keys fail closed.
+/// bindings, and those of a principal it is the org identity authority of, installed from that
+/// principal's journal. Any other principal's external controller keys verify only through
+/// bindings this endpoint holds, so without them its statements by external keys fail closed.
 pub(crate) fn live(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<ExternalRoleBinding>> {
-    if principal != ctx.principal()? {
-        return Ok(Vec::new());
-    }
     let mut built = Vec::new();
-    for record in records(ctx)? {
+    for record in records(ctx, principal)? {
         match rebuild(principal, &record, &built) {
             Ok(binding) => built.push(binding),
             Err(error) => {
@@ -362,12 +372,12 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
 /// binding's ID, history and revocations).
 fn binding_record(
     ctx: &Ctx<'_>,
+    principal: PrincipalId,
     statement: &SignedControllerStatement,
     evidence: BindingEvidence,
     set: ControllerSet,
     at: Timestamp,
 ) -> Result<([u8; 32], BindingRecord)> {
-    let principal = ctx.principal()?;
     // A binding is live only at a fresh KT head; without one it is not installed (§4.11).
     let kt_head_at = crate::facts::marks(ctx.tx)?
         .kt_at
@@ -375,7 +385,7 @@ fn binding_record(
     let ControllerStatementBody::RoleBinding(requested) = &statement.statement.body else {
         return Err(Outcome::Malformed.into());
     };
-    if let Some((id, mut existing, current)) = find(ctx, requested.key.id()?)?
+    if let Some((id, mut existing, current)) = find(ctx, principal, requested.key.id()?)?
         && current.role() == requested.role
     {
         existing.renewals.push(Renewal {
@@ -406,21 +416,26 @@ fn binding_record(
 }
 
 /// Install (or renew) the binding a `RoleBinding` statement authorized, once it took effect,
-/// from the evidence held for it.
+/// from the evidence held for it: for this endpoint's own principal, or for a principal it is
+/// the org identity authority of, from that principal's journal.
 pub(crate) fn install_authorized(
     ctx: &Ctx<'_>,
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let digest = statement.digest()?;
-    let principal = ctx.principal()?;
-    // The device that bound the key holds the evidence; every other device of the principal
-    // reads it from the journal, where it precedes the statement.
-    let evidence = match ctx
-        .tx
-        .get::<BindingEvidence>(kind::BINDING_EVIDENCE, &digest)?
-    {
+    let principal = statement.statement.principal;
+    let own = principal == ctx.principal()?;
+    // The device that bound the key holds the evidence; every other device of the principal,
+    // and its identity authority, reads it from the journal, where it precedes the statement.
+    let held = if own {
+        ctx.tx
+            .get::<BindingEvidence>(kind::BINDING_EVIDENCE, &digest)?
+    } else {
+        None
+    };
+    let evidence = match held {
         Some(evidence) => evidence,
-        None => crate::identity_journal::own_records(ctx.tx, principal)?
+        None => crate::identity_journal::journal_records(ctx.tx, principal, own)?
             .into_iter()
             .find_map(|(_, record)| match record {
                 rtk_identity::IdentityRecord::BindingEvidence {
@@ -450,27 +465,38 @@ pub(crate) fn install_authorized(
         .map(|version| version.set.clone())
         .or(state.controller_set)
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let (id, record) = binding_record(ctx, statement, evidence, set, ctx.now.max(applied_at))?;
-    ctx.tx.put(kind::BINDING, &id, &record)?;
-    ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
+    let (id, record) = binding_record(
+        ctx,
+        principal,
+        statement,
+        evidence,
+        set,
+        ctx.now.max(applied_at),
+    )?;
+    let (store, prefix) = store_of(ctx, principal)?;
+    ctx.tx
+        .put(store, &[prefix.as_slice(), &id].concat(), &record)?;
+    if own {
+        ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
+    }
     tracing::info!(target: "rtk_sdk", "external-key role binding installed");
     Ok(())
 }
 
-/// Record the binding revocations this principal's journal holds against the installed
-/// bindings they revoke, from their sequencing time, whichever device of the principal journaled
-/// them; `true` when one was new here. A revocation of a binding not installed here yet waits.
-pub(crate) fn apply_journaled_revocations(ctx: &Ctx<'_>) -> Result<bool> {
-    let principal = ctx.principal()?;
+/// Record the binding revocations `principal`'s journal holds (this endpoint's own principal,
+/// or one it is the org identity authority of) against the installed bindings they revoke, from
+/// their sequencing time, whichever device of the principal journaled them; `true` when one was
+/// new here. A revocation of a binding not installed here yet waits.
+pub(crate) fn apply_journaled_revocations(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    let own = principal == ctx.principal()?;
+    let (store, prefix) = store_of(ctx, principal)?;
     let mut changed = false;
-    for (at, record) in crate::identity_journal::own_records(ctx.tx, principal)? {
+    for (at, record) in crate::identity_journal::journal_records(ctx.tx, principal, own)? {
         let rtk_identity::IdentityRecord::BindingRevocation { proof, revocation } = record else {
             continue;
         };
-        let Some(mut installed) = ctx
-            .tx
-            .get::<BindingRecord>(kind::BINDING, &revocation.binding)?
-        else {
+        let key = [prefix.as_slice(), &revocation.binding].concat();
+        let Some(mut installed) = ctx.tx.get::<BindingRecord>(store, &key)? else {
             continue;
         };
         if installed.revocations.iter().any(|old| old.proof == proof) {
@@ -489,7 +515,7 @@ pub(crate) fn apply_journaled_revocations(ctx: &Ctx<'_>) -> Result<bool> {
             tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a journaled binding revocation does not apply");
             continue;
         }
-        ctx.tx.put(kind::BINDING, &revocation.binding, &installed)?;
+        ctx.tx.put(store, &key, &installed)?;
         changed = true;
     }
     Ok(changed)
@@ -497,23 +523,24 @@ pub(crate) fn apply_journaled_revocations(ctx: &Ctx<'_>) -> Result<bool> {
 
 /// Whether `key` holds an installed role binding of this principal.
 pub(crate) fn is_bound(ctx: &Ctx<'_>, key: ControllerKeyId) -> Result<bool> {
-    Ok(find(ctx, key)?.is_some())
+    Ok(find(ctx, ctx.principal()?, key)?.is_some())
 }
 
-/// The installed binding of `key`, with its stored record.
+/// The installed binding of `principal`'s `key`, with its stored record.
 fn find(
     ctx: &Ctx<'_>,
+    principal: PrincipalId,
     key: ControllerKeyId,
 ) -> Result<Option<([u8; 32], BindingRecord, ExternalRoleBinding)>> {
-    let principal = ctx.principal()?;
+    let (store, prefix) = store_of(ctx, principal)?;
     let mut earlier = Vec::new();
-    for (id, record) in ctx.tx.scan::<BindingRecord>(kind::BINDING, &[])? {
+    for (id, record) in ctx.tx.scan::<BindingRecord>(store, &prefix)? {
         let binding = rebuild(principal, &record, &earlier)?;
         if binding.key().id()? == key {
             let id: [u8; 32] = id
-                .as_slice()
-                .try_into()
-                .map_err(|_| SdkError::Invalid("binding id"))?;
+                .get(prefix.len()..)
+                .and_then(|id| id.try_into().ok())
+                .ok_or(SdkError::Invalid("binding id"))?;
             return Ok(Some((id, record, binding)));
         }
         earlier.push(binding);
@@ -547,7 +574,7 @@ impl Endpoint {
                 // Both directions and the controller set's authorization must verify now: a
                 // binding signed in one direction is never journaled, so never shown as bound.
                 let set = crate::identity_journal::current_controller_set(ctx)?;
-                binding_record(ctx, &held, evidence.clone(), set, ctx.now)?;
+                binding_record(ctx, ctx.principal()?, &held, evidence.clone(), set, ctx.now)?;
                 ctx.tx.put(kind::BINDING_EVIDENCE, &digest, &evidence)?;
                 Ok(rtk_identity::IdentityRecord::BindingEvidence {
                     principal: held.statement.principal,
@@ -578,8 +605,8 @@ impl Endpoint {
             .run({
                 let proof = proof.clone();
                 move |ctx| {
-                    let (id, _record, mut binding) =
-                        find(ctx, key)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    let (id, _record, mut binding) = find(ctx, ctx.principal()?, key)?
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let set = crate::identity_journal::current_controller_set(ctx)?;
                     let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;

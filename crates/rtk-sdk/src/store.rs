@@ -108,6 +108,9 @@ pub(crate) mod kind {
     pub const ORG_ROOT: &str = "org-root";
     /// Installed external-key role bindings, by binding ID.
     pub const BINDING: &str = "binding";
+    /// The installed external-key role bindings of other principals this endpoint is the org
+    /// identity authority of, by `principal ‖ binding ID`.
+    pub const PEER_BINDING: &str = "peer-binding";
     /// Attestation evidence awaiting its `RoleBinding` statement, by statement digest.
     pub const BINDING_EVIDENCE: &str = "binding-evidence";
     /// Consent manifests replaced by controller statements, by replacement time.

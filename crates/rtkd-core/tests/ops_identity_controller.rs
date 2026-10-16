@@ -2927,7 +2927,7 @@ async fn kt_lists_a_rotated_key_only_once_the_rotation_is_journaled() {
         "the member holds the rotation"
     );
     let entry = member
-        .principal_kt_entry(principal, None)
+        .principal_kt_entry(principal, None, 0)
         .await
         .unwrap()
         .unwrap();

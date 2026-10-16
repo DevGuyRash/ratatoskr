@@ -91,6 +91,52 @@ fn later_set(
     }
 }
 
+/// The attributes of `principal`'s KT entry, given the entry the log holds (`current`) and the
+/// log's size: the role bindings installed here for it, keeping every other attribute the log
+/// carries.
+fn attributes(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+    current: Option<&KtEntry>,
+    size: u64,
+) -> Result<Vec<KtAttribute>> {
+    let published: Vec<ExternalKeyRoleBinding> = current
+        .iter()
+        .flat_map(|entry| &entry.attributes)
+        .filter_map(|attribute| match attribute {
+            KtAttribute::ExternalKeyRole(binding) => Some(binding.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut attributes: Vec<KtAttribute> = current
+        .iter()
+        .flat_map(|entry| &entry.attributes)
+        .filter(|attribute| !matches!(attribute, KtAttribute::ExternalKeyRole(_)))
+        .cloned()
+        .collect();
+    let installed = crate::identity_bindings::live(ctx, principal)?;
+    let mut held = Vec::new();
+    for binding in &installed {
+        let fingerprint = binding.key().id()?.as_bytes().to_vec();
+        let previous = published
+            .iter()
+            .find(|published| published.key_fingerprint == fingerprint);
+        attributes.push(KtAttribute::ExternalKeyRole(attribute(
+            binding, previous, size,
+        )?));
+        held.push(fingerprint);
+    }
+    // A binding the log records that this endpoint does not hold yet (another device bound the
+    // key and its evidence has not reached this one) stays as recorded.
+    attributes.extend(
+        published
+            .into_iter()
+            .filter(|published| !held.contains(&published.key_fingerprint))
+            .map(KtAttribute::ExternalKeyRole),
+    );
+    Ok(attributes)
+}
+
 /// Whether the replay reverted a controller change as signed inside a suspect range (§4.11).
 fn reverted(state: &IdentityState) -> bool {
     state.statements.iter().any(|record| {
@@ -135,15 +181,17 @@ impl Endpoint {
     }
 
     /// The KT entry the identity authority of another principal of its org publishes for
-    /// `principal`, from the device set this endpoint recorded for it (an enrollment it
-    /// redeemed, a recovery it admitted, every change journaled since) and the controller set
-    /// its replay of the principal's journal puts in force, given the entry the log holds: the
-    /// principal's active devices and credential, keeping the handles, bindings and custodian
-    /// keys the log carries. `None` when the log already says exactly this.
+    /// `principal`, given the entry the log holds (`current`) and the log's size: from the
+    /// device set this endpoint recorded for it (an enrollment it redeemed, a recovery it
+    /// admitted, every change journaled since), the external-key role bindings the principal's
+    /// journal installed and revoked, and the controller set its replay of that journal with
+    /// those bindings puts in force (§4.11), keeping the handles and custodian keys the log
+    /// carries. `None` when the log already says exactly this.
     pub async fn principal_kt_entry(
         &self,
         principal: rtk_types::PrincipalId,
         current: Option<KtEntry>,
+        size: u64,
     ) -> Result<Option<KtEntry>> {
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
@@ -156,6 +204,9 @@ impl Endpoint {
                 } else {
                     active_devices(&facts, current.as_ref(), ctx.now)?
                 };
+            // The bindings its journal installed, renewed and revoked, applied before its
+            // controller statements are evaluated with them.
+            let state = crate::identity_journal::settle_peer(ctx, principal).ok();
             let entry = KtEntry {
                 principal,
                 devices,
@@ -164,28 +215,22 @@ impl Endpoint {
                     .map(|entry| entry.custodian_keys.clone())
                     .unwrap_or_default(),
                 controller_set: match &facts.credential.statement.controller_set {
-                    Some(initial) => {
-                        let state = crate::identity_journal::state_of(ctx, principal).ok();
-                        later_set(
-                            Some(
-                                state
-                                    .as_ref()
-                                    .and_then(|state| state.controller_set.clone())
-                                    .unwrap_or_else(|| initial.clone()),
-                            ),
-                            state.as_ref().is_some_and(reverted),
-                            current.as_ref(),
-                        )
-                    }
+                    Some(initial) => later_set(
+                        Some(
+                            state
+                                .as_ref()
+                                .and_then(|state| state.controller_set.clone())
+                                .unwrap_or_else(|| initial.clone()),
+                        ),
+                        state.as_ref().is_some_and(reverted),
+                        current.as_ref(),
+                    ),
                     None => current
                         .as_ref()
                         .and_then(|entry| entry.controller_set.clone()),
                 },
                 credentials: vec![facts.credential.statement],
-                attributes: current
-                    .as_ref()
-                    .map(|entry| entry.attributes.clone())
-                    .unwrap_or_default(),
+                attributes: attributes(ctx, principal, current.as_ref(), size)?,
             };
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
         })
@@ -222,40 +267,7 @@ impl Endpoint {
                 }
                 None => None,
             };
-            let published: Vec<ExternalKeyRoleBinding> = current
-                .iter()
-                .flat_map(|entry| &entry.attributes)
-                .filter_map(|attribute| match attribute {
-                    KtAttribute::ExternalKeyRole(binding) => Some(binding.clone()),
-                    _ => None,
-                })
-                .collect();
-            let mut attributes: Vec<KtAttribute> = current
-                .iter()
-                .flat_map(|entry| &entry.attributes)
-                .filter(|attribute| !matches!(attribute, KtAttribute::ExternalKeyRole(_)))
-                .cloned()
-                .collect();
-            let installed = crate::identity_bindings::live(ctx, principal)?;
-            let mut held = Vec::new();
-            for binding in &installed {
-                let fingerprint = binding.key().id()?.as_bytes().to_vec();
-                let previous = published
-                    .iter()
-                    .find(|published| published.key_fingerprint == fingerprint);
-                attributes.push(KtAttribute::ExternalKeyRole(attribute(
-                    binding, previous, size,
-                )?));
-                held.push(fingerprint);
-            }
-            // A binding the log records that this endpoint does not hold yet (another device
-            // bound the key and its evidence has not reached this one) stays as recorded.
-            attributes.extend(
-                published
-                    .into_iter()
-                    .filter(|published| !held.contains(&published.key_fingerprint))
-                    .map(KtAttribute::ExternalKeyRole),
-            );
+            let attributes = attributes(ctx, principal, current.as_ref(), size)?;
             let entry = KtEntry {
                 principal,
                 devices,

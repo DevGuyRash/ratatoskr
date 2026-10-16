@@ -67,6 +67,32 @@ pub async fn new_device_with_key(
     (dir, runtime, key)
 }
 
+/// The keys a new daemon generated: its device key, and the working and offline controller keys
+/// the principal it enrolls as with a ticket takes as its controller set.
+pub struct DeviceKeys {
+    pub device: SigningKey,
+    pub working: SigningKey,
+    pub recovery: SigningKey,
+}
+
+/// [`new_device`], with the keys the new daemon generated.
+pub async fn new_device_with_keys(
+    f: &Fixture,
+) -> (tempfile::TempDir, Arc<EndpointRuntime>, DeviceKeys) {
+    let (dir, runtime) = new_device(f).await;
+    drop(runtime);
+    let store = support::keys(dir.path());
+    let key = |name: &str| store.signing_key(name).unwrap().unwrap();
+    let keys = DeviceKeys {
+        device: key(rtk_sdk::DEVICE_KEY),
+        working: key("daemon-working-controller"),
+        recovery: key("daemon-recovery-controller"),
+    };
+    drop(store);
+    let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
+    (dir, runtime, keys)
+}
+
 /// A ceremony confirmation of `proposal`, signed on the approving device over exactly the
 /// rendering this library produces.
 pub async fn confirmation(

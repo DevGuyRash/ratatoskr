@@ -330,7 +330,7 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
                     .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
             }
         }
-        changed |= crate::identity_bindings::apply_journaled_revocations(ctx)?;
+        changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal)?;
         if !changed {
             break;
         }
@@ -340,12 +340,56 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
     Ok(state)
 }
 
-/// The identity records of this principal's journal held here, with their sequencing times.
-pub(crate) fn own_records(
+/// As the org identity authority of `principal`, another principal than this endpoint's own,
+/// whose journal it read: the principal's identity state, with the external-key role bindings
+/// its journal installed, renewed and revoked applied here as its own devices apply them, so the
+/// authority evaluates its controller statements and publishes its bindings in KT from the same
+/// inputs (§4.11). The other local effects of its statements are its devices' own.
+pub(crate) fn settle_peer(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<IdentityState> {
+    let mut state = state_of(ctx, principal)?;
+    for _ in 0..4 {
+        let mut changed = false;
+        for record in &state.statements {
+            if matches!(record.state, StatementState::Applied { .. })
+                && matches!(
+                    record.statement.statement.body,
+                    ControllerStatementBody::RoleBinding(_)
+                )
+                && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+            {
+                let refused = crate::identity_bindings::install_authorized(ctx, &record.statement)
+                    .err()
+                    .map(|error| rtk_types::HasOutcome::outcome(&error));
+                match &refused {
+                    // Its input has not reached this endpoint yet: tried again on a later call.
+                    Some(Outcome::NotFound | Outcome::PolicyInputStale) => continue,
+                    Some(outcome) => {
+                        tracing::info!(target: "rtk_sdk", %principal, %outcome, "a principal's role binding could not be installed");
+                    }
+                    None => changed = true,
+                }
+                ctx.tx
+                    .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
+            }
+        }
+        changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal)?;
+        if !changed {
+            break;
+        }
+        state = state_of(ctx, principal)?;
+    }
+    Ok(state)
+}
+
+/// The identity records of `principal`'s journal held here, with their sequencing times: this
+/// endpoint's own journal for its own principal (`own`), the entries read or received for any
+/// other.
+pub(crate) fn journal_records(
     tx: &Tx<'_>,
     principal: PrincipalId,
+    own: bool,
 ) -> Result<Vec<(Timestamp, IdentityRecord)>> {
-    Ok(entries(tx, principal, true)?
+    Ok(entries(tx, principal, own)?
         .into_iter()
         .filter_map(|entry| match entry.event {
             IdentityEvent::Record(record) => Some((entry.sequenced_at, record)),

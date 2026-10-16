@@ -449,7 +449,7 @@ async fn publish_principal(
         .transpose()
         .map_err(domain)?;
     let Some(entry) = endpoint
-        .principal_kt_entry(principal, current.entry)
+        .principal_kt_entry(principal, current.entry, current.size)
         .await
         .map_err(domain)?
     else {
