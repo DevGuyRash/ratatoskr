@@ -603,6 +603,9 @@ catalogue! {
     Inbox: "inbox", 2, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
     InboxWatch: "inbox.watch", 2, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
     Ack: "ack", 2, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
+    BudgetApply: "budget.apply", 1, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.";
+    BudgetGet: "budget.get", 1, BudgetGetRequest => Rce<rtk_delivery::BudgetView>, Read, false, "Read the durable local ledger and its advisory qualification.";
+    BudgetBinding: "budget.binding", 1, BudgetBindingRequest => Rce<rtk_delivery::ModelCostBinding>, Read, false, "Read the immutable request/content/price/output-cap reservation binding.";
     SafetyApply: "safety.apply", 1, SafetyRequest => Committed, Request, false, "Sequence cancellation, cleanup or cooperative interrupt reports.";
     SafetyGet: "safety.get", 1, SafetyGetRequest => Rce<rtk_delivery::SafetyView>, Read, false, "Read durable cancellation or interrupt state, evaluating its deadline.";
     RequestForceClose: "request.force-close", 1, RequestRef => Rce<rtk_delivery::ForceCloseRecord>, Request, false, "Force-close under operator authority, recording unfinished cleanup and unknown effects.";

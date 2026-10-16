@@ -230,6 +230,51 @@ pub async fn dispatch(
                 })?;
             crate::api::completed(operation, view(current))
         }
+        (OperationId::BudgetApply, Request::BudgetApply(input)) => {
+            let command = input
+                .command
+                .decode()
+                .map_err(|_| Error::malformed("budget command"))?;
+            let view = endpoint
+                .endpoint()
+                .monetary_budget(command)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget view"))?,
+            )
+        }
+        (OperationId::BudgetGet, Request::BudgetGet(input)) => {
+            let ledger = input
+                .ledger
+                .decode()
+                .map_err(|_| Error::malformed("budget ledger"))?;
+            let view = endpoint
+                .endpoint()
+                .monetary_budget_view(ledger)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget view"))?,
+            )
+        }
+        (OperationId::BudgetBinding, Request::BudgetBinding(input)) => {
+            let ledger = input
+                .ledger
+                .decode()
+                .map_err(|_| Error::malformed("budget ledger"))?;
+            let view = endpoint
+                .endpoint()
+                .model_cost_binding(ledger, input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget binding"))?,
+            )
+        }
         (OperationId::SafetyApply, Request::SafetyApply(input)) => {
             let command = input
                 .command

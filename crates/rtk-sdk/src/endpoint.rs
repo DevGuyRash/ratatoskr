@@ -412,7 +412,9 @@ impl Endpoint {
                 Ok((db, keys, device, startup))
             })?
             .await??;
-        Ok(Endpoint::assemble(db, keys, device, config, startup))
+        let endpoint = Endpoint::assemble(db, keys, device, config, startup);
+        endpoint.recover_monetary_budgets().await?;
+        Ok(endpoint)
     }
 
     fn assemble(

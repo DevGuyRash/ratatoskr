@@ -100,3 +100,21 @@ pub struct DerivedTextRequest {
     pub text: String,
 }
 
+/// Administrative local monetary-ledger decision (PRD §14.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetRequest {
+    pub command: Rce<rtk_delivery::BudgetCommand>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetGetRequest {
+    pub ledger: Rce<rtk_delivery::BudgetId>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetBindingRequest {
+    pub ledger: Rce<rtk_delivery::BudgetId>,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+}

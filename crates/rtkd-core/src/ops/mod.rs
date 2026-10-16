@@ -150,7 +150,8 @@ pub async fn dispatch_with_caller(
         }
         if matches!(
             operation,
-            OperationId::ConfigSet
+            OperationId::BudgetApply
+                | OperationId::ConfigSet
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop

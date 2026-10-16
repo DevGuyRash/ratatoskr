@@ -115,6 +115,7 @@ mod keys;
 mod lineage;
 pub mod local_broker;
 mod mention;
+mod monetary;
 mod native_broker;
 mod ops;
 mod outbound;
