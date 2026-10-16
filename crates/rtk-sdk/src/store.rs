@@ -111,6 +111,12 @@ pub(crate) mod kind {
     pub const LINK_ANSWERED: &str = "link-answered";
     /// Completed link approvals, by the digest of the offer they answer.
     pub const LINK_APPROVAL: &str = "link-approval";
+    /// Enrollment tickets this device issued, by ticket ID.
+    pub const ENROLLMENT_TICKET: &str = "enrollment-ticket";
+    /// Redeemed tickets: the digest of the claim that redeemed each and its approval.
+    pub const TICKET_REDEEMED: &str = "ticket-redeemed";
+    /// Ticket presentations this device made and has not installed, by ticket ID.
+    pub const TICKET_PRESENTED: &str = "ticket-presented";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
     /// Metadata for capabilities issued through the governance surface.

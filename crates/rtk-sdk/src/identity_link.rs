@@ -242,10 +242,12 @@ impl Endpoint {
         .await
     }
 
-    /// On the new device: take on the identity an approving device admitted this device to.
-    /// The approval must answer an invitation this device answered, certify this device's own
-    /// key and carry the principal's authenticated device set. Only an endpoint that belongs to
-    /// no space yet can take on a linked identity.
+    /// On the new device: take on the identity an approving device admitted this device to, or
+    /// the one an enrollment ticket this device presented was redeemed for. The approval must
+    /// answer an invitation this device answered or certify exactly the certificate it
+    /// presented with a ticket, certify this device's own key and carry the principal's
+    /// authenticated device set. Only an endpoint that belongs to no space yet can take on
+    /// another identity.
     pub async fn install_link(&self, approval: LinkApproval) -> Result<Identity> {
         let device = self.device();
         let key = self.device_key();
@@ -268,7 +270,7 @@ impl Endpoint {
                             && certificate.admitted_by
                                 == Admitter::Device(invitation.approving_device)
                     });
-                if !answered {
+                if !answered && !crate::identity_ticket::presented(ctx, &approval)? {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 if !crate::space::all(ctx.tx)?.is_empty() {
@@ -286,6 +288,7 @@ impl Endpoint {
                 }
                 crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
                 ctx.tx.delete_prefix(kind::LINK_ANSWERED, &[])?;
+                ctx.tx.delete_prefix(kind::TICKET_PRESENTED, &[])?;
                 Ok(Identity {
                     certificate: approval.certificate,
                     certificate_signer: approval.certificate_signer,

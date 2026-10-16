@@ -35,7 +35,73 @@ fn attribute(
     })
 }
 
+/// The principal's active device certificates in device order, so devices that learned of
+/// additions in different orders publish the same entry. A device the log lists that this
+/// endpoint has not learned of yet (another device linked it, a recovery admitted it) stays
+/// listed: only a removal this endpoint verified takes a device out.
+fn active_devices(
+    facts: &crate::PrincipalFacts,
+    current: Option<&KtEntry>,
+    now: rtk_types::Timestamp,
+) -> Result<Vec<rtk_proto::DeviceCertificate>> {
+    let set = facts.device_set(now)?;
+    let mut devices: Vec<_> = facts
+        .chain
+        .iter()
+        .map(|entry| entry.certificate.statement.clone())
+        .filter(|certificate| {
+            set.device(certificate.device)
+                .is_some_and(|device| device.is_active())
+        })
+        .collect();
+    devices.extend(
+        current
+            .iter()
+            .flat_map(|entry| &entry.devices)
+            .filter(|listed| set.device(listed.device).is_none())
+            .cloned(),
+    );
+    devices.sort_by_key(|certificate| certificate.device);
+    devices.dedup_by_key(|certificate| certificate.device);
+    Ok(devices)
+}
+
 impl Endpoint {
+    /// The KT entry the identity authority of another principal of its org publishes for
+    /// `principal`, from the device set this endpoint recorded for it (an enrollment it
+    /// redeemed, a recovery it admitted), given the entry the log holds: the principal's active
+    /// devices and credential, keeping the controller set, handles, bindings and custodian keys
+    /// the log carries. `None` when the log already says exactly this.
+    pub async fn principal_kt_entry(
+        &self,
+        principal: rtk_types::PrincipalId,
+        current: Option<KtEntry>,
+    ) -> Result<Option<KtEntry>> {
+        self.run(move |ctx| {
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let entry = KtEntry {
+                principal,
+                devices: active_devices(&facts, current.as_ref(), ctx.now)?,
+                custodian_keys: current
+                    .as_ref()
+                    .map(|entry| entry.custodian_keys.clone())
+                    .unwrap_or_default(),
+                controller_set: match &current {
+                    Some(entry) => entry.controller_set.clone(),
+                    None => facts.credential.statement.controller_set.clone(),
+                },
+                credentials: vec![facts.credential.statement],
+                attributes: current
+                    .as_ref()
+                    .map(|entry| entry.attributes.clone())
+                    .unwrap_or_default(),
+            };
+            Ok((current.as_ref() != Some(&entry)).then_some(entry))
+        })
+        .await
+    }
+
     /// The KT entry this principal's identity authority publishes now, given the entry the log
     /// holds (`current`) and the log's size: the principal's active devices, its credential,
     /// the controller set its identity journal put in force and its installed external-key role
@@ -47,19 +113,7 @@ impl Endpoint {
             let principal = identity.certificate.statement.principal;
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            let set = facts.device_set(ctx.now)?;
-            // In device order, so devices that learned of additions in different orders
-            // publish the same entry.
-            let mut devices: Vec<_> = facts
-                .chain
-                .iter()
-                .map(|entry| entry.certificate.statement.clone())
-                .filter(|certificate| {
-                    set.device(certificate.device)
-                        .is_some_and(|device| device.is_active())
-                })
-                .collect();
-            devices.sort_by_key(|certificate| certificate.device);
+            let devices = active_devices(&facts, current.as_ref(), ctx.now)?;
             let controller_set = match identity.credential.statement.controller_set {
                 Some(_) => Some(crate::identity_journal::settle(ctx)?.controller_set),
                 None => None,
