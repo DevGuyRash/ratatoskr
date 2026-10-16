@@ -21,6 +21,22 @@ pub async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
+            // The preferred request ID is selected on the first submission; it is not a
+            // different logical intent when a retry supplies a fresh ID (§10.1, §10.3).
+            let intent = super::message::intent_digest(
+                operation,
+                &(
+                    input.space,
+                    input.thread,
+                    &input.operation,
+                    &input.args,
+                    &input.capability_ref,
+                    input.parent_request,
+                    input.deadline,
+                    input.wake,
+                    &input.targets,
+                ),
+            )?;
             let capability = match input.capability_ref {
                 Some(capability) => capability
                     .decode()
@@ -53,7 +69,7 @@ pub async fn dispatch(
             };
             let (outbox, request_id) = endpoint
                 .endpoint()
-                .request_with_id(
+                .request_with_id_idempotent(
                     RequestSpec {
                         space: input.space,
                         thread: input.thread,
@@ -66,7 +82,9 @@ pub async fn dispatch(
                         wake: input.wake,
                         wake_targets: BTreeSet::new(),
                     },
-                    input.request,
+                    Some(input.request),
+                    input.idempotency_key,
+                    intent,
                 )
                 .await
                 .map_err(domain)?;

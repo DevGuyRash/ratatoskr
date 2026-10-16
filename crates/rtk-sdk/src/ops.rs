@@ -1309,9 +1309,23 @@ impl Endpoint {
         key: RequestId,
         intent: [u8; 32],
     ) -> Result<(OutboxId, RequestId)> {
+        self.request_with_id_idempotent(spec, None, key, intent)
+            .await
+    }
+
+    /// Bind a surface retry key atomically while preserving its first caller-selected request
+    /// ID (§10.1). A replay returns that original ID even if the retry suggests another one;
+    /// changed intent is refused with `cas-conflict` before another request can be queued.
+    pub async fn request_with_id_idempotent(
+        &self,
+        spec: RequestSpec,
+        requested_id: Option<RequestId>,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
-                queue_request(ctx, spec, None, None).map(|(id, _)| id)
+                queue_request(ctx, spec, None, requested_id).map(|(id, _)| id)
             })?;
             let entry = outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             Ok((id, entry.meta.request_id))
