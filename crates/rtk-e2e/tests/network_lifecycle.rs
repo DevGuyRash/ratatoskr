@@ -1,5 +1,6 @@
 //! PRD §4.9/§5: certificate renewal failure, live replacement and restart through
 //! the actual standalone broker and daemon broker role, with a real ACME/TLS CA.
+//! PRD §5/§25 A4: native CLI and daemon API reads use the registered oblivious relay.
 #![cfg(unix)]
 #[path = "../../rtk-net/tests/common/acme_ca.rs"]
 mod acme_ca;
@@ -300,6 +301,8 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
     use zeroize::Zeroizing;
     let state = tempfile::tempdir().unwrap();
     let client_state = tempfile::tempdir().unwrap();
+    let mut daemon = support::Daemon::start().await;
+    let bootstrap = daemon.public_bootstrap();
     let pki = common::Ca::new();
     let now = rtk_env::SystemClock.now();
     let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -316,10 +319,37 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
     support::private(&state.path().join("gateway.seed"), &seed[..]);
     let keys = rtk_broker::BrokerKeys::load_or_create(state.path(), "rtk.broker.kt").unwrap();
     let broker_id = *keys.broker_id().as_bytes();
+    std::fs::write(
+        state.path().join("directory-trust.rce"),
+        rtk_codec::to_vec(&bootstrap.anchor).unwrap(),
+    )
+    .unwrap();
+    let identity = &bootstrap.identity;
+    let entry = rtk_kt::KtEntry {
+        principal: identity.credential.statement.principal_id,
+        devices: vec![identity.certificate.statement.clone()],
+        custodian_keys: Vec::new(),
+        credentials: vec![identity.credential.statement.clone()],
+        controller_set: identity.credential.statement.controller_set.clone(),
+        attributes: Vec::new(),
+    };
+    std::fs::write(
+        state.path().join("directory-identity.rce"),
+        rtk_codec::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
     let config_file = broker_config(state.path(), &pki, None);
     let mut config: toml::Value =
         toml::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
     config["server"]["listen"] = toml::Value::String(address.to_string());
+    config["state"].as_table_mut().unwrap().insert(
+        "bootstrap_kt".into(),
+        toml::Value::try_from(["directory-identity.rce"]).unwrap(),
+    );
+    config.as_table_mut().unwrap().insert(
+        "trust".into(),
+        toml::Value::try_from(serde_json::json!({"anchors":["directory-trust.rce"]})).unwrap(),
+    );
     let operator = config["operator"].as_table_mut().unwrap();
     operator.insert(
         "roles".into(),
@@ -378,6 +408,13 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
     let proof = fetch_inputs::proof(operator, gateway.configuration(), &relay_url, now);
     let mut settings = fetch_inputs::install(
         client_state.path(),
+        origin.as_str(),
+        keys.verifying_key(),
+        &proof,
+        &pki.issuer.pem(),
+    );
+    fetch_inputs::install(
+        daemon.state.path(),
         origin.as_str(),
         keys.verifying_key(),
         &proof,
@@ -528,6 +565,42 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
         "native page opening uses the actual relay"
     );
 
+    daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: format!("wss://{address}/v1/ws"),
+        ca: pki.root.to_vec(),
+        broker: keys.verifying_key(),
+        anchor: bootstrap.anchor,
+        addresses: vec![address.ip()],
+    });
+    daemon.restart().await;
+    support::completed(
+        daemon
+            .call::<rtk_api::ops::Up>(&rtk_api::dto::UpRequest {
+                broker: Some(format!("wss://{address}/v1/ws")),
+                display_name: None,
+            })
+            .await,
+    );
+    let mut search = rtk_api::dto::DirectorySearchRequest {
+        direct_fetch_disclosed: false,
+        query: "local-api-private-query".into(),
+        page: rtk_api::dto::PageRequest {
+            space: None,
+            cursor: None,
+            limit: 10,
+        },
+    };
+    assert!(
+        support::completed(daemon.call::<rtk_api::ops::DirectorySearch>(&search).await)
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        7,
+        "the shipped daemon's directory API uses the relay without direct-fetch acknowledgement"
+    );
+
     offline.store(true, Ordering::SeqCst);
     let error = fetcher
         .send(
@@ -572,6 +645,7 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
     for body in captured.lock().unwrap().iter() {
         for private in [
             b"private-query-marker".as_slice(),
+            b"local-api-private-query".as_slice(),
             b"private-handle@example.test".as_slice(),
             b"/v1/kt/lookup".as_slice(),
         ] {
@@ -590,6 +664,25 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
         .unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("The host sees the fetch IP."));
+    std::fs::remove_file(daemon.state.path().join("public-fetch.rce")).unwrap();
+    let before = captured.lock().unwrap().len();
+    let response = daemon.call::<rtk_api::ops::DirectorySearch>(&search).await;
+    assert!(matches!(
+        response.reply,
+        rtk_api::dto::Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            reason: Some(reason),
+            ..
+        } if reason == "The host sees the fetch IP."
+    ));
+    search.direct_fetch_disclosed = true;
+    assert!(
+        support::completed(daemon.call::<rtk_api::ops::DirectorySearch>(&search).await)
+            .items
+            .is_empty()
+    );
+    assert_eq!(captured.lock().unwrap().len(), before);
+    drop(daemon);
     process.signal(nix::sys::signal::Signal::SIGINT);
     assert!(process.wait().await.success());
     stopped.cancel();
