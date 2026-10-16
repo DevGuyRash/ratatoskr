@@ -1972,11 +1972,7 @@ impl Custodian {
             let fresh: Vec<_> = items
                 .iter()
                 .filter(|item| item.annotation.statement.seq > through)
-                .map(|item| rtk_secrets::sealed_register::SealedRegisterItem {
-                    header: &item.header,
-                    annotation: &item.annotation,
-                    plaintext: item.plaintext.as_ref().map(|bytes| bytes.as_slice()),
-                })
+                .map(ReserveProofItem::borrowed)
                 .collect();
             if terminal > through && !fresh.is_empty() {
                 let mut custodians: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record

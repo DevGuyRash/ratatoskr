@@ -3,7 +3,9 @@ mod common;
 use common::*;
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_proto::{Signed, UseEffect};
-use rtk_secrets::sealed_register::{SealedRegisterItem, SealedSpendLog, SpendProposal};
+use rtk_secrets::sealed_register::{
+    SealedRegisterBody, SealedRegisterItem, SealedSpendLog, SpendProposal,
+};
 use rtk_types::{Outcome, Seq};
 use std::collections::BTreeMap;
 
@@ -15,9 +17,11 @@ struct Item {
 impl Item {
     fn proof(&self, opened: bool) -> SealedRegisterItem<'_> {
         SealedRegisterItem {
-            header: &self.header,
             annotation: &self.annotation,
-            plaintext: opened.then_some(self.plaintext.as_slice()),
+            body: SealedRegisterBody::Message {
+                header: &self.header,
+                opening: opened.then_some(self.plaintext.as_slice()),
+            },
         }
     }
 }
@@ -230,4 +234,95 @@ fn effect_command_stays_stable_across_fresh_retry_passports() {
         rtk_secrets::budget::use_count_command(&first).unwrap(),
         rtk_secrets::budget::use_count_command(&retry).unwrap()
     );
+}
+
+/// A broker notice's sequenced position is shown as itself; a message's annotation cannot be
+/// passed off as a notice, so no state write can be hidden behind one.
+#[test]
+fn a_broker_notice_holds_its_position_and_cannot_hide_a_state_write() {
+    let (policy, signer, broker, signers) = setup();
+    let space = rtk_types::SpaceId::from_bytes([9; 16]);
+    let mut log = SealedSpendLog::new(space, &policy).unwrap();
+    let custodian = policy.recipients[0].custodian;
+    // The broker's notice digest: its tag, then the notice's canonical encoding.
+    let encoded = b"a policy generation".to_vec();
+    let mut input = Vec::new();
+    rtk_codec::write_bytes(&mut input, b"ratatoskr.broker.notice");
+    input.extend_from_slice(&encoded);
+    let notice = Signed::sign(
+        rtk_proto::DeliveryAnnotation {
+            space,
+            seq: Seq(1),
+            generation: rtk_types::Generation(1),
+            delivered_at: now(),
+            wake_granted: rtk_types::WakeLevel::None,
+            header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(&input)),
+            epoch: 1,
+            franking_tag: rtk_crypto::FrankingTag([0; 32]),
+        },
+        &broker,
+    )
+    .unwrap();
+    let proposal = Signed::sign(log.proposal(custodian, [1; 32], 1).unwrap(), &signer).unwrap();
+    let write = item(&proposal, &broker, 2);
+    // Another encoding under the notice's annotation is refused, atomically.
+    let forged = b"another notice".to_vec();
+    assert_eq!(
+        log.replay_page(
+            &policy,
+            &broker.verifying_key(),
+            &signers,
+            Seq(2),
+            &[
+                SealedRegisterItem {
+                    annotation: &notice,
+                    body: SealedRegisterBody::Notice(&forged),
+                },
+                write.proof(true),
+            ],
+        )
+        .unwrap_err()
+        .outcome,
+        Outcome::SecretBudgetUnreachable
+    );
+    // The state write cannot be shown as a notice.
+    let hidden = rtk_codec::to_vec(&write.header).unwrap();
+    assert_eq!(
+        log.replay_page(
+            &policy,
+            &broker.verifying_key(),
+            &signers,
+            Seq(2),
+            &[
+                SealedRegisterItem {
+                    annotation: &notice,
+                    body: SealedRegisterBody::Notice(&encoded),
+                },
+                SealedRegisterItem {
+                    annotation: &write.annotation,
+                    body: SealedRegisterBody::Notice(&hidden),
+                },
+            ],
+        )
+        .unwrap_err()
+        .outcome,
+        Outcome::SecretBudgetUnreachable
+    );
+    assert_eq!(log.through(), Seq(0));
+    log.replay_page(
+        &policy,
+        &broker.verifying_key(),
+        &signers,
+        Seq(2),
+        &[
+            SealedRegisterItem {
+                annotation: &notice,
+                body: SealedRegisterBody::Notice(&encoded),
+            },
+            write.proof(true),
+        ],
+    )
+    .unwrap();
+    assert_eq!(log.through(), Seq(2));
+    assert!(log.winner(&[1; 32]).is_some());
 }

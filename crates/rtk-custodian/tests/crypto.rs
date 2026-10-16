@@ -1194,7 +1194,11 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
         let item = reserve_message(&proposal, &sequencer, seq, env.now());
         // A withheld state opening proves nothing and leaves the verified prefix unchanged.
         let mut withheld = item.clone();
-        withheld.plaintext = None;
+        if let rtk_custodian::protocol::ReserveProofBody::Message { opening, .. } =
+            &mut withheld.body
+        {
+            *opening = None;
+        }
         assert_eq!(
             custodian
                 .replay_reserve(&call.passport, rtk_types::Seq(seq), &[withheld])

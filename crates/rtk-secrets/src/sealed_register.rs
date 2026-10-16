@@ -2,6 +2,9 @@
 //! `state` messages. Only the receiving custodian sees the register name, count or policy.
 //! A gap-free prefix of signed annotations prevents an endpoint from hiding an earlier CAS;
 //! message franking binds every opened state body without giving its opening key to the broker.
+//! The broker's own notices (policy generations, burns) hold positions in the same order and
+//! are shown as themselves: their digest, under the broker's notice tag, is what the annotation
+//! names, so no message can be passed off as one.
 use crate::{
     CustodianId, Error, Result,
     budget::{SpendRegister, WonReservation},
@@ -33,11 +36,33 @@ impl Statement for SpendProposal {
 
 /// Borrowed private proof input. No Debug or serialization of opened message bodies.
 pub struct SealedRegisterItem<'a> {
-    pub header: &'a SignedHeader,
     pub annotation: &'a SignedAnnotation,
-    /// Required for every state message, absent for all other kinds. This is the exact
-    /// padded MLS plaintext already held by the endpoint, not a caller's parsed value.
-    pub plaintext: Option<&'a [u8]>,
+    pub body: SealedRegisterBody<'a>,
+}
+
+/// What one sequenced position of the space holds.
+pub enum SealedRegisterBody<'a> {
+    /// A member's message: its signed header and, required for every `state` message and absent
+    /// for all other kinds, the exact padded MLS plaintext the endpoint holds, never a caller's
+    /// parsed value.
+    Message {
+        header: &'a SignedHeader,
+        opening: Option<&'a [u8]>,
+    },
+    /// A broker notice (a policy generation, a burn, a settlement, a join request) as its
+    /// canonical encoding. A notice is never a register write.
+    Notice(&'a [u8]),
+}
+
+/// The tag of a broker notice's digest, which its annotation names in place of a header digest
+/// (the broker's `Notice::digest`).
+const NOTICE_DIGEST_TAG: &str = "ratatoskr.broker.notice";
+
+fn notice_digest(encoded: &[u8]) -> rtk_types::HeaderDigest {
+    let mut input = Vec::with_capacity(encoded.len() + 32);
+    rtk_codec::write_bytes(&mut input, NOTICE_DIGEST_TAG.as_bytes());
+    input.extend_from_slice(encoded);
+    rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(&input))
 }
 
 /// Custodian-private replay state. Persist atomically under its anchored head. A failed or
@@ -118,7 +143,10 @@ impl SealedSpendLog {
         let bytes = items
             .iter()
             .try_fold(0usize, |n, item| {
-                n.checked_add(item.plaintext.map_or(0, <[u8]>::len))
+                n.checked_add(match item.body {
+                    SealedRegisterBody::Message { opening, .. } => opening.map_or(0, <[u8]>::len),
+                    SealedRegisterBody::Notice(encoded) => encoded.len(),
+                })
             })
             .ok_or_else(|| Error::malformed("sealed register proof size"))?;
         if bytes > 4 * 1024 * 1024 {
@@ -129,29 +157,44 @@ impl SealedSpendLog {
             let annotation = item.annotation.verify(broker).map_err(|_| {
                 Error::new(Outcome::SignatureInvalid, "register sequencing signature")
             })?;
-            let header = &item.header.statement;
             let seq = next
                 .through
                 .0
                 .checked_add(1)
                 .ok_or_else(|| Error::malformed("register sequence overflow"))?;
+            let gap = || {
+                Error::new(
+                    Outcome::SecretBudgetUnreachable,
+                    "register prefix missing or mismatched",
+                )
+            };
             if annotation.space != self.space
-                || header.space != self.space
                 || annotation.seq != Seq(seq)
                 || annotation.seq > terminal
-                || item
-                    .header
+            {
+                return Err(gap());
+            }
+            let (signed, opening) = match item.body {
+                SealedRegisterBody::Notice(encoded) => {
+                    if notice_digest(encoded) != annotation.header_digest {
+                        return Err(gap());
+                    }
+                    next.through = annotation.seq;
+                    continue;
+                }
+                SealedRegisterBody::Message { header, opening } => (header, opening),
+            };
+            let header = &signed.statement;
+            if header.space != self.space
+                || signed
                     .digest()
                     .map_err(|_| Error::malformed("register header"))?
                     != annotation.header_digest
             {
-                return Err(Error::new(
-                    Outcome::SecretBudgetUnreachable,
-                    "register prefix missing or mismatched",
-                ));
+                return Err(gap());
             }
             if header.kind == Kind::State {
-                let plaintext = item.plaintext.ok_or_else(|| {
+                let plaintext = opening.ok_or_else(|| {
                     Error::new(
                         Outcome::SecretBudgetUnreachable,
                         "state opening unavailable",
@@ -183,7 +226,7 @@ impl SealedSpendLog {
                 if write.register == register_name(self.handle) {
                     next.apply_write(policy, custodians, annotation, write)?;
                 }
-            } else if item.plaintext.is_some() {
+            } else if opening.is_some() {
                 return Err(Error::malformed("unexpected non-state opening"));
             }
             next.through = annotation.seq;

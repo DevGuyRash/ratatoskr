@@ -1034,8 +1034,10 @@ pub fn reserve_message(
     )
     .unwrap();
     rtk_custodian::protocol::ReserveProofItem {
-        header,
         annotation,
-        plaintext: Some(plaintext.to_vec().into()),
+        body: rtk_custodian::protocol::ReserveProofBody::Message {
+            header: Box::new(header),
+            opening: Some(plaintext.to_vec().into()),
+        },
     }
 }

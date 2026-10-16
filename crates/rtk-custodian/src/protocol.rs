@@ -391,27 +391,59 @@ pub struct RelayNarrowing {
     pub token: Vec<u8>,
 }
 
-/// One sequenced space message for the private spend-register proof: its signed header and
-/// sequencing annotation, and for a `state` message its exact padded plaintext opening. Debug
-/// shows presence only; dropping it clears the opening.
+/// One sequenced position of the space for the private spend-register proof: its sequencing
+/// annotation, and the member message or broker notice it names. Debug shows presence only;
+/// dropping it clears a `state` message's opening.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReserveProofItem {
-    pub header: rtk_proto::SignedHeader,
     pub annotation: rtk_proto::SignedAnnotation,
-    pub plaintext: Option<serde_bytes::ByteBuf>,
+    pub body: ReserveProofBody,
+}
+/// A member message, with the exact padded plaintext opening of a `state` message, or a broker
+/// notice's canonical encoding.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReserveProofBody {
+    Message {
+        header: Box<rtk_proto::SignedHeader>,
+        opening: Option<serde_bytes::ByteBuf>,
+    },
+    Notice(serde_bytes::ByteBuf),
+}
+impl ReserveProofItem {
+    /// The borrowed form the spend-register verifier reads.
+    pub fn borrowed(&self) -> rtk_secrets::sealed_register::SealedRegisterItem<'_> {
+        use rtk_secrets::sealed_register::{SealedRegisterBody, SealedRegisterItem};
+        SealedRegisterItem {
+            annotation: &self.annotation,
+            body: match &self.body {
+                ReserveProofBody::Message { header, opening } => SealedRegisterBody::Message {
+                    header: header.as_ref(),
+                    opening: opening.as_ref().map(|bytes| bytes.as_slice()),
+                },
+                ReserveProofBody::Notice(encoded) => SealedRegisterBody::Notice(encoded),
+            },
+        }
+    }
 }
 impl std::fmt::Debug for ReserveProofItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReserveProofItem")
-            .field("seq", &self.annotation.statement.seq)
-            .field("opened", &self.plaintext.is_some())
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("ReserveProofItem");
+        debug.field("seq", &self.annotation.statement.seq);
+        match &self.body {
+            ReserveProofBody::Message { opening, .. } => debug.field("opened", &opening.is_some()),
+            ReserveProofBody::Notice(_) => debug.field("notice", &true),
+        };
+        debug.finish_non_exhaustive()
     }
 }
 impl Drop for ReserveProofItem {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        if let Some(bytes) = &mut self.plaintext {
+        if let ReserveProofBody::Message {
+            opening: Some(bytes),
+            ..
+        } = &mut self.body
+        {
             bytes.as_mut_slice().zeroize();
         }
     }
