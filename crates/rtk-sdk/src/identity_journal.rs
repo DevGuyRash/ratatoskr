@@ -116,6 +116,48 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
     }
 }
 
+/// The journal notices this endpoint holds for `principal`, in position order.
+fn entries_of(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<IdentityNotice>> {
+    let store = if own {
+        kind::IDENTITY_JOURNAL
+    } else {
+        kind::IDENTITY_NOTICE
+    };
+    Ok(tx
+        .scan::<IdentityNotice>(store, principal.as_bytes())?
+        .into_iter()
+        .map(|(_, notice)| notice)
+        .collect())
+}
+
+/// Where the recovery or re-issuance `announcement` journaled for `principal` stands here at
+/// `now`, decided from the journal entries this endpoint holds; `None` when it holds none.
+pub(crate) fn recovery_state(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+    own: bool,
+    announcement: &Signed<rtk_identity::RecoveryAnnouncement>,
+) -> Result<Option<RecoveryState>> {
+    let Some(facts) = crate::facts::load(tx, principal)? else {
+        return Ok(None);
+    };
+    let device_set = facts.device_set(now)?;
+    let root = crate::trust::root_in(tx, trust, facts.credential.statement.org).ok();
+    Ok(rtk_identity::replay_recoveries(
+        &entries(tx, principal, own)?,
+        principal,
+        &device_set,
+        root.as_ref(),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        now,
+    )?
+    .into_iter()
+    .find(|record| record.announcement == *announcement)
+    .map(|record| record.state))
+}
+
 /// The journal entries this endpoint holds for `principal`, in position order.
 fn entries(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<JournaledIdentity>> {
     let store = if own {
@@ -910,6 +952,20 @@ impl Endpoint {
         let principal = access.access.statement.principal;
         if own.principal() != principal {
             return Err(Outcome::Malformed.into());
+        }
+        // The authority's own principal journals it like any of its events.
+        if principal == self.run(|ctx| ctx.principal()).await? {
+            let event = IdentityEvent::Record(own.clone()).to_authority()?;
+            self.submit_identity_record(client, own).await?;
+            return self
+                .run(move |ctx| {
+                    entries_of(ctx.tx, principal, true)?
+                        .into_iter()
+                        .rev()
+                        .find(|notice| notice.event == event)
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))
+                })
+                .await;
         }
         let event = IdentityEvent::Record(own).to_authority()?;
         let receipt: IdentityReceipt = client

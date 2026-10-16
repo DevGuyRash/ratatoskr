@@ -91,40 +91,94 @@ impl Endpoint {
         principal_kind: PrincipalKind,
         lifetime: Option<DurationMs>,
     ) -> Result<TicketGrant> {
+        self.run(move |ctx| issue(ctx, recipient, principal_kind, lifetime))
+            .await
+    }
+
+    /// At `previous`'s org identity authority, once its re-identification procedure re-issued
+    /// that principal (§4.6): the ticket the new principal that takes its place enrolls with,
+    /// bound to `announcement`, the re-issuance journaled for `previous`. It redeems only once
+    /// that announcement's objection window closed without a veto, so it lasts that window and
+    /// a day.
+    pub async fn issue_reissue_ticket(
+        &self,
+        recipient: X25519Public,
+        principal_kind: PrincipalKind,
+        previous: PrincipalId,
+        announcement: Signed<rtk_identity::RecoveryAnnouncement>,
+    ) -> Result<TicketGrant> {
         self.run(move |ctx| {
-            let identity = ctx.identity()?;
-            let mode = match principal_kind {
-                PrincipalKind::Agent => EnrollmentMode::AgentTicket,
-                PrincipalKind::Human => EnrollmentMode::HumanFirstDevice,
-                _ => return Err(Outcome::PolicyDenied.into()),
-            };
-            let principal = PrincipalId::from_bytes(ctx.random::<16>());
-            let (ticket, token) = EnrollmentTicket::issue(
-                TicketIssuer::Principal(identity.certificate.statement.principal),
-                identity.credential.statement.org,
-                Some(principal),
-                mode,
-                ctx.now,
-                lifetime.unwrap_or(rtk_types::defaults::TICKET_LIFETIME),
-                ctx.rng,
+            if announcement.statement.principal != previous
+                || announcement.statement.kind != rtk_identity::RecoveryEventKind::IdentityReissued
+            {
+                return Err(Outcome::Malformed.into());
+            }
+            let lifetime = DurationMs::from_millis(
+                rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
+                    .as_millis()
+                    .saturating_add(rtk_types::defaults::TICKET_LIFETIME.as_millis()),
+            );
+            let grant = issue(ctx, recipient, principal_kind, Some(lifetime))?;
+            ctx.tx.put(
+                kind::REISSUE_TICKET,
+                &grant.ticket.id.0,
+                &(previous, announcement),
             )?;
-            let claim_key = claim_key(ctx)?.public_key();
-            let sealed_token = rtk_crypto::hpke_seal(
-                &recipient,
-                rtk_identity::TICKET_GRANT_CONTEXT,
-                &ticket.id.0,
-                token.expose(),
-            )?;
-            ctx.tx.put(kind::ENROLLMENT_TICKET, &ticket.id.0, &ticket)?;
-            Ok(TicketGrant {
-                ticket,
-                claim_key,
-                sealed_token,
-            })
+            Ok(grant)
         })
         .await
     }
 
+    /// The principal a ticket this endpoint issued re-issues, if it is a re-issuance ticket.
+    pub async fn reissued_by(
+        &self,
+        ticket: EnrollmentTicketId,
+    ) -> Result<Option<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>> {
+        self.run(move |ctx| ctx.tx.get(kind::REISSUE_TICKET, &ticket.0))
+            .await
+    }
+}
+
+/// Issue a ticket for a new principal of this endpoint's org, its bearer token sealed to
+/// `recipient`.
+fn issue(
+    ctx: &mut Ctx<'_>,
+    recipient: X25519Public,
+    principal_kind: PrincipalKind,
+    lifetime: Option<DurationMs>,
+) -> Result<TicketGrant> {
+    let identity = ctx.identity()?;
+    let mode = match principal_kind {
+        PrincipalKind::Agent => EnrollmentMode::AgentTicket,
+        PrincipalKind::Human => EnrollmentMode::HumanFirstDevice,
+        _ => return Err(Outcome::PolicyDenied.into()),
+    };
+    let principal = PrincipalId::from_bytes(ctx.random::<16>());
+    let (ticket, token) = EnrollmentTicket::issue(
+        TicketIssuer::Principal(identity.certificate.statement.principal),
+        identity.credential.statement.org,
+        Some(principal),
+        mode,
+        ctx.now,
+        lifetime.unwrap_or(rtk_types::defaults::TICKET_LIFETIME),
+        ctx.rng,
+    )?;
+    let claim_key = claim_key(ctx)?.public_key();
+    let sealed_token = rtk_crypto::hpke_seal(
+        &recipient,
+        rtk_identity::TICKET_GRANT_CONTEXT,
+        &ticket.id.0,
+        token.expose(),
+    )?;
+    ctx.tx.put(kind::ENROLLMENT_TICKET, &ticket.id.0, &ticket)?;
+    Ok(TicketGrant {
+        ticket,
+        claim_key,
+        sealed_token,
+    })
+}
+
+impl Endpoint {
     /// On the enrolling device: present `ticket` with this device's locally generated key, as
     /// the first device of the principal the ticket names, with `controllers` as that
     /// principal's controller set and the recovery signer this device generates for it. Only an
@@ -270,6 +324,28 @@ impl Endpoint {
                 .tx
                 .get(kind::ENROLLMENT_TICKET, &id.0)?
                 .ok_or_else(not_usable)?;
+            // A re-issuance takes effect only after its objection window closed without a veto
+            // from a surviving device or the recovery signer of the principal it replaces (§4.6).
+            if let Some((previous, announcement)) =
+                ctx.tx
+                    .get::<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>(
+                        kind::REISSUE_TICKET,
+                        &id.0,
+                    )?
+                && !matches!(
+                    crate::identity_journal::recovery_state(
+                        ctx.tx,
+                        &ctx.inner.trust,
+                        ctx.now,
+                        previous,
+                        false,
+                        &announcement,
+                    )?,
+                    Some(rtk_identity::RecoveryState::Applied { .. })
+                )
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             let key = claim_key(ctx)?;
             let token = rtk_crypto::hpke_open(
                 &key,

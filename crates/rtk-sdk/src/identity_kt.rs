@@ -105,6 +105,16 @@ impl Endpoint {
         .await
     }
 
+    /// The KT entry that ends `principal`, re-issued as a new principal without continuity
+    /// (§4.6): the entry the log holds, with no device left that could authenticate as it.
+    /// `None` when the log already says this.
+    pub async fn closed_kt_entry(&self, current: KtEntry) -> Result<Option<KtEntry>> {
+        Ok((!current.devices.is_empty()).then(|| KtEntry {
+            devices: Vec::new(),
+            ..current
+        }))
+    }
+
     /// The KT entry the identity authority of another principal of its org publishes for
     /// `principal`, from the device set this endpoint recorded for it (an enrollment it
     /// redeemed, a recovery it admitted, every change journaled since) and the controller set
