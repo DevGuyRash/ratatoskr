@@ -86,6 +86,16 @@ pub(crate) fn check(ctx: &Ctx<'_>, opened: &rtk_proto::Opened) -> std::result::R
     if body.lineage.derived_from.len() > 1024 {
         return Err(Outcome::Malformed);
     }
+    let sender_floor = if matches!(body.payload, Payload::External(_)) {
+        TrustFloor::External
+    } else if sender.client_class == rtk_types::ClientClass::HostTrusting {
+        TrustFloor::HostAsserted
+    } else {
+        TrustFloor::MemberVerified
+    };
+    if body.lineage.trust_floor > sender_floor {
+        return Err(Outcome::HeaderMismatch);
+    }
     let header = &opened.header().statement;
     for reference in &body.lineage.derived_from {
         if reference.space == header.space && reference.seq >= opened.annotation().statement.seq {
@@ -113,10 +123,64 @@ pub(crate) fn check(ctx: &Ctx<'_>, opened: &rtk_proto::Opened) -> std::result::R
                 return Err(Outcome::HeaderMismatch);
             }
         }
+        let source_header = &held.header.statement;
+        let source_at = held.annotation.statement.delivered_at;
+        let outgoing_cap = cap(
+            header.retention_class,
+            &header.burn_class,
+            opened.annotation().statement.delivered_at,
+        );
+        if let Some(source_cap) = cap(
+            source_header.retention_class,
+            &source_header.burn_class,
+            source_at,
+        ) && outgoing_cap.is_none_or(|at| at > source_cap)
+        {
+            return Err(Outcome::QuoteWeakensClass);
+        }
+        if source_header
+            .burn_class
+            .triggers
+            .triggers()
+            .iter()
+            .any(|trigger| {
+                !matches!(
+                    trigger,
+                    rtk_types::BurnTrigger::AtTime { .. }
+                        | rtk_types::BurnTrigger::AfterDuration { .. }
+                ) && !header.burn_class.triggers.triggers().contains(trigger)
+            })
+        {
+            return Err(Outcome::QuoteWeakensClass);
+        }
         let source_retention = held.header.statement.retention_class;
         if header.retention_class.floor() < source_retention.floor() {
             return Err(Outcome::QuoteWeakensClass);
         }
     }
     Ok(())
+}
+
+fn cap(
+    retention: rtk_types::RetentionClass,
+    burn: &HeaderBurnClass,
+    at: rtk_types::Timestamp,
+) -> Option<rtk_types::Timestamp> {
+    retention
+        .ceiling()
+        .map(|duration| at.saturating_add(duration))
+        .into_iter()
+        .chain(
+            burn.triggers
+                .triggers()
+                .iter()
+                .filter_map(|trigger| match trigger {
+                    rtk_types::BurnTrigger::AtTime { at } => Some(*at),
+                    rtk_types::BurnTrigger::AfterDuration { after } => {
+                        Some(at.saturating_add(*after))
+                    }
+                    _ => None,
+                }),
+        )
+        .min()
 }

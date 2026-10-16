@@ -75,7 +75,14 @@ impl SealedBody {
     /// A body carrying `payload` and nothing else, with a fresh franking key the caller drew.
     pub fn new(payload: Payload, franking_key: FrankingKey) -> Self {
         SealedBody {
-            lineage: MessageLineage::default(),
+            lineage: MessageLineage {
+                derived_from: Default::default(),
+                trust_floor: if matches!(payload, Payload::External(_)) {
+                    TrustFloor::External
+                } else {
+                    TrustFloor::MemberVerified
+                },
+            },
             payload,
             reply_to: None,
             quote: None,

@@ -214,7 +214,7 @@ fn validate_steps(
     // and carries its excerpt's own digest, and never weakens the target's class.
     let header = opened.header().statement.clone();
     check_quote(ctx, record, &opened).map_err(|outcome| (3, outcome))?;
-    crate::lineage::check(ctx, &opened).map_err(|outcome| (3, outcome))?;
+    crate::lineage::check(ctx, &opened, sender).map_err(|outcome| (3, outcome))?;
     let registry = match &opened.body().payload {
         Payload::Request(request) => {
             let descriptor = ctx.inner.registry.resolve(&request.op);
