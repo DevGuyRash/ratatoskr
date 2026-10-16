@@ -24,13 +24,24 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
     }
     let mut refs: Vec<_> = recipients.iter_mut().collect();
     let (space, added) = space_with(&mut owner, &mut refs).await;
+    // The fixture's membership commit uses generation 0; application messages use 1.
+    // Settle that one-time rollback-protection write (§4.6) before measuring steady sends.
+    let warmup = b"generation warmup";
+    send_text(&mut owner, space, 1, warmup).await;
+    for client in recipients.iter_mut().chain(std::iter::once(&mut owner)) {
+        let got = items_through(client, added + 1, WAIT).await;
+        assert_eq!(
+            got.iter().filter_map(Item::body).collect::<Vec<_>>(),
+            vec![warmup.to_vec()]
+        );
+    }
     let commits = wal::Commits::new(&env);
     let before = commits.count();
     for index in 0..20 {
         send_text(&mut owner, space, 1, &[index]).await;
     }
     for client in recipients.iter_mut().chain(std::iter::once(&mut owner)) {
-        let got = items_through(client, added + 20, WAIT).await;
+        let got = items_through(client, added + 21, WAIT).await;
         assert_eq!(
             got.iter().filter_map(Item::body).collect::<Vec<_>>(),
             (0..20).map(|n| vec![n]).collect::<Vec<_>>()
