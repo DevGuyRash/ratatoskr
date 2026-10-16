@@ -32,7 +32,7 @@ async fn connect(
         .unwrap()
 }
 pub async fn exercise(original: &super::GatewayConfig, config_file: &Path) {
-    let pki = common::Ca::new();
+    let pki = common::Ca::at(rtk_env::Clock::now(&rtk_env::SystemClock));
     let mut config = original.clone();
     config.origin = format!("https://sink.test:{}", config.listen.port());
     config.delegates.clear();
@@ -41,8 +41,10 @@ pub async fn exercise(original: &super::GatewayConfig, config_file: &Path) {
     config.tls_key = config.state.join("renewal-bootstrap.key");
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(vec!["sink.test".into()]).unwrap();
-    params.not_before = rcgen::date_time_ymd(2026, 1, 1);
-    params.not_after = rcgen::date_time_ymd(2027, 1, 1);
+    let at = rcgen::date_time_ymd(1970, 1, 1)
+        + Duration::from_millis(rtk_env::Clock::now(pki.clock.as_ref()).as_millis());
+    params.not_before = at - Duration::from_secs(61 * 86_400);
+    params.not_after = at + Duration::from_secs(29 * 86_400);
     let cert = params.signed_by(&key, &pki.issuer).unwrap();
     std::fs::write(&config.tls_certificate, cert.pem()).unwrap();
     super::private(&config.tls_key, key.serialize_pem().as_bytes());

@@ -26,8 +26,9 @@ fn broker_config(
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params =
         rcgen::CertificateParams::new(vec!["sink.test".into(), "127.0.0.1".into()]).unwrap();
-    params.not_before = rcgen::date_time_ymd(2026, 1, 1);
-    params.not_after = rcgen::date_time_ymd(2027, 1, 1);
+    let at = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_millis(pki.clock.now().as_millis());
+    params.not_before = at - Duration::from_secs(61 * 86_400);
+    params.not_after = at + Duration::from_secs(29 * 86_400);
     let cert = params.signed_by(&key, &pki.issuer).unwrap();
     std::fs::write(state.join("cert.pem"), cert.pem()).unwrap();
     support::private(&state.join("key.pem"), key.serialize_pem().as_bytes());
@@ -153,10 +154,7 @@ async fn spawn(
 async fn shipped_servers_keep_valid_tls_after_a_renewal_alert_then_swap_and_restore() {
     for daemon_role in [false, true] {
         let state = tempfile::tempdir().unwrap();
-        let pki = common::Ca::new();
-        // This independent test certificate spans Jan 2026--Jan 2027. The shipped
-        // runtime is past September, the hand-worked two-thirds renewal boundary.
-        assert!(rtk_env::SystemClock.now() > rtk_types::Timestamp::from_millis(1_788_220_800_000));
+        let pki = common::Ca::at(rtk_env::SystemClock.now());
         let challenge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let challenge_address = challenge.local_addr().unwrap();
         drop(challenge);

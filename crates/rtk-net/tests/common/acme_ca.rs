@@ -43,6 +43,7 @@ impl AcmeCa {
             let stopped = stop.clone();
             let acceptor = tokio_rustls::TlsAcceptor::from(ca.server());
             let issuer = ca.issuer.clone();
+            let clock = ca.clock.clone();
             tokio::spawn(async move {
                 let mut ready = false;
                 let mut pem = String::new();
@@ -132,8 +133,13 @@ impl AcmeCa {
                                         let _ = try_write_http(&mut tls, 403, &[("content-type", "application/problem+json"), ("replay-nonce", "nonce")], br#"{"type":"urn:ietf:params:acme:error:unauthorized","detail":"CSR identifiers differ from order"}"#).await;
                                         return;
                                     }
-                                    csr.params.not_before = rcgen::date_time_ymd(2026, 1, 1);
-                                    csr.params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+                                    let at = rcgen::date_time_ymd(1970, 1, 1)
+                                        + std::time::Duration::from_millis(
+                                            rtk_env::Clock::now(clock.as_ref()).as_millis(),
+                                        );
+                                    csr.params.not_before = at - std::time::Duration::from_secs(60);
+                                    csr.params.not_after =
+                                        at + std::time::Duration::from_secs(365 * 86_400);
                                     if mode.load(Ordering::SeqCst) == WRONG_NAME {
                                         csr.params.subject_alt_names =
                                             vec![rcgen::SanType::DnsName(

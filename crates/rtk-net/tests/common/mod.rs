@@ -23,6 +23,9 @@ pub struct Ca {
 }
 impl Ca {
     pub fn new() -> Self {
+        Self::at(NOW)
+    }
+    pub fn at(now: Timestamp) -> Self {
         let mut params = CertificateParams::new(vec!["test root".to_owned()]).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca =
@@ -34,8 +37,10 @@ impl Ca {
             "127.0.0.1".to_owned(),
         ])
         .unwrap();
-        params.not_before = rcgen::date_time_ymd(2026, 1, 1);
-        params.not_after = rcgen::date_time_ymd(2027, 1, 1);
+        let at =
+            rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_millis(now.as_millis());
+        params.not_before = at - std::time::Duration::from_secs(61 * 86_400);
+        params.not_after = at + std::time::Duration::from_secs(29 * 86_400);
         let key = KeyPair::generate().unwrap();
         let leaf = params.signed_by(&key, &ca).unwrap();
         Self {
@@ -45,7 +50,7 @@ impl Ca {
                 Zeroizing::new(key.serialize_der()),
             )
             .unwrap(),
-            clock: Arc::new(ManualClock::new(NOW)),
+            clock: Arc::new(ManualClock::new(now)),
             issuer: ca,
         }
     }

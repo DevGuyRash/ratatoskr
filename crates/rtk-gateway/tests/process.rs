@@ -1634,9 +1634,9 @@ async fn scenario(mut env: Env) {
     .await
     .unwrap();
     stop(child).await;
-    // A host-operated declaration cannot be installed into this host-confidential space.
     #[cfg(feature = "acme")]
     tls_renewal::exercise(&config, &path("config.json")).await;
+    // A host-operated declaration cannot be installed into this host-confidential space.
     let mut host_declaration = config.declaration.as_ref().unwrap().statement.clone();
     host_declaration.host_operator = host_declaration.operator.clone();
     config.declaration = Some(Signed::sign(host_declaration, &controller).unwrap());
