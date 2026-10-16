@@ -33,6 +33,7 @@ use crate::controller::{
 };
 use crate::core::{DeviceSet, DeviceSetEntryKind};
 use crate::error::IdentityError;
+use crate::external::{BindingRevocation, BindingRevocationProof};
 use crate::handles::ExternalRoleBinding;
 use crate::org::{IdentityAuthorityKeyCertificate, OrgRoot};
 use crate::recovery::{
@@ -576,6 +577,34 @@ pub struct RecoveryRecord {
     pub state: RecoveryState,
 }
 
+/// Where a journaled binding revocation stands (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevocationState {
+    /// Its proof authorizes it at its journal position: the binding is revoked from its
+    /// sequencing time.
+    Authorized,
+    /// The binding it names is not one of the principal's bindings held here: it is decided once
+    /// that binding is.
+    Unbound,
+    /// Its proof does not authorize it, so it revokes nothing.
+    Refused(IdentityError),
+}
+
+/// A journaled binding revocation and its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingRevocationRecord {
+    /// The authorization it carries.
+    pub proof: BindingRevocationProof,
+    /// What it revokes, and from when its key's statements are suspect.
+    pub revocation: BindingRevocation,
+    /// Its journal position.
+    pub position: u64,
+    /// Its sequencing time.
+    pub sequenced_at: Timestamp,
+    /// Its state at the replay's `now`.
+    pub state: RevocationState,
+}
+
 /// The principal's identity state at one instant, derived from its journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityState {
@@ -589,6 +618,8 @@ pub struct IdentityState {
     pub statements: Vec<StatementRecord>,
     /// Every journaled recovery event.
     pub recoveries: Vec<RecoveryRecord>,
+    /// Every journaled binding revocation, decided at its journal position.
+    pub revocations: Vec<BindingRevocationRecord>,
 }
 
 impl IdentityState {
@@ -804,6 +835,7 @@ struct Replay<'a, 'b> {
     history: Vec<ControllerSetHistory>,
     statements: Vec<StatementRecord>,
     recoveries: Vec<RecoveryRecord>,
+    revocations: Vec<BindingRevocationRecord>,
     open: Vec<Open>,
 }
 
@@ -1125,6 +1157,50 @@ impl Replay<'_, '_> {
         Ok(())
     }
 
+    /// Decide a journaled binding revocation at its journal position (§4.11): the journal
+    /// receipt grants nothing, its proof must authorize it against the controller set in force
+    /// there and the device set as it stood there.
+    fn revocation(
+        &mut self,
+        proof: &BindingRevocationProof,
+        revocation: &BindingRevocation,
+        position: u64,
+        sequenced_at: Timestamp,
+    ) {
+        let binding = self.cx.bindings.iter().find(|binding| {
+            binding.principal() == revocation.principal
+                && binding.binding_id().ok() == Some(revocation.binding)
+        });
+        let state = match binding {
+            _ if revocation.principal != self.cx.owner => {
+                RevocationState::Refused(IdentityError::NotAdmitted)
+            }
+            None => RevocationState::Unbound,
+            Some(binding) => match binding.authorizes(
+                proof,
+                revocation,
+                &self.set,
+                self.cx.bindings,
+                self.cx.device_set,
+                sequenced_at,
+                self.now,
+                self.cx.kt_head_at,
+                self.cx.kt_max_staleness,
+                self.cx.verifier,
+            ) {
+                Ok(()) => RevocationState::Authorized,
+                Err(error) => RevocationState::Refused(error),
+            },
+        };
+        self.revocations.push(BindingRevocationRecord {
+            proof: proof.clone(),
+            revocation: revocation.clone(),
+            position,
+            sequenced_at,
+            state,
+        });
+    }
+
     fn recovery(
         &mut self,
         announcement: &Signed<RecoveryAnnouncement>,
@@ -1366,6 +1442,7 @@ pub fn replay_identity(
         }],
         statements: Vec::new(),
         recoveries: Vec::new(),
+        revocations: Vec::new(),
         open: Vec::new(),
     };
     for entry in ordered {
@@ -1388,6 +1465,9 @@ pub fn replay_identity(
                     );
                 }
             }
+            IdentityEvent::Record(IdentityRecord::BindingRevocation { proof, revocation }) => {
+                replay.revocation(proof, revocation, entry.position, entry.sequenced_at);
+            }
             IdentityEvent::ControllerVeto(_) | IdentityEvent::Record(_) => {}
         }
     }
@@ -1397,5 +1477,6 @@ pub fn replay_identity(
         history: replay.history,
         statements: replay.statements,
         recoveries: replay.recoveries,
+        revocations: replay.revocations,
     })
 }

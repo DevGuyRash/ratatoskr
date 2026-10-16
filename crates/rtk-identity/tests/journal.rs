@@ -1075,3 +1075,213 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
         StatementState::Refused(_)
     ));
 }
+
+#[test]
+fn a_journaled_binding_revocation_takes_effect_only_with_its_proof_at_its_position() {
+    let p = Principal::new();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(4180), KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let natives = p.set(2);
+    let both = [&p.controllers[0], &p.controllers[1]];
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: at(1),
+                expiry: at(100 * HOUR),
+                status_sources: vec![],
+            }),
+        },
+        &both,
+    )
+    .unwrap();
+    let binding = ExternalRoleBinding::new_verified_ed25519(
+        p.id,
+        BindingRole::Controller,
+        IdentityAttestation::sign_ed25519(
+            p.id,
+            key.clone(),
+            at(1),
+            at(100 * HOUR),
+            &p.controllers[0],
+            &external,
+            None,
+        )
+        .unwrap(),
+        &natives,
+        &[],
+        &authorization,
+        &external.verifying_key(),
+        at(2),
+        at(2),
+        DurationMs::from_hours(1),
+        None,
+        None,
+    )
+    .unwrap();
+    let revocation = binding.revocation_statement(Some(at(5 * HOUR))).unwrap();
+    let decide = |devices: &DeviceSet,
+                  bindings: &[ExternalRoleBinding],
+                  entries: &[(u64, IdentityEvent)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        replay_identity(
+            &entries,
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &natives,
+                device_set: devices,
+                root: Some(&p.root),
+                bindings,
+                kt_head_at: at(20 * HOUR),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                verifier: None,
+            },
+            at(20 * HOUR),
+        )
+        .unwrap()
+        .revocations
+        .into_iter()
+        .map(|record| record.state)
+        .collect::<Vec<_>>()
+    };
+    let revoked = |proof: BindingRevocationProof, revocation: &BindingRevocation| {
+        IdentityEvent::Record(IdentityRecord::BindingRevocation {
+            proof,
+            revocation: revocation.clone(),
+        })
+    };
+    let by_controllers = |signers: &[&SigningKey]| BindingRevocationProof::Controllers {
+        statement: revocation.clone(),
+        signatures: signers
+            .iter()
+            .map(|key| {
+                (
+                    KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+                    rtk_proto::ControllerSignature::Ed25519(
+                        key.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                    ),
+                )
+            })
+            .collect(),
+    };
+    let held = std::slice::from_ref(&binding);
+
+    // The controller set in force signs it at its change threshold: it revokes the binding.
+    assert_eq!(
+        decide(
+            &p.devices,
+            held,
+            &[(10 * HOUR, revoked(by_controllers(&both), &revocation))]
+        ),
+        vec![RevocationState::Authorized]
+    );
+    // Its journal receipt alone, or one key below the threshold, authorizes nothing.
+    for signers in [&both[..0], &both[..1]] {
+        assert_eq!(
+            decide(
+                &p.devices,
+                held,
+                &[(10 * HOUR, revoked(by_controllers(signers), &revocation))]
+            ),
+            vec![RevocationState::Refused(IdentityError::PolicyDenied)]
+        );
+    }
+    // A revocation declaring an earlier compromise than its proof covers is refused.
+    let earlier = BindingRevocation {
+        compromised_since: Some(at(HOUR)),
+        ..revocation.clone()
+    };
+    assert_eq!(
+        decide(
+            &p.devices,
+            held,
+            &[(10 * HOUR, revoked(by_controllers(&both), &earlier))]
+        ),
+        vec![RevocationState::Refused(IdentityError::PolicyDenied)]
+    );
+    // A binding not held here is decided once it is.
+    assert_eq!(
+        decide(
+            &p.devices,
+            &[],
+            &[(10 * HOUR, revoked(by_controllers(&both), &revocation))]
+        ),
+        vec![RevocationState::Unbound]
+    );
+
+    // A device and the recovery signer, as the device set stood at the revocation's position.
+    let mut devices = p.devices.clone();
+    let (second, second_key) = second_device(&p, &mut devices);
+    let by_device = BindingRevocationProof::DeviceAndRecovery {
+        statement: revocation.clone(),
+        device_signature: second_key
+            .sign(DEVICE_BINDING_REVOCATION, &revocation)
+            .unwrap(),
+        recovery_signature: p
+            .recovery
+            .sign(RECOVERY_BINDING_REVOCATION, &revocation)
+            .unwrap(),
+    };
+    assert_eq!(
+        decide(
+            &devices,
+            held,
+            &[(10 * HOUR, revoked(by_device.clone(), &revocation))]
+        ),
+        vec![RevocationState::Authorized]
+    );
+    let removal = Signed::sign(
+        DeviceSetRemoval {
+            principal: p.id,
+            device: second,
+            removed_at: at(4 * HOUR),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let mut removed = devices.clone();
+    removed
+        .remove(removal.clone(), &p.device.verifying_key())
+        .unwrap();
+    let journaled = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal,
+        signer: p.device.verifying_key(),
+    }));
+    // Removed before it: its signature counts for nothing. Removed after it, whatever time the
+    // removal claims: it stands.
+    assert_eq!(
+        decide(
+            &removed,
+            held,
+            &[
+                (9 * HOUR, journaled.clone()),
+                (10 * HOUR, revoked(by_device.clone(), &revocation))
+            ]
+        ),
+        vec![RevocationState::Refused(IdentityError::SignatureInvalid)]
+    );
+    assert_eq!(
+        decide(
+            &removed,
+            held,
+            &[
+                (10 * HOUR, revoked(by_device, &revocation)),
+                (11 * HOUR, journaled)
+            ]
+        ),
+        vec![RevocationState::Authorized]
+    );
+}

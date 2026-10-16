@@ -265,7 +265,9 @@ impl ExternalRoleBinding {
         Ok(())
     }
 
-    /// Both signatures cover the same binding and compromise range under separate key classes.
+    /// Both signatures cover the same binding and compromise range under separate key classes:
+    /// one by a device that was a member of `devices` at `at`, with the key it held then, the
+    /// other by the recovery signer in force then.
     pub fn revoke_by_device_and_recovery(
         &mut self,
         statement: &BindingRevocation,
@@ -279,10 +281,10 @@ impl ExternalRoleBinding {
         if devices.principal() != self.principal() {
             return Err(IdentityError::PolicyDenied);
         }
-        if !devices.active_device_keys().any(|key| {
+        if !devices.active_device_keys_at(at).any(|key| {
             key.verify(DEVICE_BINDING_REVOCATION, statement, device_signature)
                 .is_ok()
-        }) || !devices.recovery_key().is_some_and(|key| {
+        }) || !devices.recovery_key_at(at).is_some_and(|key| {
             key.verify(RECOVERY_BINDING_REVOCATION, statement, recovery_signature)
                 .is_ok()
         }) {
@@ -290,6 +292,79 @@ impl ExternalRoleBinding {
         }
         self.record_revocation(at, statement.compromised_since);
         Ok(())
+    }
+
+    /// Whether `proof` authorizes `revocation` of this binding at its journal position, sequenced
+    /// at `at` (§4.11): signed by `set`, the controller set in force there, at its change
+    /// threshold; by a device of the principal together with its recovery signer, as `devices`
+    /// stood there; or a valid OpenPGP revocation of the bound key, whose evidence the declared
+    /// compromise time must match. A journal receipt alone grants no authority, and a revocation
+    /// may name no other binding, and no other compromise time, than its proof covers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorizes(
+        &self,
+        proof: &BindingRevocationProof,
+        revocation: &BindingRevocation,
+        set: &ControllerSet,
+        bindings: &[ExternalRoleBinding],
+        devices: &DeviceSet,
+        at: Timestamp,
+        now: Timestamp,
+        head: Timestamp,
+        max_staleness: DurationMs,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
+    ) -> Result<(), IdentityError> {
+        let mut binding = self.clone();
+        match proof {
+            BindingRevocationProof::Controllers {
+                statement,
+                signatures,
+            } => {
+                if statement != revocation {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                binding.revoke_by_controllers(
+                    statement,
+                    signatures,
+                    set,
+                    bindings,
+                    at,
+                    now,
+                    head,
+                    max_staleness,
+                    verifier,
+                )
+            }
+            BindingRevocationProof::DeviceAndRecovery {
+                statement,
+                device_signature,
+                recovery_signature,
+            } => {
+                if statement != revocation {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                binding.revoke_by_device_and_recovery(
+                    statement,
+                    devices,
+                    device_signature,
+                    recovery_signature,
+                    at,
+                    now,
+                )
+            }
+            BindingRevocationProof::OpenPgp {
+                certificate,
+                revocation: signature,
+            } => {
+                binding.check_revocation(revocation, at, now)?;
+                let compromised =
+                    verify_openpgp_revocation(self.key(), certificate, signature, at)?;
+                if revocation.compromised_since != compromised {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The authority service emits this only after its re-identification procedure. The
