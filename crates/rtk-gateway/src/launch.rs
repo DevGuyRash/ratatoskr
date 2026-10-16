@@ -286,29 +286,69 @@ async fn run_owned(
             "gateway request does not match provisioned declaration",
         ));
     }
-    let tls_identity = tls_identity(&config)?;
+    let tls_identity = if config.acme.is_some()
+        && !config
+            .tls_certificate
+            .try_exists()
+            .map_err(|_| Error::new(Outcome::NotFound, "TLS certificate metadata unavailable"))?
+    {
+        None
+    } else {
+        Some(tls_identity(&config)?)
+    };
     #[cfg(feature = "acme")]
     let renewal = config
         .acme
         .clone()
-        .map(|acme| net::renewal::CertificateRenewal::new(acme, &tls_identity, None, clock.clone()))
+        .map(|acme| {
+            net::renewal::CertificateRenewal::new(acme, tls_identity.as_ref(), None, clock.clone())
+        })
         .transpose()
-        .map_err(|e| Error::from(e.outcome()))?;
+        .map_err(|e| {
+            Error::new(
+                e.outcome(),
+                match e.kind {
+                    net::ErrorKind::AcmeStateLocked => "ACME state already has an owner",
+                    net::ErrorKind::AcmeStateKey => {
+                        "ACME state key missing, unreadable or not private"
+                    }
+                    net::ErrorKind::AcmeState => {
+                        "ACME saved identity cannot be decrypted or decoded"
+                    }
+                    net::ErrorKind::InvalidTlsConfiguration => "ACME TLS identity or CA unusable",
+                    _ => {
+                        "ACME directory, domains, state directory or network configuration unusable"
+                    }
+                },
+            )
+        })?;
     #[cfg(feature = "acme")]
     let server_tls = match &renewal {
         Some(owner) => owner.tls(),
-        None => net::tls::server_config(&tls_identity, None, clock.clone())
-            .map_err(|e| Error::from(e.outcome()))?
-            .into(),
+        None => net::tls::server_config(
+            tls_identity
+                .as_ref()
+                .ok_or_else(|| Error::new(Outcome::NotFound, "TLS certificate absent"))?,
+            None,
+            clock.clone(),
+        )
+        .map_err(|e| Error::from(e.outcome()))?
+        .into(),
     };
     #[cfg(not(feature = "acme"))]
     let server_tls = {
         if config.acme.is_some() {
             return Err(Outcome::CapabilityAbsent.into());
         }
-        net::tls::server_config(&tls_identity, None, clock.clone())
-            .map_err(|e| Error::from(e.outcome()))?
-            .into()
+        net::tls::server_config(
+            tls_identity
+                .as_ref()
+                .ok_or_else(|| Error::new(Outcome::NotFound, "TLS certificate absent"))?,
+            None,
+            clock.clone(),
+        )
+        .map_err(|e| Error::from(e.outcome()))?
+        .into()
     };
     let pool = Arc::new(ComputePool::new(
         2.try_into().map_err(|_| Error::from(Outcome::Malformed))?,

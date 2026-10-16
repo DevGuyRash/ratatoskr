@@ -22,11 +22,13 @@ async fn one_owner_cancels_pending_io_resumes_the_same_order_and_restores_after_
     let mut ca = acme_ca::AcmeCa::start(&pki, challenge_address, acme_ca::HOLD).await;
     let config = acme_ca::config(&ca, state.path(), challenge_address, &pki);
     let owner =
-        CertificateRenewal::new(config.clone(), &pki.identity, None, pki.clock.clone()).unwrap();
+        CertificateRenewal::new(config.clone(), Some(&pki.identity), None, pki.clock.clone())
+            .unwrap();
     let observer = owner.tls();
     let original = observer.current().unwrap();
     assert!(
-        CertificateRenewal::new(config.clone(), &pki.identity, None, pki.clock.clone()).is_err(),
+        CertificateRenewal::new(config.clone(), Some(&pki.identity), None, pki.clock.clone())
+            .is_err(),
         "the state has exactly one renewal owner"
     );
     let stop = CancellationToken::new();
@@ -51,7 +53,8 @@ async fn one_owner_cancels_pending_io_resumes_the_same_order_and_restores_after_
     );
     ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
     let owner =
-        CertificateRenewal::new(config.clone(), &pki.identity, None, pki.clock.clone()).unwrap();
+        CertificateRenewal::new(config.clone(), Some(&pki.identity), None, pki.clock.clone())
+            .unwrap();
     let observer = owner.tls();
     let before_restart = observer.current().unwrap();
     let stop = CancellationToken::new();
@@ -89,7 +92,8 @@ async fn one_owner_cancels_pending_io_resumes_the_same_order_and_restores_after_
     pki.clock
         .set(rtk_types::Timestamp::from_millis(1_798_761_600_001)); // 2027-01-01 plus 1 ms
     assert!(CertificateLifecycle::new(&pki.identity, pki.clock.clone()).is_err());
-    let restored = CertificateRenewal::new(config, &pki.identity, None, pki.clock.clone()).unwrap();
+    let restored =
+        CertificateRenewal::new(config, Some(&pki.identity), None, pki.clock.clone()).unwrap();
     assert!(
         restored.tls().current().is_some(),
         "persisted renewal is loaded before checking the expired bootstrap certificate"
@@ -184,7 +188,7 @@ async fn owner_waits_until_one_third_remains_before_opening_a_challenge_or_order
     let mut ca = acme_ca::AcmeCa::start(&pki, challenge_address, acme_ca::HOLD).await;
     let owner = CertificateRenewal::new(
         acme_ca::config(&ca, state.path(), challenge_address, &pki),
-        &pki.identity,
+        Some(&pki.identity),
         None,
         pki.clock.clone(),
     )
@@ -212,3 +216,117 @@ async fn owner_waits_until_one_third_remains_before_opening_a_challenge_or_order
     task.await.unwrap();
     ca.shutdown().await;
 }
+
+#[tokio::test]
+async fn expired_and_absent_bootstraps_recover_after_ca_outage_and_restore_without_bootstrap() {
+    for absent in [false, true] {
+        let pki = Ca::new();
+        let expired = {
+            let mut params = rcgen::CertificateParams::new(vec!["sink.test".into()]).unwrap();
+            params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2026, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &pki.issuer).unwrap();
+            rtk_net::tls::TlsIdentity::from_pkcs8(
+                vec![cert.der().clone()],
+                Zeroizing::new(key.serialize_der()),
+            )
+            .unwrap()
+        };
+        let state = tempfile::tempdir().unwrap();
+        let reserved = listener().await;
+        let address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let mut ca = acme_ca::AcmeCa::start(&pki, address, acme_ca::FAIL).await;
+        let config = acme_ca::config(&ca, state.path(), address, &pki);
+        let owner = CertificateRenewal::new(
+            config.clone(),
+            (!absent).then_some(&expired),
+            None,
+            pki.clock.clone(),
+        )
+        .unwrap();
+        let observer = owner.tls();
+        assert!(observer.current().is_none());
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(owner.run(stop.clone()));
+        ca.event("failed").await;
+        assert!(
+            observer.current().is_none(),
+            "outage must not enable an expired certificate"
+        );
+        stop.cancel();
+        task.await.unwrap();
+        ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+        let owner = CertificateRenewal::new(config.clone(), None, None, pki.clock.clone()).unwrap();
+        let observer = owner.tls();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(owner.run(stop.clone()));
+        ca.event("issued").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while observer.current().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.cancel();
+        task.await.unwrap();
+        assert!(
+            CertificateRenewal::new(config, None, None, pki.clock.clone())
+                .unwrap()
+                .tls()
+                .current()
+                .is_some()
+        );
+        ca.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_acme_configuration_and_state_report_the_failed_condition() {
+    let pki = Ca::new();
+    let state = tempfile::tempdir().unwrap();
+    let reserved = listener().await;
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let ca = acme_ca::AcmeCa::start(&pki, address, acme_ca::HOLD).await;
+    let config = acme_ca::config(&ca, state.path(), address, &pki);
+    let mut invalid = config.clone();
+    invalid.domains.clear();
+    assert_eq!(
+        CertificateRenewal::new(invalid, None, None, pki.clock.clone())
+            .err()
+            .unwrap()
+            .kind,
+        rtk_net::ErrorKind::AcmeConfiguration
+    );
+    let mut invalid = config.clone();
+    invalid.accept_terms = false;
+    assert_eq!(
+        CertificateRenewal::new(invalid, None, None, pki.clock.clone())
+            .err()
+            .unwrap()
+            .kind,
+        rtk_net::ErrorKind::AcmeConfiguration
+    );
+    let owner = CertificateRenewal::new(config.clone(), None, None, pki.clock.clone()).unwrap();
+    assert_eq!(
+        CertificateRenewal::new(config.clone(), None, None, pki.clock.clone())
+            .err()
+            .unwrap()
+            .kind,
+        rtk_net::ErrorKind::AcmeStateLocked
+    );
+    drop(owner);
+    std::fs::write(config.state_dir.join("state.key"), [0; 3]).unwrap();
+    assert_eq!(
+        CertificateRenewal::new(config, None, None, pki.clock.clone())
+            .err()
+            .unwrap()
+            .kind,
+        rtk_net::ErrorKind::AcmeStateKey
+    );
+    ca.shutdown().await;
+}
+

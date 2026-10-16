@@ -1,6 +1,6 @@
 //! PRD §4.9 and §5: one bounded ACME HTTP-01 owner, durable recovery, renewal alerts,
-//! and atomic TLS replacement. The configured bootstrap TLS key wraps account/order
-//! state; keep that private key when restarting, including after its certificate expires.
+//! and atomic TLS replacement. A private state key wraps account/order/certificate state,
+//! including initial issuance and recovery when no valid serving identity exists.
 
 use crate::{
     Destination, InternalDestination, Network, NetworkPolicy, Protocol, SystemDns,
@@ -65,7 +65,7 @@ impl CertificateRenewal {
     /// Startup is synchronous; the service's bounded compute pool owns later key/file work.
     pub fn new(
         config: AcmeConfig,
-        bootstrap: &TlsIdentity,
+        bootstrap: Option<&TlsIdentity>,
         clients: Option<TrustRoots>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
@@ -77,7 +77,7 @@ impl CertificateRenewal {
             || config.contacts.iter().any(|c| c.len() > 1024)
             || config.internal_addresses.len() > 128
         {
-            return Err(Error::new(ErrorKind::Acme));
+            return Err(Error::new(ErrorKind::AcmeConfiguration));
         }
         // Validate before opening state or starting a task, using the same canonical host rules
         // as AcmeAccount::order. IP identifiers are not supported by this HTTP-01 owner.
@@ -105,19 +105,21 @@ impl CertificateRenewal {
                 addresses: config.internal_addresses.iter().copied().collect(),
             });
         }
+        if !config.accept_terms {
+            return Err(Error::new(ErrorKind::AcmeConfiguration));
+        }
         let tls = ClientTls::new(roots, None, None, clock.clone())?;
         let network = Network::new(policy, Arc::new(SystemDns::new()?), tls);
         let store = Arc::new(SealedState::open(&config.state_dir, bootstrap)?);
-        let saved = store.read("identity")?;
+        let saved = store
+            .read("identity")
+            .map_err(|_| Error::new(ErrorKind::AcmeState))?;
         let saved_identity = saved
             .as_ref()
-            .map(|data| decode_identity(data))
+            .map(|data| decode_identity(data).map_err(|_| Error::new(ErrorKind::AcmeState)))
             .transpose()?;
-        let lifecycle = CertificateLifecycle::with_client_roots(
-            saved_identity.as_ref().unwrap_or(bootstrap),
-            clients,
-            clock,
-        )?;
+        let lifecycle =
+            CertificateLifecycle::pending(saved_identity.as_ref().or(bootstrap), clients, clock)?;
         let pool = ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)
             .map_err(|_| Error::new(ErrorKind::Acme))?;
         Ok(Self {
@@ -301,7 +303,7 @@ impl CertificateRenewal {
         let validation = (|| -> Result<rtk_types::Timestamp> {
             let (before, after) = crate::acme::validity(&identity)?;
             let current = self.lifecycle.expires_at()?;
-            if after <= current || before >= after {
+            if current.is_some_and(|current| after <= current) || before >= after {
                 return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
             }
             let _ = CertificateLifecycle::with_client_roots(
@@ -341,8 +343,7 @@ impl CertificateRenewal {
                 .map(|cert| cert.as_ref())
                 .collect::<Vec<_>>(),
         )?;
-        let key = identity.key_der();
-        self.write("identity", pack(&[key.secret_der(), &certs])?)
+        self.write("identity", pack(&[identity.key_bytes(), &certs])?)
             .await?;
         next.install(&identity)
             .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
@@ -365,7 +366,7 @@ struct SealedState {
     _lock: std::fs::File,
 }
 impl SealedState {
-    fn open(dir: &Path, bootstrap: &TlsIdentity) -> Result<Self> {
+    fn open(dir: &Path, bootstrap: Option<&TlsIdentity>) -> Result<Self> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -376,13 +377,13 @@ impl SealedState {
         builder.create(dir).map_err(io_error)?;
         let metadata = std::fs::symlink_metadata(dir).map_err(io_error)?;
         if !metadata.is_dir() {
-            return Err(Error::new(ErrorKind::Acme));
+            return Err(Error::new(ErrorKind::AcmeState));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if metadata.permissions().mode() & 0o077 != 0 {
-                return Err(Error::new(ErrorKind::Acme));
+                return Err(Error::new(ErrorKind::AcmeState));
             }
         }
         let mut options = std::fs::OpenOptions::new();
@@ -393,15 +394,79 @@ impl SealedState {
             options.mode(0o600);
         }
         let lock = options.open(dir.join("owner.lock")).map_err(io_error)?;
-        lock.try_lock().map_err(|_| Error::new(ErrorKind::Acme))?;
+        lock.try_lock()
+            .map_err(|_| Error::new(ErrorKind::AcmeStateLocked))?;
+        let key_path = dir.join("state.key");
         let mut key = Zeroizing::new([0; 32]);
-        rtk_crypto::hkdf_sha256(
-            b"ratatoskr.acme.state/1",
-            bootstrap.key_der().secret_der(),
-            b"account-order-certificate",
-            &mut *key,
-        )
-        .map_err(|_| Error::new(ErrorKind::Acme))?;
+        match std::fs::File::open(&key_path) {
+            Ok(mut file) => {
+                let metadata = file.metadata().map_err(io_error)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o077 != 0 {
+                        return Err(Error::new(ErrorKind::AcmeStateKey));
+                    }
+                }
+                if !metadata.is_file() || metadata.len() != 32 {
+                    return Err(Error::new(ErrorKind::AcmeStateKey));
+                }
+                file.read_exact(&mut *key)
+                    .map_err(|_| Error::new(ErrorKind::AcmeStateKey))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Preserve existing encrypted state when upgrading from bootstrap-key wrapping.
+                let legacy = ["identity", "account", "order"]
+                    .iter()
+                    .any(|name| dir.join(name).exists());
+                if legacy {
+                    let bootstrap = bootstrap.ok_or_else(|| Error::new(ErrorKind::AcmeStateKey))?;
+                    rtk_crypto::hkdf_sha256(
+                        b"ratatoskr.acme.state/1",
+                        bootstrap.key_bytes(),
+                        b"account-order-certificate",
+                        &mut *key,
+                    )
+                    .map_err(|_| Error::new(ErrorKind::AcmeStateKey))?;
+                } else {
+                    rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut *key)
+                        .map_err(|_| Error::new(ErrorKind::EntropyUnavailable))?;
+                }
+                if legacy {
+                    let check = AeadKey::from_bytes(key.clone());
+                    for name in ["identity", "account", "order"] {
+                        if dir.join(name).exists() {
+                            let mut bytes = Vec::new();
+                            std::fs::File::open(dir.join(name))
+                                .map_err(io_error)?
+                                .take((MAX_STATE + 1) as u64)
+                                .read_to_end(&mut bytes)
+                                .map_err(io_error)?;
+                            if bytes.len() < 12 || bytes.len() > MAX_STATE {
+                                return Err(Error::new(ErrorKind::AcmeState));
+                            }
+                            let nonce = AeadNonce(
+                                bytes[..12]
+                                    .try_into()
+                                    .map_err(|_| Error::new(ErrorKind::AcmeState))?,
+                            );
+                            check
+                                .open(&nonce, name.as_bytes(), &bytes[12..])
+                                .map_err(|_| Error::new(ErrorKind::AcmeState))?;
+                        }
+                    }
+                }
+                let mut file = tempfile::NamedTempFile::new_in(dir).map_err(io_error)?;
+                file.write_all(&*key).map_err(io_error)?;
+                file.as_file().sync_all().map_err(io_error)?;
+                file.persist_noclobber(&key_path)
+                    .map_err(|e| io_error(e.error))?;
+                std::fs::File::open(dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(io_error)?;
+            }
+            Err(_) => return Err(Error::new(ErrorKind::AcmeStateKey)),
+        }
         Ok(Self {
             dir: dir.to_owned(),
             key: AeadKey::from_bytes(key),

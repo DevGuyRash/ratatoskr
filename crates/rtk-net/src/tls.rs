@@ -122,8 +122,11 @@ impl TlsIdentity {
         .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
         Ok(identity)
     }
-    pub(crate) fn key_der(&self) -> PrivateKeyDer<'static> {
+    fn key_der(&self) -> PrivateKeyDer<'static> {
         PrivatePkcs8KeyDer::from(self.key.to_vec()).into()
+    }
+    pub(crate) fn key_bytes(&self) -> &[u8] {
+        &self.key
     }
     pub fn certificates(&self) -> &[CertificateDer<'static>] {
         &self.chain

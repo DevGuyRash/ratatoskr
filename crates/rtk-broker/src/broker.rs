@@ -96,7 +96,7 @@ where
         keys: BrokerKeys,
         leases: Leases,
         clock: Arc<dyn Clock>,
-        tls: Arc<rustls::ServerConfig>,
+        tls: impl Into<rtk_net::tls::ServerTls>,
         listen: SocketAddr,
         operator: OperatorStatement,
         push: Arc<dyn PushDispatcher>,

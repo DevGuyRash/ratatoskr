@@ -89,17 +89,28 @@ fn read(path: &std::path::Path) -> BrokerResult<Vec<u8>> {
 
 fn tls_identity(
     config: &BrokerConfig,
-) -> BrokerResult<(TlsIdentity, Option<rtk_net::tls::TrustRoots>)> {
-    let cert_pem = read(&config.state_path(&config.server.tls_cert))?;
-    let mut chain = Vec::new();
-    for cert in CertificateDer::pem_slice_iter(&cert_pem) {
-        chain.push(cert.map_err(|_| BrokerError::Config("malformed TLS certificate".into()))?);
-    }
-    let key_pem = Zeroizing::new(read(&config.state_path(&config.server.tls_key))?);
-    let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-        .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
-    let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-        .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
+) -> BrokerResult<(Option<TlsIdentity>, Option<rtk_net::tls::TrustRoots>)> {
+    let cert_path = config.state_path(&config.server.tls_cert);
+    let identity = if config.acme.is_some()
+        && !cert_path
+            .try_exists()
+            .map_err(|e| BrokerError::Config(format!("TLS certificate: {e}")))?
+    {
+        None
+    } else {
+        let cert_pem = read(&cert_path)?;
+        let mut chain = Vec::new();
+        for cert in CertificateDer::pem_slice_iter(&cert_pem) {
+            chain.push(cert.map_err(|_| BrokerError::Config("malformed TLS certificate".into()))?);
+        }
+        let key_pem = Zeroizing::new(read(&config.state_path(&config.server.tls_key))?);
+        let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
+            .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
+        let identity =
+            TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
+                .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
+        Some(identity)
+    };
     let proxy = match &config.server.proxy_ca {
         None => None,
         Some(path) => {
@@ -410,23 +421,38 @@ where
         .map(|mut acme| {
             acme.state_dir = config.state_path(&acme.state_dir);
             acme.ca_file = acme.ca_file.map(|path| config.state_path(&path));
-            rtk_net::renewal::CertificateRenewal::new(acme, &identity, proxy.clone(), clock.clone())
-                .map_err(|_| BrokerError::Config("unusable ACME configuration or state".into()))
+            rtk_net::renewal::CertificateRenewal::new(
+                acme,
+                identity.as_ref(),
+                proxy.clone(),
+                clock.clone(),
+            )
+            .map_err(|error| BrokerError::Config(format!("ACME startup: {error}")))
         })
         .transpose()?;
     // A managed lifecycle can restore a renewed certificate after the bootstrap expires.
     #[cfg(feature = "acme")]
     let tls = match &renewal {
-        Some(owner) => owner
-            .tls()
-            .current()
-            .ok_or(BrokerError::Failed("TLS certificate expired"))?,
-        None => rtk_net::tls::server_config(&identity, proxy, clock.clone())
-            .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?,
+        Some(owner) => owner.tls(),
+        None => rtk_net::tls::server_config(
+            identity
+                .as_ref()
+                .ok_or_else(|| BrokerError::Config("TLS certificate absent".into()))?,
+            proxy,
+            clock.clone(),
+        )
+        .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?
+        .into(),
     };
     #[cfg(not(feature = "acme"))]
-    let tls = rtk_net::tls::server_config(&identity, proxy, clock.clone())
-        .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?;
+    let tls = rtk_net::tls::server_config(
+        identity
+            .as_ref()
+            .ok_or_else(|| BrokerError::Config("TLS certificate absent".into()))?,
+        proxy,
+        clock.clone(),
+    )
+    .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?;
     let broker = BrokerBuilder::new(
         primary,
         authority,

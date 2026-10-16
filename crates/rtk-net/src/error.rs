@@ -29,6 +29,10 @@ pub enum ErrorKind {
     GatewaySuspended,
     DirectFetchDisclosureRequired,
     Acme,
+    AcmeConfiguration,
+    AcmeStateLocked,
+    AcmeStateKey,
+    AcmeState,
     EntropyUnavailable,
 }
 
@@ -98,7 +102,12 @@ impl HasOutcome for Error {
             ErrorKind::InvalidRequest
             | ErrorKind::InvalidTlsConfiguration
             | ErrorKind::InvalidOhttp => Outcome::Malformed,
-            ErrorKind::Acme | ErrorKind::EntropyUnavailable => Outcome::Failed,
+            ErrorKind::Acme
+            | ErrorKind::AcmeConfiguration
+            | ErrorKind::AcmeStateLocked
+            | ErrorKind::AcmeStateKey
+            | ErrorKind::AcmeState
+            | ErrorKind::EntropyUnavailable => Outcome::Failed,
             _ => Outcome::PolicyDenied,
         }
     }

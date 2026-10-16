@@ -78,10 +78,10 @@ handshake_timeout_ms = 120000
     path
 }
 
-async fn connect(
+async fn try_connect(
     pki: &common::Ca,
     address: std::net::SocketAddr,
-) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(pki.root.clone()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -97,7 +97,13 @@ async fn connect(
             tokio::net::TcpStream::connect(address).await.unwrap(),
         )
         .await
-        .unwrap()
+}
+
+async fn connect(
+    pki: &common::Ca,
+    address: std::net::SocketAddr,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    try_connect(pki, address).await.unwrap()
 }
 
 async fn page(stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>) {
@@ -301,8 +307,8 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
     let client_state = tempfile::tempdir().unwrap();
     let mut daemon = support::Daemon::start().await;
     let bootstrap = daemon.public_bootstrap();
-    let pki = common::Ca::new();
     let now = rtk_env::SystemClock.now();
+    let pki = common::Ca::at(now);
     let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = reserved.local_addr().unwrap();
     let origin = rtk_net::Origin::parse(&format!("https://{address}")).unwrap();
@@ -685,4 +691,67 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
     assert!(process.wait().await.success());
     stopped.cancel();
     relay.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_brokers_issue_after_an_outage_with_absent_or_expired_bootstrap() {
+    for daemon_role in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let pki = common::Ca::at(rtk_env::SystemClock.now());
+        let reserved = common::listener().await;
+        let challenge_address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let mut ca = acme_ca::AcmeCa::start(&pki, challenge_address, acme_ca::FAIL).await;
+        let acme = acme_ca::config(&ca, state.path(), challenge_address, &pki);
+        let config = broker_config(state.path(), &pki, Some(&acme));
+        if daemon_role {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["sink.test".into()]).unwrap();
+            let at = rcgen::date_time_ymd(1970, 1, 1)
+                + Duration::from_millis(pki.clock.now().as_millis());
+            params.not_before = at - Duration::from_secs(90 * 86_400);
+            params.not_after = at - Duration::from_secs(86_400);
+            std::fs::write(
+                state.path().join("cert.pem"),
+                params.signed_by(&key, &pki.issuer).unwrap().pem(),
+            )
+            .unwrap();
+            std::fs::write(state.path().join("key.pem"), key.serialize_pem()).unwrap();
+            let address = format!("127.0.0.1:{}", rtk_testkit::free_port());
+            let text = std::fs::read_to_string(&config)
+                .unwrap()
+                .replace("listen = \"127.0.0.1:0\"", &format!("listen = {address:?}"));
+            std::fs::write(&config, text).unwrap();
+        } else {
+            std::fs::remove_file(state.path().join("cert.pem")).unwrap();
+            std::fs::remove_file(state.path().join("key.pem")).unwrap();
+        }
+        let (mut process, address) = spawn(&config, state.path(), daemon_role).await;
+        ca.event("failed").await;
+        assert!(
+            try_connect(&pki, address).await.is_err(),
+            "no handshake during total expiry or first issuance"
+        );
+        process.signal(nix::sys::signal::Signal::SIGINT);
+        assert!(process.wait().await.success());
+        drop(process);
+        ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+        let (mut process, address) = spawn(&config, state.path(), daemon_role).await;
+        ca.event("issued").await;
+        let mut tls = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(tls) = try_connect(&pki, address).await {
+                    break tls;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        page(&mut tls).await;
+        process.signal(nix::sys::signal::Signal::SIGINT);
+        assert!(process.wait().await.success());
+        drop(process);
+        ca.shutdown().await;
+    }
 }
