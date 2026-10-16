@@ -32,7 +32,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
@@ -136,5 +136,6 @@ mod tests {
         assert!(unhex("0").is_none());
         assert!(unhex("zz").is_none());
         assert!(unhex("é0").is_none());
+        assert!(unhex("+f").is_none());
     }
 }
