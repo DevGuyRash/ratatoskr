@@ -155,8 +155,11 @@ impl Endpoint {
                 recovery,
                 proof: EnrollmentProof::sign_ticket(ticket.id, device, key)?,
             };
-            ctx.tx
-                .put(kind::TICKET_PRESENTED, &ticket.id.0, &presentation)?;
+            ctx.tx.put(
+                kind::TICKET_PRESENTED,
+                &presentation.digest()?,
+                &presentation,
+            )?;
             Ok(presentation)
         })
         .await

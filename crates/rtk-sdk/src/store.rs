@@ -115,7 +115,7 @@ pub(crate) mod kind {
     pub const ENROLLMENT_TICKET: &str = "enrollment-ticket";
     /// Redeemed tickets: the digest of the claim that redeemed each and its approval.
     pub const TICKET_REDEEMED: &str = "ticket-redeemed";
-    /// Ticket presentations this device made and has not installed, by ticket ID.
+    /// Ticket presentations this device made and has not installed, by presentation digest.
     pub const TICKET_PRESENTED: &str = "ticket-presented";
     /// Certificates a recovery signer issued for this device, by principal, not yet installed.
     pub const RECOVERY_REQUESTED: &str = "recovery-requested";
