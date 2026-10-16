@@ -884,6 +884,24 @@ impl Replay<'_, '_> {
                 StatementState::Refused(IdentityError::Invalid("routine statement journaled"));
             return Ok(());
         }
+        // A statement a key of the set signed at or after the key's declared compromise is
+        // suspect and has no effect (§4.11). The key's binding no longer counts its signature
+        // in that range, so the signature is recognized by the key it names: marking a
+        // statement suspect only ever takes an effect away.
+        if statement.signatures.iter().any(|(signer, _)| {
+            self.set
+                .keys()
+                .iter()
+                .any(|key| key.id().ok().as_ref() == Some(signer))
+                && self
+                    .cx
+                    .suspect
+                    .iter()
+                    .any(|(key, since)| key == signer && sequenced_at >= *since)
+        }) {
+            self.statements[index].state = StatementState::Suspect;
+            return Ok(());
+        }
         let signers = match valid_controller_signers(
             &self.set,
             statement,
@@ -900,15 +918,6 @@ impl Replay<'_, '_> {
                 return Ok(());
             }
         };
-        if signers.iter().any(|signer| {
-            self.cx
-                .suspect
-                .iter()
-                .any(|(key, since)| key == signer && sequenced_at >= *since)
-        }) {
-            self.statements[index].state = StatementState::Suspect;
-            return Ok(());
-        }
         let snapshot = self.open_at(sequenced_at)?;
         let immediate =
             effective_without_window(&self.set, &statement.statement.body, signers.len());
