@@ -340,6 +340,52 @@ async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
     f.close().await;
 }
 
+/// Two andon commands reach the daemon together, before either has been applied at this endpoint
+/// (an operator's script, or two clients at once): each changes only the control it names, so
+/// neither overwrites the other, whichever the broker sequences first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn andon_controls_issued_together_both_take_effect() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let other = a.another_client();
+    let andon = |control| AndonRequest {
+        space: f.space,
+        scope: rtk_proto::AndonScope::Space,
+        control,
+        raised: true,
+    };
+    let (stop_request, pause_request) = (
+        andon(rtk_proto::AndonControl::StopExecution),
+        andon(rtk_proto::AndonControl::PauseDispatch),
+    );
+    let (stop, pause) = tokio::join!(a.call::<ops::Andon>(&stop_request), async {
+        other
+            .call::<ops::Andon>(&pause_request, std::time::Duration::from_secs(15))
+            .await
+            .unwrap()
+    });
+    reported(stop, Outcome::DurablyQueued);
+    reported(pause, Outcome::DurablyQueued);
+    let both = [(
+        rtk_sdk::AndonScope::Space,
+        rtk_sdk::Andon {
+            pause_dispatch: true,
+            stop_execution: true,
+        },
+    )];
+    until(async || {
+        for member in &f.members[..2] {
+            if member.endpoint().andons(f.space).await.unwrap() != both {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    a.close().await;
+    f.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_narrow_and_withdraw_sequence_only_derivative_rules() {
     let f = Fixture::new().await;
