@@ -174,7 +174,9 @@ async fn run_secret(backend: common::Backend) {
     // A burn in one of the caller's spaces is ordinary authority-feed content: every later
     // secret use still refreshes its authority from the feed (§8.5, §7.11).
     fixture.send_and_burn("burned before the secret use").await;
-    let command = "env; curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\" || exit 91; if curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$2/resource\" 2>/dev/null; then exit 92; fi; printf '\\nUNPINNED_REFUSED\\n'; sleep 2";
+    // The unpinned request prints the proxy's CONNECT status: a refusal by the sidecar, not a
+    // tool without a route.
+    let command = "env; curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\" || exit 91; printf '\\n'; if curl --fail --silent --show-error --write-out 'UNPINNED_CONNECT=%{http_connect}\\n' -H \"Authorization: Bearer $CREDENTIAL\" \"$2/resource\" 2>/dev/null; then exit 92; fi; sleep 2";
     let pinned = fixture.api.origin();
     let unpinned = fixture.other.origin();
     let arguments = [
@@ -243,7 +245,10 @@ async fn run_secret(backend: common::Backend) {
     let text = std::str::from_utf8(&capture).unwrap();
     assert!(text.contains("CREDENTIAL=rtk-placeholder-"));
     assert!(text.contains("{\"authorized\":true}"));
-    assert!(text.contains("UNPINNED_REFUSED"));
+    assert!(
+        text.contains("UNPINNED_CONNECT=403"),
+        "the sidecar refuses the unpinned origin at CONNECT: {text}"
+    );
     assert!(scanner.scan(&capture).is_empty());
     let view = completed(
         fixture
