@@ -125,11 +125,24 @@ fn apply_notice_payload(
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
         }
         rtk_broker::wire::Notice::Burn(burn) => {
-            if burn.space != annotation.space {
+            if burn.space != annotation.space || burn.seq >= annotation.seq {
                 return Err(Outcome::Malformed.into());
             }
-            // Hold further gateway disclosures immediately. Erasure itself still needs the
-            // independently validated tombstone/author proof supplied by apply_burn_feed.
+            if let Some(held) = crate::receive::message(ctx.tx, burn.space, burn.seq)?
+                && held.reference().header_digest != burn.header_digest
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            // §8.5 makes the authenticated sequencer's global burn apply to every member.
+            // Use the same controlled-copy and derivative erasure as the full burn feed.
+            crate::receive::apply_burn_notice(ctx, burn)?;
+            ctx.tx.put(
+                crate::store::kind::BURN,
+                &crate::store::seq_key(burn.space, burn.seq),
+                burn,
+            )?;
+            // Retain the pending marker: erasure alone does not attest full-tombstone
+            // integrity or a complete, fresh feed for subsequent gateway disclosures.
             ctx.tx.put(
                 "native-burn-pending",
                 &crate::store::seq_key(burn.space, burn.seq),

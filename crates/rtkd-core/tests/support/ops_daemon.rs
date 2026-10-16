@@ -27,10 +27,13 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start() -> Self {
+        Self::start_in(tempfile::tempdir().unwrap()).await
+    }
+
+    pub async fn start_in(state: tempfile::TempDir) -> Self {
         let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))
             .await
             .unwrap();
-        let state = tempfile::tempdir().unwrap();
         let (child, client, authorization, authorization_seed) =
             Self::launch(&binary, state.path());
         let mut fixture = Self {

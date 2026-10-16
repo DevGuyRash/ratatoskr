@@ -3,20 +3,23 @@
 mod common;
 
 use common::{Member, WAIT, eventually};
-use rtk_broker::wire::{Notice, NoticeDeliver};
+use rtk_broker::wire::{AuthorityAck, BurnSubmit, Notice, NoticeDeliver};
 use rtk_proto::{DeliveryAnnotation, Frame, FrameTransport, Signed, TransportError};
-use rtk_sdk::{BrokerClient, Connector};
-use rtk_types::{Generation, PrincipalId, RequestId, Seq, SpaceId, WakeLevel};
+use rtk_sdk::{BrokerClient, Connector, SessionBatch};
+use rtk_types::{Generation, HasOutcome, Outcome, PrincipalId, RequestId, Seq, SpaceId, WakeLevel};
 use tokio::sync::mpsc;
 
 struct InjectConnector<C> {
     inner: C,
     frames: Option<mpsc::Receiver<Frame>>,
+    acknowledge_burn: bool,
 }
 
 struct InjectTransport<T> {
     inner: T,
     frames: mpsc::Receiver<Frame>,
+    acknowledge_burn: bool,
+    reply: Option<Frame>,
 }
 
 impl<C: Connector> Connector for InjectConnector<C> {
@@ -28,7 +31,15 @@ impl<C: Connector> Connector for InjectConnector<C> {
             .take()
             .ok_or(rtk_types::Outcome::TargetUnavailable)?;
         let (inner, exporter) = self.inner.connect().await?;
-        Ok((InjectTransport { inner, frames }, exporter))
+        Ok((
+            InjectTransport {
+                inner,
+                frames,
+                acknowledge_burn: self.acknowledge_burn,
+                reply: None,
+            },
+            exporter,
+        ))
     }
 }
 
@@ -38,10 +49,33 @@ impl<T: FrameTransport> FrameTransport for InjectTransport<T> {
     }
 
     async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+        if self.acknowledge_burn && SessionBatch::is(&frame) {
+            let batch = SessionBatch::open(&frame).unwrap();
+            if let Some(burn) = batch.statement.frames.iter().find(|f| f.is::<BurnSubmit>()) {
+                // Model a committed request with a missing correlated notice. The underlying
+                // fixture still authenticates the session and sequences ordinary messages.
+                assert_eq!(batch.statement.frames.len(), 1);
+                assert!(self.reply.is_none());
+                self.reply = Some(
+                    Frame::wrap(
+                        burn.corr,
+                        &AuthorityAck {
+                            position: 1,
+                            deduplicated: false,
+                        },
+                    )
+                    .unwrap(),
+                );
+                return Ok(());
+            }
+        }
         self.inner.send(frame).await
     }
 
     async fn recv(&mut self) -> Result<Frame, TransportError> {
+        if let Some(reply) = self.reply.take() {
+            return Ok(reply);
+        }
         tokio::select! {
             Some(frame) = self.frames.recv() => Ok(frame),
             result = self.inner.recv() => result,
@@ -86,6 +120,7 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         InjectConnector {
             inner: broker.connector(),
             frames: Some(receiver),
+            acknowledge_burn: false,
         },
     );
     client.connected(WAIT).await.unwrap();
@@ -155,4 +190,108 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         "notices keep the original session live"
     );
     client.close().await;
+}
+
+async fn check_burn_correlation(header_matches: bool, authorization_matches: bool) {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 175, rtk_proto::PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let (frames, receiver) = mpsc::channel(8);
+    let client = BrokerClient::start(
+        member.endpoint.clone(),
+        InjectConnector {
+            inner: broker.connector(),
+            frames: Some(receiver),
+            acknowledge_burn: true,
+        },
+    );
+    client.connected(WAIT).await.unwrap();
+    let info = member.endpoint.space_info(space).await.unwrap();
+    let id = member
+        .endpoint
+        .send_text(space, info.main_thread, "burn correlation target".into())
+        .await
+        .unwrap();
+    assert_eq!(client.wait_accepted(id, WAIT).await.unwrap(), Seq(1));
+    let target = member.endpoint.sent_ref(id).await.unwrap();
+    let request = member.endpoint.request_burn(target).await.unwrap();
+    let mut header_digest = target.header_digest;
+    let mut authorization_ref = rtk_proto::BurnAuthorization::Explicit(request.clone())
+        .digest()
+        .unwrap();
+    if !authorization_matches {
+        authorization_ref[0] ^= 1;
+    }
+    if !header_matches {
+        let mut bytes = *header_digest.as_bytes();
+        bytes[0] ^= 1;
+        header_digest = rtk_types::HeaderDigest::from_bytes(bytes);
+    }
+    frames
+        .send(notice(
+            &pki,
+            space,
+            2,
+            Notice::Burn(rtk_proto::BurnNotice {
+                space,
+                seq: target.seq,
+                header_digest,
+                trigger_class: rtk_proto::BurnTriggerClass::Explicit,
+                authorization_ref,
+            }),
+        ))
+        .await
+        .unwrap();
+    // Establish that the signed notice was consumed before starting the request:
+    // there is no race in which a later, matching notice can hide a missing correlation check.
+    eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().cursor >= Seq(2)
+    })
+    .await;
+    let erasure = member.endpoint.erasure(target).await.unwrap();
+    if header_matches {
+        assert!(
+            matches!(erasure, rtk_sdk::Erasure::Burned | rtk_sdk::Erasure::Erased),
+            "a global notice erases proactively, before any read or local burn request"
+        );
+    } else {
+        assert_eq!(erasure, rtk_sdk::Erasure::Held);
+    }
+    let result = client.burn(request).await;
+    if header_matches && authorization_matches {
+        assert_eq!(result.unwrap().statement.seq, Seq(2));
+        assert_eq!(
+            member.endpoint.body(target).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+    } else {
+        assert_eq!(
+            result.unwrap_err().outcome(),
+            Outcome::OutcomeUnknown { reason: None }
+        );
+    }
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burn_does_not_accept_a_notice_for_another_authorization() {
+    check_burn_correlation(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burn_does_not_accept_a_notice_for_another_header() {
+    check_burn_correlation(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_session_burn_completes_after_its_correlated_notice() {
+    check_burn_correlation(true, true).await;
 }

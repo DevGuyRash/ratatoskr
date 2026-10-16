@@ -421,7 +421,8 @@ impl BrokerClient {
 
     /// Submit a signed burn request, then wait for its independently authenticated sequence
     /// annotation. The broker returns an authority-journal acknowledgment, not `Accepted`.
-    /// Only after both observations does this endpoint erase its controlled local copy.
+    /// Applying the global notice erases every endpoint's controlled copy. This call reports
+    /// completion only after both observations correlate to the request.
     pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_proto::SignedAnnotation> {
         let target = request.statement.target;
         let authorization = rtk_proto::BurnAuthorization::Explicit(request.clone()).digest()?;
