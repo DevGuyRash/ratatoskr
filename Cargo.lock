@@ -6151,6 +6151,7 @@ dependencies = [
  "rtk-env",
  "rtk-gateway",
  "rtk-identity",
+ "rtk-ipc",
  "rtk-kt",
  "rtk-labels",
  "rtk-links",

@@ -324,6 +324,9 @@ pub struct InboxPage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequestSubmitRequest {
+    /// Require evidence to remain independently reproducible through dispute closure (§8.4).
+    #[serde(default)]
+    pub independently_reproducible_evidence: bool,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<ThreadId>")]

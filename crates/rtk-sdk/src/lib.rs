@@ -73,6 +73,8 @@ pub mod services {
 }
 
 mod admission_key;
+mod acceptance;
+pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
 mod approval;
 mod archive;

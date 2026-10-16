@@ -319,6 +319,15 @@ pub(crate) fn apply_sequenced(
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::acceptance::CONTROL if !history_only => {
+                crate::acceptance::receive(
+                    ctx,
+                    message,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::space_management::LEAVE_CONTROL if !own && !history_only => {
                 crate::space_management::apply_leave(ctx, record, sender, bytes)?;
             }

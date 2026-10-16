@@ -1,0 +1,237 @@
+//! Retention controls exercised through the shipped daemon API (PRD §8.2–§8.7).
+#![cfg(unix)]
+#[path = "support/ops_daemon.rs"]
+mod support;
+use rtk_api::{dto::*, ops};
+use rtk_types::{DurationMs, Outcome, RequestId, RetentionClass, WakeLevel};
+use support::{Daemon, completed, outcome};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_attachment_retention_and_burn_survive_restart() {
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let space = up.solo.space;
+    let request = MessageSendRequest {
+        space,
+        thread: None,
+        text: "retention attachment proof".into(),
+        idempotency_key: RequestId::from_bytes([119; 16]),
+        reply_to: None,
+        quote: None,
+        mentions: vec![],
+        refs: vec![],
+        attachments: vec![AttachmentInput {
+            name: "proof.txt".into(),
+            media_type: "text/plain".into(),
+            source: AttachmentSource::Inline {
+                data: b"kept until burn".to_vec(),
+            },
+        }],
+        wake: WakeLevel::None,
+        wake_targets: vec![],
+        retention: Some(
+            RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1))).unwrap(),
+        ),
+        burn: None,
+        derivative_policy: None,
+    };
+    outcome(
+        daemon.call::<ops::MessageSend>(&request).await,
+        Outcome::DurablyQueued,
+    );
+    let search = SearchRequest {
+        space: Some(space),
+        query: request.text.clone(),
+        page: support::page(Some(space), 10),
+    };
+    let target = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let results = completed(daemon.call::<ops::MessageSearch>(&search).await);
+            if let Some(item) = results.items.first() {
+                break item.message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let attachment = AttachmentReadRequest {
+        message: target,
+        index: 0,
+        offset: 0,
+        length: 15,
+    };
+    assert_eq!(
+        completed(daemon.call::<ops::AttachmentRead>(&attachment).await).data,
+        b"kept until burn"
+    );
+    daemon.restart().await;
+    daemon.up().await;
+    assert_eq!(
+        completed(daemon.call::<ops::AttachmentRead>(&attachment).await).data,
+        b"kept until burn"
+    );
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space), 10))
+            .await,
+    )
+    .items[0]
+        .thread;
+    let request_id = RequestId::from_bytes([123; 16]);
+    completed(
+        daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: false,
+                space,
+                thread,
+                request: request_id,
+                operation: "send".into(),
+                args: serde_json::json!({"text":"accepted work"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(10)),
+                wake: WakeLevel::None,
+                targets: vec![],
+                idempotency_key: request_id,
+            })
+            .await,
+    );
+    let claim = completed(
+        daemon
+            .call::<ops::Claim>(&ClaimRequest {
+                space,
+                request: request_id,
+                generation: None,
+                lease: rtk_sdk::CLAIM_LEASE,
+            })
+            .await,
+    );
+    completed(
+        daemon
+            .call::<ops::Result>(&ResultRequest {
+                space,
+                generation: claim.generation,
+                result: ResultInput {
+                    request: request_id,
+                    status: rtk_proto::ResultStatus::Completed,
+                    output: serde_json::json!({"text":"accepted result"}),
+                },
+            })
+            .await,
+    );
+    let accepted = completed(
+        daemon
+            .call::<ops::Accept>(&AcceptRequest {
+                space,
+                request: request_id,
+                evidence: vec![EvidenceRef::Message(target)],
+            })
+            .await,
+    );
+    assert!(accepted.accepted);
+    completed(
+        daemon
+            .call::<ops::Burn>(&BurnRequest { message: target })
+            .await,
+    );
+    outcome(
+        daemon.call::<ops::AttachmentRead>(&attachment).await,
+        Outcome::TargetBurned,
+    );
+    daemon.restart().await;
+    daemon.up().await;
+    outcome(
+        daemon.call::<ops::AttachmentRead>(&attachment).await,
+        Outcome::TargetBurned,
+    );
+    assert!(
+        completed(
+            daemon
+                .call::<ops::RequestGet>(&RequestRef {
+                    space,
+                    request: request_id
+                })
+                .await
+        )
+        .accepted
+    );
+    daemon.stop();
+    let output = tokio::process::Command::new(&daemon.binary)
+        .arg("acceptance-evidence")
+        .arg("--state-dir")
+        .arg(daemon.state.path())
+        .arg("--space")
+        .arg(space.to_string())
+        .arg("--request")
+        .arg(request_id.to_string())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let evidence: rtk_sdk::AcceptanceView = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!evidence.evidence[0].available);
+    assert!(
+        evidence.evidence[0]
+            .attestation
+            .as_ref()
+            .unwrap()
+            .ends_with("; content no longer available.")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_acceptance_contract_refuses_evidence_that_expires_before_dispute_close() {
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let space = up.solo.space;
+    let threads = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space), 10))
+            .await,
+    );
+    let generation =
+        completed(daemon.call::<ops::SpaceGet>(&SpaceRequest { space }).await).policy_generation;
+    completed(
+        daemon
+            .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                space,
+                if_generation: generation,
+                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_mins(1)))
+                    .unwrap(),
+                allowed_triggers: vec![],
+                default_burn: None,
+                compact_tombstones: false,
+                force_mls_update: false,
+                reporting: true,
+                auditor: None,
+            })
+            .await,
+    );
+    outcome(
+        daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: true,
+                space,
+                thread: threads.items[0].thread,
+                request: RequestId::from_bytes([121; 16]),
+                operation: "send".into(),
+                args: serde_json::json!({"text":"evidence contract"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(1)),
+                wake: WakeLevel::None,
+                targets: vec![],
+                idempotency_key: RequestId::from_bytes([122; 16]),
+            })
+            .await,
+        Outcome::BurnConflictsAcceptanceContract,
+    );
+    daemon.stop();
+}

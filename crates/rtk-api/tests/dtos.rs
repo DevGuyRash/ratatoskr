@@ -79,6 +79,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         }));
     }
     assert_request(Request::RequestSubmit(RequestSubmitRequest {
+        independently_reproducible_evidence: false,
         space: message.space,
         thread: ThreadId::from_bytes([3; 16]),
         request: RequestId::from_bytes([4; 16]),

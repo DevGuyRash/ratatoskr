@@ -61,6 +61,16 @@ enum Command {
         platform: String,
     },
     ExtHost,
+    /// Show acceptance evidence, including the retained attestation after a content burn.
+    #[cfg(unix)]
+    AcceptanceEvidence {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        space: rtk_types::SpaceId,
+        #[arg(long)]
+        request: rtk_types::RequestId,
+    },
     /// Read the signed metadata-only audit stream from operator-owned broker state.
     AuditLog {
         #[arg(long)]
@@ -157,6 +167,22 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(unix)]
+        Command::AcceptanceEvidence {
+            state_dir,
+            space,
+            request,
+        } => runtime()?.block_on(async {
+            let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+            let evidence = endpoint
+                .endpoint()
+                .acceptance_evidence(space, request)
+                .await
+                .map_err(|e| Error::refused(e.outcome(), "acceptance evidence"))?;
+            endpoint.stop_monitoring().await;
+            serde_json::to_writer(std::io::stdout().lock(), &evidence)
+                .map_err(|_| Error::refused(Outcome::Failed, "acceptance evidence output"))
+        }),
         Command::AuditLog {
             database,
             space,
