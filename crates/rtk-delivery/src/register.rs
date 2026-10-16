@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use rtk_types::{Outcome, Seq};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{DeliveryError, Result};
 
@@ -19,7 +19,7 @@ pub struct RegisterVersion {
 
 /// In latest-only mode the replacement schedules a burn of the old write. Until the burn
 /// decision arrives it remains a valid fallback, as required by §6.13.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegisterHistory {
     All,
     LatestOnly(rtk_types::BurnTrigger),
@@ -69,10 +69,6 @@ impl Register {
         self.history.values().rev().find(|version| !version.burned)
     }
 
-    fn cas_current(&self) -> Option<&RegisterVersion> {
-        self.history.values().next_back()
-    }
-
     /// All versions in sequence order.
     pub fn history(&self) -> impl Iterator<Item = &RegisterVersion> {
         self.history.values()
@@ -93,14 +89,13 @@ impl Register {
         {
             return Err(DeliveryError::Outcome(Outcome::CasConflict));
         }
-        if if_seq.is_some_and(|expected| {
-            self.cas_current()
-                .is_none_or(|current| current.seq != expected)
-        }) {
+        if if_seq
+            .is_some_and(|expected| self.current().is_none_or(|current| current.seq != expected))
+        {
             return Err(DeliveryError::Outcome(Outcome::CasConflict));
         }
         if let RegisterHistory::LatestOnly(trigger) = self.mode
-            && let Some(prior) = self.cas_current()
+            && let Some(prior) = self.current()
         {
             self.replacement_burns.insert(prior.seq, trigger);
         }

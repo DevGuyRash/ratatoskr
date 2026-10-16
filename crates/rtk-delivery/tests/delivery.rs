@@ -308,12 +308,15 @@ fn registers_cas_burn_fallback_latest_only_and_spend_limits() {
     assert_eq!(register.replacement_burns().count(), 1);
     register.burn(Seq(2)).unwrap();
     assert_eq!(register.current().unwrap().seq, Seq(1));
+    // §6.13: the live fallback, not a burned newer historical write, is the CAS target.
+    assert_eq!(register.write(Seq(3), vec![3], Some(Seq(2))).unwrap_err().outcome(), Outcome::CasConflict);
+    register.write(Seq(3), vec![3], Some(Seq(1))).unwrap();
 
     let mut before = Register::new("deterministic");
     before.write(Seq(1), vec![1], None).unwrap();
     before.burn(Seq(1)).unwrap();
-    before.write(Seq(2), vec![2], Some(Seq(1))).unwrap();
-    assert_eq!(before.current().unwrap().seq, Seq(2));
+    assert_eq!(before.write(Seq(2), vec![2], Some(Seq(1))).unwrap_err().outcome(), Outcome::CasConflict);
+    assert!(before.current().is_none());
     let mut after = Register::new("deterministic");
     after.write(Seq(1), vec![1], None).unwrap();
     after.write(Seq(2), vec![2], Some(Seq(1))).unwrap();
