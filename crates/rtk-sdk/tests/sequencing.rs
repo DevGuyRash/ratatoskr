@@ -196,6 +196,9 @@ async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_case<P, 
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    // Isolate the Welcome's cursor from subsequent live deliveries. Accepting it may make
+    // later broker traffic receivable before the caller reads the installed space state.
+    b.close().await;
 
     // Moving the position (to make every later delivery look already processed) breaks the
     // broker's signature over it: the Welcome is discarded unprocessed.
@@ -214,7 +217,6 @@ async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_case<P, 
         welcome.commit.statement.seq
     );
     a.close().await;
-    b.close().await;
 }
 
 async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_case<P, J>(
