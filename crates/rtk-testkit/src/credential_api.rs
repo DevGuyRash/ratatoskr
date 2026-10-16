@@ -4,7 +4,7 @@ use crate::{TestCa, https::HttpsServer};
 use axum::{
     Router,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri},
     routing::get,
 };
 use std::sync::{
@@ -32,6 +32,7 @@ impl CredentialApi {
         let router = Router::new()
             .route("/resource", get(resource))
             .route("/resource/echo", get(echo))
+            .route("/examplebucket/{key}", get(s3_object))
             .with_state(state.clone());
         Self {
             server: HttpsServer::start(ca, router).await,
@@ -66,6 +67,80 @@ async fn resource(
         state.refused.fetch_add(1, Ordering::SeqCst);
         (StatusCode::UNAUTHORIZED, "credential-refused")
     }
+}
+
+/// The access-key ID the S3 route expects, signing with the expected value as the secret key.
+pub const S3_ACCESS_KEY: &str = "RTKTESTACCESSKEY";
+
+/// A path-style S3 object that answers only an AWS SigV4 request signed with the expected
+/// value as the secret access key: it recomputes the signature over what it received.
+async fn s3_object(
+    State(state): State<Arc<ApiState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> (StatusCode, &'static str) {
+    if sigv4_valid(&state.expected, &method, &uri, &headers) {
+        state.authorized.fetch_add(1, Ordering::SeqCst);
+        (StatusCode::OK, "{\"object\":\"signed\"}")
+    } else {
+        state.refused.fetch_add(1, Ordering::SeqCst);
+        (StatusCode::FORBIDDEN, "signature-refused")
+    }
+}
+fn sigv4_valid(secret: &[u8], method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let Some(authorization) = header("authorization") else {
+        return false;
+    };
+    let Some(fields) = authorization.strip_prefix("AWS4-HMAC-SHA256 ") else {
+        return false;
+    };
+    let field = |name: &str| {
+        fields
+            .split(", ")
+            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+    };
+    let (Some(credential), Some(signed), Some(signature), Some(date)) = (
+        field("Credential"),
+        field("SignedHeaders"),
+        field("Signature"),
+        header("x-amz-date"),
+    ) else {
+        return false;
+    };
+    let Some((access, scope)) = credential.split_once('/') else {
+        return false;
+    };
+    let parts: Vec<&str> = scope.split('/').collect();
+    let [day, region, service, "aws4_request"] = parts[..] else {
+        return false;
+    };
+    let mut canonical = format!("{method}\n{}\n{}\n", uri.path(), uri.query().unwrap_or(""));
+    for name in signed.split(';') {
+        let Some(value) = header(name) else {
+            return false;
+        };
+        canonical.push_str(&format!("{name}:{}\n", value.trim()));
+    }
+    canonical.push_str(&format!(
+        "\n{signed}\n{}",
+        header("x-amz-content-sha256").unwrap_or("")
+    ));
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+        hex(&rtk_crypto::sha256(canonical.as_bytes()))
+    );
+    let mut key = Zeroizing::new(b"AWS4".to_vec());
+    key.extend_from_slice(secret);
+    let mut key = Zeroizing::new(rtk_crypto::hmac_sha256(&key, day.as_bytes()));
+    for part in [region, service, "aws4_request"] {
+        key = Zeroizing::new(rtk_crypto::hmac_sha256(&*key, part.as_bytes()));
+    }
+    access == S3_ACCESS_KEY
+        && signed.split(';').any(|name| name == "host")
+        && signature == hex(&rtk_crypto::hmac_sha256(&*key, to_sign.as_bytes()))
 }
 
 /// A destination that reflects the credential transformed (its bytes reversed), which no
