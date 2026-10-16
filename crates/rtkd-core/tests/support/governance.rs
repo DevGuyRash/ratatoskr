@@ -62,7 +62,11 @@ pub struct Fixture {
 }
 impl Fixture {
     pub async fn new() -> Self {
-        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        Self::with_members(3).await
+    }
+    /// The fixture with `count` member daemons (at least two), the first two in its space.
+    pub async fn with_members(count: usize) -> Self {
+        let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
         drop(a);

@@ -2608,6 +2608,83 @@ async fn a_principal_without_a_controller_set_sees_and_vetoes_its_re_issuance() 
     f.close().await;
 }
 
+/// PRD §4.6, §12.9: a principal that lost every device has none left to broadcast its
+/// re-issuance. Its identity authority relays the event into the space it shares with the
+/// principal as soon as it is proposed, and a member there carries it on into another space of
+/// the principal the authority is not in: before any device of the principal is readmitted and
+/// while the window runs, the members of both spaces see it and withhold the principal's
+/// high-risk rights, through ordinary maintenance that holds no authority key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
+    use rtk_crypto::X25519Secret;
+    let mut f = Fixture::with_members(4).await;
+    let (target, device) = (f.members[1].principal(), f.members[1].device());
+    // The authority's space holds the target and a member; the member's own space holds the
+    // target and a fourth principal, not the authority.
+    admit(
+        &f.members[0],
+        &f.members[2],
+        f.space,
+        f.members[2].principal(),
+    )
+    .await;
+    let other = f.members[2]
+        .endpoint()
+        .create_space(
+            f.members[2]
+                .release_template(rtk_policy::SpaceTemplate::Team)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    f.members[2].publish_space(other).await.unwrap();
+    admit(&f.members[2], &f.members[1], other, target).await;
+    admit(
+        &f.members[2],
+        &f.members[3],
+        other,
+        f.members[3].principal(),
+    )
+    .await;
+
+    // Every device of the target is lost.
+    let placeholder = f.members[0].clone();
+    drop(std::mem::replace(&mut f.members[1], placeholder));
+
+    // The authority re-issues it.
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let operator = X25519Secret::generate(&mut rand_core::OsRng);
+    api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal: target,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        }))
+        .await,
+    );
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    for member in [&f.members[2], &f.members[3]] {
+        let client = member.sequencer().await.unwrap();
+        until(async || {
+            let _ = rtkd_core::identity::maintain_with(member.endpoint(), &client, None).await;
+            member
+                .endpoint()
+                .high_risk_withheld(target, device)
+                .await
+                .unwrap()
+        })
+        .await;
+        let state = member.endpoint().identity_events(target).await.unwrap();
+        assert!(matches!(
+            state.recoveries.as_slice(),
+            [record] if matches!(record.state, rtk_identity::RecoveryState::WindowOpen { .. })
+        ));
+    }
+    a.close().await;
+    f.close().await;
+}
+
 /// Send `text` in `space` through a daemon's local API.
 async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
     reported(

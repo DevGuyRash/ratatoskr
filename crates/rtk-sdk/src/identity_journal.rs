@@ -17,6 +17,14 @@
 //! while an event's window is open carries the event there. Members of those spaces record the
 //! notices of other principals, so they see the event and, for a recovery, withhold the
 //! recovered principal's high-risk rights until its window closes.
+//!
+//! A principal that lost every device has none left to broadcast its recovery or re-issuance.
+//! Its identity authority, which journals a re-issuance and reads the journals of the principals
+//! it certified, relays each such event whose window is open into its own spaces the principal
+//! belongs to, and a member that receives a relayed event carries it on into its other spaces
+//! the principal belongs to; each relays an event into a space once, and never into the space it
+//! arrived in. A relayed notice is accepted only as a recovery event of a principal of the space
+//! it arrives in, authenticated by its journal receipt and its own signatures.
 
 use rtk_broker::wire::{
     AuthorityAccess, IdentityLogRead, IdentityReceipt, IdentitySequenced, IdentitySubmit,
@@ -469,12 +477,23 @@ pub(crate) fn broadcast(ctx: &mut Ctx<'_>, name: &str, body: &[u8]) -> Result<()
 /// principal belongs to when it is proposed (§12.9), whichever path brought it to this device.
 /// The space it arrived in already holds it.
 fn deliver(ctx: &mut Ctx<'_>, notice: &IdentityNotice, arrived_in: Option<SpaceId>) -> Result<()> {
+    let spaces = crate::space::all(ctx.tx)?;
+    deliver_into(ctx, notice, arrived_in, spaces)
+}
+
+/// [`deliver`] into `spaces` only: each operational one the event has not reached from here.
+fn deliver_into(
+    ctx: &mut Ctx<'_>,
+    notice: &IdentityNotice,
+    arrived_in: Option<SpaceId>,
+    spaces: Vec<crate::space::SpaceRecord>,
+) -> Result<()> {
     let event = position_key(
         notice.receipt.statement.principal,
         notice.receipt.statement.position,
     );
     let mut body = None;
-    for record in crate::space::all(ctx.tx)? {
+    for record in spaces {
         if !record.is_operational() {
             continue;
         }
@@ -523,6 +542,44 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
             .get::<IdentityNotice>(kind::IDENTITY_JOURNAL, &position_key(principal, position))?
         {
             deliver(ctx, &notice, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `principal` has a device in the membership of `space`, as this device's group state
+/// holds it.
+fn belongs(ctx: &mut Ctx<'_>, space: SpaceId, principal: PrincipalId) -> bool {
+    crate::space::roster(ctx, space)
+        .is_ok_and(|roster| roster.iter().any(|member| member.principal == principal))
+}
+
+/// Relay the recovery and re-issuance events of `principal`, another principal than this
+/// endpoint's own, whose window is open into each operational space of this device that
+/// `principal` belongs to and the event has not reached from here (§4.6, §12.9): the principal
+/// may have no device left to broadcast them. The space a relayed notice `arrived_in` already
+/// holds it.
+fn relay(ctx: &mut Ctx<'_>, principal: PrincipalId, arrived_in: Option<SpaceId>) -> Result<()> {
+    let open: Vec<u64> = held_recoveries(ctx.tx, &ctx.inner.trust, ctx.now, principal)?
+        .into_iter()
+        .filter(|record| matches!(record.state, RecoveryState::WindowOpen { .. }))
+        .map(|record| record.position)
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let mut spaces = Vec::new();
+    for record in crate::space::all(ctx.tx)? {
+        if record.is_operational() && belongs(ctx, record.space, principal) {
+            spaces.push(record);
+        }
+    }
+    for position in open {
+        if let Some(notice) = ctx
+            .tx
+            .get::<IdentityNotice>(kind::IDENTITY_NOTICE, &position_key(principal, position))?
+        {
+            deliver_into(ctx, &notice, arrived_in, spaces.clone())?;
         }
     }
     Ok(())
@@ -655,12 +712,21 @@ pub(crate) fn receive(
     bytes: &[u8],
 ) -> Result<()> {
     let notice: IdentityNotice = rtk_codec::from_slice_with_limits(bytes, NOTICE_LIMITS)?;
-    verify(ctx, &notice)?;
-    // Only a principal's own devices broadcast its identity events.
-    if notice.receipt.statement.principal != sender {
+    let event = verify(ctx, &notice)?;
+    let principal = notice.receipt.statement.principal;
+    // A principal's own devices broadcast its identity events. Another member relays only a
+    // recovery or re-issuance event, which carries its own authority, of a principal of this
+    // space: the principal may have no device left to broadcast it.
+    let relayed = principal != sender;
+    if relayed
+        && !(matches!(
+            event,
+            IdentityEvent::Record(IdentityRecord::Recovery { .. })
+        ) && belongs(ctx, space, principal))
+    {
         return Err(Outcome::PolicyDenied.into());
     }
-    if sender == ctx.principal()? {
+    if principal == ctx.principal()? {
         if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
             learn(ctx, &notice.event)?;
             settle(ctx)?;
@@ -671,6 +737,17 @@ pub(crate) fn receive(
     }
     if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
         learn(ctx, &notice.event)?;
+    }
+    // The space it arrived in holds it; a relayed event is carried on into this device's other
+    // spaces the principal belongs to.
+    let key = [
+        position_key(principal, notice.receipt.statement.position).as_slice(),
+        space.as_bytes(),
+    ]
+    .concat();
+    ctx.tx.put(kind::IDENTITY_DELIVERED, &key, &())?;
+    if relayed {
+        relay(ctx, principal, Some(space))?;
     }
     Ok(())
 }
@@ -1018,8 +1095,10 @@ impl Endpoint {
     /// As the org identity authority of `access`'s principal, another principal than this
     /// endpoint's own: read that principal's identity journal under the access and record what
     /// it holds, as a member records a principal's broadcast notices, with every device-set
-    /// change applied to this endpoint's view of the principal (§4.1, §4.6). Returns the journal
-    /// position read through, which a KT publication for the principal reflects.
+    /// change applied to this endpoint's view of the principal (§4.1, §4.6), and relay its open
+    /// recovery and re-issuance events into this endpoint's spaces the principal belongs to.
+    /// Returns the journal position read through, which a KT publication for the principal
+    /// reflects.
     pub async fn authority_sync(
         &self,
         client: &BrokerClient,
@@ -1066,6 +1145,9 @@ impl Endpoint {
                         learn(ctx, &notice.event)?;
                     }
                 }
+                // The principal may have no device left to broadcast a recovery or re-issuance:
+                // its authority carries each open one into its own spaces the principal is in.
+                relay(ctx, principal, None)?;
                 ctx.tx
                     .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &page.through)
             })
@@ -1124,7 +1206,8 @@ impl Endpoint {
             if record(ctx.tx, kind::IDENTITY_NOTICE, &held)? {
                 learn(ctx, &held.event)?;
             }
-            Ok(())
+            // Broadcast when it is proposed (§12.9), also where the principal has no device left.
+            relay(ctx, principal, None)
         })
         .await?;
         Ok(notice)
