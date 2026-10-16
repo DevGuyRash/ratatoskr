@@ -558,6 +558,7 @@ where
         scope: Scope,
         from: u64,
     ) -> BrokerResult<Vec<rtk_proto::Signed<rtk_retention::audit::AuditRecord>>> {
+        crate::audit::collect(&self.shared).await?;
         let audit = self.shared.audit.clone();
         crate::space::run_compute(&self.shared, move || audit.read(scope, from, 256)).await
     }
