@@ -7,9 +7,10 @@ use rtk_proto::{Frame, SendMessage};
 use rtk_types::{HasOutcome, Outcome};
 
 pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
-const JOIN_RETRY: &str = "native-broker-join-retry";
-const MAX_JOIN_RETRIES: u8 = 3;
-const MAX_PENDING_JOINS: usize = 64;
+// Keep the persisted retry key used by earlier admission-only builds.
+const NOTICE_RETRY: &str = "native-broker-join-retry";
+const MAX_NOTICE_RETRIES: u8 = 3;
+const MAX_PENDING_NOTICES: usize = 64;
 
 pub(crate) async fn outbox_frame(
     endpoint: &Endpoint,
@@ -101,7 +102,7 @@ pub(crate) fn apply_notice(
         return Err(Outcome::PolicyDenied.into());
     }
     // A notice's sealed payload is untrusted airlock data. Roll back item failures without
-    // blocking the authenticated log; retain transient join failures for bounded retry.
+    // blocking the authenticated log; retain transient admission and burn failures for retry.
     ctx.tx.raw().execute_batch("SAVEPOINT rtk_notice")?;
     match apply_notice_payload(ctx, &notice) {
         Ok(()) => ctx.tx.raw().execute_batch("RELEASE rtk_notice")?,
@@ -117,32 +118,37 @@ pub(crate) fn apply_notice(
             }
             let outcome = error.outcome();
             if outcome == Outcome::PolicyInputStale
-                && matches!(notice.notice, rtk_broker::wire::Notice::JoinRequest { .. })
-                && ctx.tx.scan::<u8>(JOIN_RETRY, &[])?.len() < MAX_PENDING_JOINS
+                && matches!(
+                    notice.notice,
+                    rtk_broker::wire::Notice::JoinRequest { .. }
+                        | rtk_broker::wire::Notice::Burn(_)
+                )
+                && ctx.tx.scan::<u8>(NOTICE_RETRY, &[])?.len() < MAX_PENDING_NOTICES
             {
-                ctx.tx.put(JOIN_RETRY, &key, &0u8)?;
+                ctx.tx.put(NOTICE_RETRY, &key, &0u8)?;
             }
         }
     }
     ctx.tx.put("native-broker-notice", &key, &notice)
 }
 
-/// Retry transient admission failures when feeds or identity facts change (§5.1, §13.9).
+/// Retry transient admission and burn failures when feeds or identity facts change
+/// (§5.1, §8.5–§8.6, §13.9).
 /// The original notice is already durable; at most 64 wait, each for three further attempts.
-pub(crate) fn retry_join_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
-    for (key, attempts) in ctx.tx.scan::<u8>(JOIN_RETRY, &[])? {
+pub(crate) fn retry_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
+    for (key, attempts) in ctx.tx.scan::<u8>(NOTICE_RETRY, &[])? {
         let Some(notice) = ctx
             .tx
             .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
         else {
-            ctx.tx.delete(JOIN_RETRY, &key)?;
+            ctx.tx.delete(NOTICE_RETRY, &key)?;
             continue;
         };
         ctx.tx.raw().execute_batch("SAVEPOINT rtk_notice_retry")?;
         match apply_notice_payload(ctx, &notice) {
             Ok(()) => {
                 ctx.tx.raw().execute_batch("RELEASE rtk_notice_retry")?;
-                ctx.tx.delete(JOIN_RETRY, &key)?;
+                ctx.tx.delete(NOTICE_RETRY, &key)?;
             }
             Err(error) => {
                 ctx.tx
@@ -152,10 +158,13 @@ pub(crate) fn retry_join_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<(
                     return Err(error);
                 }
                 let attempts = attempts.saturating_add(1);
-                if error.outcome() == Outcome::PolicyInputStale && attempts < MAX_JOIN_RETRIES {
-                    ctx.tx.put(JOIN_RETRY, &key, &attempts)?;
+                if let SdkError::Retention(rtk_retention::Error::Contradicted(reason)) = &error {
+                    crate::space::contradict_with(ctx, notice.annotation.statement.space, reason)?;
+                }
+                if error.outcome() == Outcome::PolicyInputStale && attempts < MAX_NOTICE_RETRIES {
+                    ctx.tx.put(NOTICE_RETRY, &key, &attempts)?;
                 } else {
-                    ctx.tx.delete(JOIN_RETRY, &key)?;
+                    ctx.tx.delete(NOTICE_RETRY, &key)?;
                 }
             }
         }

@@ -811,3 +811,128 @@ async fn recipient_notice_erases_proactively_without_queuing_an_epoch_update() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burn_notices_retry_unknown_devices_but_exhaust_after_three_refreshes() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 186, rtk_proto::PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 187, rtk_proto::PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut notices = Vec::new();
+    let mut targets = Vec::new();
+    for i in 0..2 {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, format!("retry burn {i}"))
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let target = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.history_entry(target).await.unwrap().is_some()
+        })
+        .await;
+        targets.push(target);
+    }
+    // No session or feed can erase these copies while only notice retries are exercised.
+    a.close().await;
+    b.close().await;
+    let last = bob.endpoint.space_info(space).await.unwrap().cursor.0;
+    for (i, target) in targets.iter().enumerate() {
+        let device = alice.link_device(&pki, 188 + i as u64).await;
+        let delivery = broker
+            .log(space)
+            .await
+            .into_iter()
+            .find(|d| d.annotation.statement.message_ref() == *target)
+            .unwrap();
+        let request = Signed::sign(
+            rtk_proto::BurnRequest {
+                target: *target,
+                requester: device.device,
+                requested_at: pki.now(),
+            },
+            &device
+                .keystore
+                .signing_key(rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let tombstone = Signed::sign(
+            rtk_proto::Tombstone {
+                seq: target.seq,
+                signed_header: delivery.header,
+                burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+                time: pki.now(),
+            },
+            &pki.broker,
+        )
+        .unwrap();
+        let mut delivered: NoticeDeliver = notice(
+            &pki,
+            space,
+            last + i as u64 + 1,
+            Notice::Burn(tombstone.statement.notice().unwrap()),
+        )
+        .open()
+        .unwrap();
+        delivered.annotation.statement.epoch = bob.endpoint.space_info(space).await.unwrap().epoch;
+        delivered.annotation = Signed::sign(delivered.annotation.statement, &pki.broker).unwrap();
+        delivered.burn_proof = Some(Box::new((tombstone, delivery.annotation)));
+        bob.endpoint
+            .apply_initial_broker_notice(delivered.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            bob.endpoint.erasure(*target).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+        assert_eq!(
+            bob.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+        if i == 1 {
+            for position in 2..=4 {
+                bob.endpoint.apply_feeds(pki.feeds(position)).await.unwrap();
+            }
+        }
+        bob.endpoint
+            .record_principal(alice.facts.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            bob.endpoint.erasure(*target).await.unwrap(),
+            if i == 0 {
+                rtk_sdk::Erasure::Burned
+            } else {
+                rtk_sdk::Erasure::Held
+            }
+        );
+        notices.push(delivered);
+    }
+    assert!(bob.endpoint.outbox_batch(128).await.unwrap().is_empty());
+    // Exhaustion drops only the retry work; a later valid notice still applies normally.
+    let mut later = notices.pop().unwrap();
+    later.annotation.statement.seq = Seq(last + 3);
+    later.annotation = Signed::sign(later.annotation.statement, &pki.broker).unwrap();
+    bob.endpoint
+        .apply_initial_broker_notice(later)
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint.erasure(targets[1]).await.unwrap(),
+        rtk_sdk::Erasure::Burned
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        Seq(last + 3)
+    );
+}
