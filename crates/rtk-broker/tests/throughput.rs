@@ -35,17 +35,52 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
             vec![warmup.to_vec()]
         );
     }
+    // Release the other five recipients as explicit pages after the burst. Websocket task
+    // arrival times do not promise a particular number of actor batches (§15.2). Keeping
+    // those handoffs queued gives this write-amplification check a deterministic worst case:
+    // 20 sends + at most 20 live sender decisions + five recipient pages = 45 commits.
+    // It still checks all 120 deliveries against the original 60-commit budget, and fails
+    // if a page regresses to committing each message separately.
+    let mut readers = Vec::new();
+    for client in recipients {
+        let identity = client.id.clone();
+        client.close().await;
+        let mut reader = Https::new(broker.addr, &env.ca);
+        reader.establish(&identity).await.unwrap();
+        readers.push(reader);
+    }
     let commits = wal::Commits::new(&env);
     let before = commits.count();
     for index in 0..20 {
         send_text(&mut owner, space, 1, &[index]).await;
     }
-    for client in recipients.iter_mut().chain(std::iter::once(&mut owner)) {
-        let got = items_through(client, added + 21, WAIT).await;
+    let got = items_through(&mut owner, added + 21, WAIT).await;
+    assert_eq!(
+        got.iter().filter_map(Item::body).collect::<Vec<_>>(),
+        (0..20).map(|n| vec![n]).collect::<Vec<_>>()
+    );
+    for reader in readers {
+        let got = reader
+            .frames(vec![
+                Frame::wrap(
+                    1,
+                    &CursorRead {
+                        space,
+                        after: Seq(added + 1),
+                        max: 20,
+                    },
+                )
+                .unwrap(),
+            ])
+            .await;
         assert_eq!(
-            got.iter().filter_map(Item::body).collect::<Vec<_>>(),
+            got.iter()
+                .filter_map(Item::from_frame)
+                .filter_map(|item| item.body())
+                .collect::<Vec<_>>(),
             (0..20).map(|n| vec![n]).collect::<Vec<_>>()
         );
+        assert!(got.iter().any(|frame| frame.open::<CursorEnd>().is_ok()));
     }
     let batches = commits.count() - before;
     eprintln!(
@@ -57,9 +92,6 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
         "send plus grouped delivery decisions: {batches} batches"
     );
     drop(commits);
-    for client in recipients {
-        client.close().await;
-    }
     owner.close().await;
     broker.stop().await;
 }
