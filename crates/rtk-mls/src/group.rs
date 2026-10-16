@@ -465,6 +465,52 @@ impl Group {
             .to_bytes()
             .map_err(|_| Error::Malformed)
     }
+    /// Rotate this device's own leaf to its new key (§4.5): a self-update whose update path
+    /// installs `certificate` (this device's certificate naming the new key, admitted by the
+    /// device itself) with the signer `next`, in a commit signed with the current key `signer`
+    /// (members verify a commit against the committer's leaf before it). The header is signed
+    /// with the current key too.
+    pub fn rotate_signer<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        next: &DeviceSigner,
+        certificate: &DeviceCertificate,
+        header: &SignedHeader,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut group = self.operational(p, v)?;
+        let own = self.own(&group, signer, v)?;
+        if certificate.device_key == own.device_key
+            || *certificate
+                != (DeviceCertificate {
+                    device_key: certificate.device_key,
+                    admitted_by: rtk_proto::Admitter::Device(own.device),
+                    ..own.clone()
+                })
+        {
+            return Err(Error::Credential);
+        }
+        group.set_aad(self.header(header, &own)?);
+        let params = LeafNodeParameters::builder()
+            .with_capabilities(policy::capabilities())
+            .with_extensions(policy::leaf_extensions(v.supported)?)
+            .build();
+        group
+            .self_update_with_new_signer(
+                p,
+                signer,
+                NewSignerBundle {
+                    signer: next,
+                    credential_with_key: next.credential(certificate)?,
+                },
+                params,
+            )
+            .map_err(|_| Error::Protocol("rotate signer"))?
+            .into_commit()
+            .to_bytes()
+            .map_err(|_| Error::Malformed)
+    }
     pub fn update_policy<K: MlsKv>(
         &self,
         p: &Provider<'_, K>,
