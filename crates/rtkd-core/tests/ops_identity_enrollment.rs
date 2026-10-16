@@ -856,3 +856,105 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
     drop(d_runtime);
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+
+    // A prospective device starts with the org's public trust only: no key of the org.
+    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let principal = grant.ticket.principal.unwrap();
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &open(&native, &grant), presentation),
+        }))
+        .await,
+    )
+    .approval
+    .unwrap();
+    let controllers = approval
+        .decode()
+        .unwrap()
+        .credential
+        .statement
+        .controller_set
+        .unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    d_runtime
+        .endpoint()
+        .record_posture(posture(
+            &f,
+            principal,
+            d_runtime.device(),
+            &controllers,
+            d_runtime.endpoint().now(),
+        ))
+        .await
+        .unwrap();
+
+    // That device links a second one in a ceremony on its separated channel. It holds no
+    // authority key, so it cannot publish the grown device set itself: it journals the change.
+    let (e_dir, e_runtime) = new_device(&f).await;
+    let e = api::Api::start(e_dir.path(), e_runtime.clone()).await;
+    let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        e.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let approve = enroll(EnrollLink::Approve { invitation, offer });
+    let proposal = proposed(
+        d.call::<ops::Enroll>(&approve).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&d, d_runtime.endpoint(), &d_key, proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
+        .approval
+        .unwrap()
+        .decode()
+        .unwrap()
+        .certificate
+        .statement;
+    assert!(!kt_devices(&f, principal).await.contains(&linked));
+
+    // The org's identity authority reads the principal's journal and publishes the change.
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    assert!(kt_devices(&f, principal).await.contains(&linked));
+    e.close().await;
+    d.close().await;
+    a.close().await;
+    drop((d_runtime, e_runtime));
+    f.close().await;
+}

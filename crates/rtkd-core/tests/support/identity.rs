@@ -28,15 +28,11 @@ pub fn reported<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
     );
 }
 
-/// A daemon state directory provisioned for the fixture's org and broker, as a new device of
-/// an existing principal starts out: it holds the org's public trust and no space.
+/// A daemon state directory provisioned for the fixture's org and broker, as a prospective
+/// device starts out: it holds the org's public trust only (no org key), no identity and no
+/// space.
 pub async fn new_device(f: &Fixture) -> (tempfile::TempDir, Arc<EndpointRuntime>) {
     let dir = tempfile::tempdir().unwrap();
-    let store = support::keys(dir.path());
-    for (name, key) in &f.shared_keys {
-        store.put_signing_key(name, key).unwrap();
-    }
-    drop(store);
     let anchor = f.members[0].broker_anchor().await.unwrap();
     std::fs::write(dir.path().join("daemon.org"), anchor.org.as_bytes()).unwrap();
     let broker = f.dirs[0].path().join("broker");

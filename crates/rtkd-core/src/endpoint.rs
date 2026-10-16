@@ -185,7 +185,12 @@ impl EndpointRuntime {
         )
         .await
         .map_err(domain)?;
-        if endpoint.identity().await.is_err() {
+        // A device provisioned for a remote org holds that org's public trust, not its keys: it
+        // waits to be enrolled there (a ticket, a link, a recovery) instead of enrolling itself.
+        let own_org = remote
+            .as_ref()
+            .is_none_or(|provision| provision.anchor.root == root.verifying_key());
+        if own_org && endpoint.identity().await.is_err() {
             let principal = PrincipalId::from_bytes(
                 rtk_crypto::sha256(endpoint.device().as_bytes())[..16]
                     .try_into()
@@ -252,24 +257,26 @@ impl EndpointRuntime {
                 .await
                 .map_err(domain)?;
         }
-        let identity = endpoint.identity().await.map_err(domain)?;
         let bootstrap_root = remote
             .as_ref()
             .map_or(root.verifying_key(), |provision| provision.anchor.root);
-        let bootstrap = PublicBootstrap {
-            identity: identity.clone(),
-            anchor: rtk_sdk::local_broker::TrustAnchor {
-                org: identity.credential.statement.org,
-                root: bootstrap_root,
-                authorities: vec![identity.authority.clone()],
-                namespace: None,
-                probationary: false,
-            },
-        };
-        std::fs::write(
-            state_dir.join("endpoint-bootstrap.rce"),
-            rtk_codec::to_vec(&bootstrap).map_err(|_| Error::malformed("endpoint bootstrap"))?,
-        )?;
+        if let Ok(identity) = endpoint.identity().await {
+            let bootstrap = PublicBootstrap {
+                identity: identity.clone(),
+                anchor: rtk_sdk::local_broker::TrustAnchor {
+                    org: identity.credential.statement.org,
+                    root: bootstrap_root,
+                    authorities: vec![identity.authority.clone()],
+                    namespace: None,
+                    probationary: false,
+                },
+            };
+            std::fs::write(
+                state_dir.join("endpoint-bootstrap.rce"),
+                rtk_codec::to_vec(&bootstrap)
+                    .map_err(|_| Error::malformed("endpoint bootstrap"))?,
+            )?;
+        }
         let mut runtime = Self::from_endpoint(
             endpoint,
             release,
@@ -291,9 +298,19 @@ impl EndpointRuntime {
         state_dir: PathBuf,
         client: Option<Arc<rtk_sdk::BrokerClient>>,
     ) -> Result<Self> {
-        let identity = endpoint.identity().await.map_err(domain)?;
+        // Before its enrollment a device stands for no principal; this placeholder names none.
+        let principal = match endpoint.identity().await {
+            Ok(identity) => identity.certificate.statement.principal,
+            Err(_) => PrincipalId::from_bytes(
+                rtk_crypto::sha256(
+                    &[b"rtkd.unenrolled".as_slice(), endpoint.device().as_bytes()].concat(),
+                )[..16]
+                    .try_into()
+                    .map_err(|_| Error::malformed("principal id"))?,
+            ),
+        };
         Ok(Self {
-            principal: identity.certificate.statement.principal,
+            principal,
             device: endpoint.device(),
             endpoint,
             release,
