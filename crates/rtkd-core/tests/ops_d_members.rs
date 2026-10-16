@@ -226,8 +226,8 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     );
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 struct Socket {
@@ -318,6 +318,25 @@ impl Socket {
         self.cancel.cancel();
         self.task.await.unwrap().unwrap();
     }
+}
+
+// API response completion can precede the final task dropping its executor. Wait for the
+// observable ownership condition, then join the test-owned transport driver.
+async fn close_broker_client(mut client: Arc<BrokerClient>) {
+    tokio::time::timeout(WAIT, async move {
+        loop {
+            match Arc::try_unwrap(client) {
+                Ok(client) => {
+                    client.close().await;
+                    return;
+                }
+                Err(held) => client = held,
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("API tasks must release the broker client before teardown completes");
 }
 
 struct Team {
@@ -659,8 +678,8 @@ async fn notice_replacement_is_active_and_another_author_cannot_replace_it() {
     .unwrap();
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -738,8 +757,8 @@ async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_
     assert_eq!(after.items[0].response, Some(reference));
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -835,8 +854,8 @@ async fn progress_renews_only_the_current_claim_holders_request() {
     .unwrap();
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -935,8 +954,8 @@ async fn attachment_ranges_are_authenticated_and_a_local_burn_refuses_reading() 
     );
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1125,8 +1144,8 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
     );
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1339,8 +1358,8 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     );
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1528,8 +1547,8 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
     }
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
     if let ServiceBroker::Native { broker, .. } = team._broker {
         broker.shutdown().await;
     }
@@ -1589,8 +1608,8 @@ async fn progress_after_the_observed_claim_lease_expires_is_fenced() {
     );
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1658,8 +1677,8 @@ async fn introductions_require_membership_even_for_a_known_recipient_and_enter_o
     );
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1801,8 +1820,8 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
     );
     a.close().await;
     b.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1992,7 +2011,7 @@ async fn approval_revoke_reports_whether_it_preceded_the_journal_commit_point() 
     a.close().await;
     b.close().await;
     api.close().await;
-    Arc::try_unwrap(team.a).ok().unwrap().close().await;
-    Arc::try_unwrap(team.b).ok().unwrap().close().await;
-    Arc::try_unwrap(c).ok().unwrap().close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+    close_broker_client(c).await;
 }
