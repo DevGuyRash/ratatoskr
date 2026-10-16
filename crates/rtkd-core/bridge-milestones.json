@@ -2,7 +2,7 @@
   {
     "platform": "email",
     "stage": "NotifyEgress",
-    "test_record": "rtk-bridges tests/email.rs and rtkd-core tests/ops_d_notify.rs",
+    "test_record": "Email registration: rtkd-core tests/ops_d_notify.rs. Slack library egress: rtk-bridges tests/pipeline.rs notify_through_effect_runner_tls_and_{sqlite,postgres}. No email egress test; daemon notice sender unassembled.",
     "at": 1791716400000
   }
 ]

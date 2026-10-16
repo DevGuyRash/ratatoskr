@@ -1,3 +1,4 @@
+//! Broker integration surfaces, including signed directory search (PRD §13.1, §17.6).
 use super::*;
 
 /// Dispatch requests that need broker-owned integration services.
@@ -138,24 +139,24 @@ async fn directory(
     }
     let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
         rtk_codec::from_slice(&response.body).map_err(|_| Error::malformed("directory cards"))?;
-    let cards = endpoint
-        .endpoint()
-        .verify_directory_cards(cards)
-        .await
-        .map_err(|error| {
-            Error::refused(
-                error.outcome(),
-                "directory owner/device authority cannot be verified",
-            )
-        })?;
-    let items = cards
+    let mut verified = Vec::new();
+    let mut unresolved = 0;
+    for card in cards.into_iter().filter(|card| {
+        input
+            .page
+            .space
+            .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
+    }) {
+        match endpoint.endpoint().verify_directory_cards(vec![card]).await {
+            Ok(cards) => verified.extend(cards),
+            Err(error) if error.outcome() == Outcome::TargetUnavailable => {
+                unresolved += 1;
+            }
+            Err(error) => return Err(domain(error)),
+        }
+    }
+    let items = verified
         .into_iter()
-        .filter(|card| {
-            input
-                .page
-                .space
-                .is_none_or(|space| card.subject == rtk_proto::CardSubject::Space(space))
-        })
         .map(|card| {
             Ok(rtk_api::dto::CardResult {
                 card: rtk_api::dto::Rce::new(&card)
@@ -163,5 +164,21 @@ async fn directory(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    crate::api::completed(operation, super::thread::page(items, &input.page)?)
+    let page = super::thread::page(items, &input.page)?;
+    if unresolved != 0 {
+        // Preserve verified cards and report incomplete resolution to the caller. Until
+        // non-member KT lookup is assembled, this also describes an outsider's empty page.
+        return serde_json::to_value(rtk_api::dto::Response {
+            operation,
+            schema: operation.spec().schema_id(),
+            reply: rtk_api::dto::Reply::Reported {
+                outcome: Outcome::TargetUnavailable,
+                result: Some(page),
+                proposal_id: None,
+                retry_after: None,
+                reason: Some(format!("{unresolved} directory cards skipped: authenticated owner/device resolution unavailable")),
+            },
+        }).map_err(|_| Error::malformed("directory partial response"));
+    }
+    crate::api::completed(operation, page)
 }

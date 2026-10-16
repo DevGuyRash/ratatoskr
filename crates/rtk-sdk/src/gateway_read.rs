@@ -517,39 +517,8 @@ impl crate::BrokerClient {
             })
             .await?;
         for space in spaces {
-            let nonce = self.endpoint.begin_evidence_replay(space).await?;
-            let mut after = 0;
-            loop {
-                let frame = self
-                    .domain_request(
-                        "link.l3"
-                            .parse()
-                            .map_err(|_| SdkError::from(Outcome::Malformed))?,
-                        "gateway.evidence".into(),
-                        rtk_broker::gateway::SyncRequest {
-                            space,
-                            nonce,
-                            after,
-                        },
-                    )
-                    .await?;
-                let page: rtk_broker::gateway::EvidencePage = rtk_codec::from_slice(&frame.body)?;
-                let proof: Signed<crate::EvidenceHead> =
-                    rtk_codec::from_slice(&rtk_codec::to_vec(&page.head)?)?;
-                proof.verify(&self.endpoint.inner.trust.broker)?;
-                if proof.statement.space != space || proof.statement.nonce != nonce {
-                    return Err(Outcome::SignatureInvalid.into());
-                }
-                let head = self.endpoint.replay_evidence(space, page.entries).await?;
-                if head.position == proof.statement.head.position {
-                    self.endpoint.finish_evidence_replay(proof, None).await?;
-                    break;
-                }
-                if head.position <= after {
-                    return Err(Outcome::JournalUnavailable.into());
-                }
-                after = head.position;
-            }
+            self.synchronize_evidence_from(space, "link.l3", "gateway.evidence")
+                .await?;
         }
         Ok(())
     }

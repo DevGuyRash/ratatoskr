@@ -1,0 +1,577 @@
+#![cfg(unix)]
+//! Daemon explain and preflight contracts over a native broker (PRD §21.1, §21.5).
+#[path = "support/governance.rs"]
+mod governance;
+#[path = "support/ops_l_api.rs"]
+mod support;
+
+use rtk_api::{dto::*, ops};
+use rtk_types::{ConfidentialityLabel, DurationMs, EffectClass, Outcome, RequestId};
+use support::{Api, completed};
+
+fn fixture<T: serde::de::DeserializeOwned>(operation: &str) -> T {
+    let corpus: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    serde_json::from_value(corpus[operation].clone()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preflight_covers_every_action_without_committing_or_consuming_state() {
+    use rtk_store::JournalStore;
+    let (state, runtime, server, space, info) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let now = runtime.endpoint().now();
+    let expiry = now.saturating_add(DurationMs::from_mins(20));
+    let mut send: MessageSendRequest = fixture("message.send");
+    send.space = space;
+    send.thread = Some(info.main_thread);
+    send.text = "preflight must not send this".into();
+    let mut link: LinkCreateRequest = fixture("link.create");
+    link.space = space;
+    link.expiry = expiry;
+    let mut webhook: WebhookRegisterRequest = fixture("webhook.register");
+    webhook.space = space;
+    webhook.kind = WebhookKind::MemberDelivery;
+    webhook.device = Some(runtime.device());
+    webhook.sink_url = Some("https://example.org/webhook".into());
+    webhook.expiry = Some(expiry);
+    let mut bridge: BridgeAttachRequest = fixture("bridge.attach");
+    bridge.space = space;
+    let mut notify: NotifyAddRequest = fixture("notify.add");
+    notify.platform = Platform::Slack;
+    notify.destinations = vec![NotifySpace {
+        space,
+        space_alias: "solo".into(),
+    }];
+    let mut secret: SecretPutRequest = fixture("secret.put");
+    secret.metadata.space = space;
+    secret.metadata.recipients = vec![runtime.principal()];
+    secret.metadata.policy.expiry = expiry;
+    secret.metadata.policy.bound_uses.clear();
+    secret.metadata.policy.contained_uses = vec![serde_json::from_value(serde_json::json!({
+        "form": {"kind": "http-header", "name": "authorization"},
+        "destination": {"kind": "origin", "origin": "https://example.org", "method": "GET", "path_prefix": "/"},
+        "rate": {"uses": 1, "per": 60_000}
+    })).unwrap()];
+    let mut use_secret: SecretUseRequest = fixture("secret.use");
+    use_secret.space = space;
+    use_secret.use_name = "http-header".into();
+    use_secret.deadline = expiry;
+    let mut create: SpaceCreateRequest = fixture("space.create");
+    create.template = "template.solo".parse().unwrap();
+    create.name = "preview only".into();
+    create.discoverability = rtk_types::Discoverability::Private;
+    let mut request: RequestSubmitRequest = fixture("request.submit");
+    request.space = space;
+    request.thread = info.main_thread;
+    request.operation = "send".into();
+    request.args = serde_json::json!("preview");
+    request.deadline = expiry;
+    request.capability_ref = None;
+    let primary =
+        rtk_store::SqliteJournalStore::open(state.path().join("broker/authority.db")).unwrap();
+    let evidence =
+        rtk_store::SqliteJournalStore::open(state.path().join("broker/evidence.db")).unwrap();
+    let scope = rtk_proto::Scope::Space(space);
+    let before_heads = (
+        primary.head(scope).await.unwrap(),
+        evidence.head(scope).await.unwrap(),
+    );
+    let before_history = runtime.endpoint().history(space).await.unwrap();
+    let before_outbox = runtime.endpoint().outbox_batch(128).await.unwrap();
+    let before_spaces = runtime.endpoint().spaces().await.unwrap();
+    for action in [
+        PreflightAction::Send(send),
+        PreflightAction::Link(link),
+        PreflightAction::Webhook(webhook.clone()),
+        PreflightAction::Bridge(bridge),
+        PreflightAction::Notify(notify),
+        PreflightAction::Secret(secret),
+        PreflightAction::SecretUse(use_secret),
+        PreflightAction::Space(create.clone()),
+        PreflightAction::Template(TemplateApplyRequest { create }),
+        PreflightAction::Request(request),
+    ] {
+        let response = api
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: action.clone(),
+                cached_only: true,
+            })
+            .await;
+        match action {
+            PreflightAction::Bridge(_) => assert!(matches!(response.reply, Reply::Reported {
+                outcome: Outcome::CapabilityAbsent, reason: Some(reason), ..
+            } if reason.contains("§25 E3"))),
+            PreflightAction::Notify(_) => assert!(matches!(
+                response.reply,
+                Reply::Reported {
+                    outcome: Outcome::CapabilityAbsent,
+                    ..
+                }
+            )),
+            PreflightAction::SecretUse(_) => assert!(
+                matches!(
+                    response.reply,
+                    Reply::Reported {
+                        outcome: Outcome::TargetUnavailable,
+                        ..
+                    }
+                ),
+                "{response:?}"
+            ),
+            other => {
+                assert!(
+                    matches!(&response.reply, Reply::Completed { .. }),
+                    "{other:?}: {response:?}"
+                );
+                let result = completed(response);
+                assert!(result.advisory && result.cached_only, "{other:?}");
+                assert_ne!(result.snapshot.0, [0; 32]);
+                match other {
+                    PreflightAction::Send(_) => {
+                        assert_eq!(result.effect, EffectClass::E1);
+                        assert_eq!(result.recipients.len(), 1);
+                        assert_eq!(result.recipients[0].reached, Prediction::Unknown);
+                    }
+                    PreflightAction::Link(_) => {
+                        let registration = result.registration.unwrap();
+                        assert_eq!(registration.level, Some(rtk_types::LinkLevel::L0));
+                        assert_eq!(registration.disclosure, "instructions only");
+                    }
+                    PreflightAction::Webhook(_) => {
+                        let registration = result.registration.unwrap();
+                        assert_eq!(
+                            registration.kind,
+                            Some(RegistrationKind::Webhook(WebhookKind::MemberDelivery))
+                        );
+                        assert_eq!(registration.readers, vec![runtime.principal()]);
+                    }
+                    PreflightAction::Secret(_) => {
+                        assert_eq!(result.secrets.len(), 1);
+                        assert_eq!(result.secrets[0].principal, runtime.principal());
+                        assert_eq!(result.secrets[0].mode, SecretMode::Contained);
+                        assert!(result.secrets[0].reveal_equivalent);
+                    }
+                    PreflightAction::Space(_) | PreflightAction::Template(_) => {
+                        assert_eq!(result.label, ConfidentialityLabel::Sealed);
+                        assert_eq!(
+                            result.template_policy.unwrap().discoverability,
+                            rtk_types::Discoverability::Private
+                        );
+                    }
+                    PreflightAction::Request(_) => assert_eq!(result.effect, EffectClass::E1),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    assert_eq!(
+        before_heads,
+        (
+            primary.head(scope).await.unwrap(),
+            evidence.head(scope).await.unwrap()
+        )
+    );
+    assert_eq!(
+        before_history,
+        runtime.endpoint().history(space).await.unwrap()
+    );
+    assert_eq!(
+        before_outbox,
+        runtime.endpoint().outbox_batch(128).await.unwrap()
+    );
+    assert_eq!(before_spaces, runtime.endpoint().spaces().await.unwrap());
+    webhook.device = Some(rtk_types::DeviceId::from_bytes([91; 16]));
+    let denied = api
+        .call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Webhook(webhook),
+            cached_only: true,
+        })
+        .await;
+    assert!(matches!(
+        denied.reply,
+        Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    api.close().await;
+    drop(runtime);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controller_key_bound_and_private_target_explanations_have_authorized_content() {
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let set = runtime.endpoint().controller_set().await.unwrap();
+    let key = set.keys()[0].id().unwrap();
+    for target in [
+        ExplainTarget::Controller(runtime.principal()),
+        ExplainTarget::Key(key.into()),
+        ExplainTarget::Bound(rtk_types::Param::KtMaxStaleness),
+    ] {
+        let result = completed(
+            api.call::<ops::Explain>(&ExplainRequest {
+                target: target.clone(),
+                diagram: true,
+            })
+            .await,
+        );
+        assert_eq!(result.target, target);
+        assert!(result.mermaid.as_ref().unwrap().starts_with("flowchart"));
+        match target {
+            ExplainTarget::Controller(_) => {
+                assert_eq!(
+                    result.controller.unwrap().controller_set.decode().unwrap(),
+                    set
+                );
+                let detail = &result.detail.unwrap()["controller"];
+                assert_eq!(detail["use_threshold"], set.use_threshold());
+                assert_eq!(detail["change_threshold"], set.change_threshold());
+                assert_eq!(detail["keys"].as_array().unwrap().len(), set.keys().len());
+            }
+            ExplainTarget::Key(_) => {
+                assert_eq!(result.key.unwrap().key, key.into());
+                assert_eq!(
+                    result.detail.unwrap()["key"]["roles"],
+                    serde_json::json!(["controller"])
+                );
+            }
+            ExplainTarget::Bound(_) => {
+                assert!(result.bounds.is_empty());
+                let detail = result.detail.unwrap();
+                assert_eq!(detail["bound"]["parameter"], "kt-max-staleness");
+                assert_eq!(detail["bound"]["guarantees"], serde_json::json!([]));
+            }
+            _ => unreachable!(),
+        }
+    }
+    for target in [
+        ExplainTarget::Controller(rtk_types::PrincipalId::from_bytes([92; 16])),
+        ExplainTarget::Key(rtk_proto::ControllerKeyId::from_bytes([92; 32]).into()),
+        ExplainTarget::Disclosure(rtk_proto::LedgerId::from_bytes([92; 16]).into()),
+        ExplainTarget::JoinRequest(RequestId::from_bytes([92; 16])),
+    ] {
+        let expected = if matches!(target, ExplainTarget::JoinRequest(_)) {
+            Outcome::NotAdmitted
+        } else {
+            Outcome::NotFound
+        };
+        let result = api
+            .call::<ops::Explain>(&ExplainRequest {
+                target,
+                diagram: false,
+            })
+            .await;
+        assert!(matches!(result.reply, Reply::Reported { outcome, .. } if outcome == expected));
+    }
+    let bridge = api
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Bridge(rtk_types::RegistrationId::from_bytes([92; 16])),
+            diagram: false,
+        })
+        .await;
+    assert!(
+        matches!(bridge.reply, Reply::Reported { outcome: Outcome::CapabilityAbsent,
+        reason: Some(reason), .. } if reason.contains("§25 E3"))
+    );
+    assert_eq!(runtime.endpoint().spaces().await.unwrap(), vec![space]);
+    api.close().await;
+    drop(runtime);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preflight_reports_cached_state_when_no_live_broker_can_be_read() {
+    let (state, runtime, server, space, info) = support::broker_runtime().await;
+    let offline_state = tempfile::tempdir().unwrap();
+    let offline = std::sync::Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            runtime.endpoint().clone(),
+            rtk_crypto::SigningKey::generate(
+                &mut rand_core::OsRng,
+                rtk_crypto::KeyClass::ReleaseSigner,
+            ),
+            runtime.broker_anchor().await.unwrap().root,
+            offline_state.path().to_owned(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let api = Api::start(offline_state.path(), offline.clone()).await;
+    let mut send: MessageSendRequest = fixture("message.send");
+    send.space = space;
+    send.thread = Some(info.main_thread);
+    send.text = "cached policy prediction".into();
+    let cached = completed(
+        api.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send.clone()),
+            cached_only: true,
+        })
+        .await,
+    );
+    let fallback = completed(
+        api.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send),
+            cached_only: false,
+        })
+        .await,
+    );
+    assert_eq!(fallback, cached);
+    assert!(fallback.cached_only && fallback.advisory);
+    api.close().await;
+    drop(offline);
+    drop(runtime);
+    drop(state);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records() {
+    use rtk_env::Clock;
+    use rtk_links::{machine::*, serving::*};
+    use rtk_store::JournalStore;
+    let fixture = governance::Fixture::new().await;
+    let state = &fixture.dirs[0];
+    let runtime = fixture.members[0].clone();
+    let space = fixture.space;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let clock = rtk_env::ManualClock::new(runtime.endpoint().now());
+    let spec = CreateSpec {
+        id: rtk_types::LinkId::from_bytes([95; 16]),
+        creator: runtime.principal(),
+        device: runtime.device(),
+        space,
+        ledger: rtk_proto::LedgerId::from_bytes([95; 16]),
+        level: rtk_types::LinkLevel::L0,
+        verb: rtk_policy::LinkVerb::View,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
+        expiry: Some(clock.now().saturating_add(DurationMs::from_mins(20))),
+        uses: None,
+        sources: vec![],
+        gateway: None,
+        shortener: None,
+        approve_on_redeem: false,
+        join_target: None,
+        guest_threads: Default::default(),
+        enrollment_org: None,
+        receiver: None,
+        reader: rtk_types::ReachClass::R0,
+        admission_key: Some(rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng).public_key()),
+    };
+    let rights = [rtk_policy::Right::new("link:create:L0").unwrap()].into();
+    let authority_inputs = CreationAuthority {
+        rights,
+        level_enabled: true,
+        creator_active: true,
+        creator_revocation_ids: vec![vec![95; 64]],
+        source_label: ConfidentialityLabel::Sealed,
+        ceiling_at: None,
+        locked: false,
+        gateway_accepted: false,
+        approval_required: false,
+        approved_scope: None,
+        confirmed_scope: None,
+    };
+    let signer =
+        rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::Device);
+    let effect_key = rtk_crypto::EffectKey::from_bytes([95; 32]);
+    let plan = prepare(
+        spec,
+        &authority_inputs,
+        clock.now(),
+        &rtk_policy::OperationRegistry::core(),
+    )
+    .unwrap();
+    let attempt = rtk_proto::AttemptRecord {
+        attempt_id: rtk_types::AttemptId::from_bytes([95; 16]),
+        effect_id: rtk_types::EffectId::from_bytes([95; 32]),
+        request_id: RequestId::from_bytes([95; 16]),
+        claim_generation: rtk_types::Generation(1),
+        effect_class: EffectClass::E1,
+        executor: runtime.device(),
+        time: clock.now(),
+        args_commitment: rtk_proto::ArgsCommitment([0; 32]),
+        disclosure_ref: None,
+    };
+    let event = plan
+        .disclosure_event(attempt, &effect_key, &signer)
+        .unwrap();
+    let mut ledger = rtk_labels::DisclosureLedger::new(space);
+    let mut history = rtk_labels::LabelHistory::new();
+    history
+        .advance(
+            rtk_labels::labels::Position {
+                epoch: rtk_labels::Epoch(1),
+                seq: rtk_types::Seq(1),
+            },
+            rtk_types::Generation(1),
+            &rtk_labels::labels::LabelInputs {
+                broker_readable: false,
+                admission: rtk_labels::labels::AdmissionPolicy::Open,
+                join_links: vec![],
+                roster: vec![],
+                plaintext_services: vec![],
+                host_parties: Default::default(),
+                standing_host_readable_paths: vec![],
+                host_readable_exports_enabled: false,
+                kt: rtk_labels::labels::KtStatus {
+                    head_at: Some(clock.now()),
+                    max_staleness: DurationMs::from_hours(1),
+                    required_witnesses: 2,
+                    independent_witnesses: 2,
+                },
+                release_trust_independent: true,
+                member_embedded_sequencer: false,
+                operator: Default::default(),
+                violated_bounds: Default::default(),
+            },
+            clock.now(),
+        )
+        .unwrap();
+    let authorized = ledger
+        .authorize_intent(
+            event,
+            &signer.verifying_key(),
+            &history,
+            rtk_types::Generation(1),
+            clock.now(),
+            None,
+        )
+        .unwrap();
+    let id = ledger
+        .apply(
+            authorized,
+            rtk_labels::ledger::JournalAppend::Durable {
+                position: rtk_types::Seq(1),
+                independent: true,
+            },
+        )
+        .unwrap();
+    ledger
+        .start(id, &mut history, rtk_types::Generation(1), clock.now())
+        .unwrap();
+    let link = plan.declaration().link;
+    let row = NewLink::new(
+        plan.activate(&ledger, &effect_key, clock.now()).unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+    let primary =
+        rtk_store::SqlitePrimaryStore::open(state.path().join("broker/primary.db")).unwrap();
+    let authority =
+        rtk_store::SqliteJournalStore::open(state.path().join("broker/authority.db")).unwrap();
+    let keys =
+        rtk_broker::BrokerKeys::load_or_create(&state.path().join("broker"), "rtk.broker.kt")
+            .unwrap();
+    let head = authority
+        .head(rtk_proto::Scope::Space(space))
+        .await
+        .unwrap();
+    let store = LinkStore {
+        primary: &primary,
+        authority: &authority,
+        space,
+        lease: rtk_store::SequencerLease::new(head.generation, keys.broker_id()),
+        restore: &rtk_store::RestoreDecision::Serve,
+        clock: &clock,
+        pending_deposits: &Default::default(),
+        apply: apply_authority,
+    };
+    store.create(row, vec![1]).await.unwrap();
+    let result = completed(
+        api.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Link(link),
+            diagram: true,
+        })
+        .await,
+    );
+    let registration = result.registration.unwrap();
+    assert_eq!(registration.level, Some(rtk_types::LinkLevel::L0));
+    assert_eq!(
+        registration.kind,
+        Some(RegistrationKind::Link(rtk_policy::LinkVerb::View))
+    );
+    assert_eq!(registration.fetches, 0);
+    assert_eq!(registration.redemptions, 0);
+    assert!(!registration.revoked);
+    assert!(result.mermaid.is_some());
+
+    let outsider = Api::start(fixture.dirs[2].path(), fixture.members[2].clone()).await;
+    let denied = outsider
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Link(link),
+            diagram: true,
+        })
+        .await;
+    assert!(matches!(
+        denied.reply,
+        Reply::Reported {
+            outcome: Outcome::NotFound,
+            result: None,
+            ..
+        }
+    ));
+    outsider.close().await;
+    let revocation = rtk_identity::RevocationRecord {
+        id: rtk_proto::RevocationId::from_bytes([96; 16]),
+        target: rtk_proto::RevocationTarget::Device {
+            principal: runtime.principal(),
+            device: rtk_types::DeviceId::from_bytes([96; 16]),
+        },
+        sequenced_at: runtime.endpoint().now(),
+        compromised_since: None,
+        journal_position: None,
+    };
+    runtime
+        .endpoint()
+        .publish_device_revocation(&runtime.sequencer().await.unwrap(), &revocation)
+        .await
+        .unwrap();
+    let response = api
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Revocation(revocation.id.into()),
+            diagram: true,
+        })
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(result),
+        reason: Some(reason),
+        ..
+    } = response.reply
+    else {
+        panic!("incomplete revocation observations must be typed as partial: {response:?}");
+    };
+    assert!(
+        reason.contains("token expiries")
+            && reason.contains("readable epochs")
+            && reason.contains("contained uses")
+            && reason.contains("disclosures")
+    );
+    assert_eq!(result.authority.len(), 1);
+    let head = result.authority[0].decode().unwrap();
+    assert_eq!(head.scope, rtk_proto::Scope::Principal(runtime.principal()));
+    assert!(head.position > 0);
+    let trace = result.revocation.unwrap();
+    assert!(
+        trace
+            .stopped_immediately
+            .iter()
+            .any(|item| item == "sessions")
+    );
+    assert!(
+        trace
+            .stopped_immediately
+            .iter()
+            .any(|item| item == "claims")
+    );
+    assert!(!trace.advice.is_empty());
+    assert!(result.mermaid.is_some());
+    api.close().await;
+    drop(runtime);
+    fixture.close().await;
+}

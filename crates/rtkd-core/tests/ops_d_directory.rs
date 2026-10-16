@@ -1,4 +1,5 @@
 #![cfg(unix)]
+//! Directory owner and listing verification through the daemon API (PRD §13.1).
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
 #[path = "support/ops_l_api.rs"]
@@ -19,6 +20,7 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
     let pki = common::system_pki();
     let alice = Member::enroll(&pki, 8861, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 8862, PrincipalKind::Human).await;
+    let stranger = Member::enroll(&pki, 8863, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let broker = pki.sqlite_broker();
     let client = Arc::new(rtk_sdk::BrokerClient::start(
@@ -140,11 +142,113 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
     );
     *response.lock().unwrap() = (
         http::StatusCode::OK,
-        rtk_codec::to_vec(&vec![valid]).unwrap(),
+        rtk_codec::to_vec(&vec![valid.clone()]).unwrap(),
     );
     let cards = completed(api.call::<ops::DirectorySearch>(&search).await).items;
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].card.decode().unwrap(), card);
+    let listed = bob
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let (changed, _) = bob
+        .endpoint
+        .change_space_policy(
+            listed,
+            rtk_types::Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                discoverability: Some(rtk_types::Discoverability::Listed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(changed, WAIT).await.unwrap();
+    let listed_card = Card {
+        subject: CardSubject::Space(listed),
+        owner: bob.principal,
+        name: "authenticated listed space".into(),
+        ..card.clone()
+    };
+    let wrong_creator = Card {
+        owner: alice.principal,
+        ..listed_card.clone()
+    };
+    let unresolved = Signed::sign(
+        Card {
+            subject: CardSubject::Principal(stranger.principal),
+            owner: stranger.principal,
+            ..card.clone()
+        },
+        &stranger
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    *response.lock().unwrap() = (
+        http::StatusCode::OK,
+        rtk_codec::to_vec(&vec![
+            unresolved.clone(),
+            valid,
+            Signed::sign(wrong_creator, &alice_key).unwrap(),
+            Signed::sign(listed_card.clone(), &bob_key).unwrap(),
+        ])
+        .unwrap(),
+    );
+    let partial = api.call::<ops::DirectorySearch>(&search).await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(page),
+        reason: Some(reason),
+        ..
+    } = partial.reply
+    else {
+        panic!("directory search must report skipped owners with its verified cards: {partial:?}");
+    };
+    assert_eq!(
+        reason,
+        "1 directory cards skipped: authenticated owner/device resolution unavailable"
+    );
+    let cards = page.items;
+    assert_eq!(
+        cards
+            .iter()
+            .map(|item| item.card.decode().unwrap())
+            .collect::<Vec<_>>(),
+        vec![card, listed_card.clone()]
+    );
+    let filtered = DirectorySearchRequest {
+        page: PageRequest {
+            space: Some(listed),
+            ..search.page.clone()
+        },
+        ..search.clone()
+    };
+    let cards = completed(api.call::<ops::DirectorySearch>(&filtered).await).items;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].card.decode().unwrap(), listed_card);
+    *response.lock().unwrap() = (
+        http::StatusCode::OK,
+        rtk_codec::to_vec(&vec![unresolved]).unwrap(),
+    );
+    let unavailable = api.call::<ops::DirectorySearch>(&search).await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(page),
+        reason: Some(reason),
+        ..
+    } = unavailable.reply
+    else {
+        panic!("unresolved owner must be reported to the searcher: {unavailable:?}");
+    };
+    assert!(page.items.is_empty());
+    assert!(reason.contains("1 directory cards skipped"));
     *response.lock().unwrap() = (http::StatusCode::INTERNAL_SERVER_ERROR, vec![]);
     assert!(matches!(
         api.call::<ops::DirectorySearch>(&search).await.reply,

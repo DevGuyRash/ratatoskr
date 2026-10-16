@@ -1,4 +1,5 @@
-//! Durable requester and approver handoffs. The database owns progress; a service owns polling.
+//! Durable requester and approver handoffs and diagnostic status (PRD §13.9, §21.1).
+//! The database owns progress; a service owns polling.
 use crate::endpoint::Ctx;
 use crate::space::{self, PendingAdmission};
 use crate::{BrokerClient, Endpoint, JoinHandoff, Result};
@@ -8,6 +9,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
 const FLOW: &str = "join-flow";
+const SUBJECT: &str = "join-request-subject";
 const DECLINED: &[u8] = b"ratatoskr.join.declined";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +72,46 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     store(ctx, flow)
 }
 
+/// Read the durable handoff's actual status, including after the airlock entry was removed.
+pub(crate) fn explain_request(
+    ctx: &Ctx<'_>,
+    request: RequestId,
+) -> Result<rtk_explain::explain::JoinRequestReport> {
+    let flow: Option<Flow> = ctx.tx.get(FLOW, request.as_bytes())?;
+    let pending: Option<crate::join::PendingJoinRequest> = ctx
+        .tx
+        .get(crate::store::kind::JOIN_REQUEST, request.as_bytes())?;
+    let subject: Option<(SpaceId, PrincipalId)> = ctx.tx.get(SUBJECT, request.as_bytes())?;
+    let (space, requester) = subject
+        .or_else(|| pending.as_ref().map(|p| (p.space, p.requester)))
+        .ok_or(Outcome::NotAdmitted)?;
+    let me = ctx.principal()?;
+    if requester != me {
+        let record = space::load(ctx.tx, space)?;
+        if !record.policy.holds(me, "admit") && !record.policy.holds(me, "invite") {
+            return Err(Outcome::NotAdmitted.into());
+        }
+    }
+    let status = match flow {
+        Some(flow) => match flow.progress.status {
+            JoinStatus::Pending if flow.progress.expires > ctx.now => {
+                rtk_explain::explain::JoinRequestStatus::Pending
+            }
+            JoinStatus::Admitted => rtk_explain::explain::JoinRequestStatus::Admitted,
+            _ => rtk_explain::explain::JoinRequestStatus::NotAdmitted,
+        },
+        None if pending.is_some_and(|p| p.expires > ctx.now) => {
+            rtk_explain::explain::JoinRequestStatus::Pending
+        }
+        None => rtk_explain::explain::JoinRequestStatus::NotAdmitted,
+    };
+    Ok(rtk_explain::explain::JoinRequestReport {
+        id: request,
+        requester,
+        status,
+    })
+}
+
 impl Endpoint {
     /// Store the exact sealed submission before any broker write. A retry resumes these bytes.
     pub async fn queue_join_submission(&self, bytes: Vec<u8>) -> Result<JoinProgress> {
@@ -94,6 +136,11 @@ impl Endpoint {
             {
                 return Err(Outcome::Overloaded.into());
             }
+            ctx.tx.put(
+                SUBJECT,
+                request.request.as_bytes(),
+                &(request.sealed.key.space, request.sealed.requester),
+            )?;
             let flow = Flow {
                 progress: JoinProgress {
                     space: request.sealed.key.space,
@@ -129,6 +176,11 @@ impl Endpoint {
             } else {
                 (DECLINED.to_vec(), AfterSend::Declined)
             };
+            ctx.tx.put(
+                SUBJECT,
+                request.as_bytes(),
+                &(pending.space, pending.requester),
+            )?;
             store(
                 ctx,
                 &Flow {

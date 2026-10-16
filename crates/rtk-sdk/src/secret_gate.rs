@@ -193,40 +193,7 @@ pub(crate) async fn refresh_authority(
         .await?;
     if endpoint.resync_pending().await? {
         for space in endpoint.spaces().await? {
-            let nonce = endpoint.begin_evidence_replay(space).await?;
-            let mut after = 0;
-            loop {
-                let frame = client
-                    .domain_request(
-                        rtk_proto::caps::SIGNATURE_BINDING
-                            .parse()
-                            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                        "endpoint.evidence".into(),
-                        rtk_broker::endpoint_evidence::SyncRequest {
-                            space,
-                            nonce,
-                            after,
-                        },
-                    )
-                    .await?;
-                let page: rtk_broker::endpoint_evidence::EvidencePage =
-                    rtk_codec::from_slice(&frame.body)?;
-                let proof: rtk_proto::Signed<crate::EvidenceHead> =
-                    rtk_codec::from_slice(&rtk_codec::to_vec(&page.head)?)?;
-                proof.verify(&endpoint.inner.trust.broker)?;
-                if proof.statement.space != space || proof.statement.nonce != nonce {
-                    return Err(Outcome::SignatureInvalid.into());
-                }
-                let head = endpoint.replay_evidence(space, page.entries).await?;
-                if head.position == proof.statement.head.position {
-                    endpoint.finish_evidence_replay(proof, None).await?;
-                    break;
-                }
-                if head.position <= after {
-                    return Err(Outcome::JournalUnavailable.into());
-                }
-                after = head.position;
-            }
+            client.synchronize_evidence(space).await?;
         }
         endpoint.complete_resync().await?;
     }

@@ -1,10 +1,15 @@
-#![cfg(all(unix, feature = "notify"))]
+#![cfg(unix)]
+//! Recipient-owned notify registrations and optional-build refusals (PRD §17.6, §22.8, §25 E3).
 #[path = "support/ops_l_api.rs"]
 mod support;
 use rtk_api::{dto::*, ops};
-use rtk_types::{DurationMs, Outcome};
+#[cfg(feature = "notify")]
+use rtk_types::DurationMs;
+use rtk_types::Outcome;
+#[cfg(feature = "notify")]
 use support::{Api, completed};
 
+#[cfg(feature = "notify")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_durably() {
     let (state, runtime, server, space, _) = support::broker_runtime().await;
@@ -80,6 +85,14 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         .await,
     );
     assert!(!explanation.registration.as_ref().unwrap().revoked);
+    assert_eq!(
+        explanation.registration.as_ref().unwrap().kind,
+        Some(RegistrationKind::Notify)
+    );
+    assert_eq!(
+        explanation.detail.as_ref().unwrap()["notify"]["destinations"],
+        serde_json::to_value(&input.destinations).unwrap()
+    );
     assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
     let preflight = completed(
         api.call::<ops::Preflight>(&PreflightRequest {
@@ -146,6 +159,105 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         .await,
     );
     assert!(removed.registration.unwrap().revoked);
+    api.close().await;
+    // Keep the real owner-created index, but serve it to another local principal with no
+    // broker session. The local owner guard must refuse before any broker access.
+    let outsider_state = tempfile::tempdir().unwrap();
+    let outsider_identity = rtkd_core::endpoint::EndpointRuntime::open(outsider_state.path())
+        .await
+        .unwrap();
+    let outsider = std::sync::Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            outsider_identity.endpoint().clone(),
+            rtk_crypto::SigningKey::generate(
+                &mut rand_core::OsRng,
+                rtk_crypto::KeyClass::ReleaseSigner,
+            ),
+            runtime.broker_anchor().await.unwrap().root,
+            outsider_state.path().to_owned(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_ne!(outsider.principal(), runtime.principal());
+    let outsider_api = Api::start(state.path(), outsider.clone()).await;
+    let response = outsider_api
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Notify(registration.registration),
+            diagram: true,
+        })
+        .await;
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                result: None,
+                ..
+            }
+        ),
+        "notify index must not disclose another owner's registration: {response:?}"
+    );
+    outsider_api.close().await;
+    drop(outsider);
+    drop(outsider_identity);
+    drop(runtime);
+    server.shutdown().await;
+}
+
+#[cfg(not(feature = "notify"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api() {
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = support::Api::start(state.path(), runtime.clone()).await;
+    let input = NotifyAddRequest {
+        platform: Platform::Email,
+        destinations: vec![NotifySpace {
+            space,
+            space_alias: "solo".into(),
+        }],
+        mentions: false,
+        replies: false,
+        sender_alias: false,
+        choice: DigestChoice::EveryMessage,
+        cadence: DigestCadence::Immediate,
+        credential: None,
+    };
+    let add = api.call::<ops::NotifyAdd>(&input).await;
+    assert!(matches!(
+        add.reply,
+        Reply::Reported {
+            outcome: Outcome::CapabilityAbsent,
+            ..
+        }
+    ));
+    let explain = api
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Notify(rtk_types::RegistrationId::from_bytes([94; 16])),
+            diagram: true,
+        })
+        .await;
+    assert!(matches!(
+        explain.reply,
+        Reply::Reported {
+            outcome: Outcome::CapabilityAbsent,
+            ..
+        }
+    ));
+    let preflight = api
+        .call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Notify(input),
+            cached_only: true,
+        })
+        .await;
+    assert!(matches!(
+        preflight.reply,
+        Reply::Reported {
+            outcome: Outcome::CapabilityAbsent,
+            ..
+        }
+    ));
     api.close().await;
     drop(runtime);
     server.shutdown().await;

@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! Metadata reads cross the local HTTP API and the real custodian child. The populated-state
 //! fixture uses the custodian's public generate/accept API before starting the daemon; it never
-//! invents a database row or sends a value to the endpoint.
+//! invents a database row or sends a value to the endpoint (PRD §7.11, §21.1).
 
 use rand_core::{OsRng, RngCore};
 use rtk_api::{LocalClient, dto::*, ops};
@@ -166,11 +166,15 @@ impl Drop for Daemon {
 
 /// Seed an existing handle through the custodian, using explicit fixture conformance. The
 /// subsequent production child independently renders its public metadata after reopening it.
-async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp, SpaceId) {
+async fn existing_handle(state: &Path, authorized: bool) -> (SecretHandleId, Timestamp, SpaceId) {
     let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
         .await
         .unwrap();
-    let principal = endpoint.principal();
+    let principal = if authorized {
+        endpoint.principal()
+    } else {
+        PrincipalId::from_bytes([119; 16])
+    };
     let device = endpoint.device();
     drop(endpoint);
 
@@ -363,7 +367,7 @@ async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp, SpaceId) {
 #[tokio::test]
 async fn secret_get_reads_current_custodian_metadata_after_restart() {
     let state = tempfile::tempdir().unwrap();
-    let (handle, expiry, _) = existing_handle(state.path()).await;
+    let (handle, expiry, _) = existing_handle(state.path(), true).await;
     let daemon = Daemon::start(state.path()).await;
     let response = daemon
         .client
@@ -390,6 +394,80 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
             .iter()
             .any(|label| label.starts_with("creation path generate;"))
     );
+    let explanation = daemon
+        .client
+        .call::<ops::Explain>(
+            &ExplainRequest {
+                target: ExplainTarget::Secret(handle),
+                diagram: true,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Reply::Completed {
+        result: explanation,
+    } = explanation.reply
+    else {
+        panic!("secret explanation must return authorized metadata");
+    };
+    let trace = explanation.secret.as_ref().unwrap();
+    assert_eq!(trace.handle.decode().unwrap().id(), handle);
+    assert_eq!(trace.mode, SecretMode::Contained);
+    assert_eq!(trace.budget_mode, SecretBudgetMode::None);
+    assert_eq!(trace.spending, 0);
+    assert_eq!(trace.creation_path, rtk_proto::IngestOrigin::Generate);
+    assert!(trace.uses.is_empty());
+    assert!(explanation.detail.as_ref().unwrap()["observed"]["policy"].is_object());
+    assert!(explanation.mermaid.is_some());
+    let up = daemon
+        .client
+        .call::<ops::Up>(
+            &UpRequest {
+                broker: None,
+                display_name: None,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Reply::Completed { result: up } = up.reply else {
+        panic!("{up:?}")
+    };
+    let preview = daemon
+        .client
+        .call::<ops::Preflight>(
+            &PreflightRequest {
+                action: PreflightAction::SecretUse(SecretUseRequest {
+                    space: up.solo.space,
+                    request: RequestId::from_bytes([97; 16]),
+                    handle,
+                    use_name: "http-header".into(),
+                    args: serde_json::json!({}),
+                    deadline: expiry,
+                }),
+                cached_only: true,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Reply::Completed { result: preview } = preview.reply else {
+        panic!("secret-use preflight: {:?}", preview.reply)
+    };
+    assert!(preview.advisory && preview.cached_only);
+    assert_eq!(preview.secrets.len(), 1);
+    assert_eq!(
+        serde_json::to_value(preview.secrets[0].principal).unwrap(),
+        explanation.detail.as_ref().unwrap()["observed"]["policy"]["creator"]
+    );
+    assert_eq!(preview.secrets[0].mode, SecretMode::Contained);
+    assert!(preview.secrets[0].reveal_equivalent);
+    assert_eq!(
+        preview.secrets[0].use_class,
+        Some(UseClass::Mediated(MraClass::Mra4))
+    );
+    assert!(preview.secrets[0].outcome.is_none());
     daemon.stop().await;
     assert!(!state.path().join("api/rtkd.sock").exists());
 }
@@ -423,7 +501,7 @@ async fn secret_get_preserves_not_found_from_the_real_custodian() {
 #[tokio::test]
 async fn secret_list_uses_the_authenticated_principal_inventory() {
     let state = tempfile::tempdir().unwrap();
-    let (handle, _, _) = existing_handle(state.path()).await;
+    let (handle, _, _) = existing_handle(state.path(), true).await;
     let daemon = Daemon::start(state.path()).await;
     let response = daemon
         .client
@@ -448,7 +526,7 @@ async fn secret_list_uses_the_authenticated_principal_inventory() {
 #[tokio::test]
 async fn secret_revoke_requires_the_broker_secret_authority_record() {
     let state = tempfile::tempdir().unwrap();
-    let (handle, _, _) = existing_handle(state.path()).await;
+    let (handle, _, _) = existing_handle(state.path(), true).await;
     let daemon = Daemon::start(state.path()).await;
     let response = daemon
         .client
@@ -472,7 +550,7 @@ async fn secret_revoke_requires_the_broker_secret_authority_record() {
 #[tokio::test]
 async fn secret_reveal_requires_the_daemon_policy_record() {
     let state = tempfile::tempdir().unwrap();
-    let (handle, _, _) = existing_handle(state.path()).await;
+    let (handle, _, _) = existing_handle(state.path(), true).await;
     let daemon = Daemon::start(state.path()).await;
     let recipient = PrincipalId::from_bytes([0; 16]);
     let response = daemon
@@ -641,5 +719,35 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
             ..
         }
     ));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn explain_secret_hides_custodian_metadata_from_a_non_recipient() {
+    let state = tempfile::tempdir().unwrap();
+    let (handle, _, _) = existing_handle(state.path(), false).await;
+    let daemon = Daemon::start(state.path()).await;
+    let response = daemon
+        .client
+        .call::<ops::Explain>(
+            &ExplainRequest {
+                target: ExplainTarget::Secret(handle),
+                diagram: true,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                result: None,
+                ..
+            }
+        ),
+        "non-recipient must not see an existing custodian handle: {response:?}"
+    );
     daemon.stop().await;
 }

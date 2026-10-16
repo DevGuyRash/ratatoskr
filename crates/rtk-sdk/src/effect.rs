@@ -1228,7 +1228,7 @@ impl EffectRunner {
                 let mut records = Vec::new();
                 for (_, record) in ctx
                     .tx
-                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, space.as_bytes())?
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
                 {
                     if record.statement.request_id == request
                         && record.statement.effect_id == effect
