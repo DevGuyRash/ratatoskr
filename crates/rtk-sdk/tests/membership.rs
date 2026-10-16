@@ -155,6 +155,104 @@ use rtk_sdk::{BrokerClient, Compose, DEVICE_KEY, DirectSpace, JoinDecision, Spac
 use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId, WakeLevel};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_remove_write_failure_does_not_block_other_spaces_or_leave_a_partial_commit() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 8301, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 8302, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    a.close().await;
+    let leave = bob.endpoint.request_space_leave(space).await.unwrap();
+    b.wait_accepted(leave, WAIT).await.unwrap();
+    for delivery in broker.log(space).await {
+        if delivery.annotation.statement.seq
+            > alice.endpoint.space_info(space).await.unwrap().cursor
+        {
+            alice.endpoint.process_delivery(delivery).await.unwrap();
+        }
+    }
+    let healthy = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let sent = alice
+        .endpoint
+        .send(Compose::new(
+            healthy,
+            alice
+                .endpoint
+                .space_info(healthy)
+                .await
+                .unwrap()
+                .main_thread,
+            Payload::Text(TextPayload {
+                text: "unrelated space keeps sending".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    // Fail after the automatic Remove has staged its MLS and outbox writes. This models a
+    // local write failure; no source endpoint or protocol validator is bypassed.
+    let database = rusqlite::Connection::open(&alice.db).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_self_remove BEFORE INSERT ON sdk_records
+         WHEN NEW.kind = 'automatic-self-remove'
+         BEGIN SELECT RAISE(ABORT, 'injected self-remove write failure'); END;",
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let batch = alice.endpoint.outbox_batch(128).await.unwrap();
+        assert!(
+            !batch.is_empty(),
+            "the unrelated space still makes progress"
+        );
+        assert!(
+            batch
+                .iter()
+                .all(|(_, message)| message.header.statement.space == healthy),
+            "no partial Remove escapes the failed transaction"
+        );
+    }
+    database
+        .execute_batch("DROP TRIGGER fail_self_remove")
+        .unwrap();
+    drop(database);
+    assert!(
+        alice
+            .endpoint
+            .outbox_batch(128)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, message)| {
+                message.header.statement.space == space
+                    && message.header.statement.op_class == rtk_types::OpClass::Membership
+            }),
+        "the rolled-back Remove can be prepared again"
+    );
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    // This test broker serves generic sends. Native membership-commit completion is
+    // exercised by the daemon tests; here the unrelated send must reach acceptance.
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_direct_space_admits_only_its_two_principals_and_a_solo_space_only_its_owner() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();

@@ -17,8 +17,8 @@ use rtk_proto::{
     Signed, SignedAnnotation, SignedHeader, SizeBucket, StateChange,
 };
 use rtk_types::{
-    EffectClass, Generation, Kind, MessageRef, OpClass, Outcome, PrincipalId, RequestId, Seq,
-    SpaceId, ThreadId, Timestamp, WakeLevel,
+    EffectClass, Generation, HasOutcome, Kind, MessageRef, OpClass, Outcome, PrincipalId,
+    RequestId, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -983,7 +983,17 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
     }
     let mut out = Vec::new();
     for space in space::all(ctx.tx)? {
-        crate::space_management::queue_self_removes(ctx, space.space)?;
+        // A failed self-remove must not block unrelated spaces (§5). Roll back its MLS and
+        // outbox writes together before continuing the outbound pass.
+        ctx.tx.raw().execute_batch("SAVEPOINT self_remove")?;
+        if let Err(error) = crate::space_management::queue_self_removes(ctx, space.space) {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO self_remove; RELEASE self_remove")?;
+            tracing::warn!(space = %space.space, outcome = %error.outcome(), "self-remove could not be queued");
+            continue;
+        }
+        ctx.tx.raw().execute_batch("RELEASE self_remove")?;
         erase(ctx, space.space)?;
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
