@@ -269,3 +269,78 @@ pub(crate) async fn veto(
     }
     reported(operation, Outcome::DurablyQueued, None, None)
 }
+
+/// The controller-key vetoes in this principal's identity journal, for `explain`.
+pub(crate) async fn controller_vetoes(
+    endpoint: &Endpoint,
+) -> Result<Vec<Rce<rtk_proto::SignedControllerStatement>>> {
+    endpoint
+        .controller_veto_records()
+        .await
+        .map_err(domain)?
+        .iter()
+        .map(|veto| artifact(veto, "controller veto"))
+        .collect()
+}
+
+/// This principal's controller keys with a declared `compromised-since` time, for `explain`.
+pub(crate) async fn suspect_ranges(endpoint: &Endpoint) -> Result<Vec<rtk_api::dto::SuspectRange>> {
+    Ok(endpoint
+        .controller_suspect_ranges()
+        .await
+        .map_err(domain)?
+        .into_iter()
+        .map(|(key, start)| rtk_api::dto::SuspectRange {
+            key: key.into(),
+            start,
+            end: None,
+        })
+        .collect())
+}
+
+/// What a revoked external key's declared compromise left behind (§4.7, §4.11): each statement
+/// it signed inside its suspect range, for `explain revocation`. Other revocations list none.
+pub(crate) async fn suspect_range_actions(
+    endpoint: &Endpoint,
+    target: &rtk_proto::RevocationTarget,
+) -> Result<Vec<String>> {
+    let rtk_proto::RevocationTarget::ExternalBinding { principal, key } = target else {
+        return Ok(Vec::new());
+    };
+    if endpoint
+        .identity()
+        .await
+        .map_err(domain)?
+        .certificate
+        .statement
+        .principal
+        != *principal
+    {
+        return Ok(Vec::new());
+    }
+    Ok(endpoint
+        .suspect_actions_of(*key)
+        .await
+        .map_err(domain)?
+        .into_iter()
+        .map(|action| {
+            format!(
+                "proposal {} sequenced at {} (compromised since {}): {}",
+                action.proposal,
+                action.sequenced_at.as_millis(),
+                action.compromised_since.as_millis(),
+                match action.remedy {
+                    rtk_explain::explain::SuspectRemedy::RevertControllerSet => {
+                        "the controller set returned to its version before the range"
+                    }
+                    rtk_explain::explain::SuspectRemedy::NarrowAuthority => {
+                        "the consent manifest returned to its version before the range"
+                    }
+                    rtk_explain::explain::SuspectRemedy::Quarantine => {
+                        "already acted on; it cannot be undone"
+                    }
+                }
+            )
+        })
+        .collect())
+}

@@ -274,7 +274,7 @@ async fn explain(
             ];
             result.revocation = Some(rtk_api::dto::RevocationTrace { stopped_immediately: [(effects.end_sessions, "sessions"), (effects.fence_claims, "claims"), (effects.revoke_custodian, "custodian uses"),
                 (effects.end_links, "owned links"), (effects.remove_registrations, "owned registrations"), (effects.fence_secret_policies, "owned secret policies")].into_iter().filter(|(stopped,_)| *stopped).map(|(_,name)| name.into()).collect(),
-                outstanding_tokens_until: None, stops_at_expiry: vec![], suspect_range_actions: vec![], readable_epochs: vec![], custodian_held_secrets: vec![], contained_use_secrets: vec![], disclosures: vec![],
+                outstanding_tokens_until: None, stops_at_expiry: vec![], suspect_range_actions: crate::identity::suspect_range_actions(endpoint, target).await?, readable_epochs: vec![], custodian_held_secrets: vec![], contained_use_secrets: vec![], disclosures: vec![],
                 advice: vec!["Commit position is observed; token expiries and prior escaped disclosures require their issuer's retained records, and absence here is not proof of erasure.".into()] });
             if input.diagram {
                 result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
@@ -625,8 +625,8 @@ async fn explain_endpoint(
                     .pending_controller_changes()
                     .await
                     .map_err(domain)?,
-                vetoes: vec![],
-                suspect_ranges: vec![],
+                vetoes: crate::identity::controller_vetoes(endpoint).await?,
+                suspect_ranges: crate::identity::suspect_ranges(endpoint).await?,
             });
         }
         if let rtk_api::dto::ExplainTarget::Key(id) = input.target {
