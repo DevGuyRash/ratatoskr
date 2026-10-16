@@ -1641,6 +1641,73 @@ async fn candidate_requests_show_nothing_before_an_admitted_comparison() {
     session.tasks.shutdown().await;
 }
 
+/// B3 (§7.11 scrubbing): the common encodings include hexadecimal in either letter case and URL
+/// encoding with any byte escaped in either case. A request carrying the value in mixed-case
+/// hexadecimal, or partly or wholly percent-encoded, is refused before the gate sees it, and the
+/// same spellings in the tool's output come back as the handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_spelling_of_hex_and_url_encoding_is_recognized() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    // Leading letters whose hexadecimal has letters too ('z' is 7a, 'k' 6b), so case can vary.
+    let value = format!("zjzk{}", data_encoding::HEXLOWER.encode(&random32()));
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut session =
+        LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
+    // Every other hexadecimal letter in upper case: neither the lower- nor the upper-case form.
+    let mut upper = false;
+    let mixed_hex: String = data_encoding::HEXLOWER
+        .encode(value.as_bytes())
+        .chars()
+        .map(|c| {
+            if !c.is_ascii_alphabetic() {
+                return c;
+            }
+            upper = !upper;
+            if upper { c.to_ascii_uppercase() } else { c }
+        })
+        .collect();
+    assert!(
+        mixed_hex != data_encoding::HEXLOWER.encode(value.as_bytes())
+            && mixed_hex != data_encoding::HEXUPPER.encode(value.as_bytes())
+    );
+    let percent = |every: usize| -> String {
+        value
+            .bytes()
+            .enumerate()
+            .map(|(i, b)| match (i % every, i % 2) {
+                (0, 0) => format!("%{b:02X}"),
+                (0, _) => format!("%{b:02x}"),
+                _ => char::from(b).to_string(),
+            })
+            .collect()
+    };
+    let variants = [mixed_hex, percent(3), percent(1)];
+    for variant in &variants {
+        assert!(!variant.contains(&value));
+        let path = format!("/resource?v={variant}");
+        assert_eq!(session.request(&fake.origin, &path).await, 403, "{variant}");
+    }
+    assert_eq!(session.emitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    let output = format!("{} {} {}\n", variants[0], variants[1], variants[2]);
+    let collected = session.collector.collect(output.as_bytes()).await.unwrap();
+    let handle = p.handle.to_string();
+    assert_eq!(
+        String::from_utf8(collected.output).unwrap(),
+        format!("{handle} {handle} {handle}\n")
+    );
+    assert!(collected.echo.is_some());
+    session.tasks.shutdown().await;
+}
+
 /// §7.11 Tier L: scrubbing compares the tool's output with the whole value at every place it
 /// could appear, so against a low-entropy value each of those comparisons counts against N_try
 /// and the rate. A candidate list in the tool's output is refused within N_try, with nothing
