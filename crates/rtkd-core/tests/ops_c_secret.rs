@@ -647,11 +647,8 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         connection.await.unwrap();
     }));
-    // PRD §7.11: a valid token fixture must support the declared leakage quota.
-    // Arbitrary bytes can contain a newline, which correctly estimates at zero entropy.
-    let value = zeroize::Zeroizing::new(std::array::from_fn::<_, 32, _>(|index| {
-        (index as u8).wrapping_mul(7).wrapping_add(128)
-    }));
+    let mut value = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *value);
     let request = http::Request::builder()
         .method("PUT")
         .uri(format!("/v1/imports/{}", plan.request))
@@ -662,11 +659,10 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
     let response = response.into_body().collect().await.unwrap().to_bytes();
-    let answer = serde_json::from_slice::<IngestAnswer>(&response).unwrap();
-    assert!(
-        matches!(answer, IngestAnswer::PendingActivation { .. }),
-        "expected a pending import, got {answer:?}"
-    );
+    assert!(matches!(
+        serde_json::from_slice::<IngestAnswer>(&response).unwrap(),
+        IngestAnswer::PendingActivation { .. }
+    ));
     drop(sender);
     drop(driver);
     daemon.stop().await;
