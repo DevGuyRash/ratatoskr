@@ -937,6 +937,104 @@ async fn burn_notices_retry_unknown_devices_but_exhaust_after_three_refreshes() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_burn_notice_contradiction_stops_sending_without_erasing() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 198, rtk_proto::PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 199, rtk_proto::PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    let sent = alice
+        .endpoint
+        .send_text(
+            space,
+            info.main_thread,
+            "retry contradiction evidence".into(),
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(sent).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.history_entry(target).await.unwrap().is_some()
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+    let device = alice.link_device(&pki, 200).await;
+    let delivery = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|delivery| delivery.annotation.statement.message_ref() == target)
+        .unwrap();
+    let request = Signed::sign(
+        rtk_proto::BurnRequest {
+            target,
+            requester: device.device,
+            requested_at: pki.now(),
+        },
+        &device
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let tombstone = Signed::sign(
+        rtk_proto::Tombstone {
+            seq: target.seq,
+            signed_header: delivery.header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+            time: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let mut burn = tombstone.statement.notice().unwrap();
+    // The broker signs a notice that disagrees with its proof (§8.6). The unknown
+    // requester's device delays detection until identity synchronization retries the notice.
+    burn.authorization_ref[0] ^= 1;
+    let seq = bob.endpoint.space_info(space).await.unwrap().cursor.0 + 1;
+    let mut delivered: NoticeDeliver = notice(&pki, space, seq, Notice::Burn(burn)).open().unwrap();
+    delivered.burn_proof = Some(Box::new((tombstone, delivery.annotation)));
+    bob.endpoint
+        .apply_initial_broker_notice(delivered)
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    bob.endpoint.record_principal(alice.facts).await.unwrap();
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.cursor, Seq(seq));
+    assert_eq!(info.state, rtk_sdk::SpaceState::Contradicted);
+    assert_eq!(
+        bob.endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    assert_eq!(
+        bob.endpoint
+            .send_text(space, info.main_thread, "must stop sending".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert!(bob.endpoint.outbox_batch(128).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burn_proof_conflicts_missing_proofs_and_forged_signatures_never_erase() {
     for case in ["notice conflict", "missing proof", "forged signature"] {
         let pki = common::system_pki();
