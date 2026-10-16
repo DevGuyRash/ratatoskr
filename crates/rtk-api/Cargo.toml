@@ -12,6 +12,7 @@ publish.workspace = true
 rtk-types.workspace = true
 rtk-ipc.workspace = true
 rtk-codec.workspace = true
+rtk-crypto.workspace = true
 data-encoding.workspace = true
 rtk-proto.workspace = true
 rtk-identity.workspace = true

@@ -5789,6 +5789,7 @@ dependencies = [
  "proptest",
  "rand_core 0.6.4",
  "rtk-codec",
+ "rtk-crypto",
  "rtk-delivery",
  "rtk-identity",
  "rtk-ipc",

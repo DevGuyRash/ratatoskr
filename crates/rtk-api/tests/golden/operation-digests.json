@@ -308,7 +308,7 @@
   "device.rotate": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
     "request": "a2347f754a61f6d6ea0c67ba5c5d244fb6a8a75cacd44e4d4fa9fdd34cc313c6",
-    "response": "5c57f6cacb06d525361f00ea894244e3b906391f029b97b7dcc81f3fed56ad8b",
+    "response": "d817eb84e054378b785cdee1f2459d771c7e0aec3ed0d5ab5959529ef61f7756",
     "schema": "cli.json.device.rotate/3"
   },
   "directory.search": {
@@ -325,8 +325,8 @@
   },
   "enroll": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
-    "request": "a986f15f44292bb03574851594e47aa86f02b014600afae8af9e919705863a53",
-    "response": "2ce9b96d014a30c143dee684f933523895950a37aecaf97450a2f9291bd326e4",
+    "request": "d6ffbc4209b191d81ae9f3d28a90e5b7670e77e4fd573af318347f08afc75a3f",
+    "response": "3807c80b379ce6ee761bb41434ce33b2254d91c8ba318f4561eaa568be1e425e",
     "schema": "cli.json.enroll/3"
   },
   "evidence": {

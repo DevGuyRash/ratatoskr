@@ -184,13 +184,88 @@ pub enum EnrollLink {
         )]
         offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
     },
-    /// On the new device: take on the identity the approval admits this device to.
+    /// On the new device: take on the identity the approval admits this device to, from a
+    /// linking device or from a redeemed enrollment ticket.
     Install {
         #[schemars(
             description = "Canonical RCE artifact: LinkApproval. Its certificate, credential and device set are verified by the executor."
         )]
         approval: Rce<rtk_identity::LinkApproval>,
     },
+    /// On a device of the issuing principal (§4.2): a short-lived, single-use enrollment ticket
+    /// for a new principal of this org. Its bearer token is returned sealed to `recipient`, the
+    /// requesting native client's X25519 key; the API never carries it in the clear.
+    IssueTicket {
+        #[serde(with = "super::intent::hex32")]
+        #[schemars(schema_with = "super::intent::hex32::schema")]
+        recipient: [u8; 32],
+        /// Whose first device the ticket enrolls.
+        principal: TicketPrincipal,
+        /// How long the ticket can be redeemed: 24 hours unless given, at most seven days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<DurationMs>>")]
+        lifetime: Option<DurationMs>,
+    },
+    /// On the enrolling device: present the ticket with this device's locally generated key,
+    /// as the first device of the principal it names. The native client seals the ticket's
+    /// bearer token to the ticket's claim key, bound to the returned presentation, and carries
+    /// both to the issuing device.
+    PresentTicket {
+        #[schemars(
+            description = "Canonical RCE artifact: EnrollmentTicket. Its expiry and mode are checked by the executor."
+        )]
+        ticket: Rce<rtk_identity::EnrollmentTicket>,
+    },
+    /// On the issuing device: redeem the ticket once; returns the approval to carry back.
+    RedeemTicket {
+        #[schemars(
+            description = "Canonical RCE artifact: TicketClaim. The sealed bearer token, the ticket's expiry and single use and the proof of possession are checked by the executor."
+        )]
+        claim: Rce<rtk_identity::TicketClaim>,
+    },
+    /// On a new device, when every device of its principal was lost (§4.6): take part in the
+    /// recovery a native client authorized with the principal's recovery signer. Returns the
+    /// admission to carry to the principal's identity authority.
+    RecoverWithKey {
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<DeviceCertificate> for this device, admitted and signed by the recovery signer."
+        )]
+        certificate: Rce<rtk_proto::Signed<rtk_proto::DeviceCertificate>>,
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code, signed by the recovery signer."
+        )]
+        rotation: Rce<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
+    },
+    /// At the principal's identity authority: record a recovery admission in the principal's
+    /// device set and in KT; returns the approval to carry back to the new device.
+    AdmitRecovery {
+        #[schemars(
+            description = "Canonical RCE artifact: RecoveryAdmission. Its signatures are checked against the recovery signer the principal's device set holds."
+        )]
+        admission: Rce<rtk_identity::RecoveryAdmission>,
+    },
+    /// On a human's first device (§4.2, §4.6): release the recovery code its enrollment
+    /// generated, once, to the native client that confirmed the recovery-setup proposal on a
+    /// separated channel, sealed to that client's X25519 key `recipient`.
+    RecoveryCode {
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<CeremonyConfirmation> of the recovery-setup proposal, signed on a separated channel."
+        )]
+        confirmation: Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
+        #[serde(with = "super::intent::hex32")]
+        #[schemars(schema_with = "super::intent::hex32::schema")]
+        recipient: [u8; 32],
+    },
+}
+
+/// The kind of principal an enrollment ticket creates (§4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TicketPrincipal {
+    /// An agent: its device generates its key and two controller keys.
+    Agent,
+    /// A human's first device, which also sets up the recovery signer.
+    Human,
 }
 
 /// Public enrollment proposal, device and credential; secrets stay on the ceremony channel.
@@ -220,6 +295,26 @@ pub struct EnrollmentResult {
         description = "Canonical RCE artifact: LinkApproval, to carry back to the new device."
     )]
     pub approval: Option<Rce<rtk_identity::LinkApproval>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: TicketGrant. Its bearer token is sealed to the requesting native client."
+    )]
+    pub ticket: Option<Rce<rtk_identity::TicketGrant>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: TicketPresentation, which the sealed bearer token is bound to."
+    )]
+    pub presentation: Option<Rce<rtk_identity::TicketPresentation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: HpkeEnvelope. The recovery code, sealed to the confirming native client and bound to the proposal."
+    )]
+    pub recovery_code: Option<Rce<rtk_crypto::HpkeEnvelope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: RecoveryAdmission, to carry to the principal's identity authority."
+    )]
+    pub admission: Option<Rce<rtk_identity::RecoveryAdmission>>,
 }
 
 /// Canonical signed device certificate.

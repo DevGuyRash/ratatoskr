@@ -18855,6 +18855,12 @@
     "description": "Prepare enrollment and link a new device out of band, with separated secret-material handling.",
     "inputSchema": {
       "$defs": {
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "EnrollLink": {
           "description": "One step of an out-of-band device link (§4.3). Each artifact is shown on one device and\ncarried to the other as a QR code or typed text, never through the broker.",
           "oneOf": [
@@ -18917,7 +18923,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "On the new device: take on the identity the approval admits this device to.",
+              "description": "On the new device: take on the identity the approval admits this device to, from a\nlinking device or from a redeemed enrollment ticket.",
               "properties": {
                 "approval": {
                   "$ref": "#/$defs/Rce",
@@ -18931,6 +18937,146 @@
               "required": [
                 "step",
                 "approval"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a device of the issuing principal (§4.2): a short-lived, single-use enrollment ticket\nfor a new principal of this org. Its bearer token is returned sealed to `recipient`, the\nrequesting native client's X25519 key; the API never carries it in the clear.",
+              "properties": {
+                "lifetime": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/DurationMs"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "How long the ticket can be redeemed: 24 hours unless given, at most seven days."
+                },
+                "principal": {
+                  "$ref": "#/$defs/TicketPrincipal",
+                  "description": "Whose first device the ticket enrolls."
+                },
+                "recipient": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "issue-ticket",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "recipient",
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the enrolling device: present the ticket with this device's locally generated key,\nas the first device of the principal it names. The native client seals the ticket's\nbearer token to the ticket's claim key, bound to the returned presentation, and carries\nboth to the issuing device.",
+              "properties": {
+                "step": {
+                  "const": "present-ticket",
+                  "type": "string"
+                },
+                "ticket": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: EnrollmentTicket. Its expiry and mode are checked by the executor."
+                }
+              },
+              "required": [
+                "step",
+                "ticket"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the issuing device: redeem the ticket once; returns the approval to carry back.",
+              "properties": {
+                "claim": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: TicketClaim. The sealed bearer token, the ticket's expiry and single use and the proof of possession are checked by the executor."
+                },
+                "step": {
+                  "const": "redeem-ticket",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "claim"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a new device, when every device of its principal was lost (§4.6): take part in the\nrecovery a native client authorized with the principal's recovery signer. Returns the\nadmission to carry to the principal's identity authority.",
+              "properties": {
+                "certificate": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<DeviceCertificate> for this device, admitted and signed by the recovery signer."
+                },
+                "rotation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code, signed by the recovery signer."
+                },
+                "step": {
+                  "const": "recover-with-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "certificate",
+                "rotation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At the principal's identity authority: record a recovery admission in the principal's\ndevice set and in KT; returns the approval to carry back to the new device.",
+              "properties": {
+                "admission": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: RecoveryAdmission. Its signatures are checked against the recovery signer the principal's device set holds."
+                },
+                "step": {
+                  "const": "admit-recovery",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "admission"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a human's first device (§4.2, §4.6): release the recovery code its enrollment\ngenerated, once, to the native client that confirmed the recovery-setup proposal on a\nseparated channel, sealed to that client's X25519 key `recipient`.",
+              "properties": {
+                "confirmation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<CeremonyConfirmation> of the recovery-setup proposal, signed on a separated channel."
+                },
+                "recipient": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "recovery-code",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "confirmation",
+                "recipient"
               ],
               "type": "object"
             }
@@ -18998,6 +19144,21 @@
           "maxLength": 5592408,
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
+        },
+        "TicketPrincipal": {
+          "description": "The kind of principal an enrollment ticket creates (§4.2).",
+          "oneOf": [
+            {
+              "const": "agent",
+              "description": "An agent: its device generates its key and two controller keys.",
+              "type": "string"
+            },
+            {
+              "const": "human",
+              "description": "A human's first device, which also sets up the recovery signer.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$id": "urn:ratatoskr:cli.json.enroll/3:request",
