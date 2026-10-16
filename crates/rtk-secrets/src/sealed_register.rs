@@ -1,0 +1,270 @@
+//! Confidential sequenced-budget proof (§7.11). The broker sequences ordinary encrypted
+//! `state` messages. Only the receiving custodian sees the register name, count or policy.
+//! A gap-free prefix of signed annotations prevents an endpoint from hiding an earlier CAS;
+//! message franking binds every opened state body without giving its opening key to the broker.
+use crate::{
+    CustodianId, Error, Result,
+    budget::{SpendRegister, WonReservation},
+    policy::UsePolicy,
+};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_proto::{Payload, Signed, SignedAnnotation, SignedHeader, Statement};
+use rtk_types::{Kind, Outcome, SecretHandleId, Seq, SpaceId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A custodian-authorized reservation. It is encoded only inside a sealed state value.
+/// Drivers may sign this after the normal use/relay preflight permits a reservation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendProposal {
+    pub handle: SecretHandleId,
+    pub policy: [u8; 32],
+    pub custodian: CustodianId,
+    pub command: [u8; 32],
+    pub slot: u64,
+    pub uses: u64,
+    pub if_seq: Option<Seq>,
+}
+impl Statement for SpendProposal {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.secret.sealed-spend/1", KeyClass::Device)
+    }
+}
+
+/// Borrowed private proof input. No Debug or serialization of opened message bodies.
+pub struct SealedRegisterItem<'a> {
+    pub header: &'a SignedHeader,
+    pub annotation: &'a SignedAnnotation,
+    /// Required for every state message, absent for all other kinds. This is the exact
+    /// padded MLS plaintext already held by the endpoint, not a caller's parsed value.
+    pub plaintext: Option<&'a [u8]>,
+}
+
+/// Custodian-private replay state. Persist atomically under its anchored head. A failed or
+/// incomplete proof never advances it; a restored recipient replays from the space authority.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SealedSpendLog {
+    space: SpaceId,
+    policy: [u8; 32],
+    handle: SecretHandleId,
+    through: Seq,
+    register: SpendRegister,
+    winners: BTreeMap<[u8; 32], WonReservation>,
+}
+impl SealedSpendLog {
+    pub fn new(space: SpaceId, policy: &UsePolicy) -> Result<Self> {
+        Ok(Self {
+            space,
+            policy: policy.digest()?,
+            handle: policy.handle,
+            through: Seq(0),
+            register: SpendRegister::new(policy)?,
+            winners: BTreeMap::new(),
+        })
+    }
+    /// The authenticated policy generation this private replay projection belongs to.
+    pub fn policy_digest(&self) -> [u8; 32] {
+        self.policy
+    }
+    pub fn through(&self) -> Seq {
+        self.through
+    }
+    pub fn winner(&self, command: &[u8; 32]) -> Option<&WonReservation> {
+        self.winners.get(command)
+    }
+    pub fn proposal(
+        &self,
+        custodian: CustodianId,
+        command: [u8; 32],
+        uses: u64,
+    ) -> Result<SpendProposal> {
+        if uses == 0 || uses > self.register.remaining() {
+            return Err(Outcome::SecretBudgetExhausted.into());
+        }
+        if self.winners.contains_key(&command) {
+            return Err(Outcome::CasConflict.into());
+        }
+        Ok(SpendProposal {
+            handle: self.handle,
+            policy: self.policy,
+            custodian,
+            command,
+            slot: self.register.next_slot(),
+            uses,
+            if_seq: self.register.sequence(),
+        })
+    }
+    /// One bounded prefix page. `terminal` is the exact sequence the driver is proving,
+    /// normally its own accepted reservation message. A page may end before terminal, but
+    /// completion may be reported only when through == terminal and the command has won.
+    /// All space headers must be present, including messages not addressed to the endpoint.
+    /// Unavailable state openings require history recovery; they never imply an empty register.
+    pub fn replay_page(
+        &mut self,
+        policy: &UsePolicy,
+        broker: &VerifyingKey,
+        custodians: &BTreeMap<CustodianId, VerifyingKey>,
+        terminal: Seq,
+        items: &[SealedRegisterItem<'_>],
+    ) -> Result<()> {
+        if policy.handle != self.handle
+            || policy.digest()? != self.policy
+            || items.is_empty()
+            || items.len() > 256
+            || terminal <= self.through
+        {
+            return Err(Error::policy("sealed register proof binding"));
+        }
+        let bytes = items
+            .iter()
+            .try_fold(0usize, |n, item| {
+                n.checked_add(item.plaintext.map_or(0, <[u8]>::len))
+            })
+            .ok_or_else(|| Error::malformed("sealed register proof size"))?;
+        if bytes > 4 * 1024 * 1024 {
+            return Err(Outcome::Overloaded.into());
+        }
+        let mut next = self.clone();
+        for item in items {
+            let annotation = item.annotation.verify(broker).map_err(|_| {
+                Error::new(Outcome::SignatureInvalid, "register sequencing signature")
+            })?;
+            let header = &item.header.statement;
+            let seq = next
+                .through
+                .0
+                .checked_add(1)
+                .ok_or_else(|| Error::malformed("register sequence overflow"))?;
+            if annotation.space != self.space
+                || header.space != self.space
+                || annotation.seq != Seq(seq)
+                || annotation.seq > terminal
+                || item
+                    .header
+                    .digest()
+                    .map_err(|_| Error::malformed("register header"))?
+                    != annotation.header_digest
+            {
+                return Err(Error::new(
+                    Outcome::SecretBudgetUnreachable,
+                    "register prefix missing or mismatched",
+                ));
+            }
+            if header.kind == Kind::State {
+                let plaintext = item.plaintext.ok_or_else(|| {
+                    Error::new(
+                        Outcome::SecretBudgetUnreachable,
+                        "state opening unavailable",
+                    )
+                })?;
+                if plaintext.len() > 1024 * 1024
+                    || plaintext.len() as u64 != u64::from(header.size_bucket.0)
+                {
+                    return Err(Error::malformed("state opening size"));
+                }
+                let body = rtk_proto::SealedBody::from_plaintext(plaintext)
+                    .map_err(|_| Error::malformed("state opening"))?;
+                let encoded = body
+                    .encode()
+                    .map_err(|_| Error::malformed("state encoding"))?;
+                let context = header
+                    .commitment_input()
+                    .map_err(|_| Error::malformed("state commitment header"))?;
+                rtk_crypto::verify_opening(
+                    &header.content_commitment,
+                    &body.franking_key,
+                    &context,
+                    &encoded,
+                )
+                .map_err(|_| Error::new(Outcome::SignatureInvalid, "state commitment opening"))?;
+                let Payload::State(write) = body.payload else {
+                    return Err(Error::malformed("state kind mismatch"));
+                };
+                if write.register == register_name(self.handle) {
+                    next.apply_write(policy, custodians, annotation, write)?;
+                }
+            } else if item.plaintext.is_some() {
+                return Err(Error::malformed("unexpected non-state opening"));
+            }
+            next.through = annotation.seq;
+        }
+        *self = next;
+        Ok(())
+    }
+    fn apply_write(
+        &mut self,
+        policy: &UsePolicy,
+        custodians: &BTreeMap<CustodianId, VerifyingKey>,
+        annotation: &rtk_proto::DeliveryAnnotation,
+        write: rtk_proto::RegisterWrite,
+    ) -> Result<()> {
+        // An unauthorized/malformed writer cannot change this recipient-custodian register.
+        let Ok(proposal) = rtk_codec::from_slice_with_limits::<Signed<SpendProposal>>(
+            &write.value,
+            rtk_codec::Limits {
+                max_size: 4096,
+                max_depth: 16,
+                max_seq_len: 4096,
+            },
+        ) else {
+            return Ok(());
+        };
+        let p = &proposal.statement;
+        if p.handle != self.handle
+            || p.policy != self.policy
+            || p.if_seq != write.if_seq
+            || p.uses == 0
+            || p.slot != self.register.next_slot()
+            || annotation.delivered_at >= policy.expires
+            || !policy.recipients.iter().any(|r| r.custodian == p.custodian)
+        {
+            return Ok(());
+        }
+        let signer = custodians.get(&p.custodian).ok_or_else(|| {
+            Error::new(
+                Outcome::PolicyInputStale,
+                "recipient custodian signing identity unavailable",
+            )
+        })?;
+        if proposal.verify(signer).is_err() {
+            return Ok(());
+        }
+        if self.winners.contains_key(&p.command) {
+            return Ok(());
+        }
+        match self.register.reserve(
+            p.custodian,
+            p.command,
+            p.if_seq,
+            annotation.seq,
+            p.uses,
+            true,
+        ) {
+            Ok(winner) => {
+                self.winners.insert(p.command, winner);
+                Ok(())
+            }
+            Err(error)
+                if matches!(
+                    error.outcome,
+                    Outcome::CasConflict | Outcome::SecretBudgetExhausted
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+pub fn register_name(handle: SecretHandleId) -> String {
+    format!("secret-spend/{handle}")
+}
+
+impl std::fmt::Debug for SealedSpendLog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SealedSpendLog")
+            .field("through", &self.through)
+            .finish_non_exhaustive()
+    }
+}

@@ -446,10 +446,29 @@ impl WonReservation {
     }
 }
 
-/// Bind a register slot to the complete signed passport request, not a caller's CAS head.
+/// Bind E1 to its exact passport; bind E2/E3 to the immutable effect command, so a fresh
+/// passport for the same journaled effect (its retry, or the use after its reservation) names
+/// the same register command and cannot consume another use count.
 pub fn use_count_command(request: &rtk_proto::UseRequest) -> Result<[u8; 32]> {
-    rtk_proto::tagged_digest("ratatoskr.secret.count-use", request)
-        .map_err(|_| Error::malformed("count request"))
+    let digest = match request.effect {
+        rtk_proto::UseEffect::Internal => {
+            rtk_proto::tagged_digest("ratatoskr.secret.count-use", request)
+        }
+        rtk_proto::UseEffect::Journaled { class, ext_key, .. } => rtk_proto::tagged_digest(
+            "ratatoskr.secret.count-effect/1",
+            &(
+                request.handle,
+                &request.use_name,
+                &request.parameters,
+                request.space,
+                request.request_id,
+                class,
+                ext_key,
+                &request.clause,
+            ),
+        ),
+    };
+    digest.map_err(|_| Error::malformed("count request"))
 }
 
 /// Creator/recipient comparison of use-ledger stamps. A duplicate contradicts the space.
