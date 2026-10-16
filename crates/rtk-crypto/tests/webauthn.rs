@@ -93,6 +93,58 @@ fn example_org() -> WebAuthnRelyingParty {
     WebAuthnRelyingParty::new("example.org", "https://example.org").unwrap()
 }
 
+/// A passkey on a software authenticator: an ES256 key that signs assertions for `example.org`
+/// over whatever authenticator data it is given.
+struct SoftwarePasskey(rcgen::KeyPair);
+
+impl SoftwarePasskey {
+    fn new() -> Self {
+        SoftwarePasskey(rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
+    }
+
+    /// Its correctly signed assertion whose authenticator data is the RP ID hash, `flags`, a
+    /// signature counter and then `tail`.
+    fn assert(&self, flags: u8, tail: &[u8]) -> Assertion {
+        let point = self.0.public_key_raw();
+        let challenge = vec![0x42; 32];
+        let authenticator_data = [
+            rtk_crypto::sha256(b"example.org").as_slice(),
+            &[flags],
+            &1u32.to_be_bytes(),
+            tail,
+        ]
+        .concat();
+        let client_data_json = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://example.org","crossOrigin":false}}"#,
+            data_encoding::BASE64URL_NOPAD.encode(&challenge)
+        )
+        .into_bytes();
+        let signature = rcgen::SigningKey::sign(
+            &self.0,
+            &[
+                authenticator_data.as_slice(),
+                &rtk_crypto::sha256(&client_data_json),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        Assertion {
+            credential_id: vec![0x5a; 32],
+            cose_key: [
+                &[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20][..],
+                &point[1..33],
+                &[0x22, 0x58, 0x20],
+                &point[33..65],
+            ]
+            .concat(),
+            challenge,
+            authenticator_data,
+            client_data_json,
+            signature,
+        }
+    }
+}
+
 #[test]
 fn an_assertion_made_with_user_verification_verifies() {
     let party = example_org();
@@ -151,10 +203,7 @@ fn a_tampered_malformed_or_disallowed_assertion_is_refused() {
     );
     let mut truncated = packed_es256();
     truncated.authenticator_data.truncate(36);
-    assert_eq!(
-        truncated.verify(&party),
-        Err(CryptoError::VerificationFailed)
-    );
+    assert_eq!(truncated.verify(&party), Err(CryptoError::Malformed));
     let mut garbage = packed_es256();
     garbage.client_data_json = b"{\"type\":".to_vec();
     assert_eq!(garbage.verify(&party), Err(CryptoError::VerificationFailed));
@@ -168,6 +217,52 @@ fn a_tampered_malformed_or_disallowed_assertion_is_refused() {
         "32"
     ));
     assert_eq!(eddsa.verify(&party), Err(CryptoError::UnsupportedAlgorithm));
+}
+
+#[test]
+fn authenticator_data_that_is_no_complete_envelope_is_refused_though_correctly_signed() {
+    // Flags: user present and verified; extension data included; attested credential data
+    // included.
+    const PRESENT_VERIFIED: u8 = 0x05;
+    const EXTENSIONS: u8 = 0x80;
+    const ATTESTED: u8 = 0x40;
+    let party = example_org();
+    let passkey = SoftwarePasskey::new();
+    // An authenticator extension output: {"hmac-secret": true}.
+    let map = [&[0xa1, 0x6b][..], b"hmac-secret", &[0xf5]].concat();
+    // Complete envelopes verify: the fixed part alone, or with one extension map to the end.
+    passkey
+        .assert(PRESENT_VERIFIED, &[])
+        .verify(&party)
+        .unwrap();
+    passkey
+        .assert(PRESENT_VERIFIED | EXTENSIONS, &map)
+        .verify(&party)
+        .unwrap();
+    for (flags, tail) in [
+        // Extension data flagged and absent.
+        (PRESENT_VERIFIED | EXTENSIONS, vec![]),
+        // An extension map followed by more bytes, or cut short.
+        (
+            PRESENT_VERIFIED | EXTENSIONS,
+            [map.as_slice(), &[0x00]].concat(),
+        ),
+        (PRESENT_VERIFIED | EXTENSIONS, map[..map.len() - 1].to_vec()),
+        // Extension data that is no map: an integer, an empty array.
+        (PRESENT_VERIFIED | EXTENSIONS, vec![0x01]),
+        (PRESENT_VERIFIED | EXTENSIONS, vec![0x80]),
+        // Bytes after the fixed part with no extension data flagged.
+        (PRESENT_VERIFIED, map.clone()),
+        (PRESENT_VERIFIED, vec![0x00]),
+        // Attested credential data, which an assertion never carries.
+        (PRESENT_VERIFIED | ATTESTED, vec![0; 18]),
+    ] {
+        assert_eq!(
+            passkey.assert(flags, &tail).verify(&party),
+            Err(CryptoError::Malformed),
+            "flags {flags:#04x}, {tail:02x?}"
+        );
+    }
 }
 
 #[test]

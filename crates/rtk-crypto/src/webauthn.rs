@@ -9,6 +9,11 @@
 //! - the profile's allowed list: ES256 keys, in the canonical CTAP2 COSE encoding, only. The
 //!   implementation also accepts Ed25519 keys and verifies them with the permissive equation,
 //!   under which a small-order key accepts a signature anyone can make;
+//! - a complete authenticator-data envelope (W3C WebAuthn §6.1): the implementation checks the
+//!   extension data only when bytes follow the fixed part, so authenticator data that sets the
+//!   extension-data flag and carries none would pass it. The wrapper refuses that, trailing
+//!   bytes after the fixed part or the extension map, and attested credential data, which an
+//!   assertion never carries (§6.3.3), before delegating;
 //! - user verification is always required, as for authenticating a human to the identity
 //!   authority;
 //! - the relying party is a bare domain name, and its origin an exact `https` origin on that
@@ -29,6 +34,17 @@ const ES256_LEN: usize = ES256_PREFIX.len() + 32 + ES256_Y.len() + 32;
 
 /// Upper bound on any assertion input this wrapper passes on.
 const MAX_INPUT: usize = 64 * 1024;
+
+/// The fixed part of authenticator data: the RP ID hash, the flags and the signature counter.
+const FIXED: usize = 37;
+/// Where the flags are in it, after the 32-byte RP ID hash.
+const FLAGS: usize = 32;
+/// Authenticator-data flags (W3C WebAuthn §6.1): attested credential data included, extension
+/// data included.
+const FLAG_AT: u8 = 0x40;
+const FLAG_ED: u8 = 0x80;
+/// How deeply an extension map may nest.
+const EXTENSION_DEPTH: usize = 16;
 
 /// A WebAuthn relying party: the RP ID authenticators sign for and the exact origin its
 /// ceremonies run on.
@@ -100,9 +116,10 @@ impl WebAuthnRelyingParty {
 
     /// Verify an assertion of the passkey `credential_id` with the COSE public key `cose_key`
     /// over `challenge`: `signature` over `authenticator_data` and the hash of
-    /// `client_data_json`, made with user presence and user verification. A key off the allowed
-    /// list is `UnsupportedAlgorithm`; anything else that does not verify is
-    /// `VerificationFailed`, with no more detail.
+    /// `client_data_json`, made with user presence and user verification. Authenticator data
+    /// that is not a complete assertion envelope is `Malformed`; a key off the allowed list is
+    /// `UnsupportedAlgorithm`; anything else that does not verify is `VerificationFailed`, with
+    /// no more detail.
     pub fn verify_assertion(
         &self,
         credential_id: &[u8],
@@ -122,6 +139,9 @@ impl WebAuthnRelyingParty {
         .iter()
         .any(|input| input.is_empty() || input.len() > MAX_INPUT)
         {
+            return Err(CryptoError::Malformed);
+        }
+        if !complete_envelope(authenticator_data) {
             return Err(CryptoError::Malformed);
         }
         if !es256(cose_key) {
@@ -156,6 +176,31 @@ impl WebAuthnRelyingParty {
             .map(|_| ())
             .map_err(|_| CryptoError::VerificationFailed)
     }
+}
+
+/// Whether `authenticator_data` is a complete assertion envelope (W3C WebAuthn §6.1, §6.3.3):
+/// the fixed part with no attested credential data, followed, when the extension-data flag is
+/// set, by exactly one CBOR map that runs to its end, and by nothing when it is clear. The map
+/// is read with the CBOR implementation the adopted verifier uses, never parsed here.
+fn complete_envelope(authenticator_data: &[u8]) -> bool {
+    let Some((fixed, rest)) = authenticator_data.split_at_checked(FIXED) else {
+        return false;
+    };
+    let flags = fixed[FLAGS];
+    if flags & FLAG_AT != 0 {
+        return false;
+    }
+    if flags & FLAG_ED == 0 {
+        return rest.is_empty();
+    }
+    let mut reader = std::io::Cursor::new(rest);
+    matches!(
+        ciborium::de::from_reader_with_recursion_limit::<ciborium::value::Value, _>(
+            &mut reader,
+            EXTENSION_DEPTH,
+        ),
+        Ok(ciborium::value::Value::Map(_))
+    ) && usize::try_from(reader.position()).is_ok_and(|read| read == rest.len())
 }
 
 /// Whether `cose_key` is an ES256 key in the canonical CTAP2 COSE encoding.

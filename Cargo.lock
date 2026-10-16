@@ -6091,6 +6091,7 @@ version = "0.1.0"
 dependencies = [
  "argon2 0.5.3",
  "chacha20poly1305 0.10.1",
+ "ciborium",
  "data-encoding",
  "ed25519-dalek 2.2.0",
  "hkdf 0.13.0",
@@ -6104,6 +6105,7 @@ dependencies = [
  "proptest",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "rcgen",
  "rsa",
  "rtk-codec",
  "rtk-env",
