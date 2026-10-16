@@ -1475,43 +1475,50 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
             rtk_broker::endpoint_evidence::evidence_event(entry).unwrap(), Some(rtk_proto::EvidenceEvent::Attempt(attempt)) if attempt.record().statement.request_id == request
         )), "native journal has no request attempt");
         for api in [&a, &b] {
-            let explanation = completed(
-                api.call::<ops::Explain>(&ExplainRequest {
-                    target: ExplainTarget::Request(request),
-                    diagram: true,
-                })
-                .await,
+            let input = ExplainRequest {
+                target: ExplainTarget::Request(request),
+                diagram: true,
+            };
+            // Each call opens its own local API connection. Poll all three together so
+            // their on-demand replays contend for this endpoint's one space cursor.
+            let explanations = tokio::join!(
+                api.call::<ops::Explain>(&input),
+                api.call::<ops::Explain>(&input),
+                api.call::<ops::Explain>(&input),
             );
-            assert_eq!(
-                explanation.attempts.len(),
-                1,
-                "requester and executor must observe the journaled attempt"
-            );
-            assert_eq!(
-                explanation.attempts[0]
-                    .record
-                    .decode()
-                    .unwrap()
-                    .effect_class,
-                class
-            );
-            assert_eq!(explanation.outcomes.len(), 1);
-            assert_eq!(
-                explanation.outcomes[0].decode().unwrap().status,
-                if uncertain {
-                    rtk_proto::OutcomeStatus::Unknown
-                } else {
-                    rtk_proto::OutcomeStatus::Done
-                }
-            );
-            assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
-            assert!(!explanation.authority.is_empty());
-            assert_eq!(explanation.generation, Some(Generation(1)));
-            assert!(
-                !serde_json::to_string(&explanation)
-                    .unwrap()
-                    .contains("ext_key")
-            );
+            for response in [explanations.0, explanations.1, explanations.2] {
+                let explanation = completed(response);
+                assert_eq!(
+                    explanation.attempts.len(),
+                    1,
+                    "requester and executor must observe the journaled attempt"
+                );
+                assert_eq!(
+                    explanation.attempts[0]
+                        .record
+                        .decode()
+                        .unwrap()
+                        .effect_class,
+                    class
+                );
+                assert_eq!(explanation.outcomes.len(), 1);
+                assert_eq!(
+                    explanation.outcomes[0].decode().unwrap().status,
+                    if uncertain {
+                        rtk_proto::OutcomeStatus::Unknown
+                    } else {
+                        rtk_proto::OutcomeStatus::Done
+                    }
+                );
+                assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
+                assert!(!explanation.authority.is_empty());
+                assert_eq!(explanation.generation, Some(Generation(1)));
+                assert!(
+                    !serde_json::to_string(&explanation)
+                        .unwrap()
+                        .contains("ext_key")
+                );
+            }
         }
         let request_message = team.alice.endpoint.sent_ref(id).await.unwrap();
         let locator = team

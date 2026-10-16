@@ -551,86 +551,30 @@ struct ExecutionEvidence {
     >,
 }
 
-/// Gather a request's records through the SDK's authenticated, bounded journal replay
-/// (PRD §10.3, §19, §21.1). Only the SDK verifies and applies execution-evidence records.
+/// Refresh the SDK's authenticated evidence, then read its verified request records
+/// (PRD §10.3, §19, §21.1). Each refresh is O(space history) and writes recovered
+/// attempts, outcomes, approval consumption and the completeness proof to local state.
 async fn read_execution_evidence(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
     space: rtk_types::SpaceId,
     request: rtk_types::RequestId,
 ) -> Result<ExecutionEvidence> {
-    let nonce = endpoint
-        .begin_evidence_replay(space)
-        .await
-        .map_err(domain)?;
-    let mut after = 0;
-    let mut evidence = ExecutionEvidence::default();
-    loop {
-        let frame = client
-            .domain_request(
-                rtk_proto::caps::SIGNATURE_BINDING
-                    .parse()
-                    .map_err(|_| Error::malformed("evidence capability"))?,
-                "endpoint.evidence".into(),
-                rtk_broker::endpoint_evidence::SyncRequest {
-                    space,
-                    nonce,
-                    after,
-                },
-            )
+    client.synchronize_evidence(space).await.map_err(domain)?;
+    let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+    Ok(ExecutionEvidence {
+        attempts: runner
+            .attempt_records(space, request)
             .await
-            .map_err(domain)?;
-        let page: rtk_broker::endpoint_evidence::EvidencePage = rtk_codec::from_slice(&frame.body)
-            .map_err(|_| Error::malformed("execution evidence page"))?;
-        // These records remain private to this read until the SDK authenticates the complete
-        // replay below. The broker owns decoding; the SDK owns chain and signer verification.
-        for entry in &page.entries {
-            match rtk_broker::endpoint_evidence::evidence_event(entry).map_err(domain)? {
-                Some(rtk_proto::EvidenceEvent::Attempt(attempt))
-                    if attempt.record().statement.request_id == request =>
-                {
-                    evidence.attempts.push(attempt.record().clone());
-                }
-                Some(rtk_proto::EvidenceEvent::Outcome(outcome))
-                    if outcome.statement.request_id == request =>
-                {
-                    evidence
-                        .outcomes
-                        .insert(outcome.statement.attempt_id, outcome);
-                }
-                _ => {}
-            }
-        }
-        let proof: rtk_proto::Signed<rtk_sdk::EvidenceHead> = rtk_codec::from_slice(
-            &rtk_codec::to_vec(&page.head)
-                .map_err(|_| Error::malformed("execution evidence head"))?,
-        )
-        .map_err(|_| Error::malformed("execution evidence head"))?;
-        if proof.statement.space != space || proof.statement.nonce != nonce {
-            return Err(Error::refused(
-                Outcome::SignatureInvalid,
-                "evidence challenge",
-            ));
-        }
-        let head = endpoint
-            .replay_evidence(space, page.entries)
+            .map_err(domain)?,
+        outcomes: runner
+            .outcome_records(space, request)
             .await
-            .map_err(domain)?;
-        if head.position == proof.statement.head.position {
-            endpoint
-                .finish_evidence_replay(proof, None)
-                .await
-                .map_err(domain)?;
-            return Ok(evidence);
-        }
-        if head.position <= after {
-            return Err(Error::refused(
-                Outcome::JournalUnavailable,
-                "evidence cursor",
-            ));
-        }
-        after = head.position;
-    }
+            .map_err(domain)?
+            .into_iter()
+            .map(|record| (record.statement.attempt_id, record))
+            .collect(),
+    })
 }
 fn registration_report(revoked: bool) -> rtk_explain::explain::RegistrationReport {
     rtk_explain::explain::RegistrationReport {

@@ -114,6 +114,8 @@ pub(crate) struct Inner {
     pub regressed: std::sync::atomic::AtomicBool,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
+    /// One complete evidence replay per space, shared by every endpoint client.
+    pub evidence_locks: crate::evidence::ReplayLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
 }
@@ -440,6 +442,7 @@ impl Endpoint {
                 startup: Mutex::new(startup),
                 regressed: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
+                evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
             }),
         }

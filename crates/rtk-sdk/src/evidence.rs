@@ -6,6 +6,82 @@ use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed, Stateme
 use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::{Arc, PoisonError, Weak};
+
+pub(crate) type ReplayLocks = std::sync::Mutex<BTreeMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>;
+
+impl crate::BrokerClient {
+    /// Replay a space's journal from genesis through its authenticated head (§10.3, §19).
+    /// This is O(space history) and writes recovered evidence and approval consumption to
+    /// the endpoint store. Concurrent native, gateway and diagnostic replays share a lock.
+    pub async fn synchronize_evidence(&self, space: SpaceId) -> Result<()> {
+        self.synchronize_evidence_from(
+            space,
+            rtk_proto::caps::SIGNATURE_BINDING,
+            "endpoint.evidence",
+        )
+        .await
+    }
+
+    pub(crate) async fn synchronize_evidence_from(
+        &self,
+        space: SpaceId,
+        capability: &str,
+        operation: &str,
+    ) -> Result<()> {
+        let lock = {
+            let mut locks = self
+                .endpoint
+                .inner
+                .evidence_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            match locks.get(&space).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(space, Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        let _replay = lock.lock().await;
+        let nonce = self.endpoint.begin_evidence_replay(space).await?;
+        let mut after = 0;
+        loop {
+            let frame = self
+                .domain_request(
+                    capability
+                        .parse()
+                        .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                    operation.into(),
+                    rtk_broker::endpoint_evidence::SyncRequest {
+                        space,
+                        nonce,
+                        after,
+                    },
+                )
+                .await?;
+            let page: rtk_broker::endpoint_evidence::EvidencePage =
+                rtk_codec::from_slice(&frame.body)?;
+            let proof: Signed<EvidenceHead> =
+                rtk_codec::from_slice(&rtk_codec::to_vec(&page.head)?)?;
+            let statement = proof.verify(&self.endpoint.inner.trust.broker)?;
+            if statement.space != space || statement.nonce != nonce {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            let head = self.endpoint.replay_evidence(space, page.entries).await?;
+            if head.position == statement.head.position {
+                return self.endpoint.finish_evidence_replay(proof, None).await;
+            }
+            if head.position <= after {
+                return Err(Outcome::JournalUnavailable.into());
+            }
+            after = head.position;
+        }
+    }
+}
 
 const CURSOR: &str = "evidence-cursor";
 const NONCE: &str = "evidence-challenge";
