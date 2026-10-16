@@ -1101,8 +1101,16 @@ async fn handle_frame(
         match endpoint.process_delivery(deliver).await {
             Ok(_) => {}
             Err(SdkError::Outcome(Outcome::NotFound)) => {}
+            // The endpoint's own storage or runtime failed and its transaction rolled back: the
+            // item was not applied, and this session never sends it again, so every later item
+            // would wait behind the gap. End the session like a failed notice or acceptance
+            // does: the next one resumes from the cursor, and the broker delivers it again.
+            Err(error) if !receive::item_error(&error) => {
+                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not applied; ending the session so the broker delivers it again");
+                return Err(error);
+            }
             Err(error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not processed; it is redelivered on resume");
+                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not processed");
             }
         }
     } else if frame.is::<SendAccepted>() {

@@ -1,7 +1,8 @@
 //! MLS state lives in the endpoint transaction (docs/notes/openmls.md): a delivery whose
 //! transaction rolls back leaves no MLS state behind, so the same item processes cleanly when it
-//! comes again, a rolled-back commit advances the epoch exactly once on retry, and a refused
-//! (tampered) ciphertext does not disturb the ratchet for the messages after it.
+//! comes again (a live session makes it come again), a rolled-back commit advances the epoch
+//! exactly once on retry, and a refused (tampered) ciphertext does not disturb the ratchet for
+//! the messages after it.
 //!
 //! Failpoints are process-wide, so the tests in this binary take one lock.
 
@@ -11,8 +12,9 @@ use common::{Member, Pki, WAIT, introduce, join};
 use rtk_env::failpoints::{self, Action};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Deliver, DispatchPayload, Payload, PrincipalKind};
-use rtk_sdk::{BrokerClient, HistoryStatus, SpaceKind};
+use rtk_sdk::{BrokerClient, ClientStatus, HistoryStatus, SpaceKind};
 use rtk_types::{MessageRef, Seq, SpaceId};
+use std::time::Duration;
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -124,6 +126,52 @@ async fn a_delivery_rolled_back_mid_apply_processes_cleanly_when_it_comes_again(
     assert!(reports[0].denial.is_none());
     assert_eq!(text_of(&bob, message).await, "survives a rollback");
     a.close().await;
+}
+
+/// A live session sends an item once. When applying it fails inside the endpoint, the session
+/// starts over from the cursor so the broker sends the item again; the message does not stay
+/// behind a gap until some later reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_session_delivers_again_an_item_that_failed_to_apply() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(91).await;
+    // Bob's live session, resuming from the cursor `pair` left him at.
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+
+    failpoints::set("endpoint.apply_delivery", Action::Error);
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "comes again".into())
+        .await
+        .unwrap();
+    // Bob's session meets the failure and starts over; the wait is only a bound on when to lift
+    // the failure, nothing below depends on having seen it.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        b.status()
+            .wait_for(|status| !matches!(status, ClientStatus::Connected { .. })),
+    )
+    .await;
+    failpoints::remove("endpoint.apply_delivery");
+
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+    assert_eq!(text_of(&bob, message).await, "comes again");
+    a.close().await;
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
