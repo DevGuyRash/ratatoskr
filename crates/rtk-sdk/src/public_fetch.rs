@@ -234,15 +234,34 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
     );
     // The KT owner verifies signatures, actual prepublication co-signatures, inclusion,
     // consistency, revocation, and freshness; net owns the persisted daily suspension.
-    if let Err(error) = accepted
-        && !gateway.is_suspended(now)
-    {
-        return Err(error.into());
-    }
+    let available = match accepted {
+        Ok(()) => true,
+        Err(_) if gateway.is_suspended(now) => false,
+        Err(kt::KtError::GatewayKeyConfigInvalid | kt::KtError::Stale | kt::KtError::NoQuorum) => {
+            // Config rejection permits disclosed direct I/O; forged proofs still refuse.
+            proof
+                .current
+                .verify_log_signature(&config.release_log_key)?;
+            kt::verify_consistency(
+                proof.publication.head(),
+                proof.current.head(),
+                &proof.consistency,
+            )?;
+            false
+        }
+        Err(error) => return Err(error.into()),
+    };
     if !gateway.is_suspended(now)
-        && gateway.current(now).is_none_or(|current| {
-            current.key_config_digest != rtk_crypto::sha256(&proof.gateway_key_config)
-        })
+        && proof
+            .operator
+            .statement
+            .gateway_configs
+            .iter()
+            .any(|current| {
+                current.broker == *config.broker_id.as_bytes()
+                    && current.utc_day == now.as_millis() / 86_400_000
+                    && current.key_config_digest != rtk_crypto::sha256(&proof.gateway_key_config)
+            })
     {
         return Err(rtk_types::Outcome::SignatureInvalid.into());
     }
@@ -274,7 +293,7 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
     };
     // A cryptographically included revocation is sticky even if a supplied current
     // head is stale or invalid. The KT owner has already authenticated that revocation.
-    let fresh = if gateway.is_suspended(now) {
+    let fresh = if !available {
         None
     } else {
         Some(kt::evaluate_freshness(
@@ -308,7 +327,7 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
         .collect::<Vec<_>>();
     let configurations = daily
         .iter()
-        .filter(|_| !gateway.is_suspended(now))
+        .filter(|_| available)
         .map(|c| {
             Ok((
                 Destination::parse(&c.gateway)?,
@@ -320,7 +339,9 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
         o::WitnessedGatewayStatement {
             broker: broker.clone(),
             day,
-            published_at: Timestamp::from_millis(day.start().as_millis().saturating_sub(1)),
+            published_at: Timestamp::from_millis(
+                day.start().as_millis().saturating_sub(1).min(head_at),
+            ),
             witnessed_head_at: Timestamp::from_millis(head_at),
             configurations,
             revoked: gateway.is_suspended(now),
@@ -336,7 +357,18 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
     std::fs::File::open(state)
         .and_then(|file| file.sync_all())
         .map_err(file_error)?;
-    let accepted_config = config_result?;
+    let accepted_config = match config_result {
+        Ok(config) => config,
+        Err(error)
+            if matches!(
+                error.kind,
+                rtk_net::ErrorKind::GatewaySuspended | rtk_net::ErrorKind::GatewayConfigStale
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let fresh = fresh.ok_or(rtk_types::Outcome::PolicyInputStale)?;
     let current = gateway
         .current(now)

@@ -40,8 +40,17 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
         GatewaySeed::from_storage(Zeroizing::new([31; 32])),
     )
     .unwrap();
-    let operator = inputs::operator([7; 32], gateway_url, gateway.configuration(), NOW);
-    let good = inputs::proof(operator, gateway.configuration(), &relay_url, NOW);
+    // AT-A4-04 also holds across UTC midnight with a 40-minute-old witnessed head.
+    let now =
+        rtk_types::Timestamp::from_millis(NOW.as_millis() / 86_400_000 * 86_400_000 + 600_000);
+    pki.clock.set(now);
+    let operator = inputs::operator([7; 32], gateway_url, gateway.configuration(), now);
+    let good = inputs::proof(
+        operator,
+        gateway.configuration(),
+        &relay_url,
+        rtk_types::Timestamp::from_millis(now.as_millis() - 2_400_000),
+    );
     let mut settings = inputs::install(
         state.path(),
         origin.as_str(),
@@ -51,7 +60,9 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     );
     let stop = tokio_util::sync::CancellationToken::new();
     let received = Arc::new(AtomicUsize::new(0));
+    let relay_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server = {
+        let failed = relay_failed.clone();
         let stop = stop.clone();
         let count = received.clone();
         let acceptor = tokio_rustls::TlsAcceptor::from(pki.server());
@@ -64,8 +75,12 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
                     };
                     let (_, body) = try_read_http(&mut tls).await.unwrap();
                     count.fetch_add(1, Ordering::SeqCst);
+                    if failed.load(Ordering::SeqCst) {
+                        let _ = try_write_http(&mut tls, 503, &[], b"unavailable").await;
+                        return;
+                    }
                     let (request, response) =
-                        gateway.decapsulate_public_request(&body, NOW).unwrap();
+                        gateway.decapsulate_public_request(&body, now).unwrap();
                     assert_eq!(request.destination.url(), "https://sink.test/r");
                     let body = response
                         .encapsulate(http::StatusCode::OK, b"public instruction page")
@@ -94,6 +109,19 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
         .unwrap();
     assert_eq!(result.response.body.as_slice(), b"public instruction page");
     assert_eq!(result.protection, FetchProtection::ObliviousConditional);
+    relay_failed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fetcher
+            .send(request(), Limits::default(), |_| panic!(
+                "a failed relay never retries directly"
+            ))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::TargetUnavailable
+    );
+    relay_failed.store(false, Ordering::SeqCst);
     let count = received.load(Ordering::SeqCst);
 
     let mut forged = good.clone();
@@ -125,14 +153,28 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
         Outcome::SignatureInvalid
     );
     let mut late = good.clone();
+    late = inputs::proof(
+        late.operator.clone(),
+        &late.gateway_key_config,
+        &late.release_relays[0].endpoint,
+        now,
+    );
     late.publication = late.current.clone();
     inputs::refresh(state.path(), &late);
+    let mut notices = 0;
     assert!(
         fetcher
-            .send(request(), Limits::default(), |_| panic!("late publication"))
+            .send(request(), Limits::default(), |notice| {
+                notices += 1;
+                assert_eq!(notice.text(), "The host sees the fetch IP.");
+                Err(rtk_net::Error::new(
+                    rtk_net::ErrorKind::DirectFetchDisclosureRequired,
+                ))
+            })
             .await
             .is_err()
     );
+    assert_eq!(notices, 1);
     assert_eq!(
         received.load(Ordering::SeqCst),
         count,
@@ -257,24 +299,29 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     inputs::refresh(state.path(), &good);
 
     let second = Gateway::new(
-        UtcDay::at(NOW),
+        UtcDay::at(now),
         origin,
         GatewaySeed::from_storage(Zeroizing::new([32; 32])),
     )
     .unwrap();
     let changed = inputs::proof(
-        inputs::operator([7; 32], gateway_url, second.configuration(), NOW),
+        inputs::operator([7; 32], gateway_url, second.configuration(), now),
         second.configuration(),
         &good.release_relays[0].endpoint,
-        NOW,
+        now,
     );
     inputs::refresh(state.path(), &changed);
     let before = received.load(Ordering::SeqCst);
+    let mut notices = 0;
     assert_eq!(
         fetcher
-            .send(request(), Limits::default(), |_| panic!(
-                "conflicting configuration"
-            ))
+            .send(request(), Limits::default(), |notice| {
+                notices += 1;
+                assert_eq!(notice.text(), "The host sees the fetch IP.");
+                Err(rtk_net::Error::new(
+                    rtk_net::ErrorKind::DirectFetchDisclosureRequired,
+                ))
+            })
             .await
             .err()
             .unwrap()
@@ -284,9 +331,13 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     inputs::refresh(state.path(), &good);
     assert_eq!(
         client()
-            .send(request(), Limits::default(), |_| panic!(
-                "restart must remember suspension"
-            ))
+            .send(request(), Limits::default(), |notice| {
+                notices += 1;
+                assert_eq!(notice.text(), "The host sees the fetch IP.");
+                Err(rtk_net::Error::new(
+                    rtk_net::ErrorKind::DirectFetchDisclosureRequired,
+                ))
+            })
             .await
             .err()
             .unwrap()
@@ -294,6 +345,7 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
         Outcome::PolicyDenied
     );
     assert_eq!(received.load(Ordering::SeqCst), before);
+    assert_eq!(notices, 2);
 
     // A signed, included revocation remains sticky even if its accompanying current
     // checkpoint is unusable. Replaying yesterday's still-fresh proof cannot undo it.
@@ -316,7 +368,7 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
         signed,
         &good.gateway_key_config,
         &good.release_relays[0].endpoint,
-        NOW,
+        now,
     );
     revoked.current = good.current.clone();
     inputs::refresh(revoked_state.path(), &revoked);
@@ -330,9 +382,13 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     };
     assert_eq!(
         revoked_client()
-            .send(request(), Limits::default(), |_| panic!(
-                "revoked configuration"
-            ))
+            .send(request(), Limits::default(), |notice| {
+                notices += 1;
+                assert_eq!(notice.text(), "The host sees the fetch IP.");
+                Err(rtk_net::Error::new(
+                    rtk_net::ErrorKind::DirectFetchDisclosureRequired,
+                ))
+            })
             .await
             .err()
             .unwrap()
@@ -342,9 +398,13 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     inputs::refresh(revoked_state.path(), &good);
     assert_eq!(
         revoked_client()
-            .send(request(), Limits::default(), |_| panic!(
-                "revocation survives restart"
-            ))
+            .send(request(), Limits::default(), |notice| {
+                notices += 1;
+                assert_eq!(notice.text(), "The host sees the fetch IP.");
+                Err(rtk_net::Error::new(
+                    rtk_net::ErrorKind::DirectFetchDisclosureRequired,
+                ))
+            })
             .await
             .err()
             .unwrap()
@@ -352,6 +412,93 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
         Outcome::PolicyDenied
     );
     assert_eq!(received.load(Ordering::SeqCst), before);
+    assert_eq!(notices, 4);
     stop.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_daily_configs_fetch_directly_only_after_one_notice() {
+    let pki = Ca::new();
+    let state = tempfile::tempdir().unwrap();
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/r");
+    let relay = format!("{}/relay", target.origin().as_str());
+    let gateway_url = format!("{}/v1/ohttp", target.origin().as_str());
+    let gateway = Gateway::new(
+        UtcDay::at(NOW),
+        target.origin().clone(),
+        GatewaySeed::from_storage(Zeroizing::new([31; 32])),
+    )
+    .unwrap();
+    let good = inputs::proof(
+        inputs::operator([7; 32], &gateway_url, gateway.configuration(), NOW),
+        gateway.configuration(),
+        &relay,
+        NOW,
+    );
+    inputs::install(
+        state.path(),
+        target.origin().as_str(),
+        inputs::signer(70, rtk_crypto::KeyClass::Broker).verifying_key(),
+        &good,
+        &pki.issuer.pem(),
+    );
+    let acceptor = tokio_rustls::TlsAcceptor::from(pki.server());
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let mut tls = acceptor
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let (headers, _) = read_http(&mut tls).await;
+            assert!(
+                headers.starts_with("GET /r "),
+                "no relay request on rejected config"
+            );
+            write_http(&mut tls, 200, &[], b"disclosed public page").await;
+        }
+    });
+    let network = network(&pki, &[target.origin().clone()], FakeDns::loopback());
+    let fetcher = PublicFetcher::new(network, state.path().to_owned(), pki.clock.clone()).unwrap();
+    let mut late = good.clone();
+    late.publication = late.current.clone();
+    let stale_at = rtk_types::Timestamp::from_millis(NOW.as_millis() - 7_200_000);
+    let stale = inputs::proof(
+        good.operator.clone(),
+        gateway.configuration(),
+        &relay,
+        stale_at,
+    );
+    let yesterday = rtk_types::Timestamp::from_millis(NOW.as_millis() - 86_400_000);
+    let old = inputs::proof(
+        inputs::operator([7; 32], &gateway_url, gateway.configuration(), yesterday),
+        gateway.configuration(),
+        &relay,
+        NOW,
+    );
+    for proof in [late, stale, old] {
+        inputs::refresh(state.path(), &proof);
+        let mut notices = 0;
+        let response = fetcher
+            .send(
+                HttpRequest::new(
+                    http::Method::GET,
+                    target.clone(),
+                    Zeroizing::new(Vec::new()),
+                ),
+                Limits::default(),
+                |notice| {
+                    notices += 1;
+                    assert_eq!(notice.text(), "The host sees the fetch IP.");
+                    Ok(notice.displayed())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(notices, 1);
+        assert_eq!(response.protection, FetchProtection::Direct);
+        assert_eq!(response.response.body.as_slice(), b"disclosed public page");
+    }
     server.await.unwrap();
 }
