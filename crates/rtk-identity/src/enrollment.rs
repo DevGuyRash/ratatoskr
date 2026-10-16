@@ -5,7 +5,8 @@ use rtk_crypto::{
 };
 use rtk_proto::{
     Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
-    ControllerSet, DeviceCertificate, KeyMaterial, Proposal, Signed, Statement, rendered_digest,
+    ControllerSet, ControllerSignature, DeviceCertificate, KeyMaterial, Proposal, Signed,
+    Statement, rendered_digest,
 };
 use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -119,8 +120,9 @@ pub struct TicketGrant {
 
 /// What an enrolling device presents with a ticket (§4.2): the first certificate of the new
 /// principal's device set, signed by the key the device generated locally, the controller keys
-/// it generated for the principal, the recovery signer a human's first device generated, and
-/// its proof of possession of the device key for this ticket.
+/// it generated for the principal, the recovery signer it generated, its proof of possession of
+/// the device key for this ticket and, for a human's first device, the enrollment ceremony the
+/// human confirmed and the authenticator the human authenticated with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketPresentation {
     /// The device's self-signed first certificate.
@@ -131,6 +133,73 @@ pub struct TicketPresentation {
     pub recovery: Option<RecoverySignerBinding>,
     /// The proof of possession.
     pub proof: EnrollmentProof,
+    /// A human's first-device enrollment ceremony.
+    pub ceremony: Option<FirstDeviceCeremony>,
+    /// A human's authentication to the identity authority.
+    pub authentication: Option<EnrollmentAuthentication>,
+}
+
+/// The class a human's authenticator signs a first device's enrollment under (§4.2, §4.11).
+pub const FIRST_DEVICE_AUTHENTICATION: StatementClass = StatementClass::new(
+    "ratatoskr.identity.first-device-authentication",
+    KeyClass::Controller,
+);
+
+/// A human's first-device enrollment ceremony (§4.2, §20.1): the typed proposal the device
+/// rendered, which names every key the enrollment creates and the native client the recovery
+/// code is released to, and the confirmation of exactly that rendering on a separated channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstDeviceCeremony {
+    /// The proposal.
+    pub proposal: Proposal,
+    /// Its confirmation, signed by the first device.
+    pub confirmation: Signed<CeremonyConfirmation>,
+}
+
+/// A human's authenticator assertion over the first device's enrollment (§4.2): a passkey or
+/// another authenticator §4.11 allows for authenticating a human to the identity authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentAuthentication {
+    /// The authenticator's public key.
+    pub key: KeyMaterial,
+    /// Its assertion over the [`FirstDeviceAuthentication`] of the enrollment.
+    pub assertion: ControllerSignature,
+}
+
+/// What a human's authenticator signs to enroll a first device: the invitation, the keys the
+/// enrollment creates and the ceremony that showed them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstDeviceAuthentication {
+    /// The invitation.
+    pub ticket: EnrollmentTicketId,
+    /// The new principal.
+    pub principal: PrincipalId,
+    /// The first device.
+    pub device: DeviceId,
+    /// Its key.
+    pub device_key: VerifyingKey,
+    /// The controller set.
+    pub controllers: ControllerSet,
+    /// The recovery signer.
+    pub recovery_key: VerifyingKey,
+    /// The enrollment ceremony's proposal.
+    pub proposal: rtk_types::ProposalId,
+}
+
+impl Statement for FirstDeviceAuthentication {
+    fn statement_class(&self) -> StatementClass {
+        FIRST_DEVICE_AUTHENTICATION
+    }
+}
+
+impl FirstDeviceAuthentication {
+    /// The challenge an authenticator signs for this enrollment: the digest of the statement
+    /// under its class, as the WebAuthn verifier checks it.
+    pub fn challenge(&self) -> Result<[u8; 32], IdentityError> {
+        rtk_crypto::signed_bytes(FIRST_DEVICE_AUTHENTICATION, self)
+            .map(|bytes| rtk_crypto::sha256(&bytes))
+            .map_err(|_| IdentityError::Invalid("first-device authentication"))
+    }
 }
 
 /// The recovery signer a human's first device generated during enrollment (§4.2, §4.6): its
@@ -469,10 +538,18 @@ impl EnrollmentTicket {
     /// recovery signer are all distinct. A human's first device brings the recovery signer it
     /// generated and a second controller key, so that no one key changes the set (§4.5, §4.6,
     /// §12.9). Nothing is consumed when a check fails.
+    ///
+    /// A human's first device must also bring its enrollment ceremony, confirmed on a separated
+    /// channel over `rendering` (the caller's rendering of the ceremony's proposal, which it has
+    /// checked names exactly this presentation's keys), and the human's authentication with an
+    /// authenticator, verified by `verifier`; without a verifier the enrollment is refused
+    /// `capability-absent`. The credential is never issued before both.
     pub fn redeem_presentation(
         &mut self,
         token: &EnrollmentToken,
         presentation: &TicketPresentation,
+        rendering: Option<&str>,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
         now: Timestamp,
     ) -> Result<EnrollmentClaim, IdentityError> {
         let principal = self
@@ -524,12 +601,42 @@ impl EnrollmentTicket {
                 return Err(IdentityError::PolicyDenied);
             }
         }
-        if self.mode == EnrollmentMode::HumanFirstDevice
-            && (controllers.keys().len() < 2
-                || controllers.change_threshold() < 2
-                || presentation.recovery.is_none())
-        {
-            return Err(IdentityError::PolicyDenied);
+        if self.mode == EnrollmentMode::HumanFirstDevice {
+            let Some(recovery) = &presentation.recovery else {
+                return Err(IdentityError::PolicyDenied);
+            };
+            if controllers.keys().len() < 2 || controllers.change_threshold() < 2 {
+                return Err(IdentityError::PolicyDenied);
+            }
+            let ceremony = presentation
+                .ceremony
+                .as_ref()
+                .ok_or(IdentityError::PolicyDenied)?;
+            verify_first_device_ceremony(ceremony, principal, proof, rendering, now)?;
+            let authentication = presentation
+                .authentication
+                .as_ref()
+                .ok_or(IdentityError::PolicyDenied)?;
+            if !matches!(authentication.key, KeyMaterial::Passkey { .. }) {
+                return Err(IdentityError::PolicyDenied);
+            }
+            let verifier = verifier.ok_or(IdentityError::WebAuthnUnavailable)?;
+            crate::external::verify_webauthn(
+                verifier,
+                &authentication.key,
+                FIRST_DEVICE_AUTHENTICATION,
+                &FirstDeviceAuthentication {
+                    ticket: self.id,
+                    principal,
+                    device: proof.device,
+                    device_key: proof.device_key,
+                    controllers: controllers.clone(),
+                    recovery_key: recovery.key,
+                    proposal: ceremony.proposal.id,
+                },
+                &authentication.assertion,
+            )
+            .map_err(|_| IdentityError::SignatureInvalid)?;
         }
         self.redeem(token, proof, now)
     }
@@ -562,6 +669,47 @@ impl EnrollmentTicket {
             issued_at,
         })
     }
+}
+
+/// A human's first-device ceremony (§20.1): confirmed by the first device itself, before it
+/// holds any identity, over exactly `rendering` of the proposal, which names this principal,
+/// on a separated channel within the proposal's lifetime.
+fn verify_first_device_ceremony(
+    ceremony: &FirstDeviceCeremony,
+    principal: PrincipalId,
+    proof: &EnrollmentProof,
+    rendering: Option<&str>,
+    now: Timestamp,
+) -> Result<(), IdentityError> {
+    let proposal = &ceremony.proposal;
+    let refused = || IdentityError::CeremonyRequired {
+        proposal: proposal.id,
+    };
+    let rendering = rendering.ok_or_else(refused)?;
+    let confirmed = ceremony
+        .confirmation
+        .verify(&proof.device_key)
+        .map_err(|_| refused())?;
+    if confirmed.proposal != proposal.id
+        || proposal.principal != principal
+        || proposal.class != CeremonyClass::FirstDeviceEnrollment
+        || confirmed.class != proposal.class
+        || confirmed.decision != CeremonyDecision::Confirm
+        || confirmed.device != proof.device
+        || confirmed.confirmed_at < proposal.created_at
+        || confirmed.confirmed_at >= proposal.expiry
+        || confirmed.confirmed_at > now
+        || !matches!(
+            confirmed.channel,
+            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
+        )
+        || rendered_digest(proposal, rendering)
+            .map_err(|_| IdentityError::Invalid("ceremony digest"))?
+            != confirmed.rendered
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// The human-first-device ceremony must acknowledge recovery loss and provide a second

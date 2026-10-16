@@ -1661,7 +1661,87 @@ fn presentation(
             signature: Signature::from_bytes(&[0; 64]),
         }),
         proof: EnrollmentProof::sign_ticket(ticket.id, device, key).unwrap(),
+        ceremony: None,
+        authentication: None,
     }
+}
+
+/// A stand-in for the adopted WebAuthn verifier: an assertion verifies when its signature is
+/// the digest of the challenge under the credential's key.
+struct TestWebAuthn;
+
+impl WebAuthnVerifier for TestWebAuthn {
+    fn verify(
+        &self,
+        _credential_id: &[u8],
+        cose_key: &[u8],
+        challenge: [u8; 32],
+        _authenticator_data: &[u8],
+        _client_data_json: &[u8],
+        signature: &[u8],
+    ) -> Result<(), IdentityError> {
+        (signature == rtk_crypto::sha256(&[challenge.as_slice(), cose_key].concat()))
+            .then_some(())
+            .ok_or(IdentityError::SignatureInvalid)
+    }
+}
+
+/// `presentation` completed with its first-device ceremony, confirmed over `rendering` by the
+/// device, and the human's authentication of the enrollment.
+fn with_ceremony(
+    mut presentation: TicketPresentation,
+    key: &SigningKey,
+    rendering: &str,
+) -> TicketPresentation {
+    let proposal = Proposal {
+        id: rtk_types::ProposalId::from_bytes([96; 16]),
+        class: CeremonyClass::FirstDeviceEnrollment,
+        principal: presentation.certificate.statement.principal,
+        decision: vec![1],
+        created_at: Timestamp::from_millis(100),
+        expiry: Timestamp::from_millis(10_000),
+    };
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: rendered_digest(&proposal, rendering).unwrap(),
+            channel: CeremonyChannel::SeparateDevice,
+            device: presentation.proof.device,
+            confirmed_at: Timestamp::from_millis(101),
+        },
+        key,
+    )
+    .unwrap();
+    let challenge = FirstDeviceAuthentication {
+        ticket: presentation.proof.ticket,
+        principal: presentation.certificate.statement.principal,
+        device: presentation.proof.device,
+        device_key: presentation.proof.device_key,
+        controllers: presentation.controllers.clone(),
+        recovery_key: presentation.recovery.as_ref().unwrap().key,
+        proposal: proposal.id,
+    }
+    .challenge()
+    .unwrap();
+    let cose_key = vec![7; 32];
+    presentation.authentication = Some(EnrollmentAuthentication {
+        assertion: rtk_proto::ControllerSignature::WebAuthn {
+            authenticator_data: vec![0; 37],
+            client_data_json: b"{}".to_vec(),
+            signature: rtk_crypto::sha256(&[challenge.as_slice(), &cose_key].concat()).to_vec(),
+        },
+        key: KeyMaterial::Passkey {
+            credential_id: vec![1],
+            cose_key,
+        },
+    });
+    presentation.ceremony = Some(FirstDeviceCeremony {
+        proposal,
+        confirmation,
+    });
+    presentation
 }
 
 #[test]
@@ -1716,7 +1796,7 @@ fn a_ticket_is_redeemed_only_by_a_native_first_device_of_its_principal() {
     for refused in [other, admitted, browser] {
         assert_eq!(
             ticket
-                .redeem_presentation(&token, &refused, at)
+                .redeem_presentation(&token, &refused, None, None, at)
                 .unwrap_err(),
             IdentityError::NotAdmitted
         );
@@ -1734,39 +1814,115 @@ fn a_ticket_is_redeemed_only_by_a_native_first_device_of_its_principal() {
     .unwrap();
     assert_eq!(
         ticket
-            .redeem_presentation(&token, &controlling, at)
+            .redeem_presentation(&token, &controlling, None, None, at)
             .unwrap_err(),
         IdentityError::PolicyDenied
     );
     assert!(!ticket.is_used());
-    let claim = ticket.redeem_presentation(&token, &good, at).unwrap();
+    let claim = ticket
+        .redeem_presentation(&token, &good, None, None, at)
+        .unwrap();
     assert_eq!(
         (claim.device, claim.device_key),
         (device, key.verifying_key())
     );
     assert_eq!(
-        ticket.redeem_presentation(&token, &good, at).unwrap_err(),
+        ticket
+            .redeem_presentation(&token, &good, None, None, at)
+            .unwrap_err(),
         IdentityError::TicketNotUsable
     );
 
-    // A human's first device brings the recovery signer and a set no one key changes.
+    // A human's first device brings the recovery signer, a set no one key changes, its
+    // enrollment ceremony and the human's authentication.
     let (mut human, human_token) = issue(EnrollmentMode::HumanFirstDevice, &mut rng);
+    let rendering = "Enroll the first device.";
     let without_recovery = presentation(&human, device, &key, &mut rng, false);
     let mut one_key = presentation(&human, device, &key, &mut rng, true);
     one_key.controllers =
         ControllerSet::new(1, vec![one_key.controllers.keys()[0].clone()], 1, 1).unwrap();
-    for refused in [without_recovery, one_key] {
+    let one_key = with_ceremony(one_key, &key, rendering);
+    let without_ceremony = presentation(&human, device, &key, &mut rng, true);
+    let mut without_authentication = with_ceremony(
+        presentation(&human, device, &key, &mut rng, true),
+        &key,
+        rendering,
+    );
+    without_authentication.authentication = None;
+    for refused in [
+        without_recovery,
+        one_key,
+        without_ceremony,
+        without_authentication,
+    ] {
         assert_eq!(
             human
-                .redeem_presentation(&human_token, &refused, at)
+                .redeem_presentation(
+                    &human_token,
+                    &refused,
+                    Some(rendering),
+                    Some(&TestWebAuthn),
+                    at
+                )
                 .unwrap_err(),
             IdentityError::PolicyDenied
         );
     }
-    let with_recovery = presentation(&human, device, &key, &mut rng, true);
+    let complete = with_ceremony(
+        presentation(&human, device, &key, &mut rng, true),
+        &key,
+        rendering,
+    );
+    let proposal = complete.ceremony.as_ref().unwrap().proposal.id;
+    // A confirmation of another rendering is not this ceremony.
+    assert_eq!(
+        human
+            .redeem_presentation(
+                &human_token,
+                &complete,
+                Some("Something else."),
+                Some(&TestWebAuthn),
+                at
+            )
+            .unwrap_err(),
+        IdentityError::CeremonyRequired { proposal }
+    );
+    // Without the adopted WebAuthn verifier, no human is enrolled.
+    assert_eq!(
+        human
+            .redeem_presentation(&human_token, &complete, Some(rendering), None, at)
+            .unwrap_err(),
+        IdentityError::WebAuthnUnavailable
+    );
+    assert_eq!(
+        IdentityError::WebAuthnUnavailable.outcome(),
+        rtk_types::Outcome::CapabilityAbsent
+    );
+    // An assertion over another enrollment is refused.
+    let mut forged = complete.clone();
+    forged.controllers = presentation(&human, device, &key, &mut rng, true).controllers;
+    assert_eq!(
+        human
+            .redeem_presentation(
+                &human_token,
+                &forged,
+                Some(rendering),
+                Some(&TestWebAuthn),
+                at
+            )
+            .unwrap_err(),
+        IdentityError::SignatureInvalid
+    );
+    assert!(!human.is_used());
     assert!(
         human
-            .redeem_presentation(&human_token, &with_recovery, at)
+            .redeem_presentation(
+                &human_token,
+                &complete,
+                Some(rendering),
+                Some(&TestWebAuthn),
+                at
+            )
             .is_ok()
     );
 }
