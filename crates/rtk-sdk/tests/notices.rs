@@ -1,4 +1,4 @@
-//! Ordered broker notices and untrusted admission payloads (PRD §5, §8.5, §13.9).
+//! Ordered broker notices, authorized burns and admission payloads (PRD §5, §8.5–§8.6, §13.9).
 
 mod common;
 
@@ -728,4 +728,86 @@ async fn ordinary_session_burn_completes_after_its_correlated_notice() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unauthorized_burn_notice_preserves_the_copy_and_contradicts_the_space() {
     check_burn_correlation(true, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recipient_notice_erases_proactively_without_queuing_an_epoch_update() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 184, rtk_proto::PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 185, rtk_proto::PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let (frames, receiver) = mpsc::channel(8);
+    let b = BrokerClient::start(
+        bob.endpoint.clone(),
+        InjectConnector {
+            inner: broker.connector(),
+            frames: Some(receiver),
+            acknowledge_burn: false,
+        },
+    );
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    let id = alice
+        .endpoint
+        .send_text(space, info.main_thread, "erase without a read".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.history_entry(target).await.unwrap().is_some()
+    })
+    .await;
+    let delivery = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|delivery| delivery.annotation.statement.message_ref() == target)
+        .unwrap();
+    let request = alice.endpoint.request_burn(target).await.unwrap();
+    let tombstone = Signed::sign(
+        rtk_proto::Tombstone {
+            seq: target.seq,
+            signed_header: delivery.header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+            time: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let seq = target.seq.0 + 1;
+    let mut delivered: NoticeDeliver = notice(
+        &pki,
+        space,
+        seq,
+        Notice::Burn(tombstone.statement.notice().unwrap()),
+    )
+    .open()
+    .unwrap();
+    delivered.burn_proof = Some(Box::new((tombstone, delivery.annotation)));
+    frames
+        .send(Frame::wrap(0, &delivered).unwrap())
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor == Seq(seq)
+    })
+    .await;
+    // Metadata inspection cannot invoke retention_gate's lazy erasure. Only notice handling
+    // can have deleted this recipient's copy, and the owner has not proposed its update yet.
+    assert_eq!(
+        bob.endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Burned
+    );
+    assert!(bob.endpoint.outbox_batch(128).await.unwrap().is_empty());
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().epoch,
+        info.epoch
+    );
+    a.close().await;
+    b.close().await;
 }
