@@ -39,7 +39,7 @@ pub use consent::{
     DerivativeExportDecision, DerivativeKind, ProjectionStore, PublishedConsent, RuleRef,
     combine_executor_results, compare_and_set_loosen, default_consent, evaluate_consent,
     evaluate_derivative_export, evaluate_derivative_export_kind, evaluate_private_consent,
-    evaluate_published_consent, merge_narrowings,
+    evaluate_published_consent, evaluate_within_space_derivative, merge_narrowings,
     reference_agent_manifest, renew_allow_rule, validate_agent_bridge_opt_in, validate_narrowing,
 };
 pub use enforcement::{

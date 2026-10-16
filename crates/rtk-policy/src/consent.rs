@@ -1551,6 +1551,18 @@ pub fn evaluate_derivative_export_kind(
     Ok(DerivativeExportDecision::Allowed)
 }
 
+/// An in-group derivative may use either `within-space` or `allow`; an export still requires `allow` (§6.6, §8.8, §12.9).
+pub fn evaluate_within_space_derivative(
+    message: DerivativeValue,
+    published: DerivativeValue,
+) -> DerivativeExportDecision {
+    if stricter_derivative(message, published) == DerivativeValue::Deny {
+        DerivativeExportDecision::Denied
+    } else {
+        DerivativeExportDecision::Allowed
+    }
+}
+
 fn stricter_derivative(left: DerivativeValue, right: DerivativeValue) -> DerivativeValue {
     match (left, right) {
         (DerivativeValue::Deny, _) | (_, DerivativeValue::Deny) => DerivativeValue::Deny,

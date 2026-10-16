@@ -866,6 +866,31 @@ pub(crate) fn author_consent(
     body: &SealedBody,
     kind: rtk_policy::DerivativeKind,
 ) -> Result<()> {
+    author_consent_at(ctx, reference, author, body, kind, false)
+}
+pub(crate) fn author_summary_consent(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    author: PrincipalId,
+    body: &SealedBody,
+) -> Result<()> {
+    author_consent_at(
+        ctx,
+        reference,
+        author,
+        body,
+        rtk_policy::DerivativeKind::Project,
+        true,
+    )
+}
+fn author_consent_at(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    author: PrincipalId,
+    body: &SealedBody,
+    kind: rtk_policy::DerivativeKind,
+    within_space: bool,
+) -> Result<()> {
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -882,17 +907,32 @@ pub(crate) fn author_consent(
     {
         projections.accept(projection)?;
     }
-    if rtk_policy::evaluate_derivative_export_kind(
-        ctx.now,
-        author,
-        reference.space,
-        &body.derivative_policy,
-        &projections,
-        kind,
-        None,
-        rtk_types::defaults::CONSENT_FRESHNESS,
-    )? != rtk_policy::DerivativeExportDecision::Allowed
-    {
+    let decision = if within_space {
+        let published = projections
+            .fresh(
+                author,
+                reference.space,
+                ctx.now,
+                rtk_types::defaults::CONSENT_FRESHNESS,
+            )
+            .ok_or(SdkError::Outcome(Outcome::PolicyStaleSyncRequired))?;
+        rtk_policy::evaluate_within_space_derivative(
+            body.derivative_policy.project,
+            published.value,
+        )
+    } else {
+        rtk_policy::evaluate_derivative_export_kind(
+            ctx.now,
+            author,
+            reference.space,
+            &body.derivative_policy,
+            &projections,
+            kind,
+            None,
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )?
+    };
+    if decision != rtk_policy::DerivativeExportDecision::Allowed {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
     Ok(())

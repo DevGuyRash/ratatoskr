@@ -51,13 +51,7 @@ impl Endpoint {
                 if matches!(body.payload, Payload::Secret(_)) {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                crate::derivation::author_consent(
-                    ctx,
-                    source,
-                    held.sender,
-                    &body,
-                    rtk_policy::DerivativeKind::CrossPost,
-                )?;
+                crate::derivation::author_summary_consent(ctx, source, held.sender, &body)?;
                 let prior = match &body.payload {
                     Payload::Control(ControlPayload::Domain { name, body }) if name == CONTROL => {
                         rtk_codec::from_slice::<SummaryContent>(body)?.lineage
