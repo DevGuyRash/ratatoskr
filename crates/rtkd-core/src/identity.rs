@@ -36,9 +36,10 @@ pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after start the first round runs, once the broker session had time to attach.
 const FIRST_MAINTENANCE: Duration = Duration::from_secs(5);
 
-/// The adopted WebAuthn verifier for the relying party this daemon serves as its org's identity
-/// authority (§4.2, §4.11): a human's first device enrolls only with a passkey assertion it
-/// verifies, made with user verification over the enrollment's challenge.
+/// The adopted WebAuthn verifier for the relying party this daemon is configured with (§4.2,
+/// §4.11): a human's first device enrolls only with a passkey assertion it verifies, made with
+/// user verification over the enrollment's challenge, and a passkey bound to a controller role
+/// signs only with assertions it verifies over the digest of each statement.
 struct PasskeyVerifier(rtk_crypto::WebAuthnRelyingParty);
 
 impl rtk_identity::WebAuthnVerifier for PasskeyVerifier {
@@ -64,8 +65,8 @@ impl rtk_identity::WebAuthnVerifier for PasskeyVerifier {
     }
 }
 
-/// Verify passkey assertions for `relying_party` at `endpoint` (§4.2): the configured WebAuthn
-/// relying party of this identity authority.
+/// Verify passkey assertions for `relying_party` at `endpoint` (§4.2, §4.11): the configured
+/// WebAuthn relying party.
 pub fn install_webauthn(
     endpoint: &Endpoint,
     relying_party: rtk_crypto::WebAuthnRelyingParty,

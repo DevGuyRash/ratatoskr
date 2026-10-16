@@ -111,9 +111,10 @@ struct RawConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     webauthn: Option<WebAuthnConfig>,
 }
-/// The WebAuthn relying party this daemon, as its org's identity authority, verifies a human's
-/// passkey assertions for (§4.2, §4.11): the RP ID passkeys are registered under and the exact
-/// origin its enrollment ceremonies run on.
+/// The WebAuthn relying party this daemon verifies passkey assertions for (§4.2, §4.11): a
+/// human's at enrollment, as its org's identity authority, and a passkey's bound to a
+/// controller role, as any device of its principal or its identity authority. The RP ID
+/// passkeys are registered under and the exact origin their ceremonies run on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WebAuthnConfig {
@@ -216,7 +217,8 @@ impl DaemonConfig {
         &self.0.trust.release_signers
     }
     /// The WebAuthn relying party passkey assertions are verified for, when one is configured
-    /// (§4.2): without one, this daemon enrolls no human.
+    /// (§4.2, §4.11): without one, this daemon enrolls no human, and a passkey's controller role
+    /// binding and statements are refused here as `capability-absent`.
     pub fn webauthn(&self) -> Result<Option<rtk_crypto::WebAuthnRelyingParty>> {
         self.0
             .webauthn
