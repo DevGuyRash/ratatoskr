@@ -710,6 +710,139 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     assert_eq!(explanation.handle.budget_remaining(), Some(6));
 }
 
+/// The custodian database files of `dir`, copied as an operator's snapshot of a stopped (here,
+/// crashed) custodian: the store and any log not yet folded into it.
+fn snapshot(dir: &std::path::Path) -> tempfile::TempDir {
+    let backup = tempfile::tempdir().unwrap();
+    for name in ["custodian.db", "custodian.db-wal"] {
+        let from = dir.join(name);
+        if from.exists() {
+            std::fs::copy(from, backup.path().join(name)).unwrap();
+        }
+    }
+    backup
+}
+
+/// Wait until a dropped custodian's store connection closed: SQLite then folds its log into the
+/// store and removes it.
+async fn closed(dir: &std::path::Path) {
+    let log = dir.join("custodian.db-wal");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while log.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the custodian store closed");
+}
+
+/// Put a [`snapshot`] back in place of the stopped custodian's database.
+fn restore(dir: &std::path::Path, backup: &tempfile::TempDir) {
+    for name in ["custodian.db", "custodian.db-wal", "custodian.db-shm"] {
+        let (from, to) = (backup.path().join(name), dir.join(name));
+        let _ = std::fs::remove_file(&to);
+        if from.exists() {
+            std::fs::copy(from, to).unwrap();
+        }
+    }
+}
+
+/// B5 (§7.11 restoration, single-use passports): a restored E3 binding admitted before the
+/// snapshot never performs its effect again. Killed after admission, the effect is sent once on
+/// an ordinary restart; once the custodian detects a restore of the earlier database, a fresh
+/// passport for the same journaled effect is `outcome-unknown`, and a restore of a finished
+/// result answers from it. The destination receives one call.
+#[tokio::test]
+async fn a_restored_e3_binding_never_performs_its_effect_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(Acme::default()));
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, acme(state.clone())).await;
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(START));
+    let open = || async {
+        let mut config = child_config(dir.path(), clock.clone());
+        config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let creator = Creator::new(1);
+    let custodian = open().await;
+    let value = bearer();
+    state
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![create_order(fake.destination())],
+        Some(10),
+        START,
+    );
+    import(&custodian, &creator, &policy, &value, START).await;
+    let cell = Cell::register(&custodian, START).await;
+    drop(custodian);
+    let orders = || {
+        fake.seen()
+            .iter()
+            .filter(|s| s.path == "/v1/orders")
+            .count()
+    };
+    let effect = journaled();
+    let attempt = |cell: &Cell| {
+        cell.call(
+            &creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            effect,
+            None,
+            START,
+        )
+    };
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &ChildCall::Use(Box::new(attempt(&cell))),
+        "custodian.use.after_admit",
+    )
+    .await;
+    assert_eq!(orders(), 0);
+    // The operator's copy holds the admitted, unsent effect.
+    let admitted = snapshot(dir.path());
+    // An ordinary restart resumes it: sent once.
+    let custodian = open().await;
+    let answer = custodian.use_secret(attempt(&cell)).await;
+    assert_eq!(json_of(&done(&answer))["outcome"], "created");
+    assert_eq!(orders(), 1);
+    drop(custodian);
+    closed(dir.path()).await;
+    let finished = snapshot(dir.path());
+    // The restored binding admitted before the snapshot: never sent again.
+    restore(dir.path(), &admitted);
+    let custodian = open().await;
+    let fresh = Cell::register(&custodian, START).await;
+    assert_eq!(
+        refusal(&custodian.use_secret(attempt(&fresh)).await),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    assert_eq!(orders(), 1);
+    drop(custodian);
+    closed(dir.path()).await;
+    // A restored finished result still answers its retry.
+    restore(dir.path(), &finished);
+    let custodian = open().await;
+    let fresh = Cell::register(&custodian, START).await;
+    assert_eq!(
+        done(&custodian.use_secret(attempt(&fresh)).await),
+        done(&answer)
+    );
+    assert_eq!(orders(), 1, "the destination received one call");
+}
+
 /// The child process of the crash tests in this file.
 #[tokio::test]
 async fn crash_child() {

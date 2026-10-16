@@ -224,7 +224,12 @@ impl Custodian {
             // earlier state. Every partitioned slice held here may already be spent, and every
             // passport, reservation preflight and sequenced winner it holds may already have
             // been used: their cells end, and the count commands of a new epoch match no winner
-            // proved before, so a new execution spends new allowance.
+            // proved before, so a new execution spends new allowance. An E3 effect admitted and
+            // not finished in the restored state may have been performed since: with no
+            // authoritative evidence that it was not, it is `outcome-unknown`, never resumed
+            // (§7.11, §10.3). Finished results still answer their retries, and an E2 effect
+            // keeps its idempotency key's conditional retry. An ordinary restart changes none
+            // of this.
             tracing::warn!("custodian restored from an earlier state: discarding its slices");
             let now = custodian.now();
             let me = custodian.inner.keys.custodian_id();
@@ -242,6 +247,20 @@ impl Custodian {
                     }
                     for key in durable.state.preflights.keys() {
                         txn.remove_preflight(*key);
+                    }
+                    for key in durable.state.attempts.keys() {
+                        if let Some(binding) = txn.attempt_mut(key)
+                            && binding.class == rtk_proto::ExternalClass::E3
+                            && binding.release.is_none()
+                            && matches!(
+                                binding.stage,
+                                crate::state::AttemptStage::Journaled
+                                    | crate::state::AttemptStage::Calling
+                                    | crate::state::AttemptStage::RetryReady
+                            )
+                        {
+                            binding.stage = crate::state::AttemptStage::OutcomeUnknown;
+                        }
                     }
                     let meta = txn.meta_mut();
                     meta.restored_at = Some(now);
