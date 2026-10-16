@@ -2857,6 +2857,12 @@ pub(crate) fn process_commit(
     }
     for removed in &summary.removes {
         if removed.principal != summary.committer.principal
+            && !crate::space_management::self_remove_requested(
+                tx,
+                record.space,
+                removed.principal,
+                removed.device,
+            )?
             && !record
                 .policy
                 .holds(summary.committer.principal, "space:admin")

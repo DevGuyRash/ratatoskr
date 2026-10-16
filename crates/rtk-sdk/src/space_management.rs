@@ -1059,6 +1059,7 @@ impl Endpoint {
                 return Err(Outcome::NotFound.into());
             }
             crate::outbox::cancel_space_sends(ctx, space)?;
+            let request = LeaveRequest { principal, devices };
             let id = crate::outbox::queue(
                 ctx,
                 Compose::new(
@@ -1066,11 +1067,14 @@ impl Endpoint {
                     record.main_thread,
                     Payload::Control(ControlPayload::Domain {
                         name: LEAVE_CONTROL.into(),
-                        body: rtk_codec::to_vec(&LeaveRequest { principal, devices })?,
+                        body: rtk_codec::to_vec(&request)?,
                     }),
                 ),
             )?;
             ctx.tx.put("outgoing-space-leave", &key, &id)?;
+            // The leaver must authorize the peer's Remove too, including before its own
+            // leave control is echoed back (§12.9).
+            ctx.tx.put("incoming-space-leave", &key, &request)?;
             crate::outbox::prepare_space(ctx, space)?;
             record = space::load(ctx.tx, space)?;
             record.state = crate::SpaceState::Leaving;
@@ -1099,14 +1103,15 @@ pub(crate) fn apply_leave(
     if expected != request.devices {
         return Err(Outcome::PolicyDenied.into());
     }
+    let key = rtk_codec::to_vec(&(record.space, sender))?;
+    ctx.tx.put("incoming-space-leave", &key, &request)?;
     if sender == ctx.principal()? {
         crate::outbox::cancel_space_sends(ctx, record.space)?;
         let mut record = space::load(ctx.tx, record.space)?;
         record.state = crate::SpaceState::Leaving;
         return space::store(ctx.tx, &record);
     }
-    let key = rtk_codec::to_vec(&(record.space, sender))?;
-    ctx.tx.put("incoming-space-leave", &key, &request)
+    Ok(())
 }
 
 pub(crate) fn self_remove_requested(
