@@ -824,7 +824,7 @@ async fn run_session<T: FrameTransport>(
                         return Ok(SessionEnd::Lost(Some(error.outcome())));
                     }
                 };
-                if let Some(end) = handle_frame(endpoint, &mut inflight, status, frame, native).await? {
+                if let Some(end) = handle_frame(endpoint, &mut inflight, status, frame).await? {
                     fail_evidence(&mut inflight);
                     return Ok(end);
                 }
@@ -1077,7 +1077,6 @@ async fn handle_frame(
     inflight: &mut Inflight,
     status: &watch::Sender<ClientStatus>,
     frame: Frame,
-    native: bool,
 ) -> Result<Option<SessionEnd>> {
     if let Some(reply) = inflight
         .control
@@ -1095,16 +1094,6 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        if native {
-            let notice = frame.open::<rtk_broker::wire::NoticeDeliver>()?;
-            endpoint
-                .run_changed(move |ctx| {
-                    receive::take(ctx, receive::Sequenced::BrokerNotice(Box::new(notice)))?;
-                    Ok(())
-                })
-                .await?;
-            return Ok(None);
-        }
         endpoint.apply_initial_broker_notice(frame.open()?).await?;
     } else if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;

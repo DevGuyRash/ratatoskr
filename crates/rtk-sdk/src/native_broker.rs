@@ -1,10 +1,10 @@
-//! Additive native broker frame binding for the gateway. Domain wire shapes stay in their
-//! owning service; this small adapter is interoperability-tested against rtk-broker.
+//! Broker frame and notice binding (§5, §8.5, §13.9). Both SDK session bindings apply
+//! authenticated notices here, in sequence, using the owning SDK admission and burn paths.
 use crate::SdkError;
 use crate::{Endpoint, OutboxId, Result};
 use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
-use rtk_types::Outcome;
+use rtk_types::{HasOutcome, Outcome};
 
 pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
 
@@ -82,6 +82,32 @@ pub(crate) fn apply_notice(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    // A notice's sealed payload is untrusted airlock data. Roll back its effects and record
+    // item failures without blocking the authenticated log; storage/runtime failures retry.
+    ctx.tx.raw().execute_batch("SAVEPOINT rtk_notice")?;
+    match apply_notice_payload(ctx, &notice) {
+        Ok(()) => ctx.tx.raw().execute_batch("RELEASE rtk_notice")?,
+        Err(error) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO rtk_notice; RELEASE rtk_notice")?;
+            if !crate::receive::item_error(&error) {
+                return Err(error);
+            }
+            let outcome = error.outcome();
+            tracing::warn!(target: "rtk_sdk", space = %annotation.space, seq = annotation.seq.0, %outcome, "broker notice rejected; continuing the session");
+            ctx.tx
+                .put("native-broker-notice-rejected", &key, &outcome)?;
+        }
+    }
+    ctx.tx.put("native-broker-notice", &key, &notice)
+}
+
+fn apply_notice_payload(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    notice: &rtk_broker::wire::NoticeDeliver,
+) -> Result<()> {
+    let annotation = &notice.annotation.statement;
     match &notice.notice {
         rtk_broker::wire::Notice::Policy(policy) => {
             policy
@@ -90,7 +116,8 @@ pub(crate) fn apply_notice(
             if let Some(old) = ctx.tx.get::<rtk_broker::SpacePolicy>(
                 "native-broker-policy",
                 annotation.space.as_bytes(),
-            )? && policy.generation < old.generation
+            )? && (policy.generation < old.generation
+                || (policy.generation == old.generation && **policy != old))
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
@@ -127,5 +154,5 @@ pub(crate) fn apply_notice(
             sealed,
         } => crate::join::receive_join_notice(ctx, annotation.space, *requester, *request, sealed)?,
     }
-    ctx.tx.put("native-broker-notice", &key, &notice)
+    Ok(())
 }
