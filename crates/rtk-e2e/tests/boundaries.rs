@@ -158,8 +158,29 @@ async fn run_secret(backend: common::Backend) {
         }
     ));
     ceremony_guards(&fixture, &proposal).await;
-    let accepted = fixture.daemon.call::<ops::Confirm>(&confirmation).await;
-    let accepted = completed(accepted);
+    // Two confirmations at once: the secret's own lock lets exactly one activate it, and the
+    // other finds the activation completed.
+    let (first, second) = tokio::join!(
+        fixture.daemon.call::<ops::Confirm>(&confirmation),
+        fixture.daemon.call::<ops::Confirm>(&confirmation)
+    );
+    let (accepted, other) = match (first.reply, second.reply) {
+        (Reply::Completed { result }, other) | (other, Reply::Completed { result }) => {
+            (result, other)
+        }
+        replies => panic!("exactly one confirmation completes: {replies:?}"),
+    };
+    assert!(
+        matches!(
+            &other,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
+                ..
+            } if reason == "activation already completed"
+        ),
+        "the concurrent confirmation: {other:?}"
+    );
     assert_eq!(accepted.generation, Generation(1));
     assert!(accepted.seq.0 > 0);
     // A completed activation cannot be confirmed again.

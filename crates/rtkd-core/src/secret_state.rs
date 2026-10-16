@@ -7,11 +7,36 @@ use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, S
 use rtk_secrets::policy::{PolicyCredential, UsePolicy};
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::Path,
+    sync::{Arc, PoisonError, Weak},
+};
 
 const WRAP: &str = "rtkd.secret-policy-wrap";
 const INFO: &[u8] = b"ratatoskr.daemon.secret-policy-issuer";
-pub(crate) static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The writer lock of each secret's record that some task holds or awaits.
+static WRITERS: std::sync::Mutex<BTreeMap<SecretHandleId, Weak<tokio::sync::Mutex<()>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Hold the writer lock of one secret's record across the custodian and broker calls of its
+/// ceremony or reveal. Writers of other secrets, and every other proposal, never wait on it.
+pub(crate) async fn lock(handle: SecretHandleId) -> tokio::sync::OwnedMutexGuard<()> {
+    let writer = {
+        let mut writers = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
+        writers.retain(|_, writer| writer.strong_count() > 0);
+        match writers.get(&handle).and_then(Weak::upgrade) {
+            Some(writer) => writer,
+            None => {
+                let writer = Arc::new(tokio::sync::Mutex::new(()));
+                writers.insert(handle, Arc::downgrade(&writer));
+                writer
+            }
+        }
+    };
+    writer.lock_owned().await
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Record {

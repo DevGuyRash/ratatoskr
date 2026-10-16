@@ -307,7 +307,7 @@ async fn prepare_put(
                 .saturating_add(rtk_types::DurationMs::from_mins(15)),
         ),
     };
-    let _write = crate::secret_state::WRITES.lock().await;
+    let _write = crate::secret_state::lock(policy.handle).await;
     let record = crate::secret_state::Record {
         space: request.space,
         creator: creator.clone(),
@@ -791,10 +791,22 @@ async fn ceremony_inner(
         Request::Confirm(input) => input.proposal,
         _ => return Ok(None),
     };
-    let _write = crate::secret_state::WRITES.lock().await;
-    let Some(mut record) = find_proposal(&context.state_dir, proposal)? else {
+    let Some(found) = find_proposal(&context.state_dir, proposal)? else {
         return Ok(None);
     };
+    // One ceremony per secret at a time, across its custodian and broker calls; the record is
+    // read again under that secret's lock, and other secrets and proposals never wait on it.
+    let handle = found.policy.handle;
+    let _write = crate::secret_state::lock(handle).await;
+    let mut record = crate::secret_state::load(&context.state_dir, handle)?;
+    if record.proposal.id != proposal
+        && record
+            .reveal
+            .as_ref()
+            .is_none_or(|reveal| reveal.id != proposal)
+    {
+        return Ok(None);
+    }
     let endpoint = context.endpoint()?;
     if record.creator.principal != endpoint.principal() {
         return Err(Error::refused(
@@ -1182,7 +1194,7 @@ async fn reveal(
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let _write = crate::secret_state::WRITES.lock().await;
+    let _write = crate::secret_state::lock(input.handle).await;
     let mut record = crate::secret_state::load(&context.state_dir, input.handle)?;
     if record.policy.reveal == Reveal::Never
         || !record
