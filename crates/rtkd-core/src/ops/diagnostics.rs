@@ -309,66 +309,6 @@ async fn explain(
                 (effects.end_links, "owned links"), (effects.remove_registrations, "owned registrations"), (effects.fence_secret_policies, "owned secret policies")].into_iter().filter(|(stopped,_)| *stopped).map(|(_,name)| name.into()).collect(),
                 outstanding_tokens_until: None, stops_at_expiry: vec![], suspect_range_actions: vec![], readable_epochs: vec![], custodian_held_secrets: vec![], contained_use_secrets: vec![], disclosures: vec![],
                 advice: vec!["Commit position is observed; token expiries and prior escaped disclosures require their issuer's retained records, and absence here is not proof of erasure.".into()] });
-            if let Some(trace) = result.revocation.as_mut() {
-                if let rtk_proto::RevocationTarget::Secret { handle, .. } = target
-                    && context.custodian.is_some()
-                {
-                    let panel = secret_panel(context, *handle).await?;
-                    if !panel.burned {
-                        trace.custodian_held_secrets.push(*handle);
-                    }
-                    if panel.policy.uses.iter().any(|clause| {
-                        matches!(clause.form, rtk_secrets::policy::UseForm::Contained { .. })
-                    }) {
-                        trace.contained_use_secrets.push(*handle);
-                    }
-                    if panel.revoked {
-                        trace
-                            .stopped_immediately
-                            .push("secret uses at this custodian".into());
-                    }
-                    trace.advice.extend(panel.advice);
-                }
-                if let rtk_proto::RevocationTarget::Device { device, .. } = target {
-                    for space in endpoint.spaces().await.map_err(domain)? {
-                        // This public reader yields only metadata already visible locally.
-                        // Keep possible exposures, but exclude definite pre-exposure failures.
-                        let authority = endpoint
-                            .authority_view(space, runtime.principal())
-                            .await
-                            .map_err(domain)?;
-                        if !authority.rights.iter().any(|right| {
-                            right.as_str() == "read" || right.as_str() == "inspect:disclosure"
-                        }) {
-                            continue;
-                        }
-                        let mut after = None;
-                        loop {
-                            let page = endpoint
-                                .disclosures(space, after, 128)
-                                .await
-                                .map_err(domain)?;
-                            for entry in &page {
-                                if entry.intent.statement.actor == *device
-                                    && entry.intent.statement.time <= *at
-                                    && !entry.outcome.as_ref().is_some_and(|outcome| {
-                                        outcome.statement.status
-                                            == rtk_proto::OutcomeStatus::FailedDefinite
-                                    })
-                                {
-                                    trace
-                                        .disclosures
-                                        .push(entry.intent.statement.ledger_id.into());
-                                }
-                            }
-                            if page.len() < 128 {
-                                break;
-                            }
-                            after = page.last().map(|entry| entry.intent.statement.ledger_id);
-                        }
-                    }
-                }
-            }
             if input.diagram {
                 result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
             }
