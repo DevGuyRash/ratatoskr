@@ -111,7 +111,15 @@ impl CertificateRenewal {
         }
         let tls = ClientTls::new(roots, None, None, clock.clone())?;
         let network = Network::new(policy, Arc::new(SystemDns::new()?), tls);
-        let store = Arc::new(SealedState::open(&config.state_dir, bootstrap)?);
+        let store = Arc::new(
+            SealedState::open(&config.state_dir, bootstrap).map_err(|error| {
+                if error.kind == ErrorKind::Acme {
+                    Error::new(ErrorKind::AcmeState)
+                } else {
+                    error
+                }
+            })?,
+        );
         let saved = store
             .read("identity")
             .map_err(|_| Error::new(ErrorKind::AcmeState))?;

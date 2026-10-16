@@ -357,6 +357,7 @@ async fn failed_attempts_back_off_exponentially_up_to_one_hour() {
     let mut ca = acme_ca::AcmeCa::start(&pki, address, acme_ca::FAIL).await;
     let config = acme_ca::config(&ca, state.path(), address, &pki);
     let owner = CertificateRenewal::new(config, None, None, pki.clock.clone()).unwrap();
+    let observer = owner.tls();
     let stop = CancellationToken::new();
     let task = tokio::spawn(owner.run(stop.clone()));
     ca.event("failed").await;
@@ -376,6 +377,19 @@ async fn failed_attempts_back_off_exponentially_up_to_one_hour() {
         ca.event("failed").await;
         assert_eq!(ca.orders.load(Ordering::SeqCst), before + 1);
     }
+    attempt_stopped(address).await;
+    ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    tokio::time::resume();
+    ca.event("issued").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while observer.current().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     stop.cancel();
     task.await.unwrap();
     ca.shutdown().await;

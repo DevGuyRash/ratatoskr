@@ -204,6 +204,13 @@ async fn shipped_servers_keep_valid_tls_after_a_renewal_alert_then_swap_and_rest
             })
             .await
             .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&process.stderr())
+                    .matches("certificate renewal failed")
+                    .count(),
+                1,
+                "each failed attempt emits exactly one operator alert"
+            );
             let current = connect(&pki, address).await;
             assert_eq!(
                 current.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
