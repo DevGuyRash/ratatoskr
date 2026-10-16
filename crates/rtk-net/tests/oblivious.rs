@@ -369,7 +369,7 @@ async fn real_tls_relay_and_gateway_forward_ciphertext_without_client_identity()
             .observe(record, NOW, DurationMs::from_hours(1))
             .unwrap();
         let target =
-            Destination::parse(&format!("{}/kt/private-id", target_origin.as_str())).unwrap();
+            Destination::parse(&format!("{}/r/private-id", target_origin.as_str())).unwrap();
         let relay_listener = listener().await;
         let relay_url = destination(&relay_listener, "https", "/forward");
         let client_net = network(&ca, &[relay_url.origin().clone()], FakeDns::loopback());
@@ -398,7 +398,7 @@ async fn real_tls_relay_and_gateway_forward_ciphertext_without_client_identity()
                 assert!(!headers.to_lowercase().contains(header));
             }
             let (request, response) = gateway.decapsulate(&body, NOW).unwrap();
-            assert!(request.url().ends_with("/kt/private-id"));
+            assert!(request.url().ends_with("/r/private-id"));
             let encrypted = response
                 .encapsulate(http::StatusCode::OK, b"KT answer")
                 .unwrap();
@@ -426,18 +426,16 @@ async fn real_tls_relay_and_gateway_forward_ciphertext_without_client_identity()
             )
             .await;
         });
-        let response = client_net
-            .oblivious_fetch(ObliviousFetch {
-                relay: &selected,
-                config: &accepted,
-                destination: &target,
-                now: NOW,
-                limits: Limits::default(),
-                disclosure: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(&*response.body, b"KT answer");
+        let pool = std::sync::Arc::new(rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN).unwrap());
+        let client = rtk_net::fetch::UnauthenticatedClient::new(client_net.clone(), ca.clock.clone())
+            .with_oblivious(selected, accepted, client_net, pool);
+        let mut notices = 0;
+        let response = client.get(target, Limits::default(), |notice| {
+            notices += 1;
+            Ok(notice.displayed())
+        }).await.unwrap();
+        assert_eq!(notices, usize::from(manual));
+        assert_eq!(&*response.response.body, b"KT answer");
         joined(relay_task).await;
         joined(gateway_task).await;
         let notice = DirectFetchNotice::new(target_origin);
@@ -498,72 +496,6 @@ fn a4_checkpoint_preserves_suspension_and_detects_conflict_after_restart() {
             .is_err()
     );
     assert!(GatewayKeyState::restore(origin(), b"{broken").is_err());
-}
-
-#[tokio::test]
-async fn user_set_relays_need_no_ip_disclosure_and_direct_fetch_is_origin_bound() {
-    let ca = Ca::new();
-    let listener = listener().await;
-    let target = destination(&listener, "https", "/link");
-    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
-    let gateway = Gateway::new(
-        UtcDay::at(NOW),
-        target.origin().clone(),
-        GatewaySeed::from_storage(Zeroizing::new([1; 32])),
-    )
-    .unwrap();
-    let mut state = GatewayKeyState::new(target.origin().clone());
-    let mut record = statement(&gateway, NOW);
-    record.broker = target.origin().clone();
-    let config = state
-        .observe(record, NOW, DurationMs::from_hours(1))
-        .unwrap();
-    let relay = SelectedRelay::user_set(
-        Destination::parse("https://relay.test/").unwrap(),
-        config.gateway().origin().clone(),
-    )
-    .unwrap();
-    assert_eq!(
-        net.oblivious_fetch(ObliviousFetch {
-            relay: &relay,
-            config: &config,
-            destination: &target,
-            now: NOW,
-            limits: Limits::default(),
-            disclosure: None
-        })
-        .await
-        .err()
-        .unwrap()
-        .kind,
-        ErrorKind::AddressDenied
-    );
-    let wrong = DirectFetchNotice::new(origin()).displayed();
-    assert!(
-        net.direct_fetch(target.clone(), Limits::default(), &wrong)
-            .await
-            .is_err()
-    );
-    let notice = DirectFetchNotice::new(target.origin().clone());
-    assert_eq!(notice.text(), DIRECT_FETCH_DISCLOSURE);
-    let permit = notice.displayed();
-    let acceptor = TlsAcceptor::from(ca.server());
-    let server = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let mut stream = acceptor.accept(tcp).await.unwrap();
-        let (_, body) = read_http(&mut stream).await;
-        assert!(body.is_empty());
-        write_http(&mut stream, 200, &[], b"direct result").await;
-    });
-    assert_eq!(
-        &*net
-            .direct_fetch(target, Limits::default(), &permit)
-            .await
-            .unwrap()
-            .body,
-        b"direct result"
-    );
-    joined(server).await;
 }
 
 proptest::proptest! {
@@ -631,7 +563,7 @@ proptest::proptest! {
 async fn relay_registration_must_match_the_accepted_gateway_and_host_relays_need_disclosure() {
     let gateway = gateway(1, NOW);
     let config = configured(&gateway, NOW);
-    let target = Destination::parse("https://sink.test/kt").unwrap();
+    let target = Destination::parse("https://sink.test/r").unwrap();
     let ca = Ca::new();
     let net = network(&ca, &[], FakeDns::loopback());
     let wrong = SelectedRelay::user_set(
@@ -652,18 +584,10 @@ async fn relay_registration_must_match_the_accepted_gateway_and_host_relays_need
         (&wrong, ErrorKind::RelayNotAllowed),
         (&host, ErrorKind::DirectFetchDisclosureRequired),
     ] {
-        let error = net
-            .oblivious_fetch(ObliviousFetch {
-                relay,
-                config: &config,
-                destination: &target,
-                now: NOW,
-                limits: Limits::default(),
-                disclosure: None,
-            })
-            .await
-            .err()
-            .unwrap();
+        let pool = std::sync::Arc::new(rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN).unwrap());
+        let client = rtk_net::fetch::UnauthenticatedClient::new(net.clone(), ca.clock.clone())
+            .with_oblivious(relay.clone(), config.clone(), net.clone(), pool);
+        let error = client.get(target.clone(), Limits::default(), |notice| if expected == ErrorKind::RelayNotAllowed { Ok(notice.displayed()) } else { Err(Error::new(ErrorKind::DirectFetchDisclosureRequired)) }).await.err().unwrap();
         assert_eq!(error.kind, expected);
     }
 }

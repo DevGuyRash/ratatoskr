@@ -642,14 +642,6 @@ async fn post_ohttp(
     }
     Ok(response.body)
 }
-pub struct ObliviousFetch<'a> {
-    pub relay: &'a SelectedRelay,
-    pub config: &'a AcceptedGatewayConfig,
-    pub destination: &'a Destination,
-    pub now: Timestamp,
-    pub limits: Limits,
-    pub disclosure: Option<&'a DirectFetchPermit>,
-}
 impl Network {
     /// Header-free requests used by the named native fetch surfaces (§5).
     #[allow(clippy::too_many_arguments)] // one accepted route, request bounds and its existing CPU owner
@@ -698,43 +690,5 @@ impl Network {
             .await
             .map_err(failed)?
             .map_err(|error| error.with_progress(true))
-    }
-    pub async fn oblivious_fetch(&self, fetch: ObliviousFetch<'_>) -> Result<HttpResponse> {
-        let ObliviousFetch {
-            relay,
-            config,
-            destination,
-            now,
-            limits,
-            disclosure,
-        } = fetch;
-        if now >= relay.expires || relay.target != *config.gateway().origin() {
-            return Err(Error::new(ErrorKind::RelayNotAllowed));
-        }
-        if relay.protection == RelayProtection::DirectFetchEquivalent
-            && disclosure.is_none_or(|permit| &permit.origin != destination.origin())
-        {
-            return Err(Error::new(ErrorKind::DirectFetchDisclosureRequired));
-        }
-        let encapsulated = EncapsulatedRequest::create(config, destination, now)?;
-        let response =
-            post_ohttp(self, relay.destination.clone(), &encapsulated.body, limits).await?;
-        encapsulated.decapsulate(&response, limits)
-    }
-    pub async fn direct_fetch(
-        &self,
-        destination: Destination,
-        limits: Limits,
-        disclosure: &DirectFetchPermit,
-    ) -> Result<HttpResponse> {
-        if &disclosure.origin != destination.origin() {
-            return Err(Error::new(ErrorKind::DirectFetchDisclosureRequired));
-        }
-        self.send(
-            HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
-            limits,
-            SendProgress::default(),
-        )
-        .await
     }
 }
