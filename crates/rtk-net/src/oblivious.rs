@@ -638,7 +638,7 @@ async fn post_ohttp(
         .get(http::header::CONTENT_TYPE)
         .is_none_or(|value| value != "message/ohttp-res")
     {
-        return Err(Error::new(ErrorKind::InvalidOhttp).with_progress(response.first_byte_written));
+        return Err(Error::new(ErrorKind::InvalidOhttp));
     }
     Ok(response.body)
 }
@@ -674,8 +674,17 @@ impl Network {
             return Err(Error::new(ErrorKind::DirectFetchDisclosureRequired));
         }
         let encapsulated = EncapsulatedRequest::create_request(config, request, now)?;
-        let response =
-            post_ohttp(self, relay.destination.clone(), &encapsulated.body, limits).await?;
+        let response = post_ohttp(self, relay.destination.clone(), &encapsulated.body, limits)
+            .await
+            .map_err(|error| {
+                // This format refusal is received after this native request was written.
+                // Keep the relay-forwarder API's existing malformed classification separate.
+                if error.kind == ErrorKind::InvalidOhttp {
+                    error.with_progress(true)
+                } else {
+                    error
+                }
+            })?;
         let failed = |error| {
             let kind = if matches!(error, rtk_crypto::PoolError::Saturated) {
                 ErrorKind::Overloaded
@@ -710,9 +719,7 @@ impl Network {
         let encapsulated = EncapsulatedRequest::create(config, destination, now)?;
         let response =
             post_ohttp(self, relay.destination.clone(), &encapsulated.body, limits).await?;
-        encapsulated
-            .decapsulate(&response, limits)
-            .map_err(|error| error.with_progress(true))
+        encapsulated.decapsulate(&response, limits)
     }
     pub async fn direct_fetch(
         &self,
