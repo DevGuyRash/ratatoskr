@@ -700,6 +700,26 @@ struct Replay<'a, 'b> {
 }
 
 impl Replay<'_, '_> {
+    /// Whether a contested deadlock (§12.9) that began at or before `began_by` is still
+    /// unresolved at `at`: two changes vetoed one another and no identity-authority
+    /// re-establishment of the set has taken effect since. Until one does, no other change of
+    /// the set takes effect either.
+    fn contested(&self, began_by: Timestamp, at: Timestamp) -> bool {
+        self.statements
+            .iter()
+            .filter(|record| {
+                record.state == StatementState::Deadlocked && record.sequenced_at <= began_by
+            })
+            .any(|deadlocked| {
+                !self.recoveries.iter().any(|record| {
+                    record.announcement.statement.kind
+                        == RecoveryEventKind::ControllerSetReestablished
+                        && matches!(record.state, RecoveryState::Applied { at: applied }
+                            if applied > deadlocked.sequenced_at && applied <= at)
+                })
+            })
+    }
+
     /// The pending change of each open statement that no veto sequenced before `t` stopped.
     fn open_at(&self, t: Timestamp) -> Result<Vec<PendingChange>, IdentityError> {
         let earlier = self.vetoes.before(t);
@@ -775,6 +795,7 @@ impl Replay<'_, '_> {
                 continue;
             }
             let record = &self.statements[item.index];
+            let contested = self.contested(record.sequenced_at, item.ends);
             let state = match evaluate(
                 self.cx,
                 &self.set,
@@ -784,6 +805,10 @@ impl Replay<'_, '_> {
                 &item.snapshot,
                 self.now,
             ) {
+                // A change proposed while the set was contested never takes effect.
+                Ok(Evaluated::Applied(Some(_))) if contested => {
+                    StatementState::Refused(IdentityError::PolicyDenied)
+                }
                 Ok(Evaluated::Applied(next)) => {
                     if let Some(next) = next {
                         self.set = next;
@@ -886,6 +911,16 @@ impl Replay<'_, '_> {
             // journaled as pending authority events.
             self.statements[index].state =
                 StatementState::Refused(IdentityError::Invalid("routine statement journaled"));
+            return Ok(());
+        }
+        // While two changes that vetoed one another stand unresolved, only the identity
+        // authority's re-establishment changes the set (§12.9): a fresh proposal does not.
+        if matches!(
+            statement.statement.body,
+            ControllerStatementBody::ControllerChange { .. }
+        ) && self.contested(sequenced_at, sequenced_at)
+        {
+            self.statements[index].state = StatementState::Refused(IdentityError::PolicyDenied);
             return Ok(());
         }
         // A statement a key of the set signed at or after the key's declared compromise is

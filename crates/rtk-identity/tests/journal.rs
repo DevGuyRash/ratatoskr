@@ -244,6 +244,18 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
     assert_eq!(state(&contested, &holder), StatementState::Deadlocked);
     assert!(contested.contested());
     assert_eq!(contested.controller_set, set, "neither change takes effect");
+    // A fresh proposal made while the set is contested does not take effect either, however
+    // long its window runs unvetoed.
+    let fresh = p.change(9, &[&p.controllers[1]], 100);
+    let mut later = entries.to_vec();
+    later.push((100 * HOUR, IdentityEvent::Statement(fresh.clone())));
+    let bypass = p.replay(&set, &later, &[], 300 * HOUR);
+    assert_eq!(
+        state(&bypass, &fresh),
+        StatementState::Refused(IdentityError::PolicyDenied)
+    );
+    assert_eq!(bypass.controller_set, set);
+    assert!(bypass.contested());
 
     // Only the identity authority's re-identification resolves it, as a re-establishment that
     // itself runs an objection window.
@@ -285,6 +297,30 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
     let resolved = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
     assert_eq!(resolved.controller_set, reestablished);
     assert!(!resolved.contested());
+    // Once re-established, the set changes again in the ordinary way.
+    let next = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 2,
+                change: ControllerSetChange::AddKey(KeyMaterial::Ed25519(
+                    p.controllers[0].verifying_key(),
+                )),
+                proposed_at: at(100 * HOUR),
+            },
+            signed_at: at(100 * HOUR),
+        },
+        &[&p.controllers[1]],
+    )
+    .unwrap();
+    let mut after = entries.clone();
+    after.push((100 * HOUR, IdentityEvent::Statement(next.clone())));
+    let changed = p.replay(&set, &after, &[], 200 * HOUR);
+    assert!(matches!(
+        state(&changed, &next),
+        StatementState::Applied { .. }
+    ));
+    assert_eq!(changed.controller_set.version(), 3);
     // A re-establishment signed by an authority key the root did not certify is refused.
     let uncertified =
         SigningKey::generate(&mut SeededRng::from_u64(4198), KeyClass::IdentityAuthority);
