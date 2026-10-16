@@ -105,7 +105,7 @@ impl Statement for RecoveryBinding {
 /// What the endpoint knows, authenticated, about one principal: its credential, its
 /// device-set chain in order (the first entry a self-admitted first device), and KT inclusion
 /// evidence for its devices.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PrincipalFacts {
     /// The principal credential.
     pub credential: Signed<PrincipalCredential>,
@@ -124,9 +124,44 @@ pub struct PrincipalFacts {
     pub kt: Vec<KtProof>,
     /// Append-only device removal transitions; they cannot disappear in a later snapshot.
     pub removals: Vec<DeviceRemoval>,
-    /// Append-only device-key continuity rotations (§4.5).
-    #[serde(default)]
+    /// Append-only device-key continuity rotations (§4.5). Facts without any keep the shape
+    /// stored before rotations existed (`rtk_broker::wire::compat`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rotations: Vec<KeyRotationRecord>,
+}
+
+impl<'de> Deserialize<'de> for PrincipalFacts {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            credential: Signed<PrincipalCredential>,
+            authority: IdentityAuthorityKeyCertificate,
+            chain: Vec<ChainEntry>,
+            recovery_key: Option<VerifyingKey>,
+            recovery_binding: Option<Signed<RecoveryBinding>>,
+            recovery_changes: Vec<RecoveryChange>,
+            kt: Vec<KtProof>,
+            removals: Vec<DeviceRemoval>,
+            #[serde(default)]
+            rotations: compat::Newer<Vec<KeyRotationRecord>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(PrincipalFacts {
+            credential: fields.credential,
+            authority: fields.authority,
+            chain: fields.chain,
+            recovery_key: fields.recovery_key,
+            recovery_binding: fields.recovery_binding,
+            recovery_changes: fields.recovery_changes,
+            kt: fields.kt,
+            removals: fields.removals,
+            rotations: fields.rotations.0,
+        })
+    }
 }
 
 impl PrincipalFacts {

@@ -21,6 +21,7 @@ on_both! {
     identity_events_are_journaled_at_the_sequencers_time_for_the_principals_devices => identity_journal;
     kt_publications_need_the_org_authority_and_the_entry_they_replace => kt_publications;
     the_org_authority_reads_and_writes_its_records_in_a_principals_journal => authority_journal;
+    frames_sent_before_authority_access_and_journal_positions_are_served => earlier_frames;
 }
 
 fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -> AuthorityEvent {
@@ -545,5 +546,123 @@ async fn authority_journal(env: Env) {
             Outcome::PolicyDenied
         );
     }
+    broker.stop().await;
+}
+
+/// The identity frames a client sent before an identity authority's access and journal
+/// positions existed, with the same capability and operation as the current ones.
+mod earlier {
+    use rtk_broker::wire::{IdentityLogRead, IdentitySubmit, KtPublish};
+    use rtk_proto::{AuthorityEvent, FrameBody, Signed};
+    use rtk_types::{OrgId, PrincipalId, Timestamp};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Submit {
+        pub event: AuthorityEvent,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct LogRead {
+        pub principal: PrincipalId,
+        pub after: u64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Publication {
+        pub org: OrgId,
+        pub entry: rtk_kt::KtEntry,
+        pub previous: Option<[u8; 32]>,
+        pub issued_at: Timestamp,
+    }
+
+    impl rtk_proto::Statement for Publication {
+        fn statement_class(&self) -> rtk_crypto::StatementClass {
+            rtk_crypto::StatementClass::new(
+                "ratatoskr.broker.kt-publication",
+                rtk_crypto::KeyClass::IdentityAuthority,
+            )
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Publish {
+        pub publication: Signed<Publication>,
+    }
+
+    impl FrameBody for Submit {
+        const CAP: &'static str = <IdentitySubmit as FrameBody>::CAP;
+        const OP: &'static str = <IdentitySubmit as FrameBody>::OP;
+    }
+    impl FrameBody for LogRead {
+        const CAP: &'static str = <IdentityLogRead as FrameBody>::CAP;
+        const OP: &'static str = <IdentityLogRead as FrameBody>::OP;
+    }
+    impl FrameBody for Publish {
+        const CAP: &'static str = <KtPublish as FrameBody>::CAP;
+        const OP: &'static str = <KtPublish as FrameBody>::OP;
+    }
+}
+
+/// Architecture §4.2, §19: a client written before these fields existed is still served. Its
+/// submission is journaled, its read answered, and its KT publication, which names no journal
+/// position, reflects the empty journal only: accepted for a principal with no identity event,
+/// refused as stale for one with an event.
+async fn earlier_frames(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let bob = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let veto = statement(
+        alice.principal,
+        ControllerStatementBody::Veto { change: [7; 32] },
+    );
+    let receipt: IdentityReceipt = open_or_refusal(
+        &client
+            .call(&earlier::Submit {
+                event: veto.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    let sequenced = receipt.receipt.verify(&broker.key).unwrap().clone();
+    assert_eq!(sequenced.principal, alice.principal);
+    let log: IdentityLog = open_or_refusal(
+        &client
+            .call(&earlier::LogRead {
+                principal: alice.principal,
+                after: 0,
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(log.entries.len(), 1);
+    assert_eq!(log.entries[0].event, veto);
+
+    let publish = |entry: &rtk_kt::KtEntry| earlier::Publish {
+        publication: env.org.sign_as_authority(earlier::Publication {
+            org: env.org.id,
+            entry: entry.clone(),
+            previous: None,
+            issued_at: now(),
+        }),
+    };
+    let entry = kt_entry_of(bob.principal, &bob.credential, &[&bob.certificate]);
+    let published: KtPublished = open_or_refusal(&client.call(&publish(&entry)).await).unwrap();
+    assert_eq!(published.entry, kt_entry_digest(&entry).unwrap());
+    let current: KtCurrent = open_or_refusal(
+        &client
+            .call(&KtRead {
+                principal: bob.principal,
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(current.entry, Some(entry));
+    let entry = kt_entry_of(alice.principal, &alice.credential, &[&alice.certificate]);
+    assert_eq!(
+        refused(&client.call(&publish(&entry)).await),
+        Outcome::CasConflict
+    );
     broker.stop().await;
 }

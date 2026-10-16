@@ -41,6 +41,54 @@ use serde::{Deserialize, Serialize};
 use crate::error::{BrokerError, BrokerResult};
 use crate::policy::SpacePolicy;
 
+/// Encodings that gained a field after records and frames without it were written
+/// (architecture §4.2, §19). The newer field is written only when it holds a value, so a record
+/// or frame without one keeps the shape written before the field existed (both shapes read back
+/// byte for byte, and earlier readers still read it); a signature over the earlier shape still
+/// verifies. RCE's strict struct decoder needs the exact field count, so these are read as a
+/// map of their fields, which keeps its canonical key order, unique keys and limits; a newer
+/// field written with its default value is not canonical and is refused.
+pub mod compat {
+    use serde::{Deserialize, Deserializer, de::Error as _};
+
+    /// `T`, the derived shape of a versioned encoding (its newer fields [`Newer`], defaulted),
+    /// read from its fields.
+    pub fn fields<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the fields of a versioned encoding")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(Fields(std::marker::PhantomData))
+    }
+
+    /// A newer field as read: absent (its default), or present with any other value.
+    #[derive(Default)]
+    pub struct Newer<T>(pub T);
+
+    impl<'de, T: Deserialize<'de> + Default + PartialEq> Deserialize<'de> for Newer<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = T::deserialize(deserializer)?;
+            if value == T::default() {
+                return Err(D::Error::custom("a newer field written with its default"));
+            }
+            Ok(Newer(value))
+        }
+    }
+
+    /// Whether a newer counter holds its default.
+    pub fn is_zero(value: &u64) -> bool {
+        *value == 0
+    }
+}
+
 /// The broker's operation names.
 pub mod ops {
     /// [`SpaceCreate`](super::SpaceCreate).
@@ -156,10 +204,9 @@ pub struct SpaceCreated {
 /// A sequenced MLS commit with its broker-visible roster delta (§6.11, §19): the broker orders
 /// commits (one per epoch), learns which devices joined and left, and routes the Welcome to the
 /// added devices. Admission itself is validated by every endpoint (§4.3), never by the broker.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MembershipCommit {
     /// The sending device's durable MLS state generation.
-    #[serde(default)]
     pub device_generation: u64,
     /// The sender-signed header (`op_class: membership`).
     pub header: SignedHeader,
@@ -174,9 +221,38 @@ pub struct MembershipCommit {
     #[serde(with = "serde_bytes")]
     pub welcome: Vec<u8>,
     /// The committer's rotation of its own key, when the commit installs the new key in its
-    /// leaf (§4.5).
-    #[serde(default)]
+    /// leaf (§4.5). A commit without one keeps the shape written before rotations existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation: Option<Box<KeyRotation>>,
+}
+
+impl<'de> Deserialize<'de> for MembershipCommit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            device_generation: u64,
+            header: SignedHeader,
+            #[serde(with = "serde_bytes")]
+            mls: Vec<u8>,
+            adds: Vec<Signed<DeviceCertificate>>,
+            removes: Vec<DeviceId>,
+            #[serde(with = "serde_bytes")]
+            welcome: Vec<u8>,
+            #[serde(default)]
+            rotation: compat::Newer<Option<Box<KeyRotation>>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(MembershipCommit {
+            device_generation: fields.device_generation,
+            header: fields.header,
+            mls: fields.mls,
+            adds: fields.adds,
+            removes: fields.removes,
+            welcome: fields.welcome,
+            rotation: fields.rotation.0,
+        })
+    }
 }
 
 /// A device's rotation of its own key in a commit (§4.5): the rotation its previous key signed,
@@ -644,15 +720,33 @@ frame_body!(CardAck, AUTHORITY_CAP, ops::CARD_ACK);
 /// recovery-signer or identity-authority veto or recovery announcement
 /// ([`IdentityRecord`](rtk_proto::AuthorityEvent::IdentityRecord)). It is committed
 /// journal-first under the principal's scope (§19); the broker evaluates no window.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdentitySubmit {
     /// The event.
     pub event: rtk_proto::AuthorityEvent,
     /// The identity authority's access, when it journals one of its own records for a
     /// principal of its org: a re-issuance, the re-establishment of a contested controller set,
-    /// the veto of a one-key set's change.
-    #[serde(default)]
+    /// the veto of a one-key set's change. A submission without one keeps the shape written
+    /// before authority access existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<AuthorityAccess>,
+}
+
+impl<'de> Deserialize<'de> for IdentitySubmit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            event: rtk_proto::AuthorityEvent,
+            #[serde(default)]
+            authority: compat::Newer<Option<AuthorityAccess>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(IdentitySubmit {
+            event: fields.event,
+            authority: fields.authority.0,
+        })
+    }
 }
 
 /// An identity authority's access to one principal's identity journal (§4.6, §12.9), signed by
@@ -721,15 +815,35 @@ pub struct IdentityReceipt {
 
 /// Read a principal's identity journal after a position: the caller's own principal's, or, with
 /// its identity authority's access, a principal of the authority's org.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdentityLogRead {
     /// The principal; only its own devices and its org's identity authority may read it.
     pub principal: PrincipalId,
     /// The last position the reader holds.
     pub after: u64,
-    /// The identity authority's access, when another principal's journal is read.
-    #[serde(default)]
+    /// The identity authority's access, when another principal's journal is read. A read
+    /// without one keeps the shape written before authority access existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<AuthorityAccess>,
+}
+
+impl<'de> Deserialize<'de> for IdentityLogRead {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            principal: PrincipalId,
+            after: u64,
+            #[serde(default)]
+            authority: compat::Newer<Option<AuthorityAccess>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(IdentityLogRead {
+            principal: fields.principal,
+            after: fields.after,
+            authority: fields.authority.0,
+        })
+    }
 }
 
 /// One journaled identity event with its receipt.
@@ -753,7 +867,7 @@ pub struct IdentityLog {
 /// A principal's KT entry, published by its org's identity authority (§4.1, §7.6). It replaces
 /// exactly the entry whose digest it names, so an older publication can never roll a device or
 /// controller set back.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KtPublication {
     /// The principal's org.
     pub org: OrgId,
@@ -763,10 +877,36 @@ pub struct KtPublication {
     pub previous: Option<[u8; 32]>,
     /// The position of the principal's identity journal the entry reflects. It must be the
     /// journal's head: an entry built before the latest device-set change, binding or controller
-    /// change was journaled would roll it back, so it is refused.
+    /// change was journaled would roll it back, so it is refused. A publication that reflects an
+    /// empty journal (`0`) keeps the shape signed before journal positions existed, which names
+    /// none and so reflects the empty journal only.
+    #[serde(skip_serializing_if = "compat::is_zero")]
     pub journal: u64,
     /// When the identity authority issued it.
     pub issued_at: Timestamp,
+}
+
+impl<'de> Deserialize<'de> for KtPublication {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            org: OrgId,
+            entry: rtk_kt::KtEntry,
+            previous: Option<[u8; 32]>,
+            #[serde(default)]
+            journal: compat::Newer<u64>,
+            issued_at: Timestamp,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(KtPublication {
+            org: fields.org,
+            entry: fields.entry,
+            previous: fields.previous,
+            journal: fields.journal.0,
+            issued_at: fields.issued_at,
+        })
+    }
 }
 
 impl rtk_proto::Statement for KtPublication {
@@ -1024,7 +1164,7 @@ impl Signer<'_> {
 
 /// A member device's place in a space: its principal, its key, and the position it joined at
 /// (`0` for the space's creator, the adding commit's position for every other device).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RosterEntry {
     /// The principal.
     pub principal: PrincipalId,
@@ -1034,9 +1174,31 @@ pub struct RosterEntry {
     pub joined_at: Seq,
     /// The key the device rotated away from in its latest rotation here (§4.5). A session the
     /// device still authenticates with that key (KT lists it until the rotation is published)
-    /// reads the space, and does nothing else in it, so it learns that its rotation landed.
-    #[serde(default)]
+    /// reads the space, and does nothing else in it, so it learns that its rotation landed. An
+    /// entry without one keeps the shape stored before rotations existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rotated_from: Option<rtk_crypto::VerifyingKey>,
+}
+
+impl<'de> Deserialize<'de> for RosterEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            principal: PrincipalId,
+            certificate: Signed<DeviceCertificate>,
+            joined_at: Seq,
+            #[serde(default)]
+            rotated_from: compat::Newer<Option<rtk_crypto::VerifyingKey>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(RosterEntry {
+            principal: fields.principal,
+            certificate: fields.certificate,
+            joined_at: fields.joined_at,
+            rotated_from: fields.rotated_from.0,
+        })
+    }
 }
 
 impl RosterEntry {
