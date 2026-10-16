@@ -261,6 +261,32 @@ fn the_authority_journal_has_exactly_the_twelve_categories() {
 }
 
 #[test]
+fn identity_records_are_controller_set_events_of_the_principal() {
+    // A device, recovery-signer or authority veto, or a recovery event: not a controller-signed
+    // statement, but journaled with the principal's controller-set events (§4.6, §12.9, §19).
+    let record = AuthorityEvent::IdentityRecord {
+        principal: principal(),
+        record: vec![1, 2, 3],
+    };
+    assert_eq!(record.category(), AuthorityCategory::ControllerSet);
+    assert_eq!(record.scope(), Scope::Principal(principal()));
+    assert_eq!(
+        AuthorityEvent::from_body(&record.to_body().unwrap()).unwrap(),
+        record
+    );
+    // A retry is the same event; another record is another event.
+    assert_eq!(
+        record.dedup_key().unwrap(),
+        record.clone().dedup_key().unwrap()
+    );
+    let other = AuthorityEvent::IdentityRecord {
+        principal: principal(),
+        record: vec![1, 2, 4],
+    };
+    assert_ne!(record.dedup_key().unwrap(), other.dedup_key().unwrap());
+}
+
+#[test]
 fn an_approval_signature_never_verifies_as_another_statement() {
     let keys = keys();
     let signed = Signed::sign(approval(), &keys.device).unwrap();
