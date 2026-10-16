@@ -62,13 +62,10 @@ pub async fn dispatch(
             if input.principal != endpoint.principal() {
                 return crate::api::reported(operation, Outcome::NotVisible, None, None);
             }
-            // Learn of proposals and vetoes other devices journaled since the last round.
+            // Learn of proposals and vetoes other devices journaled since the last round. A read
+            // still answers from the journal entries held here when the sequencer cannot.
             if let Ok(client) = endpoint.sequencer().await {
-                endpoint
-                    .endpoint()
-                    .sync_identity(&client)
-                    .await
-                    .map_err(domain)?;
+                let _ = endpoint.endpoint().sync_identity(&client).await;
             }
             if !endpoint
                 .endpoint()
