@@ -132,20 +132,44 @@ where
     .await
 }
 
-/// Whether `event` is one of the records an identity authority journals for a principal: a
-/// re-issuance or a re-establishment it announced, or its veto of a one-key set's change.
-fn authority_record(event: &AuthorityEvent) -> bool {
+/// Whether `event` is one of the records the identity authority of `access` journals for
+/// `principal` (§4.6, §12.9): its veto of a one-key set's change, or a re-issuance or a
+/// re-establishment it announced, each about `principal` and signed by the access's authority
+/// key. Anything a device or the recovery signer signs goes in only through the principal's
+/// own sessions.
+fn authority_record(
+    event: &AuthorityEvent,
+    principal: rtk_types::PrincipalId,
+    access: &AuthorityAccess,
+) -> bool {
+    use rtk_identity::{AnnouncementSigner, IdentityRecord, RecoveryEventKind};
     let AuthorityEvent::IdentityRecord { record, .. } = event else {
         return false;
     };
-    matches!(
-        rtk_identity::IdentityRecord::decode(record),
-        Ok(rtk_identity::IdentityRecord::AuthorityVeto { .. })
-            | Ok(rtk_identity::IdentityRecord::Recovery {
-                authority: Some(_),
-                ..
-            })
-    )
+    match IdentityRecord::decode(record) {
+        Ok(IdentityRecord::AuthorityVeto { veto, authority }) => {
+            veto.statement.principal == principal
+                && authority == access.authority
+                && veto.verify(&authority.key).is_ok()
+        }
+        Ok(IdentityRecord::Recovery {
+            announcement,
+            authority: Some(authority),
+            ..
+        }) => {
+            let statement = &announcement.statement;
+            statement.principal == principal
+                && statement.signer == AnnouncementSigner::Authority
+                && matches!(
+                    statement.kind,
+                    RecoveryEventKind::IdentityReissued
+                        | RecoveryEventKind::ControllerSetReestablished
+                )
+                && authority == access.authority
+                && announcement.verify(&authority.key).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// Journal one identity event of the caller's own principal, or a record of the identity
@@ -167,10 +191,17 @@ where
     if principal != caller.principal {
         let access = submit
             .authority
-            .as_ref()
-            .filter(|_| authority_record(&submit.event))
+            .clone()
             .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
-        authority_access(shared, access, principal).await?;
+        authority_access(shared, &access, principal).await?;
+        let event = submit.event.clone();
+        let allowed = crate::space::run_compute(shared, move || {
+            Ok(authority_record(&event, principal, &access))
+        })
+        .await?;
+        if !allowed {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
     }
     if encode(&submit.event)?.len() > MAX_EVENT_BYTES {
         return Err(BrokerError::refused(Outcome::Malformed));

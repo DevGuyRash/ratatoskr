@@ -464,5 +464,86 @@ async fn authority_journal(env: Env) {
         ),
         Outcome::PolicyDenied
     );
+    // Its re-issuance of Alice goes in; a recovery a device announced does not, even with an
+    // authority certificate attached, and neither does a record about anyone else or one its
+    // key did not sign.
+    let announcement = |kind, signer, principal| rtk_identity::RecoveryAnnouncement {
+        principal,
+        kind,
+        signer,
+        device: None,
+        approving_device: None,
+        removed_device: None,
+        org: Some(env.org.id),
+        controller_set: None,
+        proposed_at: now(),
+    };
+    let recovery = |announcement: rtk_proto::Signed<rtk_identity::RecoveryAnnouncement>| {
+        AuthorityEvent::IdentityRecord {
+            principal: alice.principal,
+            record: rtk_identity::IdentityRecord::Recovery {
+                announcement,
+                authority: Some(env.org.anchor.authorities[0].clone()),
+                certificate: None,
+            }
+            .encode()
+            .unwrap(),
+        }
+    };
+    let submit = |event| IdentitySubmit {
+        event,
+        authority: Some(env.org.authority_access(alice.principal, now())),
+    };
+    let reissue = recovery(env.org.sign_as_authority(announcement(
+        rtk_identity::RecoveryEventKind::IdentityReissued,
+        rtk_identity::AnnouncementSigner::Authority,
+        alice.principal,
+    )));
+    let _: IdentityReceipt = open_or_refusal(&operator.call(&submit(reissue)).await).unwrap();
+    let device_signed = recovery(
+        rtk_proto::Signed::sign(
+            rtk_identity::RecoveryAnnouncement {
+                device: Some(alice.device),
+                approving_device: Some(alice.device),
+                ..announcement(
+                    rtk_identity::RecoveryEventKind::NewDevice,
+                    rtk_identity::AnnouncementSigner::Device(alice.device),
+                    alice.principal,
+                )
+            },
+            &alice.key,
+        )
+        .unwrap(),
+    );
+    let about_bob = recovery(env.org.sign_as_authority(announcement(
+        rtk_identity::RecoveryEventKind::IdentityReissued,
+        rtk_identity::AnnouncementSigner::Authority,
+        bob.principal,
+    )));
+    let other_key = recovery(other.sign_as_authority(announcement(
+        rtk_identity::RecoveryEventKind::ControllerSetReestablished,
+        rtk_identity::AnnouncementSigner::Authority,
+        alice.principal,
+    )));
+    let veto_of_bob = AuthorityEvent::IdentityRecord {
+        principal: alice.principal,
+        record: rtk_identity::IdentityRecord::AuthorityVeto {
+            veto: env
+                .org
+                .sign_as_authority(rtk_identity::IdentityAuthorityVeto {
+                    principal: bob.principal,
+                    change: [4; 32],
+                }),
+            authority: env.org.anchor.authorities[0].clone(),
+        }
+        .encode()
+        .unwrap(),
+    };
+    for event in [device_signed, about_bob, other_key, veto_of_bob] {
+        assert_eq!(
+            refused(&operator.call(&submit(event)).await),
+            Outcome::PolicyDenied
+        );
+    }
     broker.stop().await;
 }
