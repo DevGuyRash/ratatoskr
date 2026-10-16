@@ -139,6 +139,17 @@ impl Principal {
         suspect: &[(rtk_proto::ControllerKeyId, Timestamp)],
         now: u64,
     ) -> IdentityState {
+        self.replay_with(&self.devices, set, entries, suspect, now)
+    }
+
+    fn replay_with(
+        &self,
+        devices: &DeviceSet,
+        set: &ControllerSet,
+        entries: &[(u64, IdentityEvent)],
+        suspect: &[(rtk_proto::ControllerKeyId, Timestamp)],
+        now: u64,
+    ) -> IdentityState {
         let entries: Vec<_> = entries
             .iter()
             .enumerate()
@@ -153,7 +164,7 @@ impl Principal {
             &IdentityContext {
                 owner: self.id,
                 initial_set: set,
-                device_set: &self.devices,
+                device_set: devices,
                 root: Some(&self.root),
                 bindings: &[],
                 kt_head_at: at(now),
@@ -438,4 +449,88 @@ fn another_principals_entries_are_refused() {
         StatementState::Refused(_)
     ));
     assert_eq!(replayed.controller_set, set);
+}
+
+#[test]
+fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
+    let p = Principal::new();
+    let set = p.set(2);
+    // The surviving device approves a replacement and announces it (§4.6, first loss case).
+    let replacement = SigningKey::generate(&mut SeededRng::from_u64(4150), KeyClass::Device);
+    let replacement_id = DeviceId::from_bytes([44; 16]);
+    let surviving = DeviceId::from_bytes([43; 16]);
+    let mut devices = p.devices.clone();
+    devices
+        .admit_certificate(
+            Signed::sign(
+                DeviceCertificate {
+                    principal: p.id,
+                    device: replacement_id,
+                    device_key: replacement.verifying_key(),
+                    client_class: ClientClass::Native,
+                    key_custody: KeyCustody::PrincipalHeld,
+                    admitted_by: Admitter::Device(surviving),
+                    issued_at: at(2),
+                },
+                &p.device,
+            )
+            .unwrap(),
+            &p.device.verifying_key(),
+            at(3),
+        )
+        .unwrap();
+    let announcement = Signed::sign(
+        RecoveryAnnouncement {
+            principal: p.id,
+            kind: RecoveryEventKind::NewDevice,
+            signer: AnnouncementSigner::Device(surviving),
+            device: Some(replacement_id),
+            approving_device: Some(surviving),
+            removed_device: None,
+            org: Some(p.org),
+            controller_set: None,
+            proposed_at: at(5 * HOUR),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let event = IdentityEvent::Record(IdentityRecord::Recovery {
+        announcement,
+        authority: None,
+    });
+    let entries = [(10 * HOUR, event.clone())];
+    let open = p.replay_with(&devices, &set, &entries, &[], 11 * HOUR);
+    assert_eq!(
+        open.recoveries[0].state,
+        RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }
+    );
+    assert_eq!(open.high_risk_withheld_until(), Some(at(82 * HOUR)));
+    let applied = p.replay_with(&devices, &set, &entries, &[], 82 * HOUR);
+    assert_eq!(
+        applied.recoveries[0].state,
+        RecoveryState::Applied { at: at(82 * HOUR) }
+    );
+    assert_eq!(applied.high_risk_withheld_until(), None);
+
+    // The surviving device vetoes it inside the window: it never applies.
+    let digest = open.recoveries[0].event.as_ref().unwrap().digest().unwrap();
+    let veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(
+            DeviceControllerVeto {
+                principal: p.id,
+                change: digest,
+            },
+            &p.device,
+        )
+        .unwrap(),
+    ));
+    let entries = [(10 * HOUR, event), (20 * HOUR, veto)];
+    let vetoed = p.replay_with(&devices, &set, &entries, &[], 200 * HOUR);
+    assert_eq!(vetoed.recoveries[0].state, RecoveryState::Vetoed);
+    assert_eq!(
+        vetoed.vetoed_recovery_devices().collect::<Vec<_>>(),
+        vec![replacement_id]
+    );
 }
