@@ -633,6 +633,43 @@ frame_body!(CardAck, AUTHORITY_CAP, ops::CARD_ACK);
 pub struct IdentitySubmit {
     /// The event.
     pub event: rtk_proto::AuthorityEvent,
+    /// The identity authority's access, when it journals one of its own records for a
+    /// principal of its org: a re-issuance, the re-establishment of a contested controller set,
+    /// the veto of a one-key set's change.
+    #[serde(default)]
+    pub authority: Option<AuthorityAccess>,
+}
+
+/// An identity authority's access to one principal's identity journal (§4.6, §12.9), signed by
+/// an identity-authority key the pinned root of the principal's org certifies, shortly before
+/// use. It is how the authority reads the journal of a principal that may have no device left,
+/// and journals its own records there; it opens nothing else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityAuthorityAccess {
+    /// The org.
+    pub org: OrgId,
+    /// The principal whose journal it opens.
+    pub principal: PrincipalId,
+    /// When the authority signed it.
+    pub issued_at: Timestamp,
+}
+
+impl rtk_proto::Statement for IdentityAuthorityAccess {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.identity-authority-access",
+            rtk_crypto::KeyClass::IdentityAuthority,
+        )
+    }
+}
+
+/// A signed [`IdentityAuthorityAccess`] with the certificate of the key that signed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityAccess {
+    /// The signed access.
+    pub access: Signed<IdentityAuthorityAccess>,
+    /// The signing key's certificate under the org root.
+    pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
 }
 
 /// Where and when the principal's sequencer journaled an identity event. The objection window
@@ -667,13 +704,17 @@ pub struct IdentityReceipt {
     pub receipt: Signed<IdentitySequenced>,
 }
 
-/// Read the caller's own principal identity journal after a position.
+/// Read a principal's identity journal after a position: the caller's own principal's, or, with
+/// its identity authority's access, a principal of the authority's org.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityLogRead {
-    /// The principal; only its own devices may read it.
+    /// The principal; only its own devices and its org's identity authority may read it.
     pub principal: PrincipalId,
     /// The last position the reader holds.
     pub after: u64,
+    /// The identity authority's access, when another principal's journal is read.
+    #[serde(default)]
+    pub authority: Option<AuthorityAccess>,
 }
 
 /// One journaled identity event with its receipt.
@@ -705,6 +746,10 @@ pub struct KtPublication {
     pub entry: rtk_kt::KtEntry,
     /// The digest ([`kt_entry_digest`]) of the entry it replaces; `None` for the first one.
     pub previous: Option<[u8; 32]>,
+    /// The position of the principal's identity journal the entry reflects. It must be the
+    /// journal's head: an entry built before the latest device-set change, binding or controller
+    /// change was journaled would roll it back, so it is refused.
+    pub journal: u64,
     /// When the identity authority issued it.
     pub issued_at: Timestamp,
 }

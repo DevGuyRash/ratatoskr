@@ -9,9 +9,15 @@
 //! and keeps no pending state: every device runs `rtk_identity::replay_identity` over the
 //! journal it reads.
 //!
+//! The principal's org identity authority reads the journal too, and journals its own records
+//! there (a re-issuance, the re-establishment of a contested controller set, its veto of a
+//! one-key set's change), under an access its identity-authority key signs for that principal.
+//!
 //! KT publications come from the principal's org identity authority: a KT entry signed by an
 //! identity-authority key the pinned org root certifies, replacing exactly the entry it names
-//! (compare-and-set), so an older publication cannot roll a device or controller set back.
+//! (compare-and-set) and reflecting the principal's identity journal through its head, so an
+//! older publication, or one built before the latest journaled change, cannot roll a device,
+//! binding or controller set back.
 
 use std::sync::Arc;
 
@@ -22,8 +28,8 @@ use rtk_types::Outcome;
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::{
-    IdentityLog, IdentityLogEntry, IdentityLogRead, IdentityReceipt, IdentitySequenced,
-    IdentitySubmit, KtPublish, KtPublished, decode, encode,
+    AuthorityAccess, IdentityLog, IdentityLogEntry, IdentityLogRead, IdentityReceipt,
+    IdentitySequenced, IdentitySubmit, KtPublish, KtPublished, decode, encode,
 };
 
 /// The largest identity event the journal accepts. Statements, vetoes and announcements are a
@@ -78,7 +84,72 @@ where
     )?)
 }
 
-/// Journal one identity event of the caller's own principal and return its receipt.
+/// Check an identity authority's access to `principal`'s journal: signed, within the replay
+/// window, for exactly this principal, by an identity-authority key that the pinned root of the
+/// org certifies now, where the KT entry the org's authority published names the principal.
+async fn authority_access<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    access: &AuthorityAccess,
+    principal: rtk_types::PrincipalId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let statement = &access.access.statement;
+    let now = shared.now();
+    let window = shared.limits.replay_window_ms;
+    if statement.principal != principal
+        || statement.issued_at.saturating_since(now).as_millis() > window
+        || now.saturating_since(statement.issued_at).as_millis() > window
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let org = statement.org;
+    let anchor = shared
+        .anchor(org)
+        .cloned()
+        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+    let kt = shared.kt.clone();
+    let access = access.clone();
+    crate::space::run_compute(shared, move || {
+        let entry = kt.entry(principal).ok_or_else(BrokerError::not_found)?;
+        if entry.credentials.is_empty()
+            || entry
+                .credentials
+                .iter()
+                .any(|credential| credential.org != org)
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
+        if access.authority.org != org || access.authority.verify(&root, now).is_err() {
+            return Err(BrokerError::refused(Outcome::SignatureInvalid));
+        }
+        access.access.verify(&access.authority.key)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Whether `event` is one of the records an identity authority journals for a principal: a
+/// re-issuance or a re-establishment it announced, or its veto of a one-key set's change.
+fn authority_record(event: &AuthorityEvent) -> bool {
+    let AuthorityEvent::IdentityRecord { record, .. } = event else {
+        return false;
+    };
+    matches!(
+        rtk_identity::IdentityRecord::decode(record),
+        Ok(rtk_identity::IdentityRecord::AuthorityVeto { .. })
+            | Ok(rtk_identity::IdentityRecord::Recovery {
+                authority: Some(_),
+                ..
+            })
+    )
+}
+
+/// Journal one identity event of the caller's own principal, or a record of the identity
+/// authority under its access, and return its receipt.
 pub(crate) async fn submit<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
@@ -90,8 +161,16 @@ where
 {
     shared.journals.require_not_fail_closed()?;
     let principal = principal_of(&submit.event)?;
-    if principal != caller.principal || shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.is_revoked(caller.principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    if principal != caller.principal {
+        let access = submit
+            .authority
+            .as_ref()
+            .filter(|_| authority_record(&submit.event))
+            .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
+        authority_access(shared, access, principal).await?;
     }
     if encode(&submit.event)?.len() > MAX_EVENT_BYTES {
         return Err(BrokerError::refused(Outcome::Malformed));
@@ -143,7 +222,8 @@ where
     J: JournalStore + Clone + 'static,
 {
     if read.principal != caller.principal {
-        return Err(BrokerError::not_found());
+        let access = read.authority.as_ref().ok_or_else(BrokerError::not_found)?;
+        authority_access(shared, access, read.principal).await?;
     }
     let scope = Scope::Principal(read.principal);
     shared.journals.settle(scope).await?;
@@ -240,8 +320,20 @@ where
         }
     })
     .await?;
-    let kt = shared.kt.clone();
     let principal = publication.entry.principal;
+    // The entry reflects the principal's whole identity journal, so a publisher that has not
+    // read the latest device-set change, binding or controller change cannot roll it back.
+    let scope = Scope::Principal(principal);
+    shared.journals.settle(scope).await?;
+    let journal = shared
+        .journals
+        .primary
+        .applied_head(JournalKind::Authority, scope)
+        .await?;
+    if publication.journal != journal.position {
+        return Err(BrokerError::refused(Outcome::CasConflict));
+    }
+    let kt = shared.kt.clone();
     let (head, digest) = crate::space::run_compute(shared, move || {
         kt.publish(
             publication.org,

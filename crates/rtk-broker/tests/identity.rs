@@ -20,6 +20,7 @@ use rtk_types::{DurationMs, Outcome};
 on_both! {
     identity_events_are_journaled_at_the_sequencers_time_for_the_principals_devices => identity_journal;
     kt_publications_need_the_org_authority_and_the_entry_they_replace => kt_publications;
+    the_org_authority_reads_and_writes_its_records_in_a_principals_journal => authority_journal;
 }
 
 fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -> AuthorityEvent {
@@ -62,6 +63,7 @@ async fn identity_journal(env: Env) {
     );
     let submit = IdentitySubmit {
         event: change.clone(),
+        authority: None,
     };
     // Only the principal's own devices journal its identity events.
     assert_eq!(refused(&mallory.call(&submit).await), Outcome::PolicyDenied);
@@ -74,6 +76,7 @@ async fn identity_journal(env: Env) {
             &laptop
                 .call(&IdentitySubmit {
                     event: AuthorityEvent::ControllerVeto(inner.clone()),
+                    authority: None,
                 })
                 .await
         ),
@@ -97,6 +100,7 @@ async fn identity_journal(env: Env) {
         &phone
             .call(&IdentitySubmit {
                 event: veto.clone(),
+                authority: None,
             })
             .await,
     )
@@ -109,6 +113,7 @@ async fn identity_journal(env: Env) {
             .call(&IdentityLogRead {
                 principal: alice.principal,
                 after: 0,
+                authority: None,
             })
             .await,
     )
@@ -123,6 +128,7 @@ async fn identity_journal(env: Env) {
             .call(&IdentityLogRead {
                 principal: alice.principal,
                 after: log.through,
+                authority: None,
             })
             .await,
     )
@@ -136,6 +142,7 @@ async fn identity_journal(env: Env) {
                 .call(&IdentityLogRead {
                     principal: alice.principal,
                     after: 0,
+                    authority: None,
                 })
                 .await
         ),
@@ -158,6 +165,7 @@ async fn kt_publications(env: Env) {
         org: env.org.id,
         entry: entry.clone(),
         previous,
+        journal: 0,
         issued_at,
     };
     // Signed by a key the org root does not certify: refused.
@@ -242,7 +250,47 @@ async fn kt_publications(env: Env) {
         Outcome::CasConflict
     );
     let current: KtCurrent = open_or_refusal(&client.call(&read).await).unwrap();
-    assert_eq!(current.entry, Some(grown));
+    assert_eq!(current.entry.as_ref(), Some(&grown));
+    // An entry built before the principal's latest journaled identity event would roll it
+    // back: only one that reflects the journal through its head replaces the current entry.
+    let journaled: IdentityReceipt = open_or_refusal(
+        &client
+            .call(&IdentitySubmit {
+                event: statement(
+                    alice.principal,
+                    ControllerStatementBody::Veto { change: [7; 32] },
+                ),
+                authority: None,
+            })
+            .await,
+    )
+    .unwrap();
+    let head = journaled.receipt.statement.position;
+    let stale = KtPublication {
+        journal: head - 1,
+        ..publication(&grown, Some(second.entry), now())
+    };
+    assert_eq!(
+        refused(
+            &client
+                .call(&KtPublish {
+                    publication: env.org.sign_kt(stale.clone()),
+                })
+                .await
+        ),
+        Outcome::CasConflict
+    );
+    let _: KtPublished = open_or_refusal(
+        &client
+            .call(&KtPublish {
+                publication: env.org.sign_kt(KtPublication {
+                    journal: head,
+                    ..stale
+                }),
+            })
+            .await,
+    )
+    .unwrap();
     // An entry for a principal of another org is not this org's to publish.
     let other = Org::new(false);
     let foreign = other.identity();
@@ -256,6 +304,161 @@ async fn kt_publications(env: Env) {
             &client
                 .call(&KtPublish {
                     publication: env.org.sign_kt(publication(&entry, None, now())),
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    broker.stop().await;
+}
+
+async fn authority_journal(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let operator = env.org.identity();
+    let mut laptop = Client::connect(broker.addr, &env.ca, &alice).await;
+    let mut operator = Client::connect(broker.addr, &env.ca, &operator).await;
+    // Alice is in KT, published by her org's identity authority.
+    let entry = kt_entry_of(alice.principal, &alice.credential, &[&alice.certificate]);
+    let _: KtPublished = open_or_refusal(
+        &laptop
+            .call(&KtPublish {
+                publication: env.org.sign_kt(KtPublication {
+                    org: env.org.id,
+                    entry,
+                    previous: None,
+                    journal: 0,
+                    issued_at: now(),
+                }),
+            })
+            .await,
+    )
+    .unwrap();
+    let change = statement(
+        alice.principal,
+        ControllerStatementBody::ControllerChange {
+            base_version: 1,
+            change: ControllerSetChange::SetThresholds {
+                use_threshold: 1,
+                change_threshold: 1,
+            },
+            proposed_at: now(),
+        },
+    );
+    let _: IdentityReceipt = open_or_refusal(
+        &laptop
+            .call(&IdentitySubmit {
+                event: change.clone(),
+                authority: None,
+            })
+            .await,
+    )
+    .unwrap();
+
+    // The org's identity authority reads Alice's journal through any session, with an access
+    // its key signs for her.
+    let read = |authority| IdentityLogRead {
+        principal: alice.principal,
+        after: 0,
+        authority,
+    };
+    let log: IdentityLog = open_or_refusal(
+        &operator
+            .call(&read(Some(
+                env.org.authority_access(alice.principal, now()),
+            )))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(log.entries.len(), 1);
+    assert_eq!(log.entries[0].event, change);
+    // Not without it, not with an access for someone else, a stale one, or another org's.
+    assert_eq!(
+        refused(&operator.call(&read(None)).await),
+        Outcome::NotFound
+    );
+    let bob = env.org.identity();
+    assert_eq!(
+        refused(
+            &operator
+                .call(&read(Some(env.org.authority_access(bob.principal, now()))))
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    let stale = now()
+        .as_millis()
+        .saturating_sub(DurationMs::from_hours(1).as_millis());
+    assert_eq!(
+        refused(
+            &operator
+                .call(&read(Some(env.org.authority_access(
+                    alice.principal,
+                    rtk_types::Timestamp::from_millis(stale),
+                ))))
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    let other = Org::new(false);
+    let mut foreign = env.org.authority_access(alice.principal, now());
+    foreign.access = other.sign_as_authority(foreign.access.statement.clone());
+    assert_eq!(
+        refused(&operator.call(&read(Some(foreign))).await),
+        Outcome::SignatureInvalid
+    );
+
+    // It journals its own veto of Alice's change there; her devices read it back.
+    let AuthorityEvent::ControllerSetChange(signed) = &change else {
+        unreachable!()
+    };
+    let veto = rtk_identity::IdentityRecord::AuthorityVeto {
+        veto: env
+            .org
+            .sign_as_authority(rtk_identity::IdentityAuthorityVeto {
+                principal: alice.principal,
+                change: signed.digest().unwrap(),
+            }),
+        authority: env.org.anchor.authorities[0].clone(),
+    };
+    let event = AuthorityEvent::IdentityRecord {
+        principal: alice.principal,
+        record: veto.encode().unwrap(),
+    };
+    assert_eq!(
+        refused(
+            &operator
+                .call(&IdentitySubmit {
+                    event: event.clone(),
+                    authority: None,
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    let receipt: IdentityReceipt = open_or_refusal(
+        &operator
+            .call(&IdentitySubmit {
+                event: event.clone(),
+                authority: Some(env.org.authority_access(alice.principal, now())),
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(receipt.receipt.statement.principal, alice.principal);
+    let log: IdentityLog = open_or_refusal(&laptop.call(&read(None)).await).unwrap();
+    assert_eq!(log.entries.len(), 2);
+    assert_eq!(log.entries[1].event, event);
+    // Nothing but the authority's own records goes in under its access.
+    assert_eq!(
+        refused(
+            &operator
+                .call(&IdentitySubmit {
+                    event: statement(
+                        alice.principal,
+                        ControllerStatementBody::Veto { change: [3; 32] },
+                    ),
+                    authority: Some(env.org.authority_access(alice.principal, now())),
                 })
                 .await
         ),

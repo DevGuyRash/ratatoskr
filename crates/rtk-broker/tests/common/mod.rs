@@ -113,6 +113,29 @@ impl Org {
     pub fn sign_enrollment(&self, certificate: DeviceCertificate) -> Signed<DeviceCertificate> {
         Signed::sign(certificate, &self.authority).unwrap()
     }
+    /// This org's identity authority's access to `principal`'s identity journal, issued at `at`.
+    pub fn authority_access(
+        &self,
+        principal: PrincipalId,
+        at: Timestamp,
+    ) -> rtk_broker::wire::AuthorityAccess {
+        rtk_broker::wire::AuthorityAccess {
+            access: Signed::sign(
+                rtk_broker::wire::IdentityAuthorityAccess {
+                    org: self.id,
+                    principal,
+                    issued_at: at,
+                },
+                &self.authority,
+            )
+            .unwrap(),
+            authority: self.anchor.authorities[0].clone(),
+        }
+    }
+    /// Sign a statement as this org's identity authority.
+    pub fn sign_as_authority<T: rtk_proto::Statement>(&self, statement: T) -> Signed<T> {
+        Signed::sign(statement, &self.authority).unwrap()
+    }
     /// Sign a KT publication as this org's identity authority.
     pub fn sign_kt(
         &self,
