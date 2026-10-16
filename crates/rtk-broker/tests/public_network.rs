@@ -54,7 +54,7 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
         GatewaySeed::from_storage(zeroize::Zeroizing::new(seed)),
     )
     .unwrap();
-    config.operator.roles.insert(rtk_kt::OperatorRole::Gateway);
+    config.operator.roles.push(rtk_kt::OperatorRole::Gateway);
     config.operator.gateway_configs = vec![rtk_kt::GatewayKeyConfig {
         broker: *keys.broker_id().as_bytes(),
         utc_day: today.as_millis() / 86_400_000,
@@ -140,7 +140,7 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
         assert_eq!(response.status, 200);
         let plain = context.decapsulate(&response.body).unwrap();
         let inner = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(plain)).unwrap();
-        assert_eq!(inner.control().status(), Some(200));
+        assert_eq!(inner.control().status().map(u16::from), Some(200));
     }
     // Invalid ciphertext is rejected before any decapsulation is queued once the address is spent.
     assert_eq!(
@@ -192,7 +192,7 @@ async fn unbuilt_network_capabilities_are_typed_refusals_and_gateway_role_is_req
             broker_origin: "https://sink.test".into(),
             seeds: Vec::new(),
         });
-        config.operator.roles.insert(rtk_kt::OperatorRole::Gateway);
+        config.operator.roles.push(rtk_kt::OperatorRole::Gateway);
         assert_eq!(
             rtk_broker::launch(&config, false)
                 .await
