@@ -216,9 +216,10 @@ impl CustodianPeer {
             .try_fill_bytes(&mut *seed)
             .map_err(|_| Error::refused(Outcome::Failed, "proxy entropy"))?;
         let (_, token) = token_from_entropy(seed.clone())?;
-        let mut bytes = encode(&Command::Proxy(request))?;
+        // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
+        let mut bytes = Zeroizing::new(encode(&Command::Proxy(request))?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.0.call(bytes).await?)? {
+        match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => {
                 crate::secret_proxy::ProxyConnection::connect(&socket, token, listener).await
             }
@@ -266,13 +267,14 @@ impl CustodianPeer {
             .try_fill_bytes(&mut *seed)
             .map_err(|_| Error::refused(Outcome::Failed, "creator token entropy"))?;
         let (_, token) = token_from_entropy(seed.clone())?;
-        let mut bytes = encode(&if http {
+        // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
+        let mut bytes = Zeroizing::new(encode(&if http {
             Command::HttpCreator(principal)
         } else {
             Command::Creator(principal)
-        })?;
+        })?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.0.call(bytes).await?)? {
+        match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => Ok(CreatorConnection { socket, token }),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "creator lease")),
             _ => Err(Error::malformed("creator lease reply")),

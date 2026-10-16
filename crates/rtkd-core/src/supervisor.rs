@@ -376,16 +376,15 @@ mod unix {
         /// Bounded request/reply IPC for the role body. Part B owns the payload's typed schema.
         /// A lost reply after admission is `outcome-unknown`; requests are never resent on restart.
         pub async fn call(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
+            // A call frame can carry a credential seed; it is zeroized on every path.
+            let payload = Zeroizing::new(payload);
             self.check()?;
             if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
                 return Err(Error::malformed("role frame size"));
             }
             let (reply, received) = oneshot::channel();
             self.calls
-                .try_send(Call {
-                    payload: Zeroizing::new(payload),
-                    reply,
-                })
+                .try_send(Call { payload, reply })
                 .map_err(|_| Error::refused(Outcome::Overloaded, "role request queue"))?;
             received
                 .await
