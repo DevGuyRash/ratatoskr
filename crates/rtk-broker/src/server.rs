@@ -471,7 +471,7 @@ where
         return oblivious(server, request, conn).await;
     }
     if !session_path {
-        return public_read(server, request, ip).await;
+        return public_read(server, request, ip, false).await;
     }
     // A browser names its origin; only allowed origins may open or use sessions (§4.9).
     let origin = match request.headers().get(header::ORIGIN) {
@@ -915,17 +915,20 @@ fn directory<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
+    relayed: bool,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let shared = &server.shared;
-    if !shared.limiter.allow(
-        "directory-search",
-        &[(Subject::Address(ip), shared.rates.directory_searches)],
-        shared.now(),
-    ) {
+    if !relayed
+        && !shared.limiter.allow(
+            "directory-search",
+            &[(Subject::Address(ip), shared.rates.directory_searches)],
+            shared.now(),
+        )
+    {
         return respond(
             StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
@@ -953,6 +956,7 @@ async fn public_read<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
+    relayed: bool,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -983,13 +987,13 @@ where
             ),
             None => not_found(),
         },
-        (Method::GET, "/v1/directory") => directory(server, request, ip),
-        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip).await,
+        (Method::GET, "/v1/directory") => directory(server, request, ip, relayed),
+        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
         (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
         (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
-            link(server, request, ip).await
+            link(server, request, ip, relayed).await
         }
         (Method::GET, path) if path == "/r" || path.starts_with("/r/") => locator_page(),
         _ => not_found(),
@@ -1005,6 +1009,26 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // Bound unauthenticated HPKE work before submitting it to the sequencer's pool.
+    // One relay aggregates many clients; give its address 50 ordinary link-fetch shares.
+    let rate = server.shared.rates.link_fetches;
+    if !server.shared.limiter.allow(
+        "ohttp",
+        &[(
+            Subject::Address(conn.ip),
+            crate::config::Rate {
+                count: rate.count.saturating_mul(50),
+                per_ms: rate.per_ms,
+            },
+        )],
+        server.shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
     if request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1042,7 +1066,7 @@ where
     else {
         return not_found();
     };
-    let inner = public_read(server, inner, conn.ip).await;
+    let inner = public_read(server, inner, conn.ip, true).await;
     let status = inner.status();
     let Ok(body) =
         http_body_util::Limited::new(inner.into_body(), rtk_net::oblivious::MAX_RESPONSE_BYTES)
@@ -1102,17 +1126,20 @@ async fn kt_lookup<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
+    relayed: bool,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
-    if !shared.limiter.allow(
-        "kt-lookup",
-        &[(Subject::Address(ip), shared.rates.lookups)],
-        shared.now(),
-    ) {
+    if !relayed
+        && !shared.limiter.allow(
+            "kt-lookup",
+            &[(Subject::Address(ip), shared.rates.lookups)],
+            shared.now(),
+        )
+    {
         return respond(
             StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
@@ -1203,6 +1230,7 @@ async fn link<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
+    relayed: bool,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1222,11 +1250,13 @@ where
     {
         return not_found();
     }
-    if !shared.limiter.allow(
-        "links",
-        &[(Subject::Address(ip), shared.rates.link_fetches)],
-        shared.now(),
-    ) {
+    if !relayed
+        && !shared.limiter.allow(
+            "links",
+            &[(Subject::Address(ip), shared.rates.link_fetches)],
+            shared.now(),
+        )
+    {
         return respond(
             StatusCode::TOO_MANY_REQUESTS,
             "text/plain",

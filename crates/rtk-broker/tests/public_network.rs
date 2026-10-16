@@ -1,0 +1,205 @@
+//! PRD §5, §13.3 and §25 A4: the shipped OHTTP route enforces anonymous read
+//! boundaries and bounds unauthenticated decapsulation before the shared compute pool.
+mod common;
+use common::*;
+#[cfg(any(not(feature = "acme"), not(feature = "ohttp")))]
+use rtk_types::{HasOutcome, Outcome};
+
+#[cfg(feature = "ohttp")]
+fn encapsulate(
+    config: &[u8],
+    method: &str,
+    path: &str,
+    header: bool,
+    body: bool,
+) -> (Vec<u8>, ohttp::ClientResponse) {
+    let mut message = bhttp::Message::request(
+        method.as_bytes().to_vec(),
+        b"https".to_vec(),
+        b"sink.test".to_vec(),
+        path.as_bytes().to_vec(),
+    );
+    if header {
+        message.put_header(b"x-client".to_vec(), b"identity".to_vec());
+    }
+    if body {
+        message.write_content(b"body");
+    }
+    let mut plain = Vec::new();
+    message
+        .write_bhttp(bhttp::Mode::KnownLength, &mut plain)
+        .unwrap();
+    ohttp::ClientRequest::from_encoded_config(config)
+        .unwrap()
+        .encapsulate(&plain)
+        .unwrap()
+}
+
+#[cfg(feature = "ohttp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_single_client_bucket()
+{
+    use rtk_net::oblivious::{Gateway, GatewaySeed, UtcDay};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.path("public-network");
+    let path = write_config(&env, &state, "");
+    let mut config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let keys = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt").unwrap();
+    let today = now();
+    let seed = [31; 32];
+    private_file(&state.join("gateway.seed"), &seed);
+    let gateway = Gateway::new(
+        UtcDay::at(today),
+        rtk_net::Origin::parse("https://sink.test").unwrap(),
+        GatewaySeed::from_storage(zeroize::Zeroizing::new(seed)),
+    )
+    .unwrap();
+    config.operator.roles.insert(rtk_kt::OperatorRole::Gateway);
+    config.operator.gateway_configs = vec![rtk_kt::GatewayKeyConfig {
+        broker: *keys.broker_id().as_bytes(),
+        utc_day: today.as_millis() / 86_400_000,
+        gateway: "https://sink.test/v1/ohttp".into(),
+        key_config_digest: rtk_crypto::sha256(gateway.configuration()),
+        revoked: false,
+    }];
+    config.oblivious_gateway = Some(rtk_broker::config::ObliviousGatewayConfig {
+        broker_origin: "https://sink.test".into(),
+        seeds: vec![rtk_broker::config::DailyGatewaySeed {
+            utc_day: today.as_millis() / 86_400_000,
+            seed_file: "gateway.seed".into(),
+        }],
+    });
+    let valid_digest = config.operator.gateway_configs[0].key_config_digest;
+    config.operator.gateway_configs[0].key_config_digest = [0; 32];
+    let error = match rtk_broker::launch(&config, false).await {
+        Ok(broker) => {
+            broker.shutdown().await;
+            panic!("mismatched seed accepted")
+        }
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("seed must match"), "{error}");
+    config.operator.gateway_configs[0].key_config_digest = valid_digest;
+    config.rate.link_fetches.count = 1;
+    config.rate.directory_searches.count = 1;
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    let https = Https::new(broker.local_addr, &env.ca);
+    assert_eq!(
+        https
+            .request("GET", "/v1/directory", Vec::new(), &[])
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        https
+            .request("GET", "/v1/directory", Vec::new(), &[])
+            .await
+            .status,
+        429
+    );
+    let baseline = https.request("GET", "/missing", Vec::new(), &[]).await;
+    let mut requests = 0;
+    for (method, path, header, body) in [
+        ("GET", "/r", true, false),
+        ("GET", "/v1/ws", false, false),
+        ("GET", "/v1/feeds/x", false, false),
+        ("POST", "/r", false, false),
+        ("GET", "/r", false, true),
+    ] {
+        let (encrypted, _) = encapsulate(gateway.configuration(), method, path, header, body);
+        let response = https
+            .request(
+                "POST",
+                "/v1/ohttp",
+                encrypted,
+                &[("content-type", "message/ohttp-req".into())],
+            )
+            .await;
+        requests += 1;
+        assert_eq!(response.status, 404);
+        assert_eq!(response.body, baseline.body);
+    }
+    while requests < 50 {
+        let (encrypted, context) = encapsulate(
+            gateway.configuration(),
+            "GET",
+            "/v1/directory",
+            false,
+            false,
+        );
+        let response = https
+            .request(
+                "POST",
+                "/v1/ohttp",
+                encrypted,
+                &[("content-type", "message/ohttp-req".into())],
+            )
+            .await;
+        requests += 1;
+        assert_eq!(response.status, 200);
+        let plain = context.decapsulate(&response.body).unwrap();
+        let inner = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(plain)).unwrap();
+        assert_eq!(inner.control().status(), Some(200));
+    }
+    // Invalid ciphertext is rejected before any decapsulation is queued once the address is spent.
+    assert_eq!(
+        https
+            .request(
+                "POST",
+                "/v1/ohttp",
+                vec![0],
+                &[("content-type", "message/ohttp-req".into())]
+            )
+            .await
+            .status,
+        429
+    );
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn unbuilt_network_capabilities_are_typed_refusals_and_gateway_role_is_required() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.path("network-config");
+    let path = write_config(&env, &state, "");
+    let text = std::fs::read_to_string(path).unwrap();
+    let gateway_text =
+        format!("{text}\n[oblivious_gateway]\nbroker_origin = \"https://sink.test\"\nseeds = []\n");
+    assert!(
+        rtk_broker::BrokerConfig::parse(&gateway_text).is_err(),
+        "OHTTP role is required"
+    );
+    #[cfg(not(feature = "acme"))]
+    {
+        let config = rtk_broker::BrokerConfig::parse(&format!(
+            "{text}\n[acme]\ndirectory = \"https://ca.test/directory\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            rtk_broker::launch(&config, false)
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+    }
+    #[cfg(not(feature = "ohttp"))]
+    {
+        let mut config = rtk_broker::BrokerConfig::load(&write_config(&env, &state, "")).unwrap();
+        config.oblivious_gateway = Some(rtk_broker::config::ObliviousGatewayConfig {
+            broker_origin: "https://sink.test".into(),
+            seeds: Vec::new(),
+        });
+        config.operator.roles.insert(rtk_kt::OperatorRole::Gateway);
+        assert_eq!(
+            rtk_broker::launch(&config, false)
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+    }
+}
