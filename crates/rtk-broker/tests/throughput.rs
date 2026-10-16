@@ -18,23 +18,69 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
         })
         .await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let identities: Vec<_> = (0..5).map(|_| env.org.identity()).collect();
+    let space = create_space(&mut owner).await;
+    add_members(&mut owner, space, 0, &identities.iter().collect::<Vec<_>>()).await;
+    // The first application message also persists the sender's new epoch observation.
+    // Initialize it before measuring steady-state acceptance and delivery commits.
+    let added = send_text(&mut owner, space, 1, b"setup")
+        .await
+        .annotation
+        .statement
+        .seq
+        .0;
     let mut recipients = Vec::new();
-    for _ in 0..5 {
-        recipients.push(Client::connect(broker.addr, &env.ca, &env.org.identity()).await);
+    for identity in &identities {
+        let mut reader = Https::new(broker.addr, &env.ca);
+        reader.establish(identity).await.unwrap();
+        let reply = reader
+            .frames(vec![
+                Frame::wrap(
+                    1,
+                    &SessionResume {
+                        cursors: vec![Cursor {
+                            space,
+                            after: Seq(added),
+                        }],
+                    },
+                )
+                .unwrap(),
+            ])
+            .await;
+        open_or_refusal::<rtk_broker::wire::Accepted>(&reply[0]).unwrap();
+        recipients.push(reader);
     }
-    let mut refs: Vec<_> = recipients.iter_mut().collect();
-    let (space, added) = space_with(&mut owner, &mut refs).await;
+    // Queue the complete workload before pumping any recipient. Each receives one bounded
+    // page, independent of whether six live WSS pumps happen to run within a batching timer.
     let commits = wal::Commits::new(&env);
     let before = commits.count();
     for index in 0..20 {
         send_text(&mut owner, space, 1, &[index]).await;
     }
-    for client in recipients.iter_mut().chain(std::iter::once(&mut owner)) {
-        let got = items_through(client, added + 20, WAIT).await;
-        assert_eq!(
-            got.iter().filter_map(Item::body).collect::<Vec<_>>(),
-            (0..20).map(|n| vec![n]).collect::<Vec<_>>()
-        );
+    resume(&mut owner, space, added).await;
+    let got = items_through(&mut owner, added + 20, WAIT).await;
+    assert_eq!(
+        got.iter().filter_map(Item::body).collect::<Vec<_>>(),
+        (0..20).map(|n| vec![n]).collect::<Vec<_>>()
+    );
+    for reader in &recipients {
+        let got = tokio::time::timeout(WAIT, async {
+            let mut bodies = Vec::new();
+            while bodies.len() < 20 {
+                bodies.extend(
+                    reader
+                        .poll(100)
+                        .await
+                        .iter()
+                        .filter_map(Item::from_frame)
+                        .filter_map(|item| item.body()),
+                );
+            }
+            bodies
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, (0..20).map(|n| vec![n]).collect::<Vec<_>>());
     }
     let batches = commits.count() - before;
     eprintln!(
@@ -42,13 +88,10 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
         batches as f64 / 20.0
     );
     assert!(
-        batches <= 20 * 3,
-        "send plus grouped delivery decisions: {batches} batches"
+        batches <= 20 + 6,
+        "twenty sends plus six recipient pages: {batches} batches"
     );
     drop(commits);
-    for client in recipients {
-        client.close().await;
-    }
     owner.close().await;
     broker.stop().await;
 }
