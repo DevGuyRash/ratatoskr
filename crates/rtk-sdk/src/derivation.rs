@@ -376,6 +376,17 @@ fn prepare(
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
         let permits = |right: &str| {
+            if record.policy.authority.get(&me).is_some_and(|snapshot| {
+                snapshot
+                    .statement
+                    .rules
+                    .restrictions
+                    .denied_rights
+                    .iter()
+                    .any(|denied| denied.as_str() == right || denied.as_str() == "*")
+            }) {
+                return false;
+            }
             if new_fork && plan.audience == BTreeSet::from([me]) && record.policy.holds(me, right) {
                 return true;
             }
@@ -392,11 +403,6 @@ fn prepare(
                         } else {
                             "cross-post"
                         })
-                    && !rules
-                        .restrictions
-                        .denied_rights
-                        .iter()
-                        .any(|denied| denied.as_str() == right || denied.as_str() == "*")
                     && rules.export_grants.iter().any(|grant| {
                         grant.right.as_str() == right
                             && grant

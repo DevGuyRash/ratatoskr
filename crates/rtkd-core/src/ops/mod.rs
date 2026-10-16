@@ -7,6 +7,7 @@
 //! operations reuse the API server's change feed; a family performs one authorized read per SSE
 //! wake and never owns an unbounded producer task. Ceremony operations are routed by the same
 //! family module, where proposal creation and confirmation remain separate typed steps.
+//! Join polling assembles the SDK's durable §13.9 exchange with the current §17.5 broker session.
 #![cfg(unix)]
 
 use crate::api::ApiCaller;
@@ -39,8 +40,6 @@ pub mod thread;
 pub mod transfer;
 pub mod up;
 
-type JoinSession = (Arc<rtk_sdk::BrokerClient>, rtk_sdk::JoinDriver);
-
 /// Shared state made available to every family module.
 #[derive(Clone)]
 pub struct DispatchContext {
@@ -53,8 +52,9 @@ pub struct DispatchContext {
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
     pub gateway: Arc<gateway::Manager>,
-    pub join_driver:
-        Arc<tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, JoinSession>>>,
+    pub join_driver: Arc<
+        tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, rtk_sdk::JoinDriver>>,
+    >,
     pub changes: watch::Sender<u64>,
     /// The daemon-owned registry is retained for the lifetime of the local API.  Keeping the
     /// registry here lets operation code mint and revoke distinct agent credentials without
@@ -70,7 +70,7 @@ pub struct DispatchContext {
 impl DispatchContext {
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
-        for (_, (_, driver)) in drivers {
+        for (_, driver) in drivers {
             driver.close().await;
         }
     }
@@ -79,21 +79,15 @@ impl DispatchContext {
             return;
         };
         let mut drivers = self.join_driver.lock().await;
-        let client = endpoint.sequencer().await.ok();
-        if drivers.get(&endpoint.device()).is_some_and(|(bound, _)| {
-            client
-                .as_ref()
-                .is_some_and(|client| Arc::ptr_eq(bound, client))
-        }) {
+        if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
             return;
         }
-        if let Some((_, driver)) = drivers.remove(&endpoint.device()) {
-            driver.close().await;
-        }
-        if let Some(client) = client {
-            let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), client.clone());
-            drivers.insert(endpoint.device(), (client, driver));
-        }
+        let device = endpoint.device();
+        let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
+            let endpoint = endpoint.clone();
+            async move { endpoint.sequencer().await.ok() }
+        });
+        drivers.insert(device, driver);
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;

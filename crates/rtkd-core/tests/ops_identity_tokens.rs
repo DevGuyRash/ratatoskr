@@ -893,6 +893,96 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_admin_peer_commits_the_creators_self_remove() {
+    let (alice, bob, mut receipts) = member_pair().await;
+    let a = alice.runtime.endpoint();
+    let b = bob.runtime.endpoint();
+    let mut create = support_create();
+    create.template = "template.team".parse().unwrap();
+    create.history_policy = HistoryPolicy::None;
+    let space = complete(alice.call::<ops::SpaceCreate>(&create).await).space;
+    let rtk_sdk::JoinDecision::Offer(offer) = b
+        .consider_invitation(a.invite(space, bob.runtime.principal()).await.unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("join consent");
+    };
+    let pending = a.admit(*offer).await.unwrap();
+    receipts.drain(a, None).await;
+    b.accept_welcome(a.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    for delivery in &receipts.log {
+        if delivery.annotation.statement.space == space
+            && delivery.annotation.statement.seq > b.space_info(space).await.unwrap().cursor
+        {
+            b.process_delivery(delivery.clone()).await.unwrap();
+        }
+    }
+    let a = bob.runtime.endpoint();
+    let b = alice.runtime.endpoint();
+    assert!(
+        !a.authority_view(space, bob.runtime.principal())
+            .await
+            .unwrap()
+            .rights
+            .iter()
+            .any(|right| right.as_str() == "space:admin")
+    );
+    let thread = b.space_info(space).await.unwrap().main_thread;
+    let text = |value: &str| {
+        rtk_sdk::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: value.into(),
+                supersedes: None,
+            }),
+        )
+    };
+    refuse(
+        alice.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        Outcome::LeavePending,
+    );
+    let leave = b.request_space_leave(space).await.unwrap();
+    refuse(
+        alice.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        Outcome::LeavePending,
+    );
+    assert_eq!(
+        b.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Leaving
+    );
+    use rtk_types::HasOutcome;
+    assert_eq!(
+        b.send(text("refused after leave"))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(b.request_space_leave(space).await.unwrap(), leave);
+    receipts.drain(b, Some(a)).await;
+    let id = a.send(text("never processed by leaver")).await.unwrap();
+    receipts.drain(a, Some(b)).await;
+    assert_eq!(
+        b.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Removed
+    );
+    assert!(
+        !a.space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&alice.runtime.principal())
+    );
+    assert!(b.body(a.sent_ref(id).await.unwrap()).await.is_err());
+    alice.close().await;
+    bob.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_weakens() {
     use rtk_types::{ConfidentialityLabel, HasOutcome};
     let (alice, bob, mut receipts) = member_pair().await;
@@ -933,10 +1023,50 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
     let id = a.send(compose).await.unwrap();
     receipts.drain(a, None).await;
     let reference = a.sent_ref(id).await.unwrap();
-    let rights = ["read", "send", "project"]
+    let rights: std::collections::BTreeSet<_> = ["read", "send", "project"]
         .into_iter()
         .map(|right| rtk_policy::Right::new(right).unwrap())
         .collect();
+    a.publish_authority(
+        source,
+        alice.runtime.principal(),
+        rtk_sdk::AuthorityRules {
+            rights: Some(rights.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    receipts.drain(a, None).await;
+    create.name = "selected fork".into();
+    let spaces = a.spaces().await.unwrap().len();
+    for denied in ["project", "*"] {
+        a.publish_authority(
+            source,
+            alice.runtime.principal(),
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights.clone()),
+                restrictions: rtk_policy::MandatoryRestrictions {
+                    denied_rights: [rtk_policy::Right::new(denied).unwrap()].into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        receipts.drain(a, None).await;
+        refuse(
+            alice
+                .call::<ops::SpaceFork>(&ForkRequest {
+                    create: create.clone(),
+                    sources: vec![reference],
+                })
+                .await,
+            Outcome::PolicyDenied,
+        );
+        assert_eq!(a.spaces().await.unwrap().len(), spaces);
+    }
     a.publish_authority(
         source,
         alice.runtime.principal(),
@@ -948,7 +1078,6 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
     .await
     .unwrap();
     receipts.drain(a, None).await;
-    create.name = "selected fork".into();
     let fork = complete(
         alice
             .call::<ops::SpaceFork>(&ForkRequest {
@@ -1151,6 +1280,10 @@ pub(crate) fn support_create() -> SpaceCreateRequest {
 }
 
 pub(crate) async fn member_pair() -> (Api, Api, OrderedReceipts) {
+    member_pair_with_sibling(false).await
+}
+
+pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, OrderedReceipts) {
     use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
     use rtk_proto::{
         ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
@@ -1186,8 +1319,54 @@ pub(crate) async fn member_pair() -> (Api, Api, OrderedReceipts) {
     keys.remove(rtk_sdk::DEVICE_KEY).unwrap();
     keys.remove(rtk_sdk::WRAP_KEY).unwrap();
     let root = keys.signing_key("daemon-org-root").unwrap().unwrap();
+    let release = keys.signing_key("daemon-release-signer").unwrap().unwrap();
     drop(keys);
-    let runtime = Arc::new(EndpointRuntime::open(directory.path()).await.unwrap());
+    let mut runtime = Arc::new(EndpointRuntime::open(directory.path()).await.unwrap());
+    if sibling {
+        let a = alice.runtime.endpoint();
+        let identity = a.identity().await.unwrap();
+        let certificate = a
+            .certify_device(rtk_proto::DeviceCertificate {
+                device: runtime.device(),
+                principal: alice.runtime.principal(),
+                device_key: runtime.endpoint().device_key(),
+                client_class: identity.certificate.statement.client_class,
+                key_custody: identity.certificate.statement.key_custody.clone(),
+                issued_at: a.now(),
+                admitted_by: rtk_proto::Admitter::Device(a.device()),
+            })
+            .await
+            .unwrap();
+        let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
+        facts.chain.push(rtk_sdk::ChainEntry {
+            certificate: certificate.clone(),
+            signer: a.device_key(),
+        });
+        for endpoint in [a, runtime.endpoint()] {
+            endpoint.record_principal(facts.clone()).await.unwrap();
+        }
+        runtime
+            .endpoint()
+            .install_identity(rtk_sdk::Identity {
+                certificate,
+                certificate_signer: a.device_key(),
+                credential: identity.credential,
+                authority: identity.authority,
+            })
+            .await
+            .unwrap();
+        runtime = Arc::new(
+            EndpointRuntime::from_endpoint(
+                runtime.endpoint().clone(),
+                release,
+                root.verifying_key(),
+                directory.path().to_owned(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+    }
     let bob = Api::with_runtime(directory, runtime).await;
     let a = alice.runtime.endpoint();
     let b = bob.runtime.endpoint();

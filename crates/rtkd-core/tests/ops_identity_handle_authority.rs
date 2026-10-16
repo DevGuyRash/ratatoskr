@@ -6,6 +6,47 @@ use rtk_types::Outcome;
 use support::{Daemon, completed, outcome};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_handle_requests_share_the_authority_and_serialize_issuance() {
+    let mut daemon = Daemon::start().await;
+    let principal = daemon.up().await.principal;
+    let request = HandleIssueRequest {
+        principal,
+        handle: "concurrent@local.invalid".into(),
+    };
+    let (a, b, c, d) = tokio::join!(
+        daemon.call::<ops::HandleIssue>(&request),
+        daemon.call::<ops::HandleIssue>(&request),
+        daemon.call::<ops::HandleIssue>(&request),
+        daemon.call::<ops::HandleIssue>(&request),
+    );
+    let mut issued = 0;
+    for response in [a, b, c, d] {
+        match response.reply {
+            Reply::Completed { result } => {
+                assert_eq!(result.principal, principal);
+                assert_eq!(result.canonical_handle, request.handle);
+                issued += 1;
+            }
+            Reply::Reported { outcome, .. } => assert_eq!(outcome, Outcome::HandleUnavailable),
+        }
+    }
+    assert_eq!(issued, 1, "a handle is issued exactly once");
+    daemon.restart().await;
+    assert_eq!(
+        completed(
+            daemon
+                .call::<ops::HandleResolve>(&HandleRequest {
+                    handle: request.handle
+                })
+                .await
+        )
+        .principal,
+        principal
+    );
+    daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handle_requests_reach_the_journaled_authority_and_retirement_survives_restart() {
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;

@@ -21,55 +21,82 @@ pub async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
-            let capability = match input.capability_ref {
-                Some(capability) => capability
-                    .decode()
-                    .map_err(|_| Error::malformed("request capability"))?,
-                None => {
-                    let now = endpoint.endpoint().now();
-                    if input.deadline <= now {
-                        return Err(Error::refused(Outcome::TimedOut, "request deadline"));
-                    }
-                    endpoint
-                        .endpoint()
-                        .request_capability(
-                            input.space,
-                            input.operation.clone(),
-                            input
-                                .deadline
-                                .saturating_since(now)
-                                .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
-                        )
-                        .await
-                        .map_err(domain)?
-                }
-            };
-            let args = rtk_codec::to_vec(&input.args)
-                .map_err(|_| Error::malformed("request arguments"))?;
-            let audience = if input.targets.is_empty() {
-                Audience::ThreadSubscribers
-            } else {
-                Audience::Principals(input.targets.into_iter().collect::<BTreeSet<_>>())
-            };
-            let (outbox, request_id) = endpoint
+            // The preferred request ID is selected on the first submission; it is not a
+            // different logical intent when a retry supplies a fresh ID (§10.1, §10.3).
+            let intent = super::message::intent_digest(
+                operation,
+                &(
+                    input.space,
+                    input.thread,
+                    &input.operation,
+                    &input.args,
+                    &input.capability_ref,
+                    input.parent_request,
+                    input.deadline,
+                    input.wake,
+                    &input.targets,
+                ),
+            )?;
+            let previous = endpoint
                 .endpoint()
-                .request_with_id(
-                    RequestSpec {
-                        space: input.space,
-                        thread: input.thread,
-                        op: input.operation,
-                        args,
-                        capability,
-                        deadline: input.deadline,
-                        parent: input.parent_request,
-                        audience,
-                        wake: input.wake,
-                        wake_targets: BTreeSet::new(),
-                    },
-                    input.request,
-                )
+                .request_submission(input.space, input.idempotency_key, intent)
                 .await
                 .map_err(domain)?;
+            let (outbox, request_id) = if let Some(previous) = previous {
+                previous
+            } else {
+                let capability = match input.capability_ref {
+                    Some(capability) => capability
+                        .decode()
+                        .map_err(|_| Error::malformed("request capability"))?,
+                    None => {
+                        let now = endpoint.endpoint().now();
+                        if input.deadline <= now {
+                            return Err(Error::refused(Outcome::TimedOut, "request deadline"));
+                        }
+                        endpoint
+                            .endpoint()
+                            .request_capability(
+                                input.space,
+                                input.operation.clone(),
+                                input
+                                    .deadline
+                                    .saturating_since(now)
+                                    .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                            )
+                            .await
+                            .map_err(domain)?
+                    }
+                };
+                let args = rtk_codec::to_vec(&input.args)
+                    .map_err(|_| Error::malformed("request arguments"))?;
+                let audience = if input.targets.is_empty() {
+                    Audience::ThreadSubscribers
+                } else {
+                    Audience::Principals(input.targets.into_iter().collect::<BTreeSet<_>>())
+                };
+                endpoint
+                    .endpoint()
+                    .request_with_id_idempotent(
+                        RequestSpec {
+                            space: input.space,
+                            thread: input.thread,
+                            op: input.operation,
+                            args,
+                            capability,
+                            deadline: input.deadline,
+                            parent: input.parent_request,
+                            audience,
+                            wake: input.wake,
+                            wake_targets: BTreeSet::new(),
+                        },
+                        Some(input.request),
+                        input.idempotency_key,
+                        intent,
+                    )
+                    .await
+                    .map_err(domain)?
+            };
             let client = endpoint.sequencer().await?;
             client
                 .wait_accepted(outbox, BROKER_WAIT)

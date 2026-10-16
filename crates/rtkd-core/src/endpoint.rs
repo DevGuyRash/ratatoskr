@@ -3,6 +3,7 @@
 //! The SDK remains the owner of identity, MLS, storage and outbox decisions. This module only
 //! supplies the daemon's durable inputs, performs the local first-device enrollment ceremony for
 //! `rtk up`, and translates the small set of reference surface operations into SDK calls.
+//! Interrupted first attachment resumes under PRD §4.2 and preserves §4.6 startup comparisons.
 #![cfg(unix)]
 
 use crate::{Error, Result};
@@ -55,6 +56,12 @@ pub struct EndpointRuntime {
     root: rtk_crypto::VerifyingKey,
     broker: Arc<Mutex<Option<BrokerSession>>>,
     keystore: Option<Arc<FileKeyStore>>,
+    pub(crate) identity_authority: Arc<
+        tokio::sync::OnceCell<(
+            Arc<crate::identity_authority::LocalAuthority>,
+            Arc<SigningKey>,
+        )>,
+    >,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -87,6 +94,7 @@ struct BrokerSession {
     client: Arc<rtk_sdk::BrokerClient>,
     child: Option<std::process::Child>,
     port: Option<u16>,
+    remote: Option<String>,
 }
 impl Drop for BrokerSession {
     fn drop(&mut self) {
@@ -303,8 +311,10 @@ impl EndpointRuntime {
                 client,
                 child: None,
                 port: None,
+                remote: None,
             }))),
             keystore: None,
+            identity_authority: Default::default(),
         })
     }
 
@@ -467,7 +477,9 @@ impl EndpointRuntime {
                     .await
                     .map_err(domain);
             }
-            *slot = None;
+            if let Some(session) = slot.take() {
+                let _ = session.client.stop().await;
+            }
         }
         let identity = self.endpoint.identity().await.map_err(domain)?;
         let directory = self.state_dir.join("broker");
@@ -510,6 +522,7 @@ impl EndpointRuntime {
         let mut session = BrokerSession {
             child: Some(child),
             port: Some(port),
+            remote: None,
             client: Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
                 self.endpoint.clone(),
                 connector,
@@ -555,14 +568,17 @@ impl EndpointRuntime {
                 Some(child) => child.try_wait()?.is_none(),
                 None => true,
             };
-            if running {
+            if running && (session.remote.is_none() || session.remote.as_deref() == Some(endpoint))
+            {
                 return session
                     .client
                     .connected(std::time::Duration::from_secs(15))
                     .await
                     .map_err(domain);
             }
-            *slot = None;
+            if let Some(session) = slot.take() {
+                let _ = session.client.stop().await;
+            }
         }
         let connector =
             remote_connector(endpoint, provision.ca.clone(), provision.addresses.clone())?;
@@ -586,12 +602,24 @@ impl EndpointRuntime {
             client,
             child: None,
             port: None,
+            remote: Some(endpoint.to_owned()),
         });
         Ok(())
     }
 
     async fn prepare_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
         if self.endpoint.startup_state() == rtk_sdk::StartupState::Synchronizing {
+            // Publication is idempotent and does not advance a ratchet. The comparison needs
+            // the broker roster even for a locally created space whose first publication failed.
+            self.publish_broker_spaces(client).await?;
+            // Generation zero has never advanced an outbound ratchet. Finish an interrupted
+            // first publication/registration before comparing it; registering zero cannot
+            // lower the broker's existing generation high-water mark. Every nonzero generation
+            // still compares before registration, preserving §4.6 rollback detection.
+            let local = self.endpoint.device_state().await.map_err(domain)?;
+            if local.statement.generation == 0 {
+                client.register_endpoint_state().await.map_err(domain)?;
+            }
             let state = client
                 .synchronize_endpoint()
                 .await
@@ -604,13 +632,19 @@ impl EndpointRuntime {
             }
         }
         self.ensure_solo().await?;
+        self.publish_broker_spaces(client).await?;
+        rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
+        client.register_endpoint_state().await.map_err(domain)?;
+        Ok(())
+    }
+
+    async fn publish_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
         for space in self.endpoint.spaces().await.map_err(domain)? {
             self.endpoint
                 .publish_space(client, space)
                 .await
                 .map_err(domain)?;
         }
-        client.register_endpoint_state().await.map_err(domain)?;
         Ok(())
     }
 
