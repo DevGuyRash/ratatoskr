@@ -202,10 +202,10 @@ impl Endpoint {
                 let inclusion: rtk_broker::OperatorInclusion = rtk_codec::from_slice(&inclusion)?;
                 let previous = self
                     .run(move |ctx| {
-                        Ok(ctx.tx.get::<OperatorObservation>(
+                        ctx.tx.get::<OperatorObservation>(
                             OPERATORS,
                             &ctx.inner.trust.broker.to_bytes(),
-                        )?)
+                        )
                     })
                     .await?;
                 let consistency = match previous {

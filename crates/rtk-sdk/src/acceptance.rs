@@ -325,7 +325,7 @@ impl Endpoint {
                     },
                     attestation: burned.then(|| {
                         rtk_retention::derivatives::burned_citation(
-                            &signed.statement.authority.to_string(),
+                            signed.statement.authority.to_string(),
                             signed.statement.at,
                         )
                     }),

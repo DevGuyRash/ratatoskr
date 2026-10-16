@@ -38,8 +38,7 @@ pub(crate) fn kt_conflict(
             for previous in &notes {
                 if note.head().size == previous.head().size
                     && note.head().root != previous.head().root
-                {
-                    if let rtk_kt::KtFreshness::Contradicted { left, right } =
+                    && let rtk_kt::KtFreshness::Contradicted { left, right } =
                         rtk_kt::evaluate_freshness(
                             &note,
                             Some(previous),
@@ -50,9 +49,8 @@ pub(crate) fn kt_conflict(
                             &trust.origin,
                             &trust.log_key,
                         )?
-                    {
-                        return Ok(Some((left, right)));
-                    }
+                {
+                    return Ok(Some((left, right)));
                 }
             }
             notes.push(note);
