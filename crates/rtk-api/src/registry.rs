@@ -606,12 +606,14 @@ catalogue! {
     BudgetApply: "budget.apply", 1, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.";
     BudgetGet: "budget.get", 1, BudgetGetRequest => Rce<rtk_delivery::BudgetView>, Read, false, "Read the durable local ledger and its advisory qualification.";
     BudgetBinding: "budget.binding", 1, BudgetBindingRequest => Rce<rtk_delivery::ModelCostBinding>, Read, false, "Read the immutable request/content/price/output-cap reservation binding.";
+    InterruptReports: "interrupt.reports", 1, MessageRequest => Vec<Rce<rtk_delivery::InterruptReport>>, Read, false, "Read recipient-authenticated acknowledgement, safe-point and inability reports, with deadline status.";
     SafetyApply: "safety.apply", 1, SafetyRequest => Committed, Request, false, "Sequence cancellation, cleanup or cooperative interrupt reports.";
     SafetyGet: "safety.get", 1, SafetyGetRequest => Rce<rtk_delivery::SafetyView>, Read, false, "Read durable cancellation or interrupt state, evaluating its deadline.";
     RequestForceClose: "request.force-close", 1, RequestRef => Rce<rtk_delivery::ForceCloseRecord>, Request, false, "Force-close under operator authority, recording unfinished cleanup and unknown effects.";
     RequestForceCloseGet: "request.force-close-get", 1, RequestRef => Rce<rtk_delivery::ForceCloseRecord>, Read, false, "Explain unfinished work retained by a force-close authority event.";
     RequestConstraintsAdd: "request.constraints-add", 1, ConstraintAddRequest => Committed, Request, false, "Add inherited restrictions without removing any parent constraint.";
     RequestConstraintsGet: "request.constraints-get", 1, RequestRef => Rce<rtk_policy::InheritedConstraints>, Read, false, "Read the accumulated constraints enforced by the request gate.";
+    MessageLineage: "message.lineage", 1, MessageRequest => Rce<rtk_proto::MessageLineage>, Read, false, "Read authenticated source references and trust floor after ordinary content and burn gates.";
     MessageDerived: "message.derived", 1, DerivedTextRequest => Committed, Send, false, "Send a derived message with authenticated source taint and inherited retention.";
     Summarize: "summarize", 1, SummaryRequest => Committed, Send, false, "Seal a member-produced summary with authenticated source lineage and inherited retention.";
     Floor: "floor", 1, FloorRequest => Rce<rtk_delivery::FloorStatus>, Request, false, "Request, grant or yield the broker-enforced rotating send right.";

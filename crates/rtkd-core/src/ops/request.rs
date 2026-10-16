@@ -102,7 +102,7 @@ pub async fn dispatch(
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
                 .map_err(domain)?;
-            let snapshot = endpoint
+            let mut snapshot = endpoint
                 .endpoint()
                 .request_snapshot(input.space, request_id)
                 .await
@@ -113,6 +113,12 @@ pub async fn dispatch(
                         "request projection",
                     )
                 })?;
+            // A send replay keeps its original acceptance response; current deadline uncertainty remains queryable through request.get.
+            if snapshot.state == rtk_delivery::RequestState::Submitted
+                && snapshot.outcome == Some(Outcome::TimedOut)
+            {
+                snapshot.outcome = Some(Outcome::DurablyQueued);
+            }
             crate::api::completed(operation, view(snapshot))
         }
         (OperationId::RequestGet, Request::RequestGet(input)) => {
@@ -185,6 +191,30 @@ pub async fn dispatch(
                     expires: current.2.saturating_add(rtk_sdk::CLAIM_LEASE),
                 },
             )
+        }
+        (OperationId::ClaimRelease, Request::ClaimRelease(input)) => {
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            let claim = snapshot
+                .claim
+                .ok_or_else(|| Error::refused(Outcome::Fenced, "claim"))?;
+            let generation = input.generation.unwrap_or(claim.1);
+            let id = endpoint
+                .endpoint()
+                .release_claim(input.space, snapshot.thread, input.request, generation)
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
         }
         (OperationId::Result, Request::Result(input)) => {
             let snapshot = endpoint
@@ -274,6 +304,19 @@ pub async fn dispatch(
                 operation,
                 rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget binding"))?,
             )
+        }
+        (OperationId::InterruptReports, Request::InterruptReports(input)) => {
+            let reports = endpoint
+                .endpoint()
+                .interrupt_reports(input.message)
+                .await
+                .map_err(domain)?;
+            let reports = reports
+                .iter()
+                .map(rtk_api::dto::Rce::new)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| Error::malformed("interrupt reports"))?;
+            crate::api::completed(operation, reports)
         }
         (OperationId::SafetyApply, Request::SafetyApply(input)) => {
             let command = input
@@ -407,6 +450,19 @@ pub async fn dispatch(
                     .map_err(|_| Error::malformed("constraints"))?,
             )
         }
+        (OperationId::MessageLineage, Request::MessageLineage(input)) => {
+            let lineage = endpoint
+                .endpoint()
+                .body(input.message)
+                .await
+                .map_err(domain)?
+                .lineage;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&lineage)
+                    .map_err(|_| Error::malformed("message lineage"))?,
+            )
+        }
         (OperationId::MessageDerived, Request::MessageDerived(input)) => {
             let mut compose = rtk_sdk::Compose::new(
                 input.space,
@@ -513,6 +569,12 @@ pub async fn dispatch(
         }
         (OperationId::HandlingBegin, Request::HandlingBegin(input)) => {
             endpoint
+                .sequencer()
+                .await?
+                .refresh_authority()
+                .await
+                .map_err(domain)?;
+            endpoint
                 .endpoint()
                 .begin_handling(input.space, input.request)
                 .await
@@ -542,6 +604,12 @@ pub async fn dispatch(
             crate::api::completed(operation, row)
         }
         (OperationId::RequestRedrive, Request::RequestRedrive(input)) => {
+            endpoint
+                .sequencer()
+                .await?
+                .refresh_authority()
+                .await
+                .map_err(domain)?;
             endpoint
                 .endpoint()
                 .redrive_request(input.space, input.request)

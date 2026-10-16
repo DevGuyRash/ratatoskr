@@ -341,12 +341,14 @@ pub async fn dispatch_with_caller(
         BudgetApply
         | BudgetGet
         | BudgetBinding
+        | InterruptReports
         | SafetyApply
         | SafetyGet
         | RequestForceClose
         | RequestForceCloseGet
         | RequestConstraintsAdd
         | RequestConstraintsGet
+        | MessageLineage
         | MessageDerived
         | Summarize
         | Floor
