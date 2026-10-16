@@ -1383,12 +1383,13 @@ fn evidence_gates_interpreter_replacement_and_vetting() {
         release: "1".into(),
         enabled_features: vec![],
         review_scope: "sandbox".into(),
+        reviewer: "Independent runtime review".into(),
         reviewed_at: Timestamp::UNIX_EPOCH,
         open_findings: vec![],
         update_policy: "patch window".into(),
     };
-    rtk_labels::VettingRecord::require("wasmi", Some(&record)).unwrap();
-    assert!(rtk_labels::VettingRecord::require("wasmtime", Some(&record)).is_err());
+    rtk_labels::VettingRecord::require("wasmi", "1", &Default::default(), Timestamp::UNIX_EPOCH, Some(&record)).unwrap();
+    assert!(rtk_labels::VettingRecord::require("wasmtime", "1", &Default::default(), Timestamp::UNIX_EPOCH, Some(&record)).is_err());
     assert!(rtk_labels::require_capability("call.sframe", None).is_err());
     assert!(rtk_labels::require_capability("unlisted-capability", None).is_err());
     let mut manifest = EvidenceManifest::new([8; 32], "sqlite");
