@@ -45,7 +45,20 @@ struct BindingRecord {
     installed_at: Timestamp,
     /// When the KT head used at installation was current.
     kt_head_at: Timestamp,
+    /// Renewals that re-signed both directions before the binding expired (§4.5, §4.11).
+    renewals: Vec<Renewal>,
     revocations: Vec<RevocationRecord>,
+}
+
+/// A renewal of an installed binding: its `RoleBinding` statement, the re-signed attestation
+/// and the inputs it was verified with when it took effect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Renewal {
+    authorization: SignedControllerStatement,
+    evidence: BindingEvidence,
+    set: ControllerSet,
+    at: Timestamp,
+    kt_head_at: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,15 +69,15 @@ struct ConsentVersion {
     manifest: ConsentManifest,
 }
 
-fn rebuild(
+/// The attestation a `RoleBinding` statement and its evidence form.
+fn binding_attestation(
     principal: PrincipalId,
-    record: &BindingRecord,
-    earlier: &[ExternalRoleBinding],
-) -> Result<ExternalRoleBinding> {
-    let ControllerStatementBody::RoleBinding(binding) = &record.authorization.statement.body else {
+    authorization: &SignedControllerStatement,
+    evidence: &BindingEvidence,
+) -> Result<(rtk_proto::RoleBinding, IdentityAttestation)> {
+    let ControllerStatementBody::RoleBinding(binding) = &authorization.statement.body else {
         return Err(Outcome::Malformed.into());
     };
-    let evidence = &record.evidence;
     let attestation = IdentityAttestation::from_signatures(
         principal,
         binding.key.clone(),
@@ -74,6 +87,35 @@ fn rebuild(
         evidence.external_signature.clone(),
         evidence.external_key_expiry,
     )?;
+    Ok((binding.clone(), attestation))
+}
+
+/// The OpenPGP certificate the evidence carries, parsed.
+fn openpgp_certificate(evidence: &BindingEvidence) -> Result<Option<rtk_identity::OpenPgpCert>> {
+    #[cfg(feature = "openpgp")]
+    {
+        evidence
+            .openpgp_certificate
+            .as_deref()
+            .map(rtk_identity::OpenPgpCert::from_armored)
+            .transpose()
+            .map_err(|_| SdkError::Outcome(Outcome::SignatureInvalid))
+    }
+    // Without the OpenPGP verifier a certificate cannot be checked (§22.8).
+    #[cfg(not(feature = "openpgp"))]
+    match evidence.openpgp_certificate {
+        Some(_) => Err(Outcome::CapabilityAbsent.into()),
+        None => Ok(None),
+    }
+}
+
+fn rebuild(
+    principal: PrincipalId,
+    record: &BindingRecord,
+    earlier: &[ExternalRoleBinding],
+) -> Result<ExternalRoleBinding> {
+    let evidence = &record.evidence;
+    let (binding, attestation) = binding_attestation(principal, &record.authorization, evidence)?;
     let staleness = rtk_types::defaults::KT_MAX_STALENESS;
     let mut built = match &binding.key {
         KeyMaterial::ExternalEd25519(key) => ExternalRoleBinding::new_verified_ed25519(
@@ -91,20 +133,7 @@ fn rebuild(
             None,
         )?,
         KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } => {
-            #[cfg(feature = "openpgp")]
-            let certificate = evidence
-                .openpgp_certificate
-                .as_deref()
-                .map(rtk_identity::OpenPgpCert::from_armored)
-                .transpose()
-                .map_err(|_| SdkError::Outcome(Outcome::SignatureInvalid))?;
-            // Without the OpenPGP verifier a certificate cannot be checked (§22.8).
-            #[cfg(not(feature = "openpgp"))]
-            let certificate: Option<rtk_identity::OpenPgpCert> = match evidence.openpgp_certificate
-            {
-                Some(_) => return Err(Outcome::CapabilityAbsent.into()),
-                None => None,
-            };
+            let certificate = openpgp_certificate(evidence)?;
             let openpgp = match (&certificate, &binding.key) {
                 (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {
                     Some((certificate, fingerprint.as_slice()))
@@ -135,6 +164,32 @@ fn rebuild(
         KeyMaterial::Passkey { .. } => return Err(Outcome::CapabilityAbsent.into()),
         KeyMaterial::Ed25519(_) => return Err(Outcome::PolicyDenied.into()),
     };
+    // Renewals took effect before any revocation: a revoked binding renews no more.
+    for renewal in &record.renewals {
+        let (next, attestation) =
+            binding_attestation(principal, &renewal.authorization, &renewal.evidence)?;
+        let certificate = openpgp_certificate(&renewal.evidence)?;
+        let openpgp = match (&certificate, &next.key) {
+            (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {
+                Some((certificate, fingerprint.as_slice()))
+            }
+            _ => None,
+        };
+        built.renew(
+            next.validity_start,
+            next.expiry,
+            attestation,
+            &renewal.set,
+            earlier,
+            &renewal.authorization,
+            openpgp,
+            renewal.at,
+            renewal.kt_head_at,
+            staleness,
+            renewal.evidence.external_key_expiry,
+            None,
+        )?;
+    }
     for revocation in &record.revocations {
         built.record_journaled_revocation(&revocation.statement, revocation.at)?;
     }
@@ -323,12 +378,39 @@ pub(crate) fn install_authorized(
     let kt_head_at = crate::facts::marks(ctx.tx)?
         .kt_at
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let installed_at = ctx.now.max(applied_at);
+    let ControllerStatementBody::RoleBinding(requested) = &statement.statement.body else {
+        return Err(Outcome::Malformed.into());
+    };
+    // A binding of the same key in the same role is renewed in place: both directions are
+    // re-signed before it expires and its ID, history and revocations stay (§4.5, §4.11).
+    if let Some((id, mut existing, current)) = find(ctx, requested.key.id()?)?
+        && current.role() == requested.role
+    {
+        existing.renewals.push(Renewal {
+            authorization: statement.clone(),
+            evidence,
+            set,
+            at: installed_at,
+            kt_head_at,
+        });
+        let earlier: Vec<_> = live(ctx, principal)?
+            .into_iter()
+            .filter(|binding| binding.binding_id().ok() != Some(id))
+            .collect();
+        rebuild(principal, &existing, &earlier)?;
+        ctx.tx.put(kind::BINDING, &id, &existing)?;
+        ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
+        tracing::info!(target: "rtk_sdk", "external-key role binding renewed");
+        return Ok(());
+    }
     let record = BindingRecord {
         authorization: statement.clone(),
         evidence,
         set,
-        installed_at: ctx.now.max(applied_at),
+        installed_at,
         kt_head_at,
+        renewals: Vec::new(),
         revocations: Vec::new(),
     };
     let earlier = live(ctx, principal)?;
