@@ -268,6 +268,69 @@ pub enum IdentityRecord {
         /// it, checked against the recovery signer it holds, before checking the announcement.
         certificate: Option<Signed<DeviceCertificate>>,
     },
+    /// The two-way attestation evidence of a role binding, journaled before the controller
+    /// statement that authorizes it, so every device of the principal installs the same binding
+    /// when that statement takes effect (§4.11).
+    BindingEvidence {
+        /// The principal.
+        principal: PrincipalId,
+        /// The digest of the `RoleBinding` statement it is the evidence for.
+        statement: [u8; 32],
+        /// The evidence.
+        evidence: crate::external::BindingEvidence,
+    },
+    /// The revocation of a role binding, in effect from its sequencing time (§4.7, §4.11).
+    BindingRevocation {
+        /// Its authorization.
+        proof: crate::external::BindingRevocationProof,
+        /// What it revokes, and from when the key's statements are suspect.
+        revocation: crate::external::BindingRevocation,
+    },
+    /// A change of the principal's device set (§4.1), signed as the device-set chain requires,
+    /// so every device of the principal and its identity authority apply the same changes in
+    /// journal order.
+    DeviceSet(DeviceSetChange),
+}
+
+/// A change of a principal's device set: each is signed by a device already in the set or by
+/// the principal's recovery signer (§4.1, §4.3, §4.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeviceSetChange {
+    /// A device admitted to the set.
+    Admitted {
+        /// Its certificate.
+        certificate: Signed<DeviceCertificate>,
+        /// The key that signed it: the admitting device's, or the recovery signer's.
+        signer: rtk_crypto::VerifyingKey,
+    },
+    /// A device removed from the set.
+    Removed {
+        /// The removal.
+        removal: Signed<crate::core::DeviceSetRemoval>,
+        /// The key that signed it.
+        signer: rtk_crypto::VerifyingKey,
+    },
+    /// The recovery signer rotated, with its previous key and an active device's approval.
+    RecoveryRotated {
+        /// The rotation, signed by the previous recovery signer.
+        rotation: Signed<crate::core::RecoveryKeyRotation>,
+        /// The approving device's signature over it.
+        device_signature: rtk_crypto::Signature,
+        /// The approving device's key.
+        signer: rtk_crypto::VerifyingKey,
+    },
+}
+
+impl DeviceSetChange {
+    /// The principal whose set it changes.
+    pub fn principal(&self) -> PrincipalId {
+        match self {
+            Self::Admitted { certificate, .. } => certificate.statement.principal,
+            Self::Removed { removal, .. } => removal.statement.principal,
+            Self::RecoveryRotated { rotation, .. } => rotation.statement.principal,
+        }
+    }
 }
 
 impl IdentityRecord {
@@ -278,16 +341,22 @@ impl IdentityRecord {
             Self::RecoveryVeto(veto) => veto.statement.principal,
             Self::AuthorityVeto { veto, .. } => veto.statement.principal,
             Self::Recovery { announcement, .. } => announcement.statement.principal,
+            Self::BindingEvidence { principal, .. } => *principal,
+            Self::BindingRevocation { revocation, .. } => revocation.principal,
+            Self::DeviceSet(change) => change.principal(),
         }
     }
 
-    /// The digest a veto names; `None` for a recovery announcement.
+    /// The digest a veto names; `None` for any other record.
     pub fn target(&self) -> Option<[u8; 32]> {
         match self {
             Self::DeviceVeto(veto) => Some(veto.statement.change),
             Self::RecoveryVeto(veto) => Some(veto.statement.change),
             Self::AuthorityVeto { veto, .. } => Some(veto.statement.change),
-            Self::Recovery { .. } => None,
+            Self::Recovery { .. }
+            | Self::BindingEvidence { .. }
+            | Self::BindingRevocation { .. }
+            | Self::DeviceSet(_) => None,
         }
     }
 
@@ -1150,7 +1219,12 @@ fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
                     .push((veto.clone(), authority.clone(), entry.sequenced_at));
             }
             IdentityEvent::Statement(_)
-            | IdentityEvent::Record(IdentityRecord::Recovery { .. }) => {}
+            | IdentityEvent::Record(
+                IdentityRecord::Recovery { .. }
+                | IdentityRecord::BindingEvidence { .. }
+                | IdentityRecord::BindingRevocation { .. }
+                | IdentityRecord::DeviceSet(_),
+            ) => {}
         }
     }
     vetoes
