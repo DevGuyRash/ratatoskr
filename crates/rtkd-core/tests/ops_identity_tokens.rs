@@ -1023,10 +1023,50 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
     let id = a.send(compose).await.unwrap();
     receipts.drain(a, None).await;
     let reference = a.sent_ref(id).await.unwrap();
-    let rights = ["read", "send", "project"]
+    let rights: std::collections::BTreeSet<_> = ["read", "send", "project"]
         .into_iter()
         .map(|right| rtk_policy::Right::new(right).unwrap())
         .collect();
+    a.publish_authority(
+        source,
+        alice.runtime.principal(),
+        rtk_sdk::AuthorityRules {
+            rights: Some(rights.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    receipts.drain(a, None).await;
+    create.name = "selected fork".into();
+    let spaces = a.spaces().await.unwrap().len();
+    for denied in ["project", "*"] {
+        a.publish_authority(
+            source,
+            alice.runtime.principal(),
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights.clone()),
+                restrictions: rtk_policy::MandatoryRestrictions {
+                    denied_rights: [rtk_policy::Right::new(denied).unwrap()].into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        receipts.drain(a, None).await;
+        refuse(
+            alice
+                .call::<ops::SpaceFork>(&ForkRequest {
+                    create: create.clone(),
+                    sources: vec![reference],
+                })
+                .await,
+            Outcome::PolicyDenied,
+        );
+        assert_eq!(a.spaces().await.unwrap().len(), spaces);
+    }
     a.publish_authority(
         source,
         alice.runtime.principal(),
@@ -1038,7 +1078,6 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
     .await
     .unwrap();
     receipts.drain(a, None).await;
-    create.name = "selected fork".into();
     let fork = complete(
         alice
             .call::<ops::SpaceFork>(&ForkRequest {
