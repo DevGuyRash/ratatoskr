@@ -425,6 +425,15 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
             rtk_retention::policy::tighten_retention(envelope.retention, retention)?;
     }
     rtk_retention::policy::check_send(&envelope, &burn_class, ctx.now)?;
+    if let Payload::Request(request) = &compose.payload
+        && request.independently_reproducible_evidence
+    {
+        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check(
+            &envelope,
+            &burn_class,
+            ctx.now,
+        )?;
+    }
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {

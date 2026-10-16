@@ -213,24 +213,36 @@ async fn native_acceptance_contract_refuses_evidence_that_expires_before_dispute
             })
             .await,
     );
-    outcome(
+    let request = RequestSubmitRequest {
+        independently_reproducible_evidence: true,
+        space,
+        thread: threads.items[0].thread,
+        request: RequestId::from_bytes([121; 16]),
+        operation: "send".into(),
+        args: serde_json::json!({"text":"evidence contract"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(DurationMs::from_mins(1)),
+        wake: WakeLevel::None,
+        targets: vec![],
+        idempotency_key: RequestId::from_bytes([122; 16]),
+    };
+    let preview = completed(
         daemon
-            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
-                independently_reproducible_evidence: true,
-                space,
-                thread: threads.items[0].thread,
-                request: RequestId::from_bytes([121; 16]),
-                operation: "send".into(),
-                args: serde_json::json!({"text":"evidence contract"}),
-                capability_ref: None,
-                parent_request: None,
-                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
-                    .saturating_add(DurationMs::from_mins(1)),
-                wake: WakeLevel::None,
-                targets: vec![],
-                idempotency_key: RequestId::from_bytes([122; 16]),
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Request(request.clone()),
+                cached_only: true,
             })
             .await,
+    );
+    assert!(
+        preview
+            .burn_conflicts
+            .contains(&Outcome::BurnConflictsAcceptanceContract)
+    );
+    outcome(
+        daemon.call::<ops::RequestSubmit>(&request).await,
         Outcome::BurnConflictsAcceptanceContract,
     );
     daemon.stop();

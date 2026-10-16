@@ -241,7 +241,15 @@ fn validate_steps(
         .map_err(|o| (4, o))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
-            check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;
+            check_request(
+                ctx,
+                record,
+                &header,
+                sender,
+                payload,
+                opened.annotation().statement.delivered_at,
+            )
+            .map_err(|o| (4, o))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
@@ -406,6 +414,7 @@ fn check_request(
     header: &rtk_proto::PublicHeader,
     sender: &DeviceCertificate,
     payload: &rtk_proto::RequestPayload,
+    sequenced_at: rtk_types::Timestamp,
 ) -> std::result::Result<(), Outcome> {
     if payload.deadline <= ctx.now {
         return Err(Outcome::TimedOut);
@@ -446,7 +455,17 @@ fn check_request(
         &payload.op,
         &payload.args,
         Boundary::Dispatch,
-    )
+    )?;
+    if payload.independently_reproducible_evidence {
+        // Admission uses the actual parent envelope and original sequencing time, before
+        // validation receipts or request records can attest the contract (PRD §8.4).
+        let envelope = crate::space_management::message_envelope(ctx.tx, record, header)
+            .map_err(|error| error.outcome())?;
+        rtk_retention::policy::AcceptanceContract::c1(payload.deadline)
+            .check(&envelope, &header.burn_class, sequenced_at)
+            .map_err(|error| error.outcome())?;
+    }
+    Ok(())
 }
 
 /// The authority of a typed request at one action boundary (§4.10 rule 144, §12.1): its

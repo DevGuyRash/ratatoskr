@@ -1688,6 +1688,20 @@ async fn preflight_other(
         .await
         .map_err(domain)?;
     let mut result = evaluated_preflight(&report)?;
+    if let PreflightAction::Request(request) = &input.action
+        && request.independently_reproducible_evidence
+    {
+        match endpoint
+            .check_acceptance_contract(request.space, request.thread, request.deadline, true)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if error.outcome() == Outcome::BurnConflictsAcceptanceContract => {
+                result.burn_conflicts.push(error.outcome());
+            }
+            Err(error) => return Err(domain(error)),
+        }
+    }
     if let (Some(registration), Some(link)) = (&mut registration, &report.link) {
         registration.forbidding_rule = link.forbidden_reason.map(|rule| format!("{rule:?}"));
     }

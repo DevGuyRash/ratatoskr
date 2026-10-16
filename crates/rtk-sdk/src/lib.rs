@@ -199,7 +199,7 @@ pub use ops::{
     web_locator,
 };
 pub use outbound::OutboundEvent;
-pub use outbox::{Compose, OutboxId, OutboxStatus};
+pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};

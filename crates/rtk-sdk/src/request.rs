@@ -109,16 +109,6 @@ pub(crate) fn record(
 ) -> Result<()> {
     let statement = &header.statement;
     let message = annotation.statement.message_ref();
-    if payload.independently_reproducible_evidence {
-        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check(
-            &rtk_retention::policy::Envelope {
-                retention: statement.retention_class,
-                generation: statement.policy_generation,
-            },
-            &statement.burn_class,
-            annotation.statement.delivered_at,
-        )?;
-    }
     if let Some(existing) = load(tx, statement.space, statement.request_id)? {
         if existing.message() != message {
             return Err(SdkError::Outcome(Outcome::CasConflict));
