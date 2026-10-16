@@ -230,8 +230,10 @@ impl CertificateRenewal {
                     .submit(move || {
                         let key =
                             rcgen::KeyPair::generate().map_err(|_| Error::new(ErrorKind::Acme))?;
-                        let csr = rcgen::CertificateParams::new(domains)
-                            .map_err(|_| Error::new(ErrorKind::Acme))?
+                        let mut params = rcgen::CertificateParams::new(domains)
+                            .map_err(|_| Error::new(ErrorKind::Acme))?;
+                        params.distinguished_name = rcgen::DistinguishedName::new();
+                        let csr = params
                             .serialize_request(&key)
                             .map_err(|_| Error::new(ErrorKind::Acme))?;
                         Ok::<_, Error>((csr.der().to_vec(), Zeroizing::new(key.serialize_der())))

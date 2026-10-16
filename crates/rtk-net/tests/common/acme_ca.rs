@@ -46,6 +46,7 @@ impl AcmeCa {
             tokio::spawn(async move {
                 let mut ready = false;
                 let mut pem = String::new();
+                let mut identifiers = std::collections::BTreeSet::new();
                 loop {
                     let socket = tokio::select! { () = stopped.cancelled() => break, value = listener.accept() => value.unwrap().0 };
                     let operation = async {
@@ -69,6 +70,14 @@ impl AcmeCa {
                                 serde_json::json!({"status":"valid"})
                             }
                             "/new-order" | "/order" | "/finalize" => {
+                                let payload = || {
+                                    let jws: serde_json::Value =
+                                        serde_json::from_slice(&body).unwrap();
+                                    let bytes = data_encoding::BASE64URL_NOPAD
+                                        .decode(jws["payload"].as_str().unwrap().as_bytes())
+                                        .unwrap();
+                                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+                                };
                                 if path == "/new-order" {
                                     orders.fetch_add(1, Ordering::SeqCst);
                                     if mode.load(Ordering::SeqCst) == FAIL {
@@ -78,17 +87,17 @@ impl AcmeCa {
                                     }
                                     ready = false;
                                     pem.clear();
+                                    identifiers = payload()["identifiers"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|id| id["value"].as_str().unwrap().to_owned())
+                                        .collect();
                                     status = 201;
                                     location = Some(format!("{origin}/order"));
                                 }
                                 if path == "/finalize" {
-                                    let jws: serde_json::Value =
-                                        serde_json::from_slice(&body).unwrap();
-                                    let payload = data_encoding::BASE64URL_NOPAD
-                                        .decode(jws["payload"].as_str().unwrap().as_bytes())
-                                        .unwrap();
-                                    let payload: serde_json::Value =
-                                        serde_json::from_slice(&payload).unwrap();
+                                    let payload = payload();
                                     let csr = data_encoding::BASE64URL_NOPAD
                                         .decode(payload["csr"].as_str().unwrap().as_bytes())
                                         .unwrap();
@@ -96,6 +105,33 @@ impl AcmeCa {
                                         &csr.into(),
                                     )
                                     .unwrap();
+                                    let mut requested: std::collections::BTreeSet<_> = csr
+                                        .params
+                                        .subject_alt_names
+                                        .iter()
+                                        .map(|name| match name {
+                                            rcgen::SanType::DnsName(name) => {
+                                                name.as_str().to_owned()
+                                            }
+                                            _ => panic!(
+                                                "HTTP-01 owner requested a non-DNS identifier"
+                                            ),
+                                        })
+                                        .collect();
+                                    if let Some(name) = csr
+                                        .params
+                                        .distinguished_name
+                                        .get(&rcgen::DnType::CommonName)
+                                    {
+                                        let rcgen::DnValue::Utf8String(name) = name else {
+                                            panic!("unexpected CN encoding")
+                                        };
+                                        requested.insert(name.clone());
+                                    }
+                                    if requested != identifiers {
+                                        let _ = try_write_http(&mut tls, 403, &[("content-type", "application/problem+json"), ("replay-nonce", "nonce")], br#"{"type":"urn:ietf:params:acme:error:unauthorized","detail":"CSR identifiers differ from order"}"#).await;
+                                        return;
+                                    }
                                     csr.params.not_before = rcgen::date_time_ymd(2026, 1, 1);
                                     csr.params.not_after = rcgen::date_time_ymd(2028, 1, 1);
                                     if mode.load(Ordering::SeqCst) == WRONG_NAME {

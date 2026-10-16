@@ -57,6 +57,15 @@ async fn one_owner_cancels_pending_io_resumes_the_same_order_and_restores_after_
     let stop = CancellationToken::new();
     let task = tokio::spawn(owner.run(stop.clone()));
     ca.event("issued").await;
+    {
+        use x509_parser::prelude::FromDer;
+        let issued = ca.issued.lock().unwrap();
+        let (_, leaf) = x509_parser::certificate::X509Certificate::from_der(&issued).unwrap();
+        assert!(
+            leaf.subject().iter().next().is_none(),
+            "ACME CSR has an empty subject"
+        );
+    }
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !Arc::ptr_eq(&before_restart, &observer.current().unwrap()) {
