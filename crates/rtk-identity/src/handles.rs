@@ -559,6 +559,21 @@ impl IdentityAttestation {
         now >= self.validity_start && now < self.expiry
     }
 
+    /// The evidence a role binding of this attestation is installed from (§4.11): both signed
+    /// directions, with the armored certificate an OpenPGP key needs and the key's own expiry.
+    pub fn evidence(
+        &self,
+        openpgp_certificate: Option<String>,
+        external_key_expiry: Option<Timestamp>,
+    ) -> crate::BindingEvidence {
+        crate::BindingEvidence {
+            controller_signature: self.controller_signature.clone(),
+            external_signature: self.external_signature.clone(),
+            openpgp_certificate,
+            external_key_expiry,
+        }
+    }
+
     /// Verifies both domain-separated directions for native Ed25519 keys.
     pub fn verify_ed25519(
         &self,
