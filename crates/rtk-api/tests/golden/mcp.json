@@ -19459,6 +19459,11 @@
           "additionalProperties": false,
           "description": "Search only published space cards, never people or contact discovery.",
           "properties": {
+            "direct_fetch_disclosed": {
+              "default": false,
+              "description": "The caller has displayed \"The host sees the fetch IP.\" before permitting a direct fetch.",
+              "type": "boolean"
+            },
             "page": {
               "$ref": "#/$defs/PageRequest"
             },
@@ -19509,11 +19514,16 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.directory.search/2:request",
+      "$id": "urn:ratatoskr:cli.json.directory.search/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Search only published space cards, never people or contact discovery.",
       "properties": {
+        "direct_fetch_disclosed": {
+          "default": false,
+          "description": "The caller has displayed \"The host sees the fetch IP.\" before permitting a direct fetch.",
+          "type": "boolean"
+        },
         "page": {
           "$ref": "#/$defs/PageRequest"
         },

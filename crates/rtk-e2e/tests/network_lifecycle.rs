@@ -5,6 +5,8 @@
 mod acme_ca;
 #[path = "../../rtk-net/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-sdk/tests/common/public_fetch.rs"]
+mod fetch_inputs;
 mod support;
 
 use rtk_env::Clock;
@@ -286,4 +288,310 @@ async fn shipped_servers_keep_valid_tls_after_a_renewal_alert_then_swap_and_rest
         assert!(process.wait().await.success());
         ca.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_directly() {
+    use rtk_net::{
+        Destination, HttpRequest, Limits, SendProgress,
+        oblivious::{Gateway, GatewaySeed, RelayForwarder, UtcDay},
+    };
+    use rtk_types::{HasOutcome, Outcome};
+    use zeroize::Zeroizing;
+    let state = tempfile::tempdir().unwrap();
+    let client_state = tempfile::tempdir().unwrap();
+    let pki = common::Ca::new();
+    let now = rtk_env::SystemClock.now();
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    let origin = rtk_net::Origin::parse(&format!("https://{address}")).unwrap();
+    let gateway_url = format!("{}/v1/ohttp", origin.as_str());
+    let seed = Zeroizing::new([31; 32]);
+    let gateway = Gateway::new(
+        UtcDay::at(now),
+        origin.clone(),
+        GatewaySeed::from_storage(seed.clone()),
+    )
+    .unwrap();
+    support::private(&state.path().join("gateway.seed"), &seed[..]);
+    let keys = rtk_broker::BrokerKeys::load_or_create(state.path(), "rtk.broker.kt").unwrap();
+    let broker_id = *keys.broker_id().as_bytes();
+    let config_file = broker_config(state.path(), &pki, None);
+    let mut config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+    config["server"]["listen"] = toml::Value::String(address.to_string());
+    let operator = config["operator"].as_table_mut().unwrap();
+    operator.insert(
+        "roles".into(),
+        toml::Value::try_from(vec![rtk_kt::OperatorRole::Gateway]).unwrap(),
+    );
+    operator.insert(
+        "independence".into(),
+        toml::Value::try_from(fetch_inputs::independence("target")).unwrap(),
+    );
+    operator.insert(
+        "gateway_configs".into(),
+        toml::Value::try_from(vec![rtk_kt::GatewayKeyConfig {
+            broker: broker_id,
+            utc_day: now.as_millis() / 86_400_000,
+            gateway: gateway_url.clone(),
+            key_config_digest: rtk_crypto::sha256(gateway.configuration()),
+            revoked: false,
+        }])
+        .unwrap(),
+    );
+    let gateway_config: toml::Value = toml::from_str(&format!(
+        "broker_origin = {:?}\n[[seeds]]\nutc_day = {}\nseed_file = \"gateway.seed\"\n",
+        origin.as_str(),
+        now.as_millis() / 86_400_000
+    ))
+    .unwrap();
+    config
+        .as_table_mut()
+        .unwrap()
+        .insert("oblivious_gateway".into(), gateway_config);
+    std::fs::write(&config_file, toml::to_string(&config).unwrap()).unwrap();
+    drop(reserved);
+    let (mut process, address) = spawn(&config_file, state.path(), false).await;
+    let target_network = common::network(
+        &pki,
+        std::slice::from_ref(&origin),
+        common::FakeDns::loopback(),
+    );
+    let response = target_network
+        .send(
+            HttpRequest::new(
+                http::Method::GET,
+                Destination::parse(&format!("{}/v1/operator-statement", origin.as_str())).unwrap(),
+                Zeroizing::new(Vec::new()),
+            ),
+            Limits::default(),
+            SendProgress::default(),
+        )
+        .await
+        .unwrap();
+    let operator: rtk_kt::SignedOperatorStatement = rtk_codec::from_slice(&response.body).unwrap();
+    operator.verify(&keys.verifying_key()).unwrap();
+
+    let relay_listener = common::listener().await;
+    let relay_url = format!("https://{}/relay", relay_listener.local_addr().unwrap());
+    let proof = fetch_inputs::proof(operator, gateway.configuration(), &relay_url, now);
+    let mut settings = fetch_inputs::install(
+        client_state.path(),
+        origin.as_str(),
+        keys.verifying_key(),
+        &proof,
+        &pki.issuer.pem(),
+    );
+    let stopped = tokio_util::sync::CancellationToken::new();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let relay = {
+        let forwarder = RelayForwarder::new(
+            target_network.clone(),
+            Destination::parse(&gateway_url).unwrap(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(pki.server());
+        let stop = stopped.clone();
+        let captures = captured.clone();
+        let offline = offline.clone();
+        tokio::spawn(async move {
+            loop {
+                let socket = tokio::select! { () = stop.cancelled() => break, value = relay_listener.accept() => value.unwrap().0 };
+                let operation = async {
+                    let Ok(mut tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let (headers, body) = common::try_read_http(&mut tls).await.unwrap();
+                    assert!(headers.starts_with("POST /relay "));
+                    for forbidden in [
+                        "authorization:",
+                        "cookie:",
+                        "forwarded:",
+                        "x-forwarded-for:",
+                    ] {
+                        assert!(!headers.to_ascii_lowercase().contains(forbidden));
+                    }
+                    captures.lock().unwrap().push(body.clone());
+                    let (status, response) = if offline.load(Ordering::SeqCst) {
+                        (503, Zeroizing::new(Vec::new()))
+                    } else {
+                        (
+                            200,
+                            forwarder.forward(&body, Limits::default()).await.unwrap(),
+                        )
+                    };
+                    let _ = common::try_write_http(
+                        &mut tls,
+                        status,
+                        &[("content-type", "message/ohttp-res")],
+                        &response,
+                    )
+                    .await;
+                };
+                tokio::select! { () = stop.cancelled() => break, () = operation => {} }
+            }
+        })
+    };
+    let fetcher = rtk_sdk::public_fetch::PublicFetcher::new(
+        target_network.clone(),
+        client_state.path().to_owned(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let link =
+        rtk_links::urls::PublicLinkUrl::new(origin.clone(), rtk_types::LinkId::from_bytes([8; 16]))
+            .unwrap();
+    let requests = vec![
+        (
+            http::Method::GET,
+            link.as_str().to_owned(),
+            Vec::new(),
+            http::StatusCode::NOT_FOUND,
+        ),
+        (
+            http::Method::GET,
+            format!("{}/r", origin.as_str()),
+            Vec::new(),
+            http::StatusCode::OK,
+        ),
+        (
+            http::Method::GET,
+            format!("{}/v1/directory?q=private-query-marker", origin.as_str()),
+            Vec::new(),
+            http::StatusCode::OK,
+        ),
+        (
+            http::Method::POST,
+            format!("{}/v1/kt/lookup", origin.as_str()),
+            rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(
+                "private-handle@example.test".into(),
+            ))
+            .unwrap(),
+            http::StatusCode::NOT_FOUND,
+        ),
+        (
+            http::Method::GET,
+            format!("{}/v1/kt/checkpoint", origin.as_str()),
+            Vec::new(),
+            http::StatusCode::OK,
+        ),
+    ];
+    for (method, url, body, status) in requests {
+        let result = fetcher
+            .send(
+                HttpRequest::new(
+                    method,
+                    Destination::parse(&url).unwrap(),
+                    Zeroizing::new(body),
+                ),
+                Limits::default(),
+                |_| panic!("a registered independent relay requires no direct-fetch notice"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.protection,
+            rtk_net::fetch::FetchProtection::ObliviousConditional
+        );
+        assert_eq!(result.response.status, status);
+    }
+    let root = fetch_inputs::signer(91, rtk_crypto::KeyClass::OrgRoot);
+    let provision = rtkd_core::endpoint::RemoteBrokerProvision { endpoint: format!("wss://{address}/v1/ws"), ca: pki.root.to_vec(), broker: keys.verifying_key(), anchor: serde_json::from_value(serde_json::json!({"org":rtk_types::OrgId::from_bytes([3;16]),"root":root.verifying_key(),"authorities":[],"namespace":null,"probationary":false})).unwrap(),addresses:vec!["127.0.0.1".parse().unwrap()] };
+    std::fs::write(
+        client_state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    let executable = support::binary("rtk-cli", "rtk").await;
+    let output = tokio::process::Command::new(&executable)
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(client_state.path())
+        .args(["open", &format!("{}/r", origin.as_str())])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(rtk_net::fetch::DIRECT_FETCH_DISCLOSURE)
+    );
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        6,
+        "native page opening uses the actual relay"
+    );
+
+    offline.store(true, Ordering::SeqCst);
+    let error = fetcher
+        .send(
+            HttpRequest::new(
+                http::Method::GET,
+                Destination::parse(&format!("{}/r", origin.as_str())).unwrap(),
+                Zeroizing::new(Vec::new()),
+            ),
+            Limits::default(),
+            |_| panic!("relay failure must not invoke a direct fallback"),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.outcome(), Outcome::TargetUnavailable);
+    offline.store(false, Ordering::SeqCst);
+    settings.preference = rtk_sdk::public_fetch::RelayPreference::UserSet(relay_url);
+    std::fs::write(
+        client_state.path().join("public-fetch.rce"),
+        rtk_codec::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+    let mut notices = 0;
+    let result = fetcher
+        .send(
+            HttpRequest::new(
+                http::Method::GET,
+                Destination::parse(&format!("{}/r", origin.as_str())).unwrap(),
+                Zeroizing::new(Vec::new()),
+            ),
+            Limits::default(),
+            |notice| {
+                assert_eq!(notice.text(), "The host sees the fetch IP.");
+                notices += 1;
+                Ok(notice.displayed())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(notices, 1);
+    assert_eq!(result.protection, rtk_net::fetch::FetchProtection::UserSet);
+    for body in captured.lock().unwrap().iter() {
+        for private in [
+            b"private-query-marker".as_slice(),
+            b"private-handle@example.test".as_slice(),
+            b"/v1/kt/lookup".as_slice(),
+        ] {
+            assert!(!body.windows(private.len()).any(|w| w == private));
+        }
+    }
+    std::fs::remove_file(client_state.path().join("public-fetch.rce")).unwrap();
+    let output = tokio::process::Command::new(executable)
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(client_state.path())
+        .args(["open", &format!("{}/r", origin.as_str())])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("The host sees the fetch IP."));
+    process.signal(nix::sys::signal::Signal::SIGINT);
+    assert!(process.wait().await.success());
+    stopped.cancel();
+    relay.await.unwrap();
 }

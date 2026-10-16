@@ -11,6 +11,7 @@ publish.workspace = true
 [features]
 default = ["openpgp"]
 acme = ["rtk-net/acme"]
+ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]
 # B2: optional public service surfaces used by the separately built gateway.
 gateway = ["dep:rtk-api", "dep:rtk-ipc", "dep:rtk-links", "dep:rtk-custodian", "dep:rtk-webhooks", "dep:serde_json", "dep:rtk-secrets", "rtk-broker/gateway-links"]
@@ -36,6 +37,7 @@ rtk-delivery.workspace = true
 rtk-mls.workspace = true
 rtk-store.workspace = true
 rtk-net.workspace = true
+rustls = { workspace = true, optional = true }
 rtk-kt.workspace = true
 rtk-labels.workspace = true
 rtk-explain.workspace = true
@@ -56,6 +58,7 @@ data-encoding.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+tokio-util.workspace = true
 rtk-testkit.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 rtk-store-pg.workspace = true

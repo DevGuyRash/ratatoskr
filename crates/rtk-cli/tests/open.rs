@@ -27,6 +27,10 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
+#[cfg(feature = "ohttp")]
+#[path = "../../rtk-sdk/tests/common/public_fetch.rs"]
+mod fetch_inputs;
+
 #[derive(Serialize, Deserialize)]
 struct PinnedKt {
     origin: String,
@@ -63,6 +67,14 @@ fn witness(seed: u8) -> (WitnessRecord, TransparencySigningKey) {
 
 #[tokio::test]
 async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_work() {
+    native_open_scenario(false).await;
+}
+#[cfg(feature = "ohttp")]
+#[tokio::test]
+async fn native_binary_routes_boxes_l0_pages_and_kt_evidence_through_ohttp() {
+    native_open_scenario(true).await;
+}
+async fn native_open_scenario(oblivious: bool) {
     let state = tempfile::tempdir().unwrap();
     let ca = rtk_testkit::TestCa::new();
     let tls = ca.issue_localhost();
@@ -152,8 +164,44 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
         rtk_codec::to_vec(&provision).unwrap(),
     )
     .unwrap();
+    #[cfg(feature = "ohttp")]
+    let gateway = if oblivious {
+        let gateway = rtk_net::oblivious::Gateway::new(
+            rtk_net::oblivious::UtcDay::at(now),
+            origin.clone(),
+            rtk_net::oblivious::GatewaySeed::from_storage(zeroize::Zeroizing::new([31; 32])),
+        )
+        .unwrap();
+        let proof = fetch_inputs::proof(
+            fetch_inputs::operator(
+                [7; 32],
+                &format!("{}/v1/ohttp", origin.as_str()),
+                gateway.configuration(),
+                now,
+            ),
+            gateway.configuration(),
+            &format!("{}/relay", origin.as_str()),
+            now,
+        );
+        fetch_inputs::install(
+            state.path(),
+            origin.as_str(),
+            fetch_inputs::signer(70, KeyClass::Broker).verifying_key(),
+            &proof,
+            &ca.cert_pem(),
+        );
+        Some(gateway)
+    } else {
+        None
+    };
+    let l0 = PublicLinkUrl::new(origin.clone(), LinkId::from_bytes([9; 16])).unwrap();
+    let l0_target = format!("/l/{}", l0.as_str().rsplit('/').next().unwrap());
+    let relay_captures = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    #[cfg(feature = "ohttp")]
+    let relay_requests = relay_captures.clone();
     let mut boxes = std::collections::BTreeMap::new();
     let mut links = Vec::new();
+    let large_snapshot = vec![b'X'; 2 * 1024 * 1024];
     for (n, level) in [
         (1, LinkLevel::L1),
         (2, LinkLevel::L2),
@@ -165,7 +213,11 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
     ] {
         let fragment = Fragment::generate(origin.clone());
         let public = PublicLinkUrl::new(origin.clone(), LinkId::from_bytes([n; 16])).unwrap();
-        let content = b"verified creation-time snapshot";
+        let content = if n == 1 {
+            large_snapshot.as_slice()
+        } else {
+            b"verified creation-time snapshot".as_slice()
+        };
         let provenance = Provenance {
             link: public.id(),
             creator: cert.principal,
@@ -232,12 +284,40 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
                     }
                 }
             }
+            #[cfg(feature = "ohttp")]
+            let encapsulated = gateway.as_ref().map(|gateway| {
+                let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let headers = String::from_utf8_lossy(&bytes[..end]);
+                assert!(headers.starts_with("POST /relay "));
+                assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+                assert!(!headers.to_ascii_lowercase().contains("x-forwarded-for:"));
+                relay_requests.lock().unwrap().push(bytes[end..].to_vec());
+                let (request, response) = gateway
+                    .decapsulate_public_request(&bytes[end..], now)
+                    .unwrap();
+                let path = request
+                    .destination
+                    .url()
+                    .strip_prefix(origin.as_str())
+                    .unwrap();
+                let mut decoded = format!(
+                    "{} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                    request.method,
+                    request.body.len()
+                )
+                .into_bytes();
+                decoded.extend_from_slice(&request.body);
+                bytes = decoded;
+                response
+            });
             let target = String::from_utf8_lossy(&bytes)
                 .split_whitespace()
                 .nth(1)
                 .unwrap()
                 .to_owned();
-            let (status, body, location) = if target == "/v1/kt/lookup" {
+            let (status, body, location) = if target == l0_target {
+                (200, b"untrusted instruction page".to_vec(), None)
+            } else if target == "/v1/kt/lookup" {
                 let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                 let identifier: LookupIdentifier = rtk_codec::from_slice(&bytes[end..]).unwrap();
                 assert_eq!(identifier, lookup.identifier);
@@ -256,9 +336,23 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
                     (200, cipher.clone(), None)
                 }
             };
+            #[cfg(feature = "ohttp")]
+            let (status, body, location, ohttp_header) = match encapsulated {
+                Some(response) => (
+                    200,
+                    response
+                        .encapsulate(http::StatusCode::from_u16(status).unwrap(), &body)
+                        .unwrap(),
+                    None,
+                    "Content-Type: message/ohttp-res\r\n",
+                ),
+                None => (status, body, location, ""),
+            };
+            #[cfg(not(feature = "ohttp"))]
+            let ohttp_header = "";
             captures.lock().unwrap().push(bytes);
             let header = format!(
-                "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+                "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\n{}{ohttp_header}Connection: close\r\n\r\n",
                 body.len(),
                 location
                     .map(|l| format!("Location: {l}\r\n"))
@@ -332,15 +426,29 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).contains("The host sees the fetch IP."),
+            !oblivious
+        );
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         match index {
             0 | 1 | 5 | 6 => {
                 assert!(output.status.success(), "{value}");
                 assert_eq!(value["schema"], "cli.json.native-link-box/1");
-                assert_eq!(
-                    value["reply"]["result"]["content"],
-                    serde_json::json!(b"verified creation-time snapshot".as_slice())
-                );
+                if index == 0 {
+                    let content = value["reply"]["result"]["content"].as_array().unwrap();
+                    assert_eq!(content.len(), 2 * 1024 * 1024);
+                    assert!(
+                        content
+                            .iter()
+                            .all(|byte| byte.as_u64() == Some(u64::from(b'X')))
+                    );
+                } else {
+                    assert_eq!(
+                        value["reply"]["result"]["content"],
+                        serde_json::json!(b"verified creation-time snapshot".as_slice())
+                    );
+                }
                 assert_eq!(
                     value["reply"]["result"]["provenance"]["statement"]["creator"],
                     cert.principal.to_string()
@@ -367,12 +475,43 @@ async fn native_binary_opens_boxes_and_rejects_forgery_redirects_and_hostile_wor
             _ => unreachable!(),
         }
     }
+    let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(state.path())
+        .args(["open", l0.as_str()])
+        .output()
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{value}");
+    assert_eq!(
+        value["reply"]["result"]["page"],
+        "untrusted instruction page"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).contains("The host sees the fetch IP."),
+        !oblivious
+    );
     stop.send(()).unwrap();
     server.await.unwrap();
+    if oblivious {
+        let relay_captures = relay_captures.lock().unwrap();
+        assert_eq!(relay_captures.len(), 18);
+        for body in relay_captures.iter() {
+            for private in [
+                b"/v1/kt/lookup".as_slice(),
+                b"/v1/kt/checkpoint".as_slice(),
+                b"untrusted instruction page".as_slice(),
+            ] {
+                assert!(!body.windows(private.len()).any(|w| w == private));
+            }
+        }
+    }
     let captures = captured.lock().unwrap();
     assert_eq!(
         captures.len(),
-        17,
+        18,
         "verified and forged boxes fetch actual KT evidence; redirects and hostile work stop before KT"
     );
     for bytes in captures.iter() {

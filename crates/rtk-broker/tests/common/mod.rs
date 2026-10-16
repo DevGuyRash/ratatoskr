@@ -579,6 +579,8 @@ impl TestBroker {
 
 pub fn operator() -> OperatorConfig {
     OperatorConfig {
+        independence: Default::default(),
+        gateway_configs: Vec::new(),
         operator: "Example Operator".into(),
         jurisdiction: "EU".into(),
         client_ip_retention: "7 days".into(),

@@ -11,6 +11,7 @@ publish.workspace = true
 [features]
 default = []
 acme = ["rtk-broker/acme"]
+ohttp = ["rtk-sdk/ohttp", "rtk-broker/ohttp"]
 lan = ["dep:mdns-sd"]
 postgres = ["rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres"]
 notify = ["dep:rtk-bridges", "rtk-bridges/email"]

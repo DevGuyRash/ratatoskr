@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use rtk_env::{Clock, SystemClock};
-use rtk_kt::{IndependenceStatement, OperatorStatement};
+use rtk_kt::OperatorStatement;
 use rtk_net::tls::TlsIdentity;
 use rtk_proto::BrokerId;
 use rtk_store::{
@@ -63,7 +63,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
     OperatorStatement {
         operator: config.operator.clone(),
         jurisdiction: config.jurisdiction.clone(),
-        independence: IndependenceStatement::default(),
+        independence: config.independence.clone(),
         client_ip_retention: config.client_ip_retention.clone(),
         session_log_retention: config.session_log_retention.clone(),
         audit_log_retention: config.audit_log_retention.clone(),
@@ -78,7 +78,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
             .map(|days| days.saturating_mul(86_400_000)),
         legal_demand_policy: config.legal_demand_policy.clone(),
         transparency_report_cadence: config.transparency_report_cadence.clone(),
-        gateway_configs: Vec::new(),
+        gateway_configs: config.gateway_configs.clone(),
     }
 }
 
@@ -192,6 +192,10 @@ fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
 pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
     #[cfg(not(feature = "acme"))]
     if config.acme.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    }
+    #[cfg(not(feature = "ohttp"))]
+    if config.oblivious_gateway.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
 
@@ -447,6 +451,70 @@ where
     #[cfg(feature = "acme")]
     let broker = match renewal {
         Some(owner) => broker.certificate_renewal(owner),
+        None => broker,
+    };
+    #[cfg(feature = "ohttp")]
+    let broker = match &config.oblivious_gateway {
+        Some(gateway) => {
+            if gateway.seeds.len() > 3 {
+                return Err(BrokerError::Config("too many daily gateway seeds".into()));
+            }
+            let origin = rtk_net::Origin::parse(&gateway.broker_origin)
+                .map_err(|_| BrokerError::Config("gateway broker origin".into()))?;
+            let mut gateways = Vec::new();
+            for day in &gateway.seeds {
+                let seed_path = config.state_path(&day.seed_file);
+                let metadata = std::fs::symlink_metadata(&seed_path)
+                    .map_err(|_| BrokerError::Failed("gateway seed"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o077 != 0 {
+                        return Err(BrokerError::Config("gateway seed must be private".into()));
+                    }
+                }
+                if !metadata.is_file() || metadata.len() != 32 {
+                    return Err(BrokerError::Config("gateway seed length or type".into()));
+                }
+                let mut seed = Zeroizing::new([0u8; 32]);
+                seed.copy_from_slice(&Zeroizing::new(read(&seed_path)?));
+                let now = rtk_types::Timestamp::from_millis(
+                    day.utc_day
+                        .checked_mul(86_400_000)
+                        .ok_or_else(|| BrokerError::Config("gateway day".into()))?,
+                );
+                let gateway = rtk_net::oblivious::Gateway::new(
+                    rtk_net::oblivious::UtcDay::at(now),
+                    origin.clone(),
+                    rtk_net::oblivious::GatewaySeed::from_storage(seed),
+                )
+                .map_err(|_| BrokerError::Config("gateway key".into()))?;
+                let digest = rtk_crypto::sha256(gateway.configuration());
+                let current = config
+                    .operator
+                    .gateway_configs
+                    .iter()
+                    .filter(|c| {
+                        c.utc_day == day.utc_day && c.broker == *holder.as_bytes() && !c.revoked
+                    })
+                    .collect::<Vec<_>>();
+                if current.len() != 1
+                    || current[0].key_config_digest != digest
+                    || rtk_net::Destination::parse(&current[0].gateway)
+                        .map_err(|_| BrokerError::Config("gateway endpoint".into()))?
+                        .url()
+                        .split('?')
+                        .next()
+                        .is_none_or(|url| !url.ends_with("/v1/ohttp"))
+                {
+                    return Err(BrokerError::Config(
+                        "gateway seed must match its daily operator statement".into(),
+                    ));
+                }
+                gateways.push(gateway);
+            }
+            broker.oblivious_gateways(gateways)
+        }
         None => broker,
     };
     let broker = match &config.operator.inclusion {

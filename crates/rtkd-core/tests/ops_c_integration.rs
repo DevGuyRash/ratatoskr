@@ -151,6 +151,7 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         .client
         .call::<ops::DirectorySearch>(
             &DirectorySearchRequest {
+                direct_fetch_disclosed: true,
                 query: "published".into(),
                 page: PageRequest {
                     space: None,
@@ -176,6 +177,7 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         .client
         .call::<ops::DirectorySearch>(
             &DirectorySearchRequest {
+                direct_fetch_disclosed: true,
                 query: "published".into(),
                 page: PageRequest {
                     space: None,

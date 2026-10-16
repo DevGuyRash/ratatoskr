@@ -564,6 +564,7 @@ pub struct Invocation {
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
     pub(crate) native_open: Option<NativeOpen>,
+    pub(crate) native_public_open: Option<rtk_net::Destination>,
 }
 
 impl Invocation {
@@ -574,6 +575,7 @@ impl Invocation {
             secret_value: None,
             generated_idempotency_key: None,
             native_open: None,
+            native_public_open: None,
         }
     }
 }

@@ -427,6 +427,8 @@ impl Team {
         let ca = rtk_testkit::TestCa::new();
         let leases = rtk_broker::Leases::single(keys.broker_id());
         let statement = rtk_broker::operator_statement(&rtk_broker::config::OperatorConfig {
+            independence: Default::default(),
+            gateway_configs: Vec::new(),
             operator: "diagnostics test".into(),
             jurisdiction: "test".into(),
             client_ip_retention: "test lifetime".into(),

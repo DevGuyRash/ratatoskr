@@ -44,6 +44,8 @@ pub struct BrokerBuilder<P, J> {
     trust: Vec<TrustAnchor>,
     operator: OperatorStatement,
     tls: rtk_net::tls::ServerTls,
+    #[cfg(feature = "ohttp")]
+    oblivious_gateways: Vec<Arc<rtk_net::oblivious::Gateway>>,
     #[cfg(feature = "acme")]
     renewal: Option<rtk_net::renewal::CertificateRenewal>,
     listen: SocketAddr,
@@ -112,6 +114,8 @@ where
             trust: Vec::new(),
             operator,
             tls: tls.into(),
+            #[cfg(feature = "ohttp")]
+            oblivious_gateways: Vec::new(),
             #[cfg(feature = "acme")]
             renewal: None,
             listen,
@@ -129,6 +133,13 @@ where
             witnessed: None,
             inclusion: None,
         }
+    }
+
+    /// Serve anonymous fetches through the same handlers as direct reads (§5, A4).
+    #[cfg(feature = "ohttp")]
+    pub fn oblivious_gateways(mut self, gateways: Vec<rtk_net::oblivious::Gateway>) -> Self {
+        self.oblivious_gateways = gateways.into_iter().map(Arc::new).collect();
+        self
     }
 
     /// Own one certificate lifecycle in the broker task tracker (§4.9, §5).
@@ -414,6 +425,8 @@ where
             sessions: sessions.clone(),
             router,
             tls: self.tls,
+            #[cfg(feature = "ohttp")]
+            oblivious_gateways: self.oblivious_gateways,
             allowed_origins: self.allowed_origins,
             behind_proxy: self.behind_proxy,
             links: self.links,

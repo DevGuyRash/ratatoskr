@@ -16,7 +16,7 @@ use rtk_api::{OperationId, dto::*};
 use rtk_custodian::protocol::IngestAnswer;
 use rtk_env::Clock;
 use rtk_kt::{CheckpointNote, LookupIdentifier, LookupResponse};
-use rtk_net::{Destination, HttpRequest, Limits, Network, NetworkPolicy, Protocol, SendProgress};
+use rtk_net::{Destination, HttpRequest, Limits, Network, NetworkPolicy, Protocol};
 #[cfg(feature = "rehearse")]
 use rtk_types::EvidenceStatus;
 use rtk_types::{
@@ -621,7 +621,24 @@ fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
 }
 
 fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation, SurfaceError> {
-    let parsed = rtk_links::urls::OpenUrl::parse(&args.url).map_err(|_| SurfaceError::Malformed)?;
+    let parsed = match rtk_links::urls::OpenUrl::parse(&args.url) {
+        Ok(parsed) => parsed,
+        Err(_) if !args.redeem && args.passphrase_file.is_none() && !args.passphrase_stdin => {
+            let destination = Destination::parse(&args.url).map_err(|_| SurfaceError::Malformed)?;
+            let parsed = url::Url::parse(destination.url()).map_err(|_| SurfaceError::Malformed)?;
+            if destination.protocol() != Protocol::Https
+                || parsed.query().is_some()
+                || !(rtk_links::urls::PublicLinkUrl::parse(&args.url).is_ok()
+                    || parsed.path() == "/r")
+            {
+                return Err(SurfaceError::Malformed);
+            }
+            let mut invocation = Invocation::new(operation, b"{}".to_vec());
+            invocation.native_public_open = Some(destination);
+            return Ok(invocation);
+        }
+        Err(_) => return Err(SurfaceError::Malformed),
+    };
     if parsed
         .fragment
         .origin()
@@ -675,7 +692,13 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<NativeKtTrust, Outco
 fn native_network(url: &rtk_links::urls::OpenUrl, state: &Path) -> Result<Network, Outcome> {
     let pinned =
         Destination::parse(url.fragment.origin().as_str()).map_err(|error| error.outcome())?;
-    let destination = url.destination().clone();
+    native_public_network(url.destination().clone(), pinned, state)
+}
+fn native_public_network(
+    destination: Destination,
+    pinned: Destination,
+    state: &Path,
+) -> Result<Network, Outcome> {
     let mut policy = NetworkPolicy::default();
     policy.allowed_origins.insert(pinned.origin().clone());
     policy.allowed_origins.insert(destination.origin().clone());
@@ -712,7 +735,7 @@ fn native_network(url: &rtk_links::urls::OpenUrl, state: &Path) -> Result<Networ
 }
 
 async fn native_kt_lookup(
-    network: &Network,
+    fetcher: &rtk_sdk::public_fetch::PublicFetcher,
     origin: &rtk_net::Origin,
     creator: PrincipalId,
 ) -> Result<LookupResponse, (Outcome, String)> {
@@ -724,14 +747,18 @@ async fn native_kt_lookup(
             "KT lookup encoding".to_owned(),
         )
     })?;
-    let response = network
+    let response = fetcher
         .send(
             HttpRequest::new(http::Method::POST, destination, Zeroizing::new(body)),
             Limits::default(),
-            SendProgress::default(),
+            |notice| {
+                eprintln!("{}", notice.text());
+                Ok(notice.displayed())
+            },
         )
         .await
-        .map_err(|error| (error.outcome(), "KT lookup".to_owned()))?;
+        .map_err(|error| (error.outcome(), "KT lookup".to_owned()))?
+        .response;
     if response.status != http::StatusCode::OK {
         return Err((
             if response.status == http::StatusCode::NOT_FOUND {
@@ -751,19 +778,23 @@ async fn native_kt_lookup(
 }
 
 async fn native_kt_checkpoint(
-    network: &Network,
+    fetcher: &rtk_sdk::public_fetch::PublicFetcher,
     origin: &rtk_net::Origin,
 ) -> Result<CheckpointNote, (Outcome, String)> {
     let destination = Destination::parse(&format!("{}/v1/kt/checkpoint", origin.as_str()))
         .map_err(|error| (error.outcome(), "KT checkpoint destination".to_owned()))?;
-    let response = network
+    let response = fetcher
         .send(
             HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
             Limits::default(),
-            SendProgress::default(),
+            |notice| {
+                eprintln!("{}", notice.text());
+                Ok(notice.displayed())
+            },
         )
         .await
-        .map_err(|error| (error.outcome(), "KT checkpoint".to_owned()))?;
+        .map_err(|error| (error.outcome(), "KT checkpoint".to_owned()))?
+        .response;
     if response.status != http::StatusCode::OK {
         return Err((
             Outcome::PolicyInputStale,
@@ -789,10 +820,33 @@ async fn native_open(
         .map_err(|outcome| (outcome, "KT trust anchors".to_owned()))?;
     let network = native_network(&native.url, &state)
         .map_err(|outcome| (outcome, "native link network".to_owned()))?;
+    let fetcher = rtk_sdk::public_fetch::PublicFetcher::new(
+        network.clone(),
+        state.clone(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .map_err(|error| (error.outcome(), "native fetch configuration".to_owned()))?;
     let mut url = native.url;
-    let ciphertext = rtk_links::client::fetch_box(&network, &mut url, native.redeem)
-        .await
-        .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
+    if url.verify_final_origin().is_err() {
+        eprintln!("{}", rtk_net::fetch::DIRECT_FETCH_DISCLOSURE);
+    }
+    let ciphertext = rtk_links::client::fetch_box_with(
+        &network,
+        &mut url,
+        native.redeem,
+        async |request, limits| {
+            fetcher
+                .send(request, limits, |notice| {
+                    eprintln!("{}", notice.text());
+                    Ok(notice.displayed())
+                })
+                .await
+                .map(|result| result.response)
+                .map_err(|error| rtk_links::Error::new(error.outcome(), "anonymous link fetch"))
+        },
+    )
+    .await
+    .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
     let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
         .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
         .id();
@@ -809,8 +863,8 @@ async fn native_open(
         .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?
         .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?;
     let (creator, _) = unverified.creator_hint();
-    let lookup = native_kt_lookup(&network, &origin, creator).await?;
-    let checkpoint = native_kt_checkpoint(&network, &origin).await?;
+    let lookup = native_kt_lookup(&fetcher, &origin, creator).await?;
+    let checkpoint = native_kt_checkpoint(&fetcher, &origin).await?;
     if checkpoint.head().origin != trust.origin {
         return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()));
     }
@@ -1794,6 +1848,55 @@ where
     if let Some(key) = invocation.generated_idempotency_key {
         eprintln!("idempotency-key={key}");
     }
+    if let Some(destination) = invocation.native_public_open.take() {
+        let state = cli
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::default_state_dir);
+        let result = async {
+            let network = native_public_network(destination.clone(), destination.clone(), &state)
+                .map_err(|o| (o, "public page network".to_owned()))?;
+            let fetcher = rtk_sdk::public_fetch::PublicFetcher::new(
+                network,
+                state,
+                Arc::new(rtk_env::SystemClock),
+            )
+            .map_err(|e| (e.outcome(), "public fetch".to_owned()))?;
+            let result = fetcher
+                .send(
+                    HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
+                    Limits::default(),
+                    |notice| {
+                        eprintln!("{}", notice.text());
+                        Ok(notice.displayed())
+                    },
+                )
+                .await
+                .map_err(|e| (e.outcome(), "public page fetch".to_owned()))?;
+            if !result.response.status.is_success() {
+                return Err((Outcome::NotFound, "public page unavailable".to_owned()));
+            }
+            let page = String::from_utf8(result.response.body.to_vec())
+                .map_err(|_| (Outcome::Malformed, "public page encoding".to_owned()))?;
+            Ok((page, result.protection))
+        }
+        .await;
+        return match result {
+            Ok((page, protection)) => {
+                if cli.json {
+                    emit_line(serde_json::json!({"operation":operation, "schema":"cli.json.public-page/1", "reply":{"status":"completed","result":{"page":page,"fetch_protection":protection.as_str()}}}).to_string());
+                } else {
+                    emit_line(page);
+                }
+                0
+            }
+            Err((outcome, reason)) => {
+                let value = reported(operation, outcome, Some(&reason));
+                emit_line(render(&value, cli.json));
+                response_exit_code(&value)
+            }
+        };
+    }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, cli.state_dir.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
@@ -1902,18 +2005,52 @@ where
         }
         return exit_code;
     }
-    let bodies = match await_with_daemon_shutdown(
-        &mut lease,
-        client.call(
-            operation.spec(),
-            &invocation.arguments,
-            Duration::from_secs(cli.timeout_seconds.max(1)),
-        ),
-    )
-    .await
+    let mut fetch_arguments =
+        serde_json::from_slice::<Value>(&invocation.arguments).unwrap_or(Value::Null);
+    if operation == OperationId::DirectorySearch
+        && let Some(arguments) = fetch_arguments.as_object_mut()
     {
-        Ok(result) => result.map(|body| vec![body]),
-        Err(()) => return 130,
+        arguments
+            .entry("direct_fetch_disclosed")
+            .or_insert(Value::Bool(false));
+        if let Ok(encoded) = serde_json::to_vec(&fetch_arguments) {
+            invocation.arguments = encoded;
+        }
+    }
+    let bodies = loop {
+        let result = match await_with_daemon_shutdown(
+            &mut lease,
+            client.call(
+                operation.spec(),
+                &invocation.arguments,
+                Duration::from_secs(cli.timeout_seconds.max(1)),
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(()) => return 130,
+        };
+        let disclosure = result
+            .as_ref()
+            .ok()
+            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+            .is_some_and(|value| {
+                value["reply"]["reason"] == rtk_net::fetch::DIRECT_FETCH_DISCLOSURE
+            });
+        if operation == OperationId::DirectorySearch
+            && fetch_arguments["direct_fetch_disclosed"] != true
+            && disclosure
+            && let Some(arguments) = fetch_arguments.as_object_mut()
+        {
+            arguments.insert("direct_fetch_disclosed".into(), Value::Bool(true));
+            if let Ok(encoded) = serde_json::to_vec(&fetch_arguments) {
+                eprintln!("{}", rtk_net::fetch::DIRECT_FETCH_DISCLOSURE);
+                invocation.arguments = encoded;
+                continue;
+            }
+        }
+        break result.map(|body| vec![body]);
     };
     let bodies = match bodies {
         Ok(bodies) => bodies,

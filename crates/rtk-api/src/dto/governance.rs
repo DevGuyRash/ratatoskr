@@ -460,6 +460,9 @@ pub struct IntroductionRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DirectorySearchRequest {
+    /// The caller has displayed "The host sees the fetch IP." before permitting a direct fetch.
+    #[serde(default)]
+    pub direct_fetch_disclosed: bool,
     pub query: String,
     pub page: PageRequest,
 }

@@ -20,7 +20,7 @@ rtk-calls.workspace = true
 rtk-custodian.workspace = true
 rtk-webhooks.workspace = true
 rtk-testkit.workspace = true
-rtk-sdk = { workspace = true, features = ["gateway"] }
+rtk-sdk = { workspace = true, features = ["gateway", "ohttp"] }
 rtk-broker = { workspace = true, features = ["postgres"] }
 rtk-types.workspace = true
 rtk-codec.workspace = true
@@ -34,7 +34,7 @@ rtk-retention.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 rtk-store.workspace = true
 rtk-store-pg.workspace = true
-rtk-net = { workspace = true, features = ["acme"] }
+rtk-net = { workspace = true, features = ["acme", "ohttp"] }
 rtk-kt.workspace = true
 rtk-delivery.workspace = true
 rtk-labels.workspace = true

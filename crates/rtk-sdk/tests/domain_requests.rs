@@ -137,6 +137,8 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         Arc::new(ca.issue_localhost().server_config()),
         "127.0.0.1:0".parse().unwrap(),
         rtk_broker::operator_statement(&OperatorConfig {
+            independence: Default::default(),
+            gateway_configs: Vec::new(),
             operator: "SDK integration fixture".into(),
             jurisdiction: "test".into(),
             client_ip_retention: "test lifetime".into(),

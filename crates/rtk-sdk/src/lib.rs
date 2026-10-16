@@ -44,6 +44,8 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+pub mod public_fetch;
+
 /// Public service contracts for the separately built gateway (PRD B2). These are the
 /// same implementations the SDK builds on; no daemon implementation is linked.
 #[cfg(feature = "gateway")]

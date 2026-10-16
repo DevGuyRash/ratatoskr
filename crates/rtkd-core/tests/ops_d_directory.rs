@@ -128,6 +128,7 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
     .unwrap();
     let api = Api::start(state.path(), runtime.clone()).await;
     let search = DirectorySearchRequest {
+        direct_fetch_disclosed: true,
         query: "authenticated".into(),
         page: PageRequest {
             space: None,
@@ -135,6 +136,18 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
             limit: 10,
         },
     };
+    let mut undisclosed = search.clone();
+    undisclosed.direct_fetch_disclosed = false;
+    let refused = api.call::<ops::DirectorySearch>(&undisclosed).await;
+    match refused.reply {
+        Reply::Reported {
+            outcome, reason, ..
+        } => {
+            assert_eq!(outcome, Outcome::PolicyDenied);
+            assert_eq!(reason.as_deref(), Some("The host sees the fetch IP."));
+        }
+        reply => panic!("direct fetch without disclosure: {reply:?}"),
+    }
     assert!(
         completed(api.call::<ops::DirectorySearch>(&search).await)
             .items
@@ -224,6 +237,7 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         vec![card, listed_card.clone()]
     );
     let filtered = DirectorySearchRequest {
+        direct_fetch_disclosed: true,
         page: PageRequest {
             space: Some(listed),
             ..search.page.clone()
