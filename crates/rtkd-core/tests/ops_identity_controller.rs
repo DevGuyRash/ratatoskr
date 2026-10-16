@@ -104,7 +104,10 @@ async fn confirmation(
     device: &SigningKey,
     proposal: ProposalId,
 ) -> Rce<Signed<rtk_proto::CeremonyConfirmation>> {
-    let view = api::completed(a.call::<ops::ProposalGet>(&ProposalRequest { proposal }).await);
+    let view = api::completed(
+        a.call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
     let rendered = endpoint
         .render_proposal(&view.proposal.decode().unwrap())
         .unwrap();
@@ -167,7 +170,10 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
         .await
         .unwrap()
         .text;
-    assert!(rendered.contains(&code), "the ceremony shows the code to compare");
+    assert!(
+        rendered.contains(&code),
+        "the ceremony shows the code to compare"
+    );
     // A confirmation from the shared shell is refused; only the separated channel completes.
     let mut shell = confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal)
         .await
@@ -211,7 +217,10 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
     })
     .await;
     let client = f.members[0].sequencer().await.unwrap();
-    let kt: KtCurrent = client.request(&KtRead { principal }, REQUEST).await.unwrap();
+    let kt: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
     assert!(
         kt.entry
             .unwrap()
@@ -226,7 +235,13 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
             .await,
     );
     assert_eq!(
-        installed.credential.unwrap().decode().unwrap().statement.principal_id,
+        installed
+            .credential
+            .unwrap()
+            .decode()
+            .unwrap()
+            .statement
+            .principal_id,
         principal
     );
     d.close().await;
@@ -248,7 +263,10 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
         a.call::<ops::ControllerChange>(&change).await,
         Outcome::DurablyQueued,
     );
-    let view = api::completed(a.call::<ops::ControllerGet>(&PrincipalRequest { principal }).await);
+    let view = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
     assert_eq!(view.pending, vec![pending]);
     assert_eq!(view.controller_set.decode().unwrap().version(), 1);
     // A member of the principal's space sees the proposal.
@@ -266,7 +284,10 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
     .await;
 
     // The other device of the principal learns of it from the journal and vetoes it.
-    let seen = api::completed(d.call::<ops::ControllerGet>(&PrincipalRequest { principal }).await);
+    let seen = api::completed(
+        d.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
     assert_eq!(seen.pending, vec![pending]);
     reported(
         b.call::<ops::IdentityVeto>(&IdentityVetoRequest {
@@ -284,7 +305,10 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
         .await,
         Outcome::DurablyQueued,
     );
-    let view = api::completed(a.call::<ops::ControllerGet>(&PrincipalRequest { principal }).await);
+    let view = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
     assert!(view.pending.is_empty());
     assert_eq!(view.controller_set.decode().unwrap().version(), 1);
     until(async || {
@@ -468,7 +492,10 @@ async fn an_unvetoed_change_matures_after_its_window_and_is_published_through_kt
     let before = kt.entry.unwrap().controller_set.unwrap();
     assert_eq!(before.version(), 1);
     assert!(!before.keys().contains(&added));
-    let view = api::completed(a.call::<ops::ControllerGet>(&PrincipalRequest { principal }).await);
+    let view = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
     assert_eq!(view.pending, vec![pending]);
 
     // The default 72-hour window passes with no veto, measured from the sequencer's time.
@@ -500,7 +527,10 @@ async fn an_unvetoed_change_matures_after_its_window_and_is_published_through_kt
     let after = kt.entry.unwrap().controller_set.unwrap();
     assert_eq!(after.version(), 2);
     assert!(after.keys().contains(&added));
-    let view = api::completed(a.call::<ops::ControllerGet>(&PrincipalRequest { principal }).await);
+    let view = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
     assert!(view.pending.is_empty());
     assert_eq!(view.controller_set.decode().unwrap(), after);
     // Publishing again changes nothing.
@@ -517,4 +547,331 @@ async fn an_unvetoed_change_matures_after_its_window_and_is_published_through_kt
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
+}
+
+/// Run the out-of-band link between member 0's daemon `a` and the new device's daemon `d`:
+/// invitation, offer, and the device-linking ceremony confirmed on the approving device.
+async fn approve_link(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::LinkApproval> {
+    let invitation = api::completed(a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let approve = enroll(EnrollLink::Approve { invitation, offer });
+    let proposal = proposed(
+        a.call::<ops::Enroll>(&approve).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    api::completed(a.call::<ops::Enroll>(&approve).await)
+        .approval
+        .unwrap()
+}
+
+/// Install `approval` on the new device and restart its daemon on the linked identity,
+/// connected to the fixture's broker.
+async fn install(
+    f: &Fixture,
+    dir: &tempfile::TempDir,
+    d: api::Api,
+    runtime: Arc<EndpointRuntime>,
+    approval: Rce<rtk_identity::LinkApproval>,
+) -> (Arc<EndpointRuntime>, api::Api) {
+    api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Install { approval }))
+            .await,
+    );
+    d.close().await;
+    drop(runtime);
+    let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
+    runtime.start_remote_broker(&f.address).await.unwrap();
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    (runtime, d)
+}
+
+fn invite(f: &Fixture) -> MemberRequest {
+    MemberRequest {
+        space: f.space,
+        principal: f.members[2].principal(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_surviving_device_replaces_a_lost_one_in_an_objection_window() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    // Two more devices of the principal: one that will be lost, and its replacement.
+    let (lost_dir, lost_runtime) = new_device(&f).await;
+    let lost = api::Api::start(lost_dir.path(), lost_runtime.clone()).await;
+    let lost_device = approve_link(&f, &a, &lost)
+        .await
+        .decode()
+        .unwrap()
+        .certificate
+        .statement
+        .device;
+    lost.close().await;
+    drop(lost_runtime);
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let replacement = approval.decode().unwrap().certificate.statement.device;
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+
+    // §4.6, first loss case: the surviving device removes the lost one and announces the
+    // replacement it approved; the event opens an objection window.
+    let recover = RecoverRequest {
+        principal,
+        lost_devices: vec![lost_device],
+    };
+    let proposal = proposed(
+        a.call::<ops::Recover>(&recover).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let devices = f.members[0]
+        .endpoint()
+        .identity_devices(principal)
+        .await
+        .unwrap();
+    assert!(
+        !devices
+            .iter()
+            .any(|certificate| certificate.statement.device == lost_device),
+        "the lost device is removed"
+    );
+    let state = f.members[0].endpoint().identity_state().await.unwrap();
+    let event = state.recoveries.last().unwrap();
+    assert!(matches!(
+        event.state,
+        rtk_identity::RecoveryState::WindowOpen { .. }
+    ));
+    let event = event.event.as_ref().unwrap();
+    assert_eq!(event.device, Some(replacement));
+    assert_eq!(event.removed_device, Some(lost_device));
+    assert_eq!(event.approving_device, Some(f.members[0].device()));
+
+    // High-risk rights are withheld at the principal's own device and at the members of its
+    // spaces until the window closes.
+    reported(
+        a.call::<ops::SpaceInvite>(&invite(&f)).await,
+        Outcome::PolicyDenied,
+    );
+    until(async || {
+        f.members[1]
+            .endpoint()
+            .high_risk_withheld(principal)
+            .await
+            .unwrap()
+    })
+    .await;
+
+    // The recovery event is pending like a controller change; a surviving device vetoes it.
+    let pending = rtk_sdk::proposal_id(&event.digest().unwrap());
+    let seen = api::completed(
+        d.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
+    assert!(seen.pending.contains(&pending));
+    reported(
+        d.call::<ops::IdentityVeto>(&IdentityVetoRequest {
+            proposal: pending,
+            recovery: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
+    let state = f.members[0].endpoint().identity_state().await.unwrap();
+    assert_eq!(
+        state.recoveries.last().unwrap().state,
+        rtk_identity::RecoveryState::Vetoed
+    );
+    // The vetoed replacement holds no high-risk right; the approving device does again.
+    assert!(
+        state
+            .vetoed_recovery_devices()
+            .any(|device| device == replacement)
+    );
+    assert!(
+        !f.members[0]
+            .endpoint()
+            .high_risk_withheld(principal)
+            .await
+            .unwrap()
+    );
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_external_key_is_bound_published_and_revoked_through_ceremonies() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let now = f.members[0].endpoint().now();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(73), KeyClass::Controller);
+    let material = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let id: ControllerKeyId = material.id().unwrap().into();
+    let expiry = now.saturating_add(DurationMs::from_days(1));
+    // §4.11: the controller and the external key each sign one direction, and the controller
+    // set at its change threshold signs the role binding.
+    let attestation = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        material.clone(),
+        now,
+        expiry,
+        &f.working,
+        &external,
+        None,
+    )
+    .unwrap();
+    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: material.clone(),
+                validity_start: now,
+                expiry,
+                status_sources: vec![],
+            }),
+            signed_at: now,
+        },
+        &[&f.working, &f.recovery],
+    )
+    .unwrap();
+    let proposal = proposed(
+        a.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&statement).unwrap(),
+            evidence: Rce::new(&attestation.evidence(None, None)).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let keys = |response: Response<Page<KeyView>>| api::completed(response).items;
+    let request = PrincipalPageRequest {
+        principal,
+        cursor: None,
+        limit: 10,
+    };
+    let bound = keys(a.call::<ops::KeyList>(&request).await);
+    let view = bound.iter().find(|key| key.key == id).unwrap();
+    assert_eq!(view.bindings.len(), 1);
+    assert!(!view.revoked);
+    // The identity authority records the binding in KT.
+    let client = f.members[0].sequencer().await.unwrap();
+    let published = |entry: rtk_kt::KtEntry| {
+        entry
+            .attributes
+            .into_iter()
+            .find_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint == id.0.to_vec() =>
+                {
+                    Some(binding)
+                }
+                _ => None,
+            })
+    };
+    let kt: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    let recorded = published(kt.entry.unwrap()).unwrap();
+    assert_eq!(recorded.role, "controller");
+    assert_eq!(recorded.revoked_at, None);
+
+    // Revoking it needs the controller set at its change threshold.
+    let binding = f.members[0].endpoint().external_bindings().await.unwrap();
+    let revocation = rtk_identity::BindingRevocation {
+        principal,
+        binding: binding[0].binding_id().unwrap(),
+        compromised_since: None,
+    };
+    let sign = |key: &SigningKey| {
+        (
+            KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                key.sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                    .unwrap(),
+            ),
+        )
+    };
+    let proof = rtk_identity::BindingRevocationProof::Controllers {
+        statement: revocation.clone(),
+        signatures: vec![sign(&f.working), sign(&f.recovery)],
+    };
+    let proposal = proposed(
+        a.call::<ops::KeyRevoke>(&KeyRequest {
+            principal,
+            key: id,
+            proof: Rce::new(&proof).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let revoked = keys(a.call::<ops::KeyList>(&request).await);
+    assert!(revoked.iter().find(|key| key.key == id).unwrap().revoked);
+    let kt: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    assert!(published(kt.entry.unwrap()).unwrap().revoked_at.is_some());
+    a.close().await;
+    f.close().await;
 }
