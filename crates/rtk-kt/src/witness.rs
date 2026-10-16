@@ -261,7 +261,7 @@ impl WitnessPolicy {
         count_components(parties, &excluded)
     }
 
-    pub(crate) fn validate(&self) -> Result<(), KtError> {
+    pub fn validate(&self) -> Result<(), KtError> {
         if self.host_operator.facts().is_empty() {
             return Err(KtError::Malformed("host independence statement"));
         }
@@ -572,6 +572,35 @@ impl<S: WitnessStore> Witness<S> {
     }
     pub fn published_policy(&self) -> UniformWitnessPolicy {
         self.policy
+    }
+    /// Accepted keys immediately drive add-checkpoint verification for that origin. The service
+    /// driver persists its registration configuration and republishes this uniform policy.
+    pub fn restore_deployments(
+        &mut self,
+        registrations: impl IntoIterator<Item = (String, TransparencyPublicKey)>,
+    ) -> Result<(), KtError> {
+        let mut restored = BTreeMap::new();
+        for (origin, key) in registrations {
+            LogHead::empty(&origin)?;
+            if let Some(existing) = self.log_keys.get(&origin) {
+                if existing != &key {
+                    return Err(KtError::WitnessRefused(
+                        crate::WitnessRefusalClause::LogKeyChange,
+                    ));
+                }
+            }
+            if restored
+                .get(&origin)
+                .is_some_and(|existing| existing != &key)
+            {
+                return Err(KtError::WitnessRefused(
+                    crate::WitnessRefusalClause::LogKeyChange,
+                ));
+            }
+            restored.insert(origin, key);
+        }
+        self.log_keys.extend(restored);
+        Ok(())
     }
     /// Accepted keys immediately drive add-checkpoint verification for that origin. The service
     /// driver persists its registration configuration and republishes this uniform policy.

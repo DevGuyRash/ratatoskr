@@ -62,7 +62,17 @@ enum Command {
     },
     ExtHost,
     Authority,
-    Witness,
+    #[cfg(unix)]
+    WitnessKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    Witness {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
     Verifier,
     /// Generate reviewable files, or explicitly install/uninstall as root.
     Install {
@@ -113,7 +123,48 @@ fn entry() -> Result<()> {
             rtkd_core::custody::run,
         ));
     }
+    #[cfg(unix)]
+    if matches!(cli.command, Command::Witness { state_dir: None }) {
+        let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Witness)?;
+        return runtime()?.block_on(rtkd_core::supervisor::run_child(
+            bootstrap,
+            rtkd_core::roles::witness,
+        ));
+    }
     match cli.command {
+        #[cfg(unix)]
+        Command::Witness {
+            state_dir: Some(state_dir),
+        } => runtime()?.block_on(async {
+            use rtkd_core::supervisor::{ChildSpec, RestartPolicy, Supervisor, SupervisorPlan};
+            let supervisor = Supervisor::start_in(
+                SupervisorPlan {
+                    executable: std::env::current_exe()?,
+                    children: vec![ChildSpec {
+                        role: ProcessRole::Witness,
+                        required: true,
+                    }],
+                },
+                RestartPolicy::default(),
+                Arc::new(rtk_env::SystemClock),
+                state_dir,
+            )?;
+            let mut role = supervisor.role(ProcessRole::Witness)?;
+            let result = async {
+                role.wait_running().await?;
+                shutdown_signal().await.map_err(Error::from)
+            }
+            .await;
+            let stopped = supervisor.shutdown().await;
+            result.and(stopped)
+        }),
+        #[cfg(unix)]
+        Command::WitnessKey { state_dir, name } => {
+            let key =
+                runtime()?.block_on(rtkd_core::roles::witness_public_key(&state_dir, &name))?;
+            serde_json::to_writer(std::io::stdout().lock(), &key)
+                .map_err(|_| Error::refused(Outcome::Failed, "witness public key output"))
+        }
         #[cfg(unix)]
         Command::SecretConfirm { state_dir } => {
             runtime()?.block_on(rtkd_core::secret_confirmation::confirm_device(&state_dir))
@@ -276,7 +327,7 @@ fn entry() -> Result<()> {
             Outcome::CapabilityAbsent,
             "custodian IPC construction",
         )),
-        Command::ExtHost | Command::Authority | Command::Witness | Command::Verifier => {
+        Command::ExtHost | Command::Authority | Command::Witness { .. } | Command::Verifier => {
             Err(Error::refused(
                 Outcome::TargetUnavailable,
                 "role requires authenticated deployment configuration",
