@@ -451,13 +451,13 @@ impl EgressProxy {
         let mut scrubber = credential_scrubber(&value, kind, route)?;
         let output_scrubber = credential_scrubber(&value, kind, route)?;
         // The tool's requests carry the placeholder, and a request carrying the value is
-        // refused: the placeholder itself never carries it.
-        let placeholder = (0..16)
+        // refused: no part of the placeholder's spelling carries it. It is random throughout,
+        // so a short value never collides with a fixed part of it.
+        let placeholder = (0..64)
             .map(|_| {
-                format!(
-                    "rtk-placeholder-{}",
-                    data_encoding::HEXLOWER.encode(&custodian.random::<16>())
-                )
+                data_encoding::BASE32_NOPAD
+                    .encode(&custodian.random::<20>())
+                    .to_ascii_lowercase()
             })
             .find(|placeholder| !output_scrubber.scrub(placeholder.as_bytes(), b"").1)
             .ok_or_else(|| Error::denied("no placeholder distinct from the value"))?;

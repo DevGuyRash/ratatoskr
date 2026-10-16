@@ -1528,7 +1528,9 @@ async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
 /// contain, never makes the session refuse a request without it. Such a value is Tier L, so its
 /// credential requests are not compared with it at all (§7.11 Tier L: every comparison would
 /// count against N_try): one carrying it reaches the pinned origin, which holds the credential,
-/// and the gate only as a digest. No session mints a placeholder that carries the value.
+/// and the gate only as a digest. No session mints a placeholder that carries the value, and
+/// R3: a value spelled inside a fixed placeholder prefix (`rt`, `placeholder`) still mounts and
+/// completes a request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_short_value_refuses_only_requests_that_carry_it() {
     let env = Env::new();
@@ -1560,6 +1562,18 @@ async fn a_short_value_refuses_only_requests_that_carry_it() {
             .await
             .unwrap();
         assert!(!proxy.info().placeholder.contains("7f"));
+    }
+    for value in [&b"rt"[..], b"placeholder"] {
+        let (p, clause) =
+            pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+        import(&custodian, &creator, &p, value, env.now()).await;
+        let facts = grant(&creator, &p, &clause, env.now());
+        let mut session =
+            LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
+        let spelled = std::str::from_utf8(value).unwrap();
+        assert!(!session.info.placeholder.contains(spelled));
+        assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+        session.tasks.shutdown().await;
     }
 }
 
