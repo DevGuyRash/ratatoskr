@@ -195,7 +195,8 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         std::fs::read(configuration.retained_heads.with_extension("audit.rce")).unwrap();
     let audit_path = env.path("state/audit.db");
     let db = rusqlite::Connection::open(&audit_path).unwrap();
-    let audit_records: Vec<(Vec<u8>, i64, Vec<u8>, Vec<u8>)> = db
+    type AuditRow = (Vec<u8>, i64, Vec<u8>, Vec<u8>);
+    let audit_records: Vec<AuditRow> = db
         .prepare("SELECT scope,position,source,record FROM audit_records")
         .unwrap()
         .query_map([], |row| {
