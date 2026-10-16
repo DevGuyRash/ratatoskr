@@ -289,6 +289,33 @@ impl Env {
     pub async fn open(&self) -> Custodian {
         Custodian::open(self.config()).await.unwrap()
     }
+
+    /// Wait until a dropped custodian's store connection closed (a finished use's task may
+    /// briefly outlive the answer): SQLite then checkpoints and removes its log files.
+    pub async fn closed(&self) {
+        let logs = ["custodian.db-wal", "custodian.db-shm"].map(|name| self.dir.path().join(name));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while logs.iter().any(|log| log.exists()) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the custodian store closed");
+    }
+
+    /// An operator's copy of the dropped custodian's database; the key store is not part of it.
+    pub async fn snapshot(&self) -> tempfile::TempDir {
+        self.closed().await;
+        let backup = tempfile::tempdir().unwrap();
+        std::fs::copy(self.db(), backup.path().join("custodian.db")).unwrap();
+        backup
+    }
+
+    /// Put a [`Self::snapshot`] back in place of the dropped custodian's database.
+    pub async fn restore(&self, backup: &tempfile::TempDir) {
+        self.closed().await;
+        std::fs::copy(backup.path().join("custodian.db"), self.db()).unwrap();
+    }
 }
 
 pub fn evidence(kind: SecretKind) -> CapabilityEvidence {

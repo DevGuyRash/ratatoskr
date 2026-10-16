@@ -2,7 +2,7 @@
 //! durably records the returned admission, its nonce, its count debit and response reserve.
 use crate::budget::{
     BudgetMode, CountBudget, RateWindow, SliceGrant, SpendStamp, WonReservation, check_freshness,
-    use_count_command,
+    epoch_count_command,
 };
 use crate::custody::{CarryMode, Custody, RecipientPath, check_recipient};
 use crate::ledger::LeakageLedger;
@@ -118,6 +118,9 @@ pub struct UseContext<'a> {
     pub veiled_cell_available: bool,
     pub count_slice: SliceId,
     pub register: Option<&'a WonReservation>,
+    /// The custodian's restoration epoch: a sequenced winner counts only for this epoch's
+    /// command ([`epoch_count_command`]).
+    pub count_epoch: u64,
     pub leak_slice: SliceId,
     pub release: ReleaseId,
     pub gate_minted_lifetime: DurationMs,
@@ -786,7 +789,12 @@ impl UseState {
             BudgetMode::Sequenced => context
                 .register
                 .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
-                .validate(p, context.custodian, use_count_command(request)?, 1)?,
+                .validate(
+                    p,
+                    context.custodian,
+                    epoch_count_command(request, context.count_epoch)?,
+                    1,
+                )?,
         };
         self.observe_sequenced_count(p, stamp);
         self.counts = counts;

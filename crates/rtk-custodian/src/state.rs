@@ -26,6 +26,11 @@ pub(crate) struct Meta {
     /// Set when this custodian detected its own restoration (§4.6): every slice it held was
     /// discarded, and its leakage ledgers can no longer be shown complete.
     pub restored_at: Option<Timestamp>,
+    /// The key store's counter when this custodian last detected its restoration, 0 if never.
+    /// Every sequenced count command since is salted with it: a winner proved before the
+    /// restoration may already have been used, and authorizes nothing more.
+    #[serde(default)]
+    pub count_epoch: u64,
     /// Next use-ledger sequence number.
     pub ledger_seq: u64,
 }
@@ -328,6 +333,7 @@ impl State {
             meta: Meta {
                 custodian,
                 restored_at: None,
+                count_epoch: 0,
                 ledger_seq: 0,
             },
             registry: LineageRegistry::default(),

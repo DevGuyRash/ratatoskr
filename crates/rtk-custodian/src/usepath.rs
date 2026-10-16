@@ -25,7 +25,7 @@ use crate::state::{
 };
 use crate::value::SecretValue;
 use rtk_proto::{ExternalClass, ReserveRequest, Signed, UseEffect, UseRequest, UseResult};
-use rtk_secrets::budget::{BudgetMode, SpendStamp, use_count_command};
+use rtk_secrets::budget::{BudgetMode, SpendStamp, epoch_count_command};
 use rtk_secrets::custody::DecryptionFormat;
 use rtk_secrets::machine::{AdapterAdmission, AdmittedUse, UseContext};
 use rtk_secrets::passport::{CellAttestation, PassportBook};
@@ -593,13 +593,14 @@ impl Custodian {
         let keys = &self.inner.keys;
         let passport_key =
             rtk_crypto::sha256(&rtk_codec::to_vec(&(&request.cell_key, &request.nonce))?);
-        let command = use_count_command(request)?;
         let passport_digest = reserve_passport_digest(&call.passport)?;
         self.transact(|txn, _| {
             let record = txn
                 .handle(&request.handle)
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let count_epoch = txn.meta().count_epoch;
+            let command = epoch_count_command(request, count_epoch)?;
             // The winner this custodian proved for exactly this use's command, if any.
             let register = record
                 .spend
@@ -799,6 +800,7 @@ impl Custodian {
                 veiled_cell_available: veiled_available,
                 count_slice,
                 register: register.as_ref(),
+                count_epoch,
                 leak_slice: record.leak_slice,
                 release: release_id(&request.cell_key, &request.nonce)?,
                 gate_minted_lifetime: gate_minted,
@@ -1827,14 +1829,16 @@ fn reserve_preflight_key(passport: &Signed<UseRequest>) -> Result<[u8; 32]> {
 
 /// A reservation step proceeds only for the exact passport, in its live cell, whose sequenced
 /// preflight passed every check here within the revocation-freshness bound, on a live secret.
+/// Returns the use's count command at the custodian's restoration epoch.
 fn check_reserve_preflight(
     record: &HandleRecord,
     preflight: Option<&Preflight>,
     cell: Option<&CellRecord>,
     passport: &Signed<UseRequest>,
+    epoch: u64,
     now: Timestamp,
-) -> Result<()> {
-    let command = use_count_command(&passport.statement)?;
+) -> Result<[u8; 32]> {
+    let command = epoch_count_command(&passport.statement, epoch)?;
     let digest = reserve_passport_digest(passport)?;
     let policy = &record.bundle.policy;
     if policy.budget.mode != BudgetMode::Sequenced
@@ -1864,7 +1868,7 @@ fn check_reserve_preflight(
     {
         return Err(Error::new(Outcome::EpochStale, "reserve policy changed"));
     }
-    Ok(())
+    Ok(command)
 }
 
 fn reserve_progress(record: &HandleRecord, command: &[u8; 32]) -> ReserveProgress {
@@ -1883,7 +1887,6 @@ impl Custodian {
     pub async fn reserve_status(&self, passport: &Signed<UseRequest>) -> Result<ReserveProgress> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let command = use_count_command(&passport.statement)?;
         self.read(|state, _| {
             let record = state
                 .handles
@@ -1893,7 +1896,14 @@ impl Custodian {
             let cell = preflight
                 .and_then(|p| p.cell)
                 .and_then(|id| state.cells.get(&id));
-            check_reserve_preflight(record, preflight, cell, passport, now)?;
+            let command = check_reserve_preflight(
+                record,
+                preflight,
+                cell,
+                passport,
+                state.meta.count_epoch,
+                now,
+            )?;
             Ok(reserve_progress(record, &command))
         })
         .await
@@ -1908,7 +1918,6 @@ impl Custodian {
     ) -> Result<Signed<rtk_secrets::sealed_register::SpendProposal>> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let command = use_count_command(&passport.statement)?;
         let me = self.inner.keys.custodian_id();
         let proposal = self
             .read(|state, _| {
@@ -1920,7 +1929,14 @@ impl Custodian {
                 let cell = preflight
                     .and_then(|p| p.cell)
                     .and_then(|id| state.cells.get(&id));
-                check_reserve_preflight(record, preflight, cell, passport, now)?;
+                let command = check_reserve_preflight(
+                    record,
+                    preflight,
+                    cell,
+                    passport,
+                    state.meta.count_epoch,
+                    now,
+                )?;
                 let log = match &record.spend {
                     Some(log) => log.clone(),
                     None => rtk_secrets::sealed_register::SealedSpendLog::new(
@@ -1946,7 +1962,6 @@ impl Custodian {
     ) -> Result<ReserveProgress> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let command = use_count_command(&passport.statement)?;
         let me = self.inner.keys.custodian_id();
         let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
@@ -1956,7 +1971,14 @@ impl Custodian {
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
             let preflight = txn.preflight(&key);
             let cell = preflight.and_then(|p| p.cell).and_then(|id| txn.cell(&id));
-            check_reserve_preflight(&record, preflight, cell, passport, now)?;
+            let command = check_reserve_preflight(
+                &record,
+                preflight,
+                cell,
+                passport,
+                txn.meta().count_epoch,
+                now,
+            )?;
             let broker = record.sequencer.ok_or_else(|| {
                 Error::new(
                     Outcome::PolicyInputStale,

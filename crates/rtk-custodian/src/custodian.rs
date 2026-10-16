@@ -221,18 +221,31 @@ impl Custodian {
         let custodian = Self { inner };
         if restored && !halted {
             // The database is older than the key store's counter: it was restored from an
-            // earlier state. Every partitioned slice held here may already be spent.
+            // earlier state. Every partitioned slice held here may already be spent, and every
+            // passport, reservation preflight and sequenced winner it holds may already have
+            // been used: their cells end, and the count commands of a new epoch match no winner
+            // proved before, so a new execution spends new allowance.
             tracing::warn!("custodian restored from an earlier state: discarding its slices");
             let now = custodian.now();
             let me = custodian.inner.keys.custodian_id();
             custodian
-                .transact(|txn, _| {
+                .transact(|txn, durable| {
                     for id in txn.handle_ids() {
                         if let Some(record) = txn.handle_mut(&id) {
                             record.state.discard_restored_slices(me);
                         }
                     }
-                    txn.meta_mut().restored_at = Some(now);
+                    for id in durable.state.cells.keys() {
+                        if let Some(cell) = txn.cell_mut(id) {
+                            cell.destroyed = true;
+                        }
+                    }
+                    for key in durable.state.preflights.keys() {
+                        txn.remove_preflight(*key);
+                    }
+                    let meta = txn.meta_mut();
+                    meta.restored_at = Some(now);
+                    meta.count_epoch = known_counter;
                     Ok(())
                 })
                 .await?;

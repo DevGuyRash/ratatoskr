@@ -287,6 +287,130 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
     gate.close().await;
 }
 
+/// SEC-7.11-BUDGET-RESTORE with an E3 use: a one-use sequenced budget reaches its destination
+/// exactly once across snapshot, use, detected restoration and replay. The restored state shows
+/// the proven winner unused and no bound attempt; neither the same passport nor a fresh one for
+/// the same journaled request is performed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_use_sequenced_aws_budget_reaches_its_destination_once_across_a_restore() {
+    let env = Env::new();
+    let access = ["AK", "IAIOSFODNN7EXAMPLE"].concat();
+    let secret = ["wJalrXUtnFEMI", "/K7MDENG/bPxRfiCY", "EXAMPLEKEY"].concat();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Json(200, json!({"ok": true}))).await;
+    let open = || {
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("aws-sigv4"));
+        Custodian::open(config)
+    };
+    let mut custodian = open().await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "aws-sigv4",
+        "request",
+        "aws-sigv4",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E3,
+    );
+    clause.parameters = BTreeMap::from([
+        ("region".into(), fixed("us-east-1")),
+        ("service".into(), fixed("s3")),
+    ]);
+    content_rule(&mut clause);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    p.budget = rtk_secrets::budget::BudgetPolicy {
+        carry: None,
+        mode: rtk_secrets::budget::BudgetMode::Sequenced,
+        count: Some(1),
+        slices: vec![],
+    };
+    let value = format!("{access}\n{secret}").into_bytes();
+    let payload = import_payload(&custodian, &creator, &p, &value, env.now()).await;
+    let sequencer =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    let mut facts = creator.facts(rtk_proto::IngestOrigin::Import);
+    facts.sequencer = Some(sequencer.verifying_key());
+    custodian.accept(payload, facts).await.unwrap();
+    let body = rtk_codec::to_vec(&rtk_custodian::adapter::aws::Request {
+        method: "GET".into(),
+        path: "/examplebucket/test.txt".into(),
+        headers: BTreeMap::new(),
+        body: vec![],
+    })
+    .unwrap();
+    let args = content_params(
+        &body,
+        &[("region", text("us-east-1")), ("service", text("s3"))],
+    );
+    let cell = Cell::register(&custodian, env.now()).await;
+    let mut call = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &args,
+        effect(),
+        Some(&body),
+        env.now(),
+    );
+    call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
+    assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
+    let proposal = custodian.prepare_reserve(&call.passport).await.unwrap();
+    let page = [reserve_message(&proposal, &sequencer, 1, env.now())];
+    let won = custodian
+        .replay_reserve(&call.passport, rtk_types::Seq(1), &page)
+        .await
+        .unwrap();
+    assert!(won.winner.is_some());
+    // The operator's copy holds the proven winner, not yet used.
+    drop(custodian);
+    let backup = env.snapshot().await;
+    custodian = open().await.unwrap();
+    done(&custodian.use_secret(call.clone()).await);
+    assert_eq!(fake.seen().len(), 1);
+    drop(custodian);
+    env.restore(&backup).await;
+    custodian = open().await.unwrap();
+    assert!(matches!(
+        refusal(&custodian.use_secret(call.clone()).await),
+        Outcome::SecretUseDenied { .. }
+    ));
+    // The endpoint's retry of the same journaled request, from a new cell: the same count
+    // command, whose winner was proven before the restoration.
+    let cell = Cell::register(&custodian, env.now()).await;
+    let mut retry = call.passport.statement.clone();
+    retry.nonce = random32();
+    retry.cell_key = cell.key.verifying_key();
+    retry.attestation = cell.attestation.clone();
+    let retry = UseCall {
+        passport: Signed::sign(retry, &cell.key).unwrap(),
+        token: creator.token(&p, &cell.key.verifying_key(), env.now()),
+        ..call.clone()
+    };
+    let answer = custodian.use_secret(retry.clone()).await;
+    assert_eq!(fake.seen().len(), 1, "the destination was reached once");
+    assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);
+    assert!(answer.reserve.is_some());
+    assert_eq!(
+        custodian
+            .prepare_reserve(&retry.passport)
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(fake.seen().len(), 1);
+}
+
 /// SEC-14.3-CREDENTIAL-PROXY: both wire formats, actual provider usage settlement and
 /// an output cap smaller than the agent requested. The fake checks the placed credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

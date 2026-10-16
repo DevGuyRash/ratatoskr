@@ -471,6 +471,20 @@ pub fn use_count_command(request: &rtk_proto::UseRequest) -> Result<[u8; 32]> {
     digest.map_err(|_| Error::malformed("count request"))
 }
 
+/// [`use_count_command`] at a custodian's restoration `epoch`: 0 until it detects a restoration,
+/// then its key store's counter at the latest one (§7.11 `sequenced`: the register, not the
+/// custodian's state, is the authority). A winner proved before a restoration may already have
+/// been used, its consumption lost with the restored state; no command of a later epoch matches
+/// it, so every execution after the restoration spends new allowance.
+pub fn epoch_count_command(request: &rtk_proto::UseRequest, epoch: u64) -> Result<[u8; 32]> {
+    let command = use_count_command(request)?;
+    if epoch == 0 {
+        return Ok(command);
+    }
+    rtk_proto::tagged_digest("ratatoskr.secret.count-epoch/1", &(epoch, command))
+        .map_err(|_| Error::malformed("count request"))
+}
+
 /// Creator/recipient comparison of use-ledger stamps. A duplicate contradicts the space.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SpendAudit {

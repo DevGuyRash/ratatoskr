@@ -939,12 +939,101 @@ async fn a_restored_custodian_discards_its_slices_before_any_use() {
         "{:?}",
         explanation.handle.labels()
     );
+    // A cell the restored state knows may have used passports the state no longer shows: it
+    // ended with the restoration.
+    assert!(matches!(
+        refusal(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+                .await
+        ),
+        Outcome::SecretUseDenied { .. }
+    ));
+    let cell = Cell::register(&custodian, env.now()).await;
     assert_eq!(
         refusal(
             &custodian
                 .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
                 .await
         ),
+        Outcome::SecretBudgetExhausted
+    );
+}
+
+/// SEC-7.11-BUDGET-RESTORE with a sequenced budget: the register, not the custodian's state, is
+/// the authority. A winner proven before a snapshot and used after it looks unused in the
+/// restored state; once the custodian detects the restoration, neither that passport nor its
+/// reservation proof authorizes anything, and a new execution needs a new reservation.
+#[tokio::test]
+async fn a_restored_custodian_never_reuses_a_sequenced_winner() {
+    let env = Env::new();
+    let mut custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        None,
+        env.now(),
+    );
+    policy.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(1),
+        slices: vec![],
+    };
+    let sequencer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    let mut facts = creator.facts(IngestOrigin::Generate);
+    facts.sequencer = Some(sequencer.verifying_key());
+    custodian.accept(payload, facts).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let call = jwt_call(&cell, &creator, &policy, 60, &env);
+    assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
+    let proposal = custodian.prepare_reserve(&call.passport).await.unwrap();
+    let page = [reserve_message(&proposal, &sequencer, 1, env.now())];
+    let won = custodian
+        .replay_reserve(&call.passport, rtk_types::Seq(1), &page)
+        .await
+        .unwrap();
+    assert!(won.winner.is_some());
+    // The operator's copy holds the proven winner, not yet used.
+    drop(custodian);
+    let backup = env.snapshot().await;
+    custodian = open(&env).await;
+    done(&custodian.use_secret(call.clone()).await);
+    drop(custodian);
+    env.restore(&backup).await;
+    custodian = open(&env).await;
+    assert!(matches!(
+        refusal(&custodian.use_secret(call.clone()).await),
+        Outcome::SecretUseDenied { .. }
+    ));
+    assert!(
+        custodian
+            .replay_reserve(&call.passport, rtk_types::Seq(1), &page)
+            .await
+            .is_err()
+    );
+    let cell = Cell::register(&custodian, env.now()).await;
+    let fresh = jwt_call(&cell, &creator, &policy, 60, &env);
+    let answer = custodian.use_secret(fresh.clone()).await;
+    assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);
+    assert!(answer.reserve.is_some());
+    assert_eq!(
+        custodian
+            .prepare_reserve(&fresh.passport)
+            .await
+            .unwrap_err()
+            .outcome,
         Outcome::SecretBudgetExhausted
     );
 }
