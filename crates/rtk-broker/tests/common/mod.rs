@@ -113,6 +113,13 @@ impl Org {
     pub fn sign_enrollment(&self, certificate: DeviceCertificate) -> Signed<DeviceCertificate> {
         Signed::sign(certificate, &self.authority).unwrap()
     }
+    /// Sign a KT publication as this org's identity authority.
+    pub fn sign_kt(
+        &self,
+        publication: rtk_broker::wire::KtPublication,
+    ) -> Signed<rtk_broker::wire::KtPublication> {
+        Signed::sign(publication, &self.authority).unwrap()
+    }
     pub fn principal_status(
         &self,
         principal: PrincipalId,
