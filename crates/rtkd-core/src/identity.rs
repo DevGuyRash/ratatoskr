@@ -159,6 +159,10 @@ async fn authority_for(
             .await
             .map_err(domain)?;
     }
+    // A principal a re-issuance ended is replaced by a new one: nothing is done for it any more.
+    if endpoint.identity_ended(principal).await.map_err(domain)? {
+        return Err(Error::refused(Outcome::PolicyDenied, "re-issued identity"));
+    }
     Ok((authority, client, access))
 }
 
@@ -675,8 +679,9 @@ pub(crate) async fn enroll_link(
             let admission = admission
                 .decode()
                 .map_err(|_| Error::malformed("recovery admission"))?;
-            let authority = org_authority(runtime).await?;
             let principal = admission.certificate.statement.principal;
+            // The principal's journal is read first: a re-issuance that ended it refuses this.
+            let (authority, _, _) = authority_for(runtime, principal).await?;
             let approval = endpoint
                 .admit_recovered_device(admission, authority.verifying_key())
                 .await

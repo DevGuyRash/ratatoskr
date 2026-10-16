@@ -78,6 +78,7 @@ pub(crate) fn complete_link(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    crate::identity_journal::require_not_ended(ctx, principal)?;
     let mut facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let mut set = facts.device_set(ctx.now)?;
@@ -232,6 +233,7 @@ impl Endpoint {
             }
             rtk_identity::verify_link_offer(&invitation, &offer, ctx.now)?;
             let principal = ctx.principal()?;
+            crate::identity_journal::require_not_ended(ctx, principal)?;
             if crate::facts::principal_of(ctx.tx, offer.statement.device).is_some() {
                 return Err(Outcome::DeviceDuplicate.into());
             }

@@ -18,21 +18,24 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 pub const WAIT: Duration = Duration::from_secs(30);
 pub fn keys(path: &Path) -> Arc<FileKeyStore> {
+    try_keys(path).unwrap()
+}
+/// The daemon key store under `path`; `InUse` while a running daemon holds it.
+pub fn try_keys(path: &Path) -> Result<Arc<FileKeyStore>, rtk_crypto::KeyStoreError> {
     let dir = path.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
     let machine = MachineId::detect().unwrap();
     let key = MachineKey::load_or_create(&dir.join("machine.key")).unwrap();
-    Arc::new(if dir.join("keys.rce").exists() {
-        FileKeyStore::open(&dir.join("keys.rce"), Unlock::MachineKey(&key), &machine).unwrap()
+    Ok(Arc::new(if dir.join("keys.rce").exists() {
+        FileKeyStore::open(&dir.join("keys.rce"), Unlock::MachineKey(&key), &machine)?
     } else {
         FileKeyStore::create(
             &dir.join("keys.rce"),
             Unlock::MachineKey(&key),
             Default::default(),
             &machine,
-        )
-        .unwrap()
-    })
+        )?
+    }))
 }
 pub async fn until(mut check: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(WAIT, async {

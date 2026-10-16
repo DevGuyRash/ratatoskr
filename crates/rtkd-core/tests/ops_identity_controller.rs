@@ -338,6 +338,31 @@ impl Clocked {
             broker: rtk_sdk::local_broker::key(&directory).unwrap(),
             release_signers: vec![release.verifying_key()],
         };
+        let (runtime, client) = Self::open(&dir, &broker, &clock, keys, profiles, &trust).await;
+        Self {
+            dir,
+            runtime,
+            client,
+            broker,
+            clock,
+            authority,
+            working,
+            recovery,
+            registry,
+            release: release_key,
+            trust,
+        }
+    }
+
+    /// The daemon's endpoint opened from what `dir` stores, with its session to `broker`.
+    async fn open(
+        dir: &tempfile::TempDir,
+        broker: &rtk_sdk::local_broker::LocalSequencer,
+        clock: &Arc<rtk_env::ManualClock>,
+        keys: Arc<rtk_crypto::FileKeyStore>,
+        profiles: rtk_mls::ApprovedProfiles,
+        trust: &rtk_sdk::TrustAnchors,
+    ) -> (Arc<EndpointRuntime>, Arc<rtk_sdk::BrokerClient>) {
         let endpoint = rtk_sdk::Endpoint::open(
             rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap(),
             rtk_sdk::EndpointConfig {
@@ -358,35 +383,66 @@ impl Clocked {
         .unwrap();
         let client = Arc::new(rtk_sdk::BrokerClient::start(
             endpoint.clone(),
-            rtk_sdk::local_broker::connector(&directory, broker.local_addr().port(), clock.clone())
-                .unwrap(),
+            rtk_sdk::local_broker::connector(
+                &dir.path().join("broker"),
+                broker.local_addr().port(),
+                clock.clone(),
+            )
+            .unwrap(),
         ));
         client.connected(WAIT).await.unwrap();
+        let release = keys.signing_key("daemon-release-signer").unwrap().unwrap();
         let runtime = Arc::new(
             EndpointRuntime::from_endpoint(
                 endpoint,
                 release,
-                anchor.root,
+                trust.org_roots[0].key(),
                 dir.path().to_owned(),
                 Some(client.clone()),
             )
             .await
             .unwrap()
-            .with_identity_keys(keys.clone()),
+            .with_identity_keys(keys),
         );
-        Self {
-            dir,
-            runtime,
-            client,
-            broker,
-            clock,
-            authority,
-            working,
-            recovery,
-            registry,
-            release: release_key,
-            trust,
-        }
+        (runtime, client)
+    }
+
+    /// Stop the daemon and start it again from what it stored, on the same clock and broker.
+    async fn restart(mut self) -> Self {
+        drop((self.runtime, self.client));
+        // The stopped daemon's broker session lets go of the key store as its task winds down.
+        let keys = tokio::time::timeout(WAIT, async {
+            loop {
+                match support::try_keys(self.dir.path()) {
+                    Ok(keys) => break keys,
+                    Err(rtk_crypto::KeyStoreError::InUse) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) => panic!("reopening the daemon's key store: {error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let profiles = rtk_mls::ApprovedProfiles::verify(
+            std::slice::from_ref(&self.registry),
+            &[self.release],
+            1,
+            None,
+        )
+        .unwrap();
+        let (runtime, client) = Self::open(
+            &self.dir,
+            &self.broker,
+            &self.clock,
+            keys,
+            profiles,
+            &self.trust,
+        )
+        .await;
+        self.runtime = runtime;
+        self.client = client;
+        self
     }
 
     /// Another endpoint of this deployment on the same clock, with no identity yet.
@@ -2348,7 +2404,38 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
             .principal_id,
         principal
     );
+
+    // The end is terminal: the authority's routine maintenance keeps the replaced identity
+    // closed, also after the authority restarts, and nothing is done for it any more.
+    let closed = async |daemon: &Clocked| {
+        rtkd_core::identity::maintain(&daemon.runtime)
+            .await
+            .unwrap();
+        let kt: KtCurrent = daemon
+            .client
+            .request(
+                &KtRead {
+                    principal: previous,
+                },
+                REQUEST,
+            )
+            .await
+            .unwrap();
+        kt.entry.unwrap().devices.is_empty()
+    };
+    assert!(closed(&daemon).await);
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal: previous,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        }))
+        .await,
+        Outcome::PolicyDenied,
+    );
     a.close().await;
+    let daemon = daemon.restart().await;
+    assert!(closed(&daemon).await);
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }

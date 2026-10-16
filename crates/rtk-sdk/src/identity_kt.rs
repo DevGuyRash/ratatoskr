@@ -131,9 +131,16 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let facts = crate::identity_journal::journaled_rotations(ctx.tx, facts, false)?;
+            // An identity a re-issuance ended keeps no device that could authenticate as it.
+            let devices =
+                if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+                    Vec::new()
+                } else {
+                    active_devices(&facts, current.as_ref(), ctx.now)?
+                };
             let entry = KtEntry {
                 principal,
-                devices: active_devices(&facts, current.as_ref(), ctx.now)?,
+                devices,
                 custodian_keys: current
                     .as_ref()
                     .map(|entry| entry.custodian_keys.clone())
@@ -175,7 +182,13 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let facts = crate::identity_journal::journaled_rotations(ctx.tx, facts, true)?;
-            let devices = active_devices(&facts, current.as_ref(), ctx.now)?;
+            // An identity a re-issuance ended keeps no device that could authenticate as it.
+            let devices =
+                if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+                    Vec::new()
+                } else {
+                    active_devices(&facts, current.as_ref(), ctx.now)?
+                };
             let controller_set = match identity.credential.statement.controller_set {
                 Some(_) => later_set(
                     crate::identity_journal::settle(ctx)?.controller_set,

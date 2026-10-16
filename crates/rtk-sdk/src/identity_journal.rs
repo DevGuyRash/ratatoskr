@@ -224,31 +224,72 @@ pub(crate) fn withheld_from(
     principal: PrincipalId,
     device: rtk_types::DeviceId,
 ) -> Result<bool> {
+    Ok(held_recoveries(tx, trust, now, principal)?
+        .iter()
+        .any(|record| match record.state {
+            RecoveryState::WindowOpen { .. } => true,
+            RecoveryState::Vetoed => record.announcement.statement.device == Some(device),
+            RecoveryState::Applied { .. } | RecoveryState::Refused(_) => false,
+        }))
+}
+
+/// The recovery and re-issuance events of `principal` in the journal entries held here (this
+/// endpoint's own journal for its own principal, the entries read or received for any other),
+/// with where each stands at `now`, for every principal, whether or not it has a controller set.
+fn held_recoveries(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+) -> Result<Vec<rtk_identity::RecoveryRecord>> {
     let Some(facts) = crate::facts::load(tx, principal)? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let mut held = entries(tx, principal, true)?;
     if held.is_empty() {
         held = entries(tx, principal, false)?;
     }
     if held.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let device_set = facts.device_set(now)?;
     let root = crate::trust::root_in(tx, trust, facts.credential.statement.org).ok();
-    let recoveries = rtk_identity::replay_recoveries(
+    Ok(rtk_identity::replay_recoveries(
         &held,
         principal,
         &device_set,
         root.as_ref(),
         rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
         now,
-    )?;
-    Ok(recoveries.iter().any(|record| match record.state {
-        RecoveryState::WindowOpen { .. } => true,
-        RecoveryState::Vetoed => record.announcement.statement.device == Some(device),
-        RecoveryState::Applied { .. } | RecoveryState::Refused(_) => false,
-    }))
+    )?)
+}
+
+/// Whether `principal`'s identity has ended (§4.6): its identity authority re-issued it (the
+/// re-issuance journaled for the replaced principal names no device; the one that marks the new
+/// principal names its first device) and that re-issuance stood unvetoed through its objection
+/// window, so a new principal took its place without continuity. It is terminal: KT lists no
+/// device of an ended principal, and nothing is authorized for it any more.
+pub(crate) fn ended(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+) -> Result<bool> {
+    Ok(held_recoveries(tx, trust, now, principal)?
+        .iter()
+        .any(|record| {
+            record.announcement.statement.kind == rtk_identity::RecoveryEventKind::IdentityReissued
+                && record.announcement.statement.device.is_none()
+                && matches!(record.state, RecoveryState::Applied { .. })
+        }))
+}
+
+/// Refuse what would act for `principal` once its identity has ended (§4.6).
+pub(crate) fn require_not_ended(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    if ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }
 
 /// This principal's identity state, with the local effect of every statement that took effect
@@ -1055,6 +1096,13 @@ impl Endpoint {
     /// journal for this principal, the broadcast notices for any other.
     pub async fn identity_events(&self, principal: PrincipalId) -> Result<IdentityState> {
         self.run(move |ctx| state_of(ctx, principal)).await
+    }
+
+    /// Whether `principal`'s identity has ended here: a re-issuance of it stood unvetoed through
+    /// its objection window, and a new principal took its place without continuity (§4.6).
+    pub async fn identity_ended(&self, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| ended(ctx.tx, &ctx.inner.trust, ctx.now, principal))
+            .await
     }
 
     /// Whether `principal`'s high-risk rights are withheld here from its acting `device`: a

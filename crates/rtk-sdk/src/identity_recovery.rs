@@ -216,6 +216,7 @@ impl Endpoint {
             if facts.authority.key != authority {
                 return Err(Outcome::PolicyDenied.into());
             }
+            crate::identity_journal::require_not_ended(ctx, principal)?;
             if let Some(entry) = facts
                 .chain
                 .iter()
