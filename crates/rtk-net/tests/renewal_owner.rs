@@ -378,7 +378,7 @@ async fn failed_attempts_back_off_exponentially_up_to_one_hour() {
         assert_eq!(ca.orders.load(Ordering::SeqCst), before + 1);
     }
     attempt_stopped(address).await;
-    ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+    ca.mode.store(acme_ca::SHORT_LIVED, Ordering::SeqCst);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(3600)).await;
     tokio::time::resume();
@@ -390,6 +390,30 @@ async fn failed_attempts_back_off_exponentially_up_to_one_hour() {
     })
     .await
     .unwrap();
+    attempt_stopped(address).await;
+    // An hour after issuance, the short-lived replacement is due again.
+    pki.clock.set(rtk_types::Timestamp::from_millis(
+        NOW.as_millis() + 3_600_000,
+    ));
+    ca.mode.store(acme_ca::FAIL, Ordering::SeqCst);
+    for _ in 0..2 {
+        attempt_stopped(address).await;
+        let before = ca.orders.load(Ordering::SeqCst);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(ca.orders.load(Ordering::SeqCst), before);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        ca.event("failed").await;
+        assert_eq!(
+            ca.orders.load(Ordering::SeqCst),
+            before + 1,
+            "success resets failure backoff to one minute"
+        );
+    }
     stop.cancel();
     task.await.unwrap();
     ca.shutdown().await;

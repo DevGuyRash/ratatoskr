@@ -16,6 +16,7 @@ pub const FAIL: u8 = 0;
 pub const ISSUE: u8 = 1;
 pub const HOLD: u8 = 2;
 pub const WRONG_NAME: u8 = 3;
+pub const SHORT_LIVED: u8 = 4;
 
 pub struct AcmeCa {
     pub directory: String,
@@ -138,8 +139,13 @@ impl AcmeCa {
                                             rtk_env::Clock::now(clock.as_ref()).as_millis(),
                                         );
                                     csr.params.not_before = at - std::time::Duration::from_secs(60);
+                                    let lifetime = if mode.load(Ordering::SeqCst) == SHORT_LIVED {
+                                        90 * 60
+                                    } else {
+                                        365 * 86_400
+                                    };
                                     csr.params.not_after =
-                                        at + std::time::Duration::from_secs(365 * 86_400);
+                                        at + std::time::Duration::from_secs(lifetime);
                                     if mode.load(Ordering::SeqCst) == WRONG_NAME {
                                         csr.params.subject_alt_names =
                                             vec![rcgen::SanType::DnsName(
