@@ -580,33 +580,61 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
-    let handle = upload(&daemon, import_metadata(&up)).await;
-    for recipient in [up.principal, PrincipalId::from_bytes([0; 16])] {
-        let response = daemon
-            .client
-            .call::<ops::SecretReveal>(
-                &SecretRevealRequest {
-                    handle,
-                    recipient,
-                    reveal_key: [68; 32],
-                },
-                DEADLINE,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                &response.reply,
-                Reply::Reported {
-                    outcome: Outcome::PolicyDenied,
-                    reason: Some(reason),
-                    ..
-                } if reason == "secret reveal policy"
-            ),
-            "reveal response: {:?}",
-            response.reply
-        );
-    }
+    let reveal = |handle, recipient| SecretRevealRequest {
+        handle,
+        recipient,
+        reveal_key: [68; 32],
+    };
+    let refusal = |reply: &Reply<SecretRevealView>| match reply {
+        Reply::Reported {
+            outcome, reason, ..
+        } => (outcome.clone(), reason.clone()),
+        reply => panic!("reveal must be refused: {reply:?}"),
+    };
+    // `reveal: never` refuses the secret's own recipient.
+    let never = upload(&daemon, import_metadata(&up)).await;
+    let response = daemon
+        .client
+        .call::<ops::SecretReveal>(&reveal(never, up.principal), DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(&response.reply),
+        (Outcome::PolicyDenied, Some("secret reveal policy".into()))
+    );
+    // A policy that permits a reveal still refuses anyone it does not name a recipient...
+    let mut metadata = import_metadata(&up);
+    metadata.policy.reveal = rtk_api::dto::SecretRevealPolicy::Controller;
+    let controller = upload(&daemon, metadata).await;
+    let response = daemon
+        .client
+        .call::<ops::SecretReveal>(
+            &reveal(controller, PrincipalId::from_bytes([0; 16])),
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(&response.reply),
+        (
+            Outcome::PolicyDenied,
+            Some("secret reveal recipient".into())
+        )
+    );
+    // ...and proposes the ceremony to its recipient.
+    let response = daemon
+        .client
+        .call::<ops::SecretReveal>(&reveal(controller, up.principal), DEADLINE)
+        .await
+        .unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("reveal proposal: {:?}", response.reply);
+    };
+    assert!(result.sealed.is_none());
+    assert_eq!(
+        result.proposal.decode().unwrap().class,
+        rtk_proto::CeremonyClass::SecretReveal
+    );
     daemon.stop().await;
 }
 

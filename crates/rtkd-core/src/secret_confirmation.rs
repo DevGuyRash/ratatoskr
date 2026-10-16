@@ -41,29 +41,36 @@ fn confirmed_by_human(input: &mut impl BufRead, digest: &str) -> Result<()> {
     Ok(())
 }
 
-/// This device's controller key, which must be in the principal's current controller set.
-async fn controller_key(
+/// The controller keys this device holds that are in the principal's current controller set:
+/// it signs a grant with each, so a set whose use threshold needs several keys can be met on
+/// the device the human confirms on (§12.9).
+async fn controller_keys(
     endpoint: &crate::endpoint::EndpointRuntime,
     keys: &dyn KeyStore,
-) -> Result<SigningKey> {
-    let controller = keys
-        .signing_key("daemon-working-controller")
-        .map_err(super::custody::domain)?
-        .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "confirming controller key"))?;
+) -> Result<Vec<SigningKey>> {
     let controllers = endpoint
         .endpoint()
         .controller_set()
         .await
         .map_err(super::custody::domain)?;
-    if !controllers.keys().iter().any(|material| {
-        matches!(material, rtk_proto::KeyMaterial::Ed25519(key) if *key == controller.verifying_key())
-    }) {
+    let mut held = Vec::new();
+    for name in ["daemon-working-controller", "daemon-recovery-controller"] {
+        let Some(controller) = keys.signing_key(name).map_err(super::custody::domain)? else {
+            continue;
+        };
+        if controllers.keys().iter().any(|material| {
+            matches!(material, rtk_proto::KeyMaterial::Ed25519(key) if *key == controller.verifying_key())
+        }) {
+            held.push(controller);
+        }
+    }
+    if held.is_empty() {
         return Err(Error::refused(
-            Outcome::SignatureInvalid,
-            "confirming controller is not in the current set",
+            Outcome::CeremonyRequired,
+            "no confirming controller key in the current set",
         ));
     }
-    Ok(controller)
+    Ok(held)
 }
 
 pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
@@ -107,25 +114,27 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
         .collect();
     if !pass_through.is_empty() {
-        let controller = controller_key(&endpoint, keys.as_ref()).await?;
+        let controllers = controller_keys(&endpoint, keys.as_ref()).await?;
         for clause in pass_through {
-            grants.push(
-                Signed::sign(
-                    ControllerGrant {
-                        kind: ControllerGrantKind::PassThrough,
-                        creator: policy.creator,
-                        handle: policy.handle,
-                        generation: policy.generation,
-                        recipient: endpoint.principal(),
-                        destination: clause.destination.clone(),
-                        use_name: clause.name.clone(),
-                        expires: policy.expires,
-                        acknowledgment: "acknowledged: reveal-equivalent".into(),
-                    },
-                    &controller,
-                )
-                .map_err(super::custody::domain)?,
-            );
+            for controller in &controllers {
+                grants.push(
+                    Signed::sign(
+                        ControllerGrant {
+                            kind: ControllerGrantKind::PassThrough,
+                            creator: policy.creator,
+                            handle: policy.handle,
+                            generation: policy.generation,
+                            recipient: endpoint.principal(),
+                            destination: clause.destination.clone(),
+                            use_name: clause.name.clone(),
+                            expires: policy.expires,
+                            acknowledgment: "acknowledged: reveal-equivalent".into(),
+                        },
+                        controller,
+                    )
+                    .map_err(super::custody::domain)?,
+                );
+            }
         }
     }
     let (text, digest) = crate::ops::secret::render_activation(&proposal, &grants)?;
@@ -213,29 +222,26 @@ async fn confirm_reveal(
     let policy = &decision.policy;
     let mut grants = Vec::new();
     if policy.reveal == Reveal::Controller {
-        let controller = controller_key(endpoint, keys).await?;
-        grants.push(
-            Signed::sign(
-                ControllerGrant {
-                    kind: ControllerGrantKind::Reveal,
-                    creator: policy.creator,
-                    handle: policy.handle,
-                    generation: policy.generation,
-                    recipient: decision.recipient,
-                    // A reveal has no use destination: the confirmed digest binds the device
-                    // and its reveal key instead.
-                    destination: Destination::Executable {
-                        digest: [0; 32],
-                        arguments: Vec::new(),
-                    },
-                    use_name: "reveal".into(),
-                    expires: proposal.expiry,
-                    acknowledgment: "reveal".into(),
-                },
-                &controller,
-            )
-            .map_err(super::custody::domain)?,
-        );
+        // One statement, signed by every controller key of the current set this device holds.
+        let grant = ControllerGrant {
+            kind: ControllerGrantKind::Reveal,
+            creator: policy.creator,
+            handle: policy.handle,
+            generation: policy.generation,
+            recipient: decision.recipient,
+            // A reveal has no use destination: the confirmed digest binds the device and its
+            // reveal key instead.
+            destination: Destination::Executable {
+                digest: [0; 32],
+                arguments: Vec::new(),
+            },
+            use_name: "reveal".into(),
+            expires: proposal.expiry,
+            acknowledgment: "reveal".into(),
+        };
+        for controller in controller_keys(endpoint, keys).await? {
+            grants.push(Signed::sign(grant.clone(), &controller).map_err(super::custody::domain)?);
+        }
     }
     let (text, digest) = crate::ops::secret::render_reveal(&proposal, endpoint.device(), &grants)?;
     let digest_text = data_encoding::HEXLOWER.encode(&digest.0);

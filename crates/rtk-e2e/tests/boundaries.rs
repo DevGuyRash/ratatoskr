@@ -446,13 +446,19 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
             (Outcome::CeremonyRequired, evidence.clone())
         );
     }
-    // A declined decision, or one dated before the proposal existed, binds nothing.
+    // A declined decision, one dated before the proposal existed, or one dated in the future
+    // (still within the proposal's lifetime) binds nothing. The proposal's own expiry is the
+    // same guard as a confirmation dated at or after it, which only time can reach.
     let binding = Some("secret activation binding".to_owned());
     for (decision, at) in [
         (CeremonyDecision::Decline, now),
         (
             CeremonyDecision::Confirm,
             Timestamp::from_millis(proposal.created_at.as_millis() - 1),
+        ),
+        (
+            CeremonyDecision::Confirm,
+            now.saturating_add(DurationMs::from_mins(2)),
         ),
     ] {
         let request = confirmed(
@@ -648,7 +654,6 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
     let mut fixture = secret::Fixture::new(backend, &canary).await;
-    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
     let (handle, proposal) = fixture
         .import_with(&canary, |metadata| {
             metadata["policy"]["reveal"] = "controller".into()
@@ -656,6 +661,61 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
         .await;
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    // §12.9: from now on any use of the controller needs two keys of the set.
+    fixture.require_two_controllers().await;
+    // An activation granted by one controller key is refused...
+    let other = Canary::generate(&mut rand_core::OsRng);
+    let (_, pending) = fixture.import(&other).await;
+    let one_key = fixture.confirm(&pending).await;
+    assert_eq!(
+        confirm_refusal(&fixture, &one_key).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("controller grant threshold".into())
+        )
+    );
+    // ...and so is a reveal confirmed with one key's grant, or with none.
+    let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
+    let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
+    let request = SecretRevealRequest {
+        handle,
+        recipient: fixture.up.principal,
+        reveal_key,
+    };
+    let view = completed(fixture.daemon.call::<ops::SecretReveal>(&request).await);
+    let proposal = view.proposal.decode().unwrap();
+    let (_, one_key) = tokio::task::block_in_place(|| device.confirm(&proposal));
+    assert_eq!(one_key.secret_grants.len(), 1);
+    assert_eq!(
+        confirm_refusal(&fixture, &one_key).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("controller grant threshold".into())
+        )
+    );
+    drop(device);
+    let digest = rtkd_core::ops::secret::render_reveal(&proposal, fixture.confirming, &[])
+        .unwrap()
+        .1;
+    let ungranted = secret::Fixture::crafted(
+        &proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        digest,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+        &[],
+    );
+    assert_eq!(
+        confirm_refusal(&fixture, &ungranted).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("controller grant threshold".into())
+        )
+    );
+    // The confirming device holding both keys of the set meets the threshold.
+    fixture.confirming_device_holds_both_controllers();
     let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
     let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
     let request = SecretRevealRequest {
@@ -676,25 +736,28 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
             .unwrap()
             .contains("rotate the credential at its source")
     );
-    // The custodian needs the creator controller's reveal grant for `reveal: controller`, even
-    // under a valid separate-device confirmation.
-    let digest = rtkd_core::ops::secret::render_reveal(&proposal, fixture.confirming, &[])
-        .unwrap()
-        .1;
-    let ungranted = secret::Fixture::crafted(
-        &proposal,
-        &fixture.keys.confirming_device,
-        fixture.confirming,
-        digest,
-        CeremonyChannel::SeparateDevice,
-        CeremonyDecision::Confirm,
-        rtk_env::Clock::now(&rtk_env::SystemClock),
-        &[],
+    assert_eq!(confirm.secret_grants.len(), 2);
+    // A crash after the custodian revealed and before the use-ledger record reached the space:
+    // the confirmation retried after a restart finishes that publication, and only that.
+    fixture
+        .restart(Some("secret.reveal.before_publication=crash"))
+        .await;
+    let crashed = fixture
+        .daemon
+        .client
+        .call::<ops::Confirm>(&confirm, support::WAIT)
+        .await;
+    assert!(
+        crashed.is_err(),
+        "the daemon crashed at the publication boundary: {:?}",
+        crashed.map(|response| response.reply)
     );
-    assert_eq!(
-        confirm_refusal(&fixture, &ungranted).await,
-        (Outcome::CeremonyRequired, Some("custodian reveal".into()))
+    assert!(
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+            .contains("rtk failpoint secret.reveal.before_publication: crash")
     );
+    fixture.restart(None).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
     let committed = completed(fixture.daemon.call::<ops::Confirm>(&confirm).await);
     assert!(
         committed.seq.0 > 0,

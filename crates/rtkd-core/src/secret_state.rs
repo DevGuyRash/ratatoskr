@@ -53,6 +53,14 @@ pub(crate) struct Record {
     /// The value sealed to the confirming device's key once `reveal` was confirmed.
     #[serde(default)]
     pub revealed: Option<SecretEnvelope>,
+    /// The reveal's use-ledger record while its publication to the space is outstanding. Saved
+    /// with `revealed`, so a crash between the two leaves an obligation to resume, not a reveal
+    /// missing from the space's use ledger (§7.11 step 8).
+    #[serde(default)]
+    pub pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
+    /// Where the reveal's use-ledger record was sequenced in the space.
+    #[serde(default)]
+    pub revealed_at: Option<rtk_types::Seq>,
 }
 
 pub(crate) fn load(state: &Path, handle: SecretHandleId) -> Result<Record> {

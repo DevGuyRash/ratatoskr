@@ -23,6 +23,9 @@ use std::collections::BTreeMap;
 /// HPKE `info` for a revealed value; the AAD binds the handle, recipient and device.
 pub const REVEAL_INFO: &[u8] = b"ratatoskr.secret.reveal";
 
+/// The most controller grants one reveal carries: one per key of a controller set.
+pub const MAX_REVEAL_GRANTS: usize = 16;
+
 /// What the confirming device renders and signs for a reveal: the creator's exact policy, the
 /// recipient, the confirming device and its reveal key, and the controller grants it signed.
 pub fn reveal_digest(
@@ -64,9 +67,21 @@ impl Custodian {
         if policy.handle != call.handle || call.payload.handle.id() != call.handle {
             return Err(Error::malformed("reveal names another secret"));
         }
+        if call.grants.len() > MAX_REVEAL_GRANTS
+            || call.grants.iter().any(|facts| {
+                facts.grant.statement != call.grants[0].grant.statement
+                    || call
+                        .grants
+                        .iter()
+                        .filter(|other| other.key == facts.key)
+                        .count()
+                        > 1
+            })
+        {
+            return Err(Error::malformed("reveal grants"));
+        }
         let grants: Vec<_> = call
-            .facts
-            .grant
+            .grants
             .iter()
             .map(|facts| facts.grant.clone())
             .collect();
@@ -162,25 +177,23 @@ impl Custodian {
                         revocation_as_of: call.facts.revocation_as_of,
                     },
                 )?;
-                let grant = call
-                    .facts
-                    .grant
-                    .as_ref()
-                    .map(|facts| {
-                        VerifiedControllerGrant::verify(
-                            &facts.grant,
-                            &ControllerEvidence {
-                                creator: record.bundle.policy.creator,
-                                key: facts.key,
-                                human: facts.human,
-                                separation: facts.separation,
-                                user_verified: facts.user_verified,
-                                ceremony_completed: facts.ceremony_completed,
-                            },
-                            now,
-                        )
-                    })
-                    .transpose()?;
+                // Every grant must verify; they are one statement, so the first decides.
+                let mut verified_grants = Vec::with_capacity(call.grants.len());
+                for facts in &call.grants {
+                    verified_grants.push(VerifiedControllerGrant::verify(
+                        &facts.grant,
+                        &ControllerEvidence {
+                            creator: record.bundle.policy.creator,
+                            key: facts.key,
+                            human: facts.human,
+                            separation: facts.separation,
+                            user_verified: facts.user_verified,
+                            ceremony_completed: facts.ceremony_completed,
+                        },
+                        now,
+                    )?);
+                }
+                let grant = verified_grants.into_iter().next();
                 let mut state = record.state.clone();
                 state.reveal(
                     &verified,

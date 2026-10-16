@@ -319,6 +319,8 @@ async fn prepare_put(
         grants: Vec::new(),
         reveal: None,
         revealed: None,
+        pending_ledger: None,
+        revealed_at: None,
     };
     crate::secret_state::save(&context.state_dir, &record)?;
     drop(_write);
@@ -1196,17 +1198,23 @@ async fn reveal(
     let endpoint = context.endpoint()?;
     let _write = crate::secret_state::lock(input.handle).await;
     let mut record = crate::secret_state::load(&context.state_dir, input.handle)?;
-    if record.policy.reveal == Reveal::Never
+    if record.policy.reveal == Reveal::Never {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "secret reveal policy",
+        ));
+    }
+    // A reveal is to this principal, and only where the policy names it a recipient.
+    if input.recipient != endpoint.principal()
         || !record
             .policy
             .recipients
             .iter()
             .any(|r| r.principal == input.recipient)
-        || input.recipient != endpoint.principal()
     {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "secret reveal policy",
+            "secret reveal recipient",
         ));
     }
     let client = endpoint.sequencer().await?;
@@ -1242,7 +1250,18 @@ async fn reveal(
         None => {
             let mut id = [0; 16];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
+            if record.pending_ledger.is_some() {
+                // The earlier reveal is not in the space's use ledger yet: finish that first.
+                publish_reveal(
+                    endpoint.endpoint(),
+                    &client,
+                    &context.state_dir,
+                    &mut record,
+                )
+                .await?;
+            }
             record.revealed = None;
+            record.revealed_at = None;
             rtk_proto::Proposal {
                 id: rtk_types::ProposalId::from_bytes(id),
                 class: rtk_proto::CeremonyClass::SecretReveal,
@@ -1262,6 +1281,16 @@ async fn reveal(
         }
     };
     record.reveal = Some(proposal.clone());
+    // A sealed value is handed back only once its reveal is in the space's use ledger.
+    if record.pending_ledger.is_some() {
+        publish_reveal(
+            endpoint.endpoint(),
+            &client,
+            &context.state_dir,
+            &mut record,
+        )
+        .await?;
+    }
     crate::secret_state::save(&context.state_dir, &record)?;
     crate::api::completed(
         OperationId::SecretReveal,
@@ -1305,7 +1334,7 @@ async fn confirm_reveal(
     let confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation> = confirmation
         .decode()
         .map_err(|_| Error::malformed("secret reveal confirmation"))?;
-    if input.secret_grants.len() > 1 {
+    if input.secret_grants.len() > rtk_custodian::reveal::MAX_REVEAL_GRANTS {
         return Err(Error::malformed("secret reveal grant bounds"));
     }
     let grants = input
@@ -1342,8 +1371,11 @@ async fn confirm_reveal(
     let (_, digest) = render_reveal(&proposal, confirmed.device, &grants)?;
     let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
         && confirmed.rendered == digest;
+    // `reveal: controller` needs the reveal grant from as many distinct keys of the current
+    // controller set as its use threshold, all over the one statement the device rendered.
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
-    let mut grant = None;
+    let mut signers = std::collections::BTreeSet::new();
+    let mut granted = Vec::with_capacity(grants.len());
     for signed in &grants {
         let key = controllers
             .keys()
@@ -1367,13 +1399,26 @@ async fn confirm_reveal(
             now,
         )
         .map_err(|error| Error::refused(error.outcome(), "creator controller grant evidence"))?;
-        if signed.statement.kind != rtk_secrets::policy::ControllerGrantKind::Reveal {
+        if signed.statement.kind != rtk_secrets::policy::ControllerGrantKind::Reveal
+            || signed.statement != grants[0].statement
+        {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "secret reveal grant binding",
             ));
         }
-        grant = Some(facts);
+        if !signers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?) {
+            return Err(Error::malformed("secret reveal grant signers"));
+        }
+        granted.push(facts);
+    }
+    if decision.policy.reveal == Reveal::Controller
+        && signers.len() < usize::from(controllers.use_threshold())
+    {
+        return Err(Error::refused(
+            Outcome::CeremonyRequired,
+            "controller grant threshold",
+        ));
     }
     if !separated {
         return Err(Error::refused(
@@ -1381,13 +1426,31 @@ async fn confirm_reveal(
             "secret reveal binding",
         ));
     }
-    if record.revealed.is_some() {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "reveal already completed",
-        ));
-    }
     let client = endpoint.sequencer().await?;
+    if record.revealed.is_some() {
+        // The custodian revealed already. If a crash came before the use-ledger record reached
+        // the space, this confirmation finishes that publication and nothing else.
+        if record.pending_ledger.is_none() {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "reveal already completed",
+            ));
+        }
+        let seq = publish_reveal(
+            endpoint.endpoint(),
+            &client,
+            &context.state_dir,
+            &mut record,
+        )
+        .await?;
+        return crate::api::completed(
+            operation,
+            rtk_api::dto::Committed {
+                generation: record.policy.generation,
+                seq,
+            },
+        );
+    }
     client.refresh_authority().await.map_err(domain)?;
     let state = endpoint
         .endpoint()
@@ -1431,8 +1494,9 @@ async fn confirm_reveal(
                     andon_clear: state.andon_clear,
                     revoked: state.revoked,
                     revocation_as_of: state.revocation_as_of,
-                    grant,
+                    grant: None,
                 },
+                grants: granted,
                 confirmation: confirmation.clone(),
                 device_key: key,
             },
@@ -1446,9 +1510,19 @@ async fn confirm_reveal(
         }
         _ => return Err(Error::malformed("custodian reveal reply")),
     };
+    // The sealed value and the obligation to publish its ledger record are saved together.
     record.revealed = Some(envelope);
+    record.pending_ledger = Some(ledger);
     crate::secret_state::save(&context.state_dir, &record)?;
-    let seq = post_ledger(endpoint.endpoint(), &client, record.space, &ledger).await?;
+    rtk_env::failpoint!("secret.reveal.before_publication")
+        .map_err(|_| Error::refused(Outcome::Failed, "reveal publication"))?;
+    let seq = publish_reveal(
+        endpoint.endpoint(),
+        &client,
+        &context.state_dir,
+        &mut record,
+    )
+    .await?;
     crate::api::completed(
         operation,
         rtk_api::dto::Committed {
@@ -1458,8 +1532,28 @@ async fn confirm_reveal(
     )
 }
 
+/// Publish a reveal's pending use-ledger record to the space and discharge the obligation.
+async fn publish_reveal(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    state: &Path,
+    record: &mut crate::secret_state::Record,
+) -> Result<rtk_types::Seq> {
+    let Some(ledger) = record.pending_ledger.clone() else {
+        return record
+            .revealed_at
+            .ok_or_else(|| Error::malformed("secret reveal publication"));
+    };
+    let seq = post_ledger(endpoint, client, record.space, &ledger).await?;
+    record.pending_ledger = None;
+    record.revealed_at = Some(seq);
+    crate::secret_state::save(state, record)?;
+    Ok(seq)
+}
+
 /// Post a custodian-signed use-ledger record to the secret's space as the sealed control
-/// message its creator and recipients read (§7.11 "use ledger"), once it is sequenced.
+/// message its creator and recipients read (§7.11 "use ledger"), once it is sequenced. The send
+/// is keyed by the record, so resuming a publication never posts it twice.
 pub(crate) async fn post_ledger(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
@@ -1467,15 +1561,27 @@ pub(crate) async fn post_ledger(
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_types::Seq> {
     let info = endpoint.space_info(space).await.map_err(domain)?;
+    let body = rtk_codec::to_vec(ledger).map_err(domain)?;
+    let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
+        .map_err(domain)?;
+    let key = rtk_types::RequestId::from_bytes(
+        intent[..16]
+            .try_into()
+            .map_err(|_| Error::malformed("use-ledger post key"))?,
+    );
     let outbox = endpoint
-        .send(rtk_sdk::Compose::new(
-            space,
-            info.main_thread,
-            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: "rtk.secret.use-ledger/1".into(),
-                body: rtk_codec::to_vec(ledger).map_err(domain)?,
-            }),
-        ))
+        .send_idempotent(
+            rtk_sdk::Compose::new(
+                space,
+                info.main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: "rtk.secret.use-ledger/1".into(),
+                    body,
+                }),
+            ),
+            key,
+            intent,
+        )
         .await
         .map_err(domain)?;
     client

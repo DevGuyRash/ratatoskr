@@ -365,8 +365,12 @@ pub struct RevealCall {
     pub token: Vec<u8>,
     /// The token holder key.
     pub holder: [u8; 32],
-    /// The gate's facts, with the controller's reveal grant when the policy needs one.
+    /// The gate's facts. Their `grant` is unused here: a reveal carries `grants`.
     pub facts: GateFacts,
+    /// The creator controller's reveal grants the confirming device rendered and signed over:
+    /// one statement, each signed by a distinct key of the current controller set, as many as
+    /// the set's use threshold needs (the gate counts them against the set; §12.9).
+    pub grants: Vec<GrantFacts>,
     /// The confirming device's signed confirmation of the reveal digest.
     pub confirmation: Signed<CeremonyConfirmation>,
     /// That device's key, from KT.

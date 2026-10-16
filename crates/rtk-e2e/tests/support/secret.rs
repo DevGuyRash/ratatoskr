@@ -24,6 +24,8 @@ pub struct Fixture {
     /// The importing (daemon) device and the separately enrolled confirming device.
     pub importing: DeviceId,
     pub confirming: DeviceId,
+    /// The remote broker the daemon connects to with `up`.
+    pub remote: String,
 }
 impl Fixture {
     pub async fn new(backend: Backend, canary: &Canary) -> Self {
@@ -118,7 +120,7 @@ impl Fixture {
         let up = completed(
             daemon
                 .call::<ops::Up>(&UpRequest {
-                    broker: Some(remote.endpoint),
+                    broker: Some(remote.endpoint.clone()),
                     display_name: None,
                 })
                 .await,
@@ -135,7 +137,88 @@ impl Fixture {
             keys,
             importing,
             confirming,
+            remote: remote.endpoint,
         }
+    }
+    /// Raise the controller set's use threshold to two keys (§12.9): a `controller:change`
+    /// signed by both keys of the set, which meets its change threshold.
+    pub async fn require_two_controllers(&self) {
+        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal: self.up.principal,
+                body: rtk_proto::ControllerStatementBody::ControllerChange {
+                    base_version: 1,
+                    change: rtk_proto::ControllerSetChange::SetThresholds {
+                        use_threshold: 2,
+                        change_threshold: 2,
+                    },
+                    proposed_at: now,
+                },
+                signed_at: now,
+            },
+            &[&self.keys.controller, &self.keys.recovery_controller],
+        )
+        .unwrap();
+        let reply = self
+            .daemon
+            .call::<ops::ControllerChange>(&ControllerStatementRequest {
+                statement: Rce::new(&signed).unwrap(),
+            })
+            .await
+            .reply;
+        assert!(
+            matches!(
+                reply,
+                Reply::Completed { .. }
+                    | Reply::Reported {
+                        outcome: Outcome::DurablyQueued,
+                        ..
+                    }
+            ),
+            "controller change: {reply:?}"
+        );
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let view = completed(
+                    self.daemon
+                        .call::<ops::ControllerGet>(&PrincipalRequest {
+                            principal: self.up.principal,
+                        })
+                        .await,
+                );
+                if view.controller_set.decode().unwrap().use_threshold() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the two-key use threshold is in force");
+    }
+    /// Restart the daemon, with failpoints until its next restart, and reconnect it.
+    pub async fn restart(&mut self, failpoints: Option<&str>) {
+        match failpoints {
+            Some(spec) => self.daemon.restart_with_failpoints(spec).await,
+            None => self.daemon.restart().await,
+        }
+        let up = completed(
+            self.daemon
+                .call::<ops::Up>(&UpRequest {
+                    broker: Some(self.remote.clone()),
+                    display_name: None,
+                })
+                .await,
+        );
+        assert_eq!(up.principal, self.up.principal);
+    }
+    /// The confirming device also holds the recovery controller, so it signs with both keys.
+    pub fn confirming_device_holds_both_controllers(&self) {
+        devices::hold_controller(
+            self.second.path(),
+            "daemon-recovery-controller",
+            &self.keys.recovery_controller,
+        );
     }
     pub async fn import(&self, canary: &Canary) -> (SecretHandleId, rtk_proto::Proposal) {
         self.import_with(canary, |_| {}).await

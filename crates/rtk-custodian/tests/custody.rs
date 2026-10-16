@@ -1207,10 +1207,8 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
         reveal_key: reveal_key.public_key(),
         token: creator.token(&policy, &holder.verifying_key(), now),
         holder: holder.verifying_key().to_bytes(),
-        facts: rtk_custodian::protocol::GateFacts {
-            grant,
-            ..gate_facts(now)
-        },
+        facts: gate_facts(now),
+        grants: grant.into_iter().collect(),
         confirmation: rtk_proto::Signed::sign(
             CeremonyConfirmation {
                 proposal: rtk_types::ProposalId::from_bytes(random16()),

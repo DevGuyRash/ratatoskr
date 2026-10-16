@@ -35,6 +35,14 @@ pub struct Keys {
     pub importing_device: rtk_crypto::SigningKey,
     pub confirming_device: rtk_crypto::SigningKey,
     pub controller: rtk_crypto::SigningKey,
+    /// The set's offline recovery controller; it stays on the importing device's store.
+    pub recovery_controller: rtk_crypto::SigningKey,
+}
+
+/// Give the confirming device another controller key of the set, as a human holding both
+/// would, so it can sign with each (§12.9 use threshold).
+pub fn hold_controller(second: &Path, name: &str, key: &rtk_crypto::SigningKey) {
+    keys(second).put_signing_key(name, key).unwrap();
 }
 
 pub async fn enroll(state: &Path, second: &Path) -> (rtkd_core::endpoint::PublicBootstrap, Keys) {
@@ -146,6 +154,10 @@ pub async fn enroll(state: &Path, second: &Path) -> (rtkd_core::endpoint::Public
         importing_device: first_keys.signing_key("rtk-sdk.device").unwrap().unwrap(),
         confirming_device: second_keys.signing_key("rtk-sdk.device").unwrap().unwrap(),
         controller,
+        recovery_controller: first_keys
+            .signing_key("daemon-recovery-controller")
+            .unwrap()
+            .unwrap(),
     };
     drop(first_keys);
     drop(second_keys);
