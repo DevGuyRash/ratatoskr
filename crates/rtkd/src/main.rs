@@ -61,15 +61,15 @@ enum Command {
         platform: String,
     },
     ExtHost,
-    /// Show acceptance evidence, including the retained attestation after a content burn.
+    /// Compact burned headers after every current member has signed the same checkpoint.
     #[cfg(unix)]
-    AcceptanceEvidence {
+    CompactTombstones {
         #[arg(long)]
         state_dir: PathBuf,
         #[arg(long)]
         space: rtk_types::SpaceId,
         #[arg(long)]
-        request: rtk_types::RequestId,
+        checkpoints: PathBuf,
     },
     /// Read the signed metadata-only audit stream from operator-owned broker state.
     AuditLog {
@@ -79,6 +79,16 @@ enum Command {
         space: rtk_types::SpaceId,
         #[arg(long, default_value_t = 1)]
         from: u64,
+    },
+    /// Show acceptance evidence, including the retained attestation after a content burn.
+    #[cfg(unix)]
+    AcceptanceEvidence {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        space: rtk_types::SpaceId,
+        #[arg(long)]
+        request: rtk_types::RequestId,
     },
     /// Show persisted self-monitoring alerts and operator-statement changes.
     #[cfg(unix)]
@@ -96,7 +106,7 @@ enum Command {
         #[arg(long)]
         install: PathBuf,
     },
-    Authority,
+    /// Provision an encrypted witness role key and print its public C2SP key.
     #[cfg(unix)]
     WitnessKey {
         #[arg(long)]
@@ -104,7 +114,9 @@ enum Command {
         #[arg(long)]
         name: String,
     },
+    Authority,
     Witness {
+        /// Run a standalone supervised witness using state_dir/witness/configuration.rce.
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -168,20 +180,51 @@ fn entry() -> Result<()> {
     }
     match cli.command {
         #[cfg(unix)]
-        Command::AcceptanceEvidence {
+        Command::Witness {
+            state_dir: Some(state_dir),
+        } => runtime()?.block_on(async {
+            use rtkd_core::supervisor::{ChildSpec, RestartPolicy, Supervisor, SupervisorPlan};
+            let supervisor = Supervisor::start_in(
+                SupervisorPlan {
+                    executable: std::env::current_exe()?,
+                    children: vec![ChildSpec {
+                        role: ProcessRole::Witness,
+                        required: true,
+                    }],
+                },
+                RestartPolicy::default(),
+                Arc::new(rtk_env::SystemClock),
+                state_dir,
+            )?;
+            let mut role = supervisor.role(ProcessRole::Witness)?;
+            let result = async {
+                role.wait_running().await?;
+                shutdown_signal().await.map_err(Error::from)
+            }
+            .await;
+            let stopped = supervisor.shutdown().await;
+            result.and(stopped)
+        }),
+        #[cfg(unix)]
+        Command::CompactTombstones {
             state_dir,
             space,
-            request,
+            checkpoints,
         } => runtime()?.block_on(async {
+            if std::fs::metadata(&checkpoints)?.len() > rtk_proto::MAX_FRAME_LEN as u64 {
+                return Err(Error::refused(Outcome::Malformed, "checkpoint input size"));
+            }
+            let checkpoints = rtk_codec::from_slice(&std::fs::read(checkpoints)?)
+                .map_err(|_| Error::refused(Outcome::Malformed, "covering checkpoints"))?;
             let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
-            let evidence = endpoint
+            let count = endpoint
                 .endpoint()
-                .acceptance_evidence(space, request)
+                .compact_tombstones(space, checkpoints)
                 .await
-                .map_err(|e| Error::refused(e.outcome(), "acceptance evidence"))?;
+                .map_err(|e| Error::refused(e.outcome(), "tombstone compaction"));
             endpoint.stop_monitoring().await;
-            serde_json::to_writer(std::io::stdout().lock(), &evidence)
-                .map_err(|_| Error::refused(Outcome::Failed, "acceptance evidence output"))
+            serde_json::to_writer(std::io::stdout().lock(), &count?)
+                .map_err(|_| Error::refused(Outcome::Failed, "compaction output"))
         }),
         Command::AuditLog {
             database,
@@ -211,6 +254,22 @@ fn entry() -> Result<()> {
             }
         }
         #[cfg(unix)]
+        Command::AcceptanceEvidence {
+            state_dir,
+            space,
+            request,
+        } => runtime()?.block_on(async {
+            let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+            let evidence = endpoint
+                .endpoint()
+                .acceptance_evidence(space, request)
+                .await
+                .map_err(|e| Error::refused(e.outcome(), "acceptance evidence"))?;
+            endpoint.stop_monitoring().await;
+            serde_json::to_writer(std::io::stdout().lock(), &evidence)
+                .map_err(|_| Error::refused(Outcome::Failed, "acceptance evidence output"))
+        }),
+        #[cfg(unix)]
         Command::TransparencyStatus { state_dir } => runtime()?.block_on(async {
             let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
             let status = endpoint
@@ -233,32 +292,6 @@ fn entry() -> Result<()> {
             serde_json::to_writer(std::io::stdout().lock(), &accepted)
                 .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
         }
-        #[cfg(unix)]
-        Command::Witness {
-            state_dir: Some(state_dir),
-        } => runtime()?.block_on(async {
-            use rtkd_core::supervisor::{ChildSpec, RestartPolicy, Supervisor, SupervisorPlan};
-            let supervisor = Supervisor::start_in(
-                SupervisorPlan {
-                    executable: std::env::current_exe()?,
-                    children: vec![ChildSpec {
-                        role: ProcessRole::Witness,
-                        required: true,
-                    }],
-                },
-                RestartPolicy::default(),
-                Arc::new(rtk_env::SystemClock),
-                state_dir,
-            )?;
-            let mut role = supervisor.role(ProcessRole::Witness)?;
-            let result = async {
-                role.wait_running().await?;
-                shutdown_signal().await.map_err(Error::from)
-            }
-            .await;
-            let stopped = supervisor.shutdown().await;
-            result.and(stopped)
-        }),
         #[cfg(unix)]
         Command::WitnessKey { state_dir, name } => {
             let key =

@@ -1,4 +1,4 @@
-//! Remote callers reach the dedicated TLS witness, whose exact pins and cosigned heads survive.
+//! Dedicated TLS witness pins and co-signed heads survive restart (PRD §7.6; spec 05 §7.6).
 #![cfg(unix)]
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_kt::{
@@ -99,7 +99,9 @@ async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_rol
     .unwrap();
     let supervisor = Supervisor::start_in(
         SupervisorPlan {
-            executable: option_env!("CARGO_BIN_EXE_rtkd").map(std::path::PathBuf::from).unwrap_or_else(|| rtk_testkit::bin_path("rtkd", "rtkd")),
+            executable: option_env!("CARGO_BIN_EXE_rtkd")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| rtk_testkit::bin_path("rtkd", "rtkd")),
             children: vec![ChildSpec {
                 role: ProcessRole::Witness,
                 required: true,

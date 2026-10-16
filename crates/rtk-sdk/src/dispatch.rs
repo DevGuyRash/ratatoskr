@@ -472,7 +472,11 @@ pub(crate) fn retention_gate(
     message: MessageRef,
 ) -> Result<std::result::Result<(), Outcome>> {
     let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
-        return Ok(Err(Outcome::NotVisible));
+        return Ok(Err(match facts::burn_notice(ctx.tx, message.space, message.seq)? {
+            Some(notice) if notice.header_digest == message.header_digest => Outcome::TargetBurned,
+            Some(_) => Outcome::TargetMismatch,
+            None => Outcome::NotVisible,
+        }));
     };
     if held.reference() != message {
         return Ok(Err(Outcome::TargetMismatch));

@@ -630,6 +630,22 @@ impl SenderChain {
     /// Discard covered metadata after storing the all-member proof and compact records.
     /// Later links and the live head are retained; older comparisons require the saved proof.
     pub fn prune(&mut self, proof: &CoveringCheckpoint) -> Result<(), Error> {
+        self.prune_keeping(proof, |_| false)
+    }
+    /// Keep chain metadata for still-live covered messages until they burn. Already compacted
+    /// tombstones lose their digest/ordinal metadata, leaving only the checkpoint and {seq,link}.
+    pub fn prune_tombstones(
+        &mut self,
+        proof: &CoveringCheckpoint,
+        compacted: &BTreeSet<Seq>,
+    ) -> Result<(), Error> {
+        self.prune_keeping(proof, |seq| !compacted.contains(&seq))
+    }
+    fn prune_keeping(
+        &mut self,
+        proof: &CoveringCheckpoint,
+        keep: impl Fn(Seq) -> bool,
+    ) -> Result<(), Error> {
         self.compare_checkpoint_record(&proof.checkpoint)?;
         let head = proof
             .checkpoint
@@ -640,7 +656,8 @@ impl SenderChain {
             .ok_or(Error::Unverifiable(
                 "sender absent from covering checkpoint",
             ))?;
-        self.links.retain(|seq, _| *seq > proof.checkpoint.position);
+        self.links
+            .retain(|seq, _| *seq > proof.checkpoint.position || keep(*seq));
         self.base = Some((proof.checkpoint.position, head));
         self.last_seq = self.last_seq.max(proof.checkpoint.position);
         Ok(())

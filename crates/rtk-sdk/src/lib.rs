@@ -72,8 +72,8 @@ pub mod services {
     pub use rtk_webhooks::http_signatures;
 }
 
-mod admission_key;
 mod acceptance;
+mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
 mod approval;
@@ -88,6 +88,7 @@ mod burn_sync;
 mod ceremony;
 mod chain;
 mod client;
+mod compaction;
 mod conformance;
 mod consent;
 mod delegate;

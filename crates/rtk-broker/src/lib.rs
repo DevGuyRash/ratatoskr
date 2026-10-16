@@ -40,9 +40,9 @@
 //! [`JournalStore`]: rtk_store::JournalStore
 #![forbid(unsafe_code)]
 pub mod audit;
-pub mod witnessing;
 pub mod burn_feed;
 pub mod retention_policy;
+pub mod witnessing;
 
 mod authority;
 pub mod blob;

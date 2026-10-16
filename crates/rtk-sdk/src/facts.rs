@@ -648,6 +648,18 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
     Ok(())
 }
 
+/// Public verification inputs saved only after the required tombstone verifier succeeds.
+/// They preserve the policy and certified keys at the burn, rather than applying a later
+/// legal hold or revocation retroactively to an already committed deletion (§8.3, §8.6).
+#[derive(Serialize, Deserialize)]
+struct CheckedBurnInputs {
+    digest: [u8; 32],
+    annotation: rtk_proto::SignedAnnotation,
+    envelope: rtk_retention::policy::Envelope,
+    devices: Vec<(DeviceId, PrincipalId, VerifyingKey)>,
+    burners: BTreeSet<PrincipalId>,
+}
+
 /// Verify a broker-signed tombstone's authorization (§8.6) against the target's broker
 /// annotation and signed header: the held copy's when this endpoint holds it, otherwise the
 /// annotation the feed carried. The target's author, and holders of `burn` in the space, may
@@ -662,6 +674,46 @@ pub(crate) fn verify_tombstone_with(
     let Some(record) = crate::space::find(ctx.tx, space)? else {
         return Ok(None);
     };
+    let proof_key = seq_key(space, statement.seq);
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.checked-burn-inputs", tombstone)?;
+    if let Some(inputs) = ctx
+        .tx
+        .get::<CheckedBurnInputs>("checked-burn-inputs", &proof_key)?
+        && inputs.digest == digest
+    {
+        let devices = inputs
+            .devices
+            .iter()
+            .map(|(id, principal, key)| {
+                (
+                    *id,
+                    rtk_retention::integrity::DeviceAuthority {
+                        principal: *principal,
+                        key: *key,
+                    },
+                )
+            })
+            .collect();
+        let verified = rtk_retention::integrity::verify_tombstone(
+            tombstone,
+            &rtk_retention::integrity::BurnVerification {
+                broker_key: &ctx.inner.trust.broker,
+                devices: &devices,
+                annotation: &inputs.annotation,
+                envelope: &inputs.envelope,
+                effective_burn: &statement.signed_header.statement.burn_class,
+                recipient_endpoints: &BTreeSet::new(),
+                receipts: &[],
+                authorized_burners: &inputs.burners,
+                own_copy_principal: None,
+                secret_body: None,
+                request_closure: None,
+                state_messages: &[],
+                authorized_space_close: None,
+            },
+        )?;
+        return Ok(Some(verified));
+    }
     let held = crate::receive::message(ctx.tx, space, statement.seq)?
         .filter(|held| held.header == statement.signed_header);
     let annotation = match (&held, annotation) {
@@ -705,9 +757,35 @@ pub(crate) fn verify_tombstone_with(
         state_messages: &[],
         authorized_space_close: None,
     };
-    Ok(Some(rtk_retention::integrity::verify_tombstone(
-        tombstone, &context,
-    )?))
+    let verified = rtk_retention::integrity::verify_tombstone(tombstone, &context)?;
+    let mut needed = BTreeSet::from([statement.signed_header.statement.sender_device]);
+    if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization {
+        needed.insert(request.statement.requester);
+    }
+    let devices: Vec<_> = needed
+        .into_iter()
+        .filter_map(|id| {
+            roster
+                .get(&id)
+                .map(|device| (id, device.principal, device.key))
+        })
+        .collect();
+    let checked_burners = devices
+        .iter()
+        .filter_map(|(_, principal, _)| burners.contains(principal).then_some(*principal))
+        .collect();
+    ctx.tx.put(
+        "checked-burn-inputs",
+        &proof_key,
+        &CheckedBurnInputs {
+            digest,
+            annotation,
+            envelope,
+            devices,
+            burners: checked_burners,
+        },
+    )?;
+    Ok(Some(verified))
 }
 
 fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {

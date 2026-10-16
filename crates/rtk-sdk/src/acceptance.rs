@@ -26,22 +26,52 @@ pub struct AcceptanceView {
     pub dispute_closed: bool,
 }
 
-fn lifecycle(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<RequestLifecycle> {
-    let held = crate::request::require(ctx.tx, space, request)?;
-    let at = held.annotation.statement.delivered_at;
-    let mut lifecycle = RequestLifecycle::submit(request, Generation(1), at, held.deadline)?;
-    if let Some((_, result)) = held.result {
-        let result = crate::receive::message(ctx.tx, space, result.seq)?
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-        lifecycle.apply(
-            LifecycleEvent::OperationalClose {
-                reason: CloseReason::Completed,
-                at: result.annotation.statement.delivered_at,
-            },
-            Ok(()),
-        )?;
+#[derive(Clone, Serialize, Deserialize)]
+struct LifecycleInputs {
+    submitted: Timestamp,
+    deadline: Timestamp,
+    closed: Option<Timestamp>,
+}
+impl LifecycleInputs {
+    fn build(&self, request: RequestId) -> Result<RequestLifecycle> {
+        let mut lifecycle =
+            RequestLifecycle::submit(request, Generation(1), self.submitted, self.deadline)?;
+        if let Some(at) = self.closed {
+            lifecycle.apply(
+                LifecycleEvent::OperationalClose {
+                    reason: CloseReason::Completed,
+                    at,
+                },
+                Ok(()),
+            )?;
+        }
+        Ok(lifecycle)
     }
-    Ok(lifecycle)
+}
+#[derive(Serialize, Deserialize)]
+struct Accepted {
+    signed: Signed<AcceptanceStatement>,
+    signer: rtk_crypto::VerifyingKey,
+    at: Timestamp,
+    lifecycle: LifecycleInputs,
+}
+fn lifecycle_inputs(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<LifecycleInputs> {
+    let held = crate::request::require(ctx.tx, space, request)?;
+    let closed = match held.result {
+        Some((_, result)) => Some(
+            crate::receive::message(ctx.tx, space, result.seq)?
+                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
+                .annotation
+                .statement
+                .delivered_at,
+        ),
+        None => None,
+    };
+    Ok(LifecycleInputs {
+        submitted: held.annotation.statement.delivered_at,
+        deadline: held.deadline,
+        closed,
+    })
 }
 
 pub(crate) fn receive(
@@ -69,7 +99,8 @@ pub(crate) fn receive(
     } else {
         BTreeSet::new()
     };
-    let mut lifecycle = lifecycle(ctx, space, request)?;
+    let inputs = lifecycle_inputs(ctx, space, request)?;
+    let mut lifecycle = inputs.build(request)?;
     lifecycle.accept(
         signed.clone(),
         &key,
@@ -78,18 +109,20 @@ pub(crate) fn receive(
         carrier.annotation.statement.delivered_at,
     )?;
     let storage_key = crate::request::key(space, request);
-    if let Some(old) = ctx
-        .tx
-        .get::<(Signed<AcceptanceStatement>, Timestamp)>(ACCEPTED, &storage_key)?
-    {
-        if old.0 != signed {
+    if let Some(old) = ctx.tx.get::<Accepted>(ACCEPTED, &storage_key)? {
+        if old.signed != signed {
             return Err(Outcome::CasConflict.into());
         }
     } else {
         ctx.tx.put(
             ACCEPTED,
             &storage_key,
-            &(signed, carrier.annotation.statement.delivered_at),
+            &Accepted {
+                signed,
+                signer: key,
+                at: carrier.annotation.statement.delivered_at,
+                lifecycle: inputs,
+            },
         )?;
     }
     Ok(())
@@ -112,7 +145,7 @@ impl Endpoint {
                 } else {
                     BTreeSet::new()
                 };
-            let mut lifecycle = lifecycle(ctx, space, request)?;
+            let mut lifecycle = lifecycle_inputs(ctx, space, request)?.build(request)?;
             let acceptance = Signed::sign(
                 AcceptanceStatement {
                     request,
@@ -151,32 +184,20 @@ impl Endpoint {
         request: RequestId,
     ) -> Result<Option<AcceptanceView>> {
         self.run(move |ctx| {
-            let Some((signed, accepted_at)) =
-                ctx.tx.get::<(Signed<AcceptanceStatement>, Timestamp)>(
-                    ACCEPTED,
-                    &crate::request::key(space, request),
-                )?
+            let Some(accepted) = ctx
+                .tx
+                .get::<Accepted>(ACCEPTED, &crate::request::key(space, request))?
             else {
                 return Ok(None);
             };
-            let mut lifecycle = lifecycle(ctx, space, request)?;
-            let facts = crate::facts::load(ctx.tx, signed.statement.authority)?
-                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-            let device = facts
-                .chain
-                .iter()
-                .find(|entry| {
-                    signed
-                        .verify(&entry.certificate.statement.device_key)
-                        .is_ok()
-                })
-                .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
+            let signed = accepted.signed;
+            let mut lifecycle = accepted.lifecycle.build(request)?;
             lifecycle.accept(
                 signed.clone(),
-                &device.certificate.statement.device_key,
+                &accepted.signer,
                 signed.statement.authority,
                 &BTreeSet::from([signed.statement.authority]),
-                accepted_at,
+                accepted.at,
             )?;
             let closed = lifecycle.tick(ctx.now)? == RequestState::DisputeClosed;
             let mut evidence = Vec::new();
