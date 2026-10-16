@@ -1,3 +1,4 @@
+//! Authenticated explain traces and read-only preflight assembly (PRD §21.1, §21.5).
 use super::*;
 
 use rtk_proto::Payload;
@@ -99,16 +100,34 @@ async fn preflight(
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
     let action = input.action.clone();
+    let cached = rtk_api::dto::PreflightRequest {
+        cached_only: true,
+        ..input.clone()
+    };
     let mut value = if matches!(action, rtk_api::dto::PreflightAction::Send(_)) {
-        preflight_endpoint(operation, input.clone(), endpoint.endpoint()).await?
+        preflight_endpoint(operation, cached, endpoint.endpoint()).await?
     } else {
-        preflight_other(operation, input.clone(), context).await?
+        preflight_other(operation, cached, context).await?
     };
     if !input.cached_only
         && let Some(space) = preflight_space(&action)
     {
-        let client = endpoint.sequencer().await?;
-        let observed = authority_pages(&client, rtk_proto::Scope::Space(space)).await?;
+        let observed = match endpoint.sequencer().await {
+            Ok(client) => authority_pages(&client, rtk_proto::Scope::Space(space)).await,
+            Err(error) => Err(error),
+        };
+        let observed = match observed {
+            Ok(observed) => observed,
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::TargetUnavailable | Outcome::JournalUnavailable | Outcome::TimedOut
+                ) =>
+            {
+                return Ok(value);
+            }
+            Err(error) => return Err(error),
+        };
         if value["reply"]["status"] == "completed" || value["reply"]["result"].is_object() {
             let snapshot = value["reply"]["result"]["snapshot"].clone();
             let heads = observed.iter().map(|entry| entry.0).collect::<Vec<_>>();
@@ -225,6 +244,20 @@ async fn explain(
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     let target = input.target.clone();
+    let evidence = if let rtk_api::dto::ExplainTarget::Request(request) = &target {
+        let message = endpoint
+            .request_trace_message(*request)
+            .await
+            .map_err(domain)?;
+        // Check caller visibility before fetching a space's execution evidence. The local
+        // attempt log belongs to the executor; every reader needs the journal's current head,
+        // including readers who cached an earlier attempt without its eventual outcome.
+        endpoint.message_trace(message).await.map_err(domain)?;
+        let client = runtime.sequencer().await?;
+        Some(read_execution_evidence(endpoint, &client, message.space, *request).await?)
+    } else {
+        None
+    };
     let mut value = match &target {
         rtk_api::dto::ExplainTarget::Bridge(_) => {
             return crate::api::reported(
@@ -474,7 +507,7 @@ async fn explain(
             }
             crate::api::completed(operation, result)?
         }
-        _ => explain_endpoint(operation, input.clone(), endpoint).await?,
+        _ => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
     };
     let space = match target {
         rtk_api::dto::ExplainTarget::Message(message)
@@ -507,6 +540,97 @@ async fn explain(
         value["reply"]["result"]["mermaid"] = Value::String(diagram);
     }
     Ok(value)
+}
+
+#[derive(Default)]
+struct ExecutionEvidence {
+    attempts: Vec<rtk_proto::Signed<rtk_proto::AttemptRecord>>,
+    outcomes: std::collections::BTreeMap<
+        rtk_types::AttemptId,
+        rtk_proto::Signed<rtk_proto::OutcomeRecord>,
+    >,
+}
+
+/// Gather a request's records through the SDK's authenticated, bounded journal replay
+/// (PRD §10.3, §19, §21.1). Only the SDK verifies and applies execution-evidence records.
+async fn read_execution_evidence(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    request: rtk_types::RequestId,
+) -> Result<ExecutionEvidence> {
+    let nonce = endpoint
+        .begin_evidence_replay(space)
+        .await
+        .map_err(domain)?;
+    let mut after = 0;
+    let mut evidence = ExecutionEvidence::default();
+    loop {
+        let frame = client
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| Error::malformed("evidence capability"))?,
+                "endpoint.evidence".into(),
+                rtk_broker::endpoint_evidence::SyncRequest {
+                    space,
+                    nonce,
+                    after,
+                },
+            )
+            .await
+            .map_err(domain)?;
+        let page: rtk_broker::endpoint_evidence::EvidencePage = rtk_codec::from_slice(&frame.body)
+            .map_err(|_| Error::malformed("execution evidence page"))?;
+        // These records remain private to this read until the SDK authenticates the complete
+        // replay below. The broker owns decoding; the SDK owns chain and signer verification.
+        for entry in &page.entries {
+            match rtk_broker::endpoint_evidence::evidence_event(entry).map_err(domain)? {
+                Some(rtk_proto::EvidenceEvent::Attempt(attempt))
+                    if attempt.record().statement.request_id == request =>
+                {
+                    evidence.attempts.push(attempt.record().clone());
+                }
+                Some(rtk_proto::EvidenceEvent::Outcome(outcome))
+                    if outcome.statement.request_id == request =>
+                {
+                    evidence
+                        .outcomes
+                        .insert(outcome.statement.attempt_id, outcome);
+                }
+                _ => {}
+            }
+        }
+        let proof: rtk_proto::Signed<rtk_sdk::EvidenceHead> = rtk_codec::from_slice(
+            &rtk_codec::to_vec(&page.head)
+                .map_err(|_| Error::malformed("execution evidence head"))?,
+        )
+        .map_err(|_| Error::malformed("execution evidence head"))?;
+        if proof.statement.space != space || proof.statement.nonce != nonce {
+            return Err(Error::refused(
+                Outcome::SignatureInvalid,
+                "evidence challenge",
+            ));
+        }
+        let head = endpoint
+            .replay_evidence(space, page.entries)
+            .await
+            .map_err(domain)?;
+        if head.position == proof.statement.head.position {
+            endpoint
+                .finish_evidence_replay(proof, None)
+                .await
+                .map_err(domain)?;
+            return Ok(evidence);
+        }
+        if head.position <= after {
+            return Err(Error::refused(
+                Outcome::JournalUnavailable,
+                "evidence cursor",
+            ));
+        }
+        after = head.position;
+    }
 }
 fn registration_report(revoked: bool) -> rtk_explain::explain::RegistrationReport {
     rtk_explain::explain::RegistrationReport {
@@ -564,6 +688,7 @@ async fn explain_endpoint(
     operation: OperationId,
     input: rtk_api::dto::ExplainRequest,
     endpoint: &rtk_sdk::Endpoint,
+    evidence: Option<ExecutionEvidence>,
 ) -> Result<Value> {
     if operation != OperationId::Explain {
         return Err(Error::malformed("explain operation"));
@@ -752,22 +877,10 @@ async fn explain_endpoint(
         _ => return Err(Error::refused(Outcome::NotFound, "explain target")),
     };
     let trace = endpoint.message_trace(message).await.map_err(domain)?;
-    let attempt_records = if let Some(request) = request_target {
-        rtk_sdk::EffectRunner::new(endpoint.clone())
-            .attempt_records(message.space, request)
-            .await
-            .map_err(domain)?
-    } else {
-        Vec::new()
-    };
-    let outcome_records = if let Some(request) = request_target {
-        rtk_sdk::EffectRunner::new(endpoint.clone())
-            .outcome_records(message.space, request)
-            .await
-            .map_err(domain)?
-    } else {
-        Vec::new()
-    };
+    let ExecutionEvidence {
+        attempts: attempt_records,
+        outcomes: outcome_records,
+    } = evidence.unwrap_or_default();
     let entry = &trace.entry;
     let mut lifecycle = vec![rtk_api::dto::TraceStep {
         stage: rtk_api::dto::TraceStage::Sequenced,
@@ -854,7 +967,7 @@ async fn explain_endpoint(
         })
         .collect::<Result<Vec<_>>>()?;
     let outcomes = outcome_records
-        .iter()
+        .values()
         .map(|record| {
             rtk_api::dto::Rce::new(&record.statement)
                 .map_err(|_| Error::malformed("outcome record"))
@@ -1210,7 +1323,7 @@ async fn preflight_other(
                 operation,
                 Outcome::CapabilityAbsent,
                 None,
-                Some("hybrid HPKE unavailable in this build (PRD §7.6)"),
+                Some("hybrid HPKE unavailable in this build (PRD §7.2)"),
             );
         }
         let preview = document.preview();
@@ -1298,6 +1411,14 @@ async fn preflight_other(
             )
         }
         PreflightAction::Notify(notify) => {
+            if !super::notify::notify_milestone_present(notify.platform) {
+                return crate::api::reported(
+                    operation,
+                    Outcome::CapabilityAbsent,
+                    None,
+                    Some("notify platform milestone absent (PRD §25 E3)"),
+                );
+            }
             for destination in &notify.destinations {
                 endpoint
                     .check_notify_registration(
@@ -1306,14 +1427,6 @@ async fn preflight_other(
                     )
                     .await
                     .map_err(domain)?;
-            }
-            if !super::notify::notify_milestone_present(notify.platform) {
-                return crate::api::reported(
-                    operation,
-                    Outcome::CapabilityAbsent,
-                    None,
-                    Some("notify platform milestone absent (PRD §25 E3)"),
-                );
             }
             registration = Some(RegistrationPrediction { level: None, kind: Some(RegistrationKind::Notify), mode: Some(RegistrationMode::Notify(notify.cadence.clone())), readers: vec![me],
                 disclosure: "recipient-owned fixed schema activity notices; mention and reply opt-ins derive events from sealed content".into(), withheld_authors: vec![], forbidding_rule: None });
