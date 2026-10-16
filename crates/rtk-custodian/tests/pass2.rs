@@ -698,19 +698,26 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
             .unwrap();
     });
     let clock = env.clock.clone();
+    let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = emitted.clone();
     tasks.spawn(async move {
         use rtk_env::Clock;
         while let Some(job) = pending.recv().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(job.content_digest, rtk_crypto::sha256(&job.content));
             let permit = if job.credential_required {
-                let content = job.request.encode().unwrap();
-                let arguments = content_params(&content, &[]);
+                // The gate signs the digest only; the session adds the content in custody.
+                let arguments = params(&[(
+                    "content_sha256",
+                    text(&data_encoding::HEXLOWER.encode(&job.content_digest)),
+                )]);
                 let mut call = cell.call(
                     &creator,
                     &p,
                     &clause.name,
                     &arguments,
                     effect(),
-                    Some(&content),
+                    None,
                     clock.now(),
                 );
                 call.facts.grant = Some(facts.clone());
@@ -772,6 +779,21 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         assert!(String::from_utf8(body).unwrap().contains("secret:"));
         assert!(!headers.iter().any(|(_, v)| v.contains(&value)));
     }
+    assert_eq!(fake.seen().len(), 3);
+    // A request carrying the value (here recovered by the tool, in a header of its own) is
+    // refused in custody: nothing of it reaches the gate or the destination.
+    let before = emitted.load(std::sync::atomic::Ordering::SeqCst);
+    let returned = http::Request::builder()
+        .method("GET")
+        .uri("/api/final")
+        .header("host", fake.origin.strip_prefix("https://").unwrap())
+        .header("authorization", format!("Bearer {}", info.placeholder))
+        .header("x-returned", data_encoding::BASE64.encode(value.as_bytes()))
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    client.ready().await.unwrap();
+    assert_eq!(client.send_request(returned).await.unwrap().status(), 403);
+    assert_eq!(emitted.load(std::sync::atomic::Ordering::SeqCst), before);
     assert_eq!(fake.seen().len(), 3);
     let mut public_client = proxy_client(&info, &public.origin, &mut tasks).await;
     let (status, _, body) = proxy_get(

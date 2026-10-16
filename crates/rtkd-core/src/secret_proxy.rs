@@ -7,7 +7,7 @@ use rtk_crypto::VerifyingKey;
 use rtk_custodian::{
     Custodian, UseLedgerEntry,
     protocol::{UseAnswer, UseCall},
-    sidecar::{EgressProxy, HttpUse, ProxyInfo, ProxyPermit, authorization_channel},
+    sidecar::{EgressProxy, ProxyInfo, ProxyPermit, authorization_channel},
 };
 use rtk_ipc::{ClientToken, TokenRegistry, UnixPeerListener};
 use rtk_proto::Signed;
@@ -25,12 +25,13 @@ pub(crate) struct ProxyRequest {
     pub cell_key: VerifyingKey,
     pub expires: Timestamp,
 }
+/// A tool request awaiting the gate's decision. The request itself stays in custody (§17.5):
+/// the gate learns its origin and the digest of the use's content, which it signs into the
+/// passport and journals.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ProxyUse {
-    pub request: HttpUse,
-    /// The use's exact content, as the custodian's session will check it.
-    #[serde(with = "serde_bytes")]
-    pub content: Vec<u8>,
+    pub origin: String,
+    pub content_digest: [u8; 32],
     pub credential_required: bool,
 }
 /// The tool's stdout and stderr as its session scrubbed them, and the use-ledger record of an
@@ -46,10 +47,12 @@ pub(crate) struct ScrubbedOutput {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ProxyEvent {
     Use(ProxyUse),
-    Output(std::result::Result<ScrubbedOutput, Outcome>),
+    Output(Box<std::result::Result<ScrubbedOutput, Outcome>>),
 }
 #[derive(Serialize, Deserialize)]
 enum Decision {
+    /// Run a sequenced use's checks for this exact pending request, performing nothing.
+    Preflight(Box<UseCall>),
     Permit(Box<UseCall>),
     Refuse(Outcome),
 }
@@ -134,6 +137,14 @@ impl ProxyConnection {
         write(&mut stream, &Decision::Permit(Box::new(call))).await?;
         read(&mut stream).await
     }
+    /// A sequenced use's reserve preflight for the pending request, whose content only the
+    /// custodian's session holds: `None` when this use's winner is already held in custody.
+    pub async fn preflight(&self, call: UseCall) -> Result<Option<UseAnswer>> {
+        let mut stream = self.stream.lock().await;
+        write(&mut stream, &Decision::Preflight(Box::new(call))).await?;
+        let answer: std::result::Result<Option<UseAnswer>, Outcome> = read(&mut stream).await?;
+        answer.map_err(|outcome| Error::refused(outcome, "sequenced use preflight"))
+    }
     pub async fn refuse(&self, outcome: Outcome) -> Result<()> {
         write(&mut *self.stream.lock().await, &Decision::Refuse(outcome)).await
     }
@@ -184,6 +195,7 @@ impl ProxyServer {
             .map_err(|_| Error::refused(Outcome::Failed, "proxy descriptor task"))??;
             let mut stream = UnixStream::from_std(std_stream)?;
             let (send, mut requests) = authorization_channel();
+            let custodian = self.custodian.clone();
             let proxy = EgressProxy::new(
                 self.custodian,
                 tokio::net::TcpListener::from_std(listener)?,
@@ -221,14 +233,14 @@ impl ProxyServer {
                 let pending = tokio::select! {
                     result = &mut serve => { result.map_err(super::custody::domain)?; break; },
                     collected = &mut collecting => {
-                        let event = ProxyEvent::Output(
+                        let event = ProxyEvent::Output(Box::new(
                             collected
                                 .map(|collected| ScrubbedOutput {
                                     output: collected.output,
                                     echo: collected.echo,
                                 })
                                 .map_err(|error| error.outcome),
-                        );
+                        ));
                         write(&mut stream, &event).await?;
                         break;
                     },
@@ -237,19 +249,42 @@ impl ProxyServer {
                 write(
                     &mut stream,
                     &ProxyEvent::Use(ProxyUse {
-                        request: pending.request,
-                        content: pending.content,
+                        origin: pending.origin.clone(),
+                        content_digest: pending.content_digest,
                         credential_required: pending.credential_required,
                     }),
                 )
                 .await?;
-                match read(&mut stream).await? {
-                    Decision::Refuse(outcome) => {
+                // Preflights for this request run here, where its content is; then its one
+                // decision follows.
+                let decision = loop {
+                    match read(&mut stream).await? {
+                        Decision::Preflight(mut call) => {
+                            let answer = if pending.credential_required
+                                && call.passport.statement.use_name == pending.use_name
+                                && call.content.is_none()
+                            {
+                                call.content = Some(pending.content.clone().into());
+                                custodian
+                                    .preflight_reserve(*call)
+                                    .await
+                                    .map_err(|error| error.outcome)
+                            } else {
+                                Err(Outcome::HeaderMismatch)
+                            };
+                            write(&mut stream, &answer).await?;
+                        }
+                        Decision::Refuse(outcome) => break Err(outcome),
+                        Decision::Permit(call) => break Ok(call),
+                    }
+                };
+                match decision {
+                    Err(outcome) => {
                         let _ = pending
                             .authorize
                             .send(Err(rtk_custodian::Error::from(outcome)));
                     }
-                    Decision::Permit(call) => {
+                    Ok(call) => {
                         let _ = pending.authorize.send(Ok(ProxyPermit::Credential(call)));
                         let answer = tokio::time::timeout(WAIT, pending.completed)
                             .await

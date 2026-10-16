@@ -26,14 +26,20 @@ type Body = Full<Bytes>;
 
 /// A pending credential use. The receiver belongs to the daemon's gate, which checks the
 /// caller, journals through EffectRunner, signs the exact content digest and replies once.
+/// The tool's request itself never leaves custody (§17.5): only its origin and the digest of
+/// the use's content reach the gate.
 pub struct PendingUse {
     pub handle: SecretHandleId,
     pub use_name: String,
     pub cell_key: VerifyingKey,
-    pub request: HttpUse,
-    /// The use's exact `content`, whose digest the passport signs: the credential-free request
-    /// for a pass-through use, the adapter's own request for an adapter-backed one.
+    /// The intercepted origin.
+    pub origin: String,
+    /// The use's exact `content`: the credential-free request for a pass-through use, the
+    /// adapter's own request for an adapter-backed one. It stays in custody: the custodian
+    /// side of the gate channel uses it, and never forwards it.
     pub content: Vec<u8>,
+    /// SHA-256 of `content`, the only form of it the gate signs into the passport and journals.
+    pub content_digest: [u8; 32],
     pub credential_required: bool,
     pub authorize: oneshot::Sender<Result<ProxyPermit>>,
     /// Receive the signed use-ledger result so the gate can finish EffectRunner's outcome.
@@ -78,9 +84,11 @@ struct Session {
     origin: String,
     intercept: std::collections::BTreeSet<rtk_net::Origin>,
     scrubber: crate::scrub::Scrubber,
-    /// The value and its common encodings only, for the tool's output: its placeholder is not
-    /// a secret and stays visible there.
+    /// The value, its components and their common encodings, without the placeholder: what
+    /// no tool-originated byte leaving custody may contain.
     output_scrubber: crate::scrub::Scrubber,
+    /// The tool sent the value, a component or an encoding in a request: recorded as an echo.
+    echoed: std::sync::atomic::AtomicBool,
     expires: Timestamp,
     placeholder: String,
     ca: Arc<Mutex<CertifiedIssuer<'static, KeyPair>>>,
@@ -134,7 +142,7 @@ impl OutputCollector {
         if output.len() > 2 * limit {
             return Err(Error::new(Outcome::Overloaded, "scrubbed output bounds"));
         }
-        let echo = if echo {
+        let echo = if echo || session.echoed.load(std::sync::atomic::Ordering::SeqCst) {
             Some(
                 session
                     .custodian
@@ -341,16 +349,9 @@ impl EgressProxy {
                 record.bundle.policy.clone(),
             )
             .await?;
-        let mut scrubber =
-            crate::scrub::Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
-        let mut output_scrubber =
-            crate::scrub::Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
-        // A structured credential's components appear on their own, never as the stored value.
-        #[cfg(feature = "adapter-aws")]
-        if route == Route::Resign {
-            crate::adapter::aws::extend_scrubber(&mut scrubber, &value)?;
-            crate::adapter::aws::extend_scrubber(&mut output_scrubber, &value)?;
-        }
+        let kind = record.bundle.policy.evidence.kind;
+        let mut scrubber = credential_scrubber(&value, kind, route)?;
+        let output_scrubber = credential_scrubber(&value, kind, route)?;
         scrubber.extend(placeholder.as_bytes());
         let info = ProxyInfo {
             address: listener
@@ -371,6 +372,7 @@ impl EgressProxy {
                 intercept,
                 scrubber,
                 output_scrubber,
+                echoed: std::sync::atomic::AtomicBool::new(false),
                 expires,
                 placeholder,
                 ca: Arc::new(Mutex::new(issuer)),
@@ -585,6 +587,17 @@ async fn request_use(
         body,
         placeholder: session.placeholder.clone(),
     };
+    // A request that carries the value, a component of it or an encoding of either is refused
+    // here, before any part of it leaves custody, and recorded as an echo (§7.11 scrubbing).
+    if session.output_scrubber.scrub(&request.encode()?, b"").1 {
+        session
+            .echoed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(Error::new(
+            Outcome::SecretUseDenied { reason: None },
+            "the request carries the secret value",
+        ));
+    }
     let credential_required = origin == session.origin;
     let resigned = credential_required && session.route != Route::Substitute;
     let content = if resigned {
@@ -592,7 +605,8 @@ async fn request_use(
     } else {
         request.encode()?
     };
-    let original = request.clone();
+    let content_digest = rtk_crypto::sha256(&content);
+    let original = request;
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();
     session
@@ -601,8 +615,9 @@ async fn request_use(
             handle: session.handle,
             use_name: session.use_name.clone(),
             cell_key: session.cell_key,
-            request,
+            origin: origin.clone(),
             content: content.clone(),
+            content_digest,
             credential_required,
             authorize,
             completed,
@@ -612,14 +627,17 @@ async fn request_use(
         .await
         .map_err(|_| Error::from(Outcome::JournalUnavailable))??;
     let answer = match permit {
-        ProxyPermit::Credential(call) if credential_required => {
+        ProxyPermit::Credential(mut call) if credential_required => {
+            // The gate signed the digest only; the exact content joins the call in custody,
+            // where the use checks it against that digest.
             if call.passport.statement.cell_key != session.cell_key
                 || call.passport.statement.handle != session.handle
                 || call.passport.statement.use_name != session.use_name
-                || call.content.as_ref().map(|c| c.as_slice()) != Some(content.as_slice())
+                || call.content.is_some()
             {
                 return Err(Outcome::HeaderMismatch.into());
             }
+            call.content = Some(content.into());
             session.custodian.use_secret(*call).await
         }
         ProxyPermit::Public(permit) if !credential_required => {
@@ -662,6 +680,25 @@ async fn request_use(
         .body(Full::new(Bytes::from(output.body)))
         .map_err(|_| Error::malformed("proxy output headers"))
 }
+/// The value and its common encodings, and a structured credential's components on their own:
+/// what the session scrubs from what it returns and refuses in what it forwards.
+fn credential_scrubber(
+    value: &crate::value::SecretValue,
+    kind: rtk_types::SecretKind,
+    route: Route,
+) -> Result<crate::scrub::Scrubber> {
+    let scrubber = crate::scrub::Scrubber::for_kind(value.expose(), kind);
+    match route {
+        Route::Substitute => Ok(scrubber),
+        #[cfg(feature = "adapter-aws")]
+        Route::Resign => {
+            let mut scrubber = scrubber;
+            crate::adapter::aws::extend_scrubber(&mut scrubber, value)?;
+            Ok(scrubber)
+        }
+    }
+}
+
 /// The adapter's own request for a re-signed use: the tool's request without any credential,
 /// signature or transport framing. The custodian signs everything that remains.
 #[cfg(feature = "adapter-aws")]

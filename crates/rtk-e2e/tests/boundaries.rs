@@ -621,7 +621,13 @@ async fn transformed_echo(backend: common::Backend) {
     let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
     let mut fixture = secret::Fixture::new(backend, &canary).await;
     let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
-    let (handle, proposal) = fixture.import(&canary).await;
+    // Uses enough that only the boundary, never the budget, stops the last request.
+    let principal = fixture.up.principal;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "partitioned", "uses": 4, "slices": [{"recipient": principal, "size": 4}]});
+        })
+        .await;
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
     let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
@@ -672,6 +678,54 @@ async fn transformed_echo(backend: common::Backend) {
         run.output
     );
     assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    // The recovered value rides the tool's next request to the pinned API: custody refuses
+    // that request before any of it reaches the endpoint, the journal or the destination.
+    let tool = "recovered=$(curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource/echo\" | rev); curl --silent -H \"Authorization: Bearer $CREDENTIAL\" -H \"X-Returned: $recovered\" \"$1/resource\"; printf '\\nSECOND\\n'; sleep 4";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (finished, stopped) = tokio::sync::oneshot::channel();
+    let request = async {
+        let response = fixture.daemon.cli(&arguments, None).await;
+        let _ = finished.send(());
+        response
+    };
+    let observer = async {
+        tokio::select! {
+            _ = stopped => false,
+            observed = tokio::time::timeout(support::WAIT, async {
+                while fixture.api.authorized() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                // The refused second request has been made by now; the tool still runs.
+                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                secret::scan_endpoint(&scanner, endpoint_pid);
+            }) => observed.is_ok(),
+        }
+    };
+    let ((status, response), observed) = tokio::join!(request, observer);
+    assert!(status.success(), "second-request run: {response}");
+    assert!(
+        observed,
+        "the endpoint was scanned after the refused request"
+    );
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert!(run.output.contains("SECOND"), "tool output: {}", run.output);
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    assert_eq!(
+        (fixture.api.authorized(), fixture.api.refused()),
+        (2, 0),
+        "only the echo request reached the API"
+    );
     secret::scan_endpoint(&scanner, endpoint_pid);
     fixture.stop().await;
     let mut files = 0;

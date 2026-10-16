@@ -73,7 +73,7 @@ mod implementation {
             AcceptFacts, GateAnswer, GateCall, GateFacts, ReserveProgress, ReserveProofBody,
             ReserveProofItem, UseAnswer, UseCall,
         },
-        sidecar::{HttpOutput, HttpUse},
+        sidecar::HttpOutput,
     };
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
     use rtk_sdk::{
@@ -121,7 +121,7 @@ mod implementation {
             &self,
             request: RequestId,
             effect: UseEffect,
-            content: Option<Vec<u8>>,
+            content_digest: Option<[u8; 32]>,
         ) -> Result<UseCall> {
             if self
                 .endpoint
@@ -142,11 +142,8 @@ mod implementation {
             let mut nonce = [0; 32];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
             let mut parameters = self.parameters.clone();
-            if let Some(content) = &content {
-                parameters.insert(
-                    "content_sha256".to_owned(),
-                    Parameter::Text(hex(&rtk_crypto::sha256(content))),
-                );
+            if let Some(digest) = &content_digest {
+                parameters.insert("content_sha256".to_owned(), Parameter::Text(hex(digest)));
             }
             let passport = Signed::sign(
                 UseRequest {
@@ -189,7 +186,8 @@ mod implementation {
                         .find(|grant| grant.grant.statement.use_name == self.clause.name)
                         .cloned(),
                 },
-                content: content.map(Into::into),
+                // The content stays with the custodian's session, which adds it in custody.
+                content: None,
                 register: None,
             })
         }
@@ -211,21 +209,15 @@ mod implementation {
         async fn reserve(
             &self,
             call: &UseCall,
+            proxy: &ProxyConnection,
             client: &rtk_sdk::BrokerClient,
         ) -> Result<Option<UseAnswer>> {
-            match self
-                .peer
-                .gate(GateCall::PreflightReserve(Box::new(call.clone())))
-                .await?
-            {
+            // The preflight runs in the custodian's session, which alone holds the request.
+            match proxy.preflight(call.clone()).await? {
                 // This use's winner, or its bound attempt, is already held in custody.
-                GateAnswer::Done => return Ok(None),
-                GateAnswer::Use(answer) if answer.reserve.is_none() => return Ok(Some(answer)),
-                GateAnswer::Use(_) => {}
-                GateAnswer::Refused(outcome) => {
-                    return Err(Error::refused(outcome, "sequenced use preflight"));
-                }
-                _ => return Err(Error::malformed("sequenced use preflight")),
+                None => return Ok(None),
+                Some(answer) if answer.reserve.is_none() => return Ok(Some(answer)),
+                Some(_) => {}
             }
             let passport = &call.passport;
             let mut progress = match self
@@ -408,7 +400,9 @@ mod implementation {
     struct ProxyEffect<'a> {
         binding: &'a Binding,
         proxy: ProxyConnection,
-        content: Option<Vec<u8>>,
+        /// SHA-256 of the use's content, which stays in custody; it is also the journaled
+        /// request's arguments.
+        content_digest: [u8; 32],
         arguments: Vec<u8>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
@@ -441,7 +435,7 @@ mod implementation {
                 .call(
                     permit.request,
                     permit.custodian_effect(),
-                    self.content.clone(),
+                    Some(self.content_digest),
                 )
                 .await
             {
@@ -452,7 +446,7 @@ mod implementation {
             // decision: the custodian's use, or this refusal.
             if self.binding.record.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced
             {
-                match self.binding.reserve(&call, self.client).await {
+                match self.binding.reserve(&call, &self.proxy, self.client).await {
                     Ok(None) => {}
                     Ok(Some(answer)) => return self.refused_use(answer).await,
                     Err(error) => return self.not_sent(error).await,
@@ -531,21 +525,22 @@ mod implementation {
     async fn execute_request(
         binding: &Binding,
         proxy: ProxyConnection,
-        request: HttpUse,
-        content: Vec<u8>,
+        request: crate::secret_proxy::ProxyUse,
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
+        // The journal holds the digest of the use's content, never the request (§7.11 step 4).
+        let arguments = request.content_digest.to_vec();
         let system = ProxyEffect {
             binding,
             proxy: proxy.clone(),
-            arguments: content.clone(),
-            content: Some(content.clone()),
+            content_digest: request.content_digest,
+            arguments: arguments.clone(),
             target: request.origin,
             client,
             decided: AtomicBool::new(false),
             refused: Mutex::new(None),
         };
-        let result = Box::pin(perform_request(binding, &system, content, client)).await;
+        let result = Box::pin(perform_request(binding, &system, arguments, client)).await;
         if let Err(error) = &result
             && !system.decided.load(Ordering::SeqCst)
         {
@@ -824,11 +819,11 @@ mod implementation {
                     event = &mut pending => match event.map_err(|_| Error::refused(Outcome::Failed, "proxy event task"))?? {
                         ProxyEvent::Use(ready) => {
                             if !ready.credential_required { proxy.refuse(Outcome::SecretUseDenied { reason: None }).await?; }
-                            else { Box::pin(execute_request(&binding, proxy.clone(), ready.request, ready.content, &client)).await?; }
+                            else { Box::pin(execute_request(&binding, proxy.clone(), ready, &client)).await?; }
                             pending = next_event(proxy.clone());
                         }
                         ProxyEvent::Output(scrubbed) => {
-                            let scrubbed = scrubbed.map_err(|outcome| Error::refused(outcome, "tool output"))?;
+                            let scrubbed = (*scrubbed).map_err(|outcome| Error::refused(outcome, "tool output"))?;
                             if let Some(ledger) = scrubbed.echo { binding.ledger(ledger, &client).await?; }
                             break scrubbed.output;
                         }
