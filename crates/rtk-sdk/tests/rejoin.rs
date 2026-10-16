@@ -9,8 +9,117 @@ mod common;
 
 use common::{Member, WAIT, direct_space, eventually, introduce};
 use rtk_proto::{DispatchPayload, HeaderBurnClass, Payload, PrincipalKind, TextPayload};
-use rtk_sdk::{BrokerClient, Compose, InboxState, SdkError, SpaceState, StartupState};
+use rtk_sdk::{BrokerClient, Compose, InboxState, SdkError, SpaceKind, SpaceState, StartupState};
 use rtk_types::{BurnClass, BurnTrigger, HasOutcome, Outcome};
+
+/// PRD §4.6: a queued normal write must not mix an old local generation with a new
+/// hardware counter during startup comparison. The one-worker pool fixes the ordering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_comparison_and_a_queued_normal_write_use_one_local_snapshot() {
+    use rtk_env::Clock;
+    use std::{
+        num::NonZeroUsize,
+        sync::{Arc, Mutex},
+    };
+    struct Gate {
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    }
+    struct GatedClock {
+        now: rtk_env::ManualClock,
+        gate: Mutex<Option<Gate>>,
+    }
+    impl Clock for GatedClock {
+        fn now(&self) -> rtk_types::Timestamp {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.entered.send(()).unwrap();
+                gate.resume
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .unwrap();
+            }
+            self.now.now()
+        }
+    }
+    let clock = Arc::new(GatedClock {
+        now: rtk_env::ManualClock::new(rtk_env::SystemClock.now()),
+        gate: Mutex::new(None),
+    });
+    let mut pki = common::Pki::new(clock.clone());
+    pki.pool = Arc::new(
+        rtk_crypto::ComputePool::new(
+            NonZeroUsize::new(1).unwrap(),
+            NonZeroUsize::new(512).unwrap(),
+        )
+        .unwrap(),
+    );
+    let member = Member::enroll(&pki, 3973, PrincipalKind::Human).await;
+    let broker = pki.sqlite_broker();
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let outbox = member
+        .endpoint
+        .send_text(space, thread, "concurrent deletion".into())
+        .await
+        .unwrap();
+    client.wait_accepted(outbox, WAIT).await.unwrap();
+    let target = member.endpoint.sent_ref(outbox).await.unwrap();
+    client.close().await;
+    let challenge = member.endpoint.startup_challenge().await.unwrap();
+    let evidence = rtk_proto::Signed::sign(
+        rtk_sdk::StartupEvidence {
+            device: member.device,
+            nonce: challenge.nonce,
+            generation: challenge.local.statement.generation,
+            at: pki.now(),
+            epochs: challenge
+                .local
+                .statement
+                .epochs
+                .into_iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space,
+                    epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *clock.gate.lock().unwrap() = Some(Gate {
+        entered,
+        resume: resumed,
+    });
+    let comparison = member.endpoint.synchronize_startup(evidence, vec![]);
+    tokio::pin!(comparison);
+    assert!(futures::poll!(comparison.as_mut()).is_pending());
+    tokio::time::timeout(WAIT, paused).await.unwrap().unwrap();
+    let mutation = member.endpoint.burn_local(target);
+    tokio::pin!(mutation);
+    assert!(futures::poll!(mutation.as_mut()).is_pending());
+    resume.send(()).unwrap();
+    let (state, burned) = tokio::time::timeout(WAIT, async { tokio::join!(comparison, mutation) })
+        .await
+        .unwrap();
+    assert_eq!(state.unwrap(), StartupState::Normal);
+    burned.unwrap();
+    assert_eq!(
+        member.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+}
 
 #[tokio::test]
 async fn startup_process_child() {

@@ -98,30 +98,31 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Read generation and epochs under the same endpoint transaction as their comparison
+/// (PRD §4.6). A concurrent normal write must not look like a database restore.
+fn local_state(ctx: &mut Ctx<'_>) -> Result<DeviceState> {
+    let mut epochs = Vec::new();
+    for space in crate::space::all(ctx.tx)? {
+        if space.state == crate::SpaceState::Active {
+            let epoch = with_mls_read(ctx, |p, v| {
+                Ok(Group::from_space(space.space).info(p, v)?.epoch)
+            })?;
+            epochs.push((space.space, epoch));
+        }
+    }
+    Ok(DeviceState {
+        device: ctx.inner.device,
+        generation: ctx.local()?.generation,
+        epochs,
+    })
+}
+
 impl Endpoint {
     /// Signed state for the broker's monotonic register. Service assembly registers it with
     /// every accepted send and commit; it contains no secret material.
     pub async fn device_state(&self) -> Result<Signed<DeviceState>> {
-        self.run(|ctx| {
-            let mut epochs = Vec::new();
-            for space in crate::space::all(ctx.tx)? {
-                if space.state == crate::SpaceState::Active {
-                    let epoch = with_mls_read(ctx, |p, v| {
-                        Ok(Group::from_space(space.space).info(p, v)?.epoch)
-                    })?;
-                    epochs.push((space.space, epoch));
-                }
-            }
-            Ok(Signed::sign(
-                DeviceState {
-                    device: ctx.inner.device,
-                    generation: ctx.local()?.generation,
-                    epochs,
-                },
-                ctx.inner.keys.signing(),
-            )?)
-        })
-        .await
+        self.run(|ctx| Ok(Signed::sign(local_state(ctx)?, ctx.inner.keys.signing())?))
+            .await
     }
 
     /// Obtain a new challenge after opening a database. Until its signed response verifies,
@@ -143,8 +144,8 @@ impl Endpoint {
         evidence: Signed<StartupEvidence>,
         peers: Vec<Signed<PeerGeneration>>,
     ) -> Result<StartupState> {
-        let local = self.device_state().await?.statement;
         self.run_changed(move |ctx| {
+            let local = local_state(ctx)?;
             let value = evidence.verify(&ctx.inner.trust.broker)?;
             let nonce: [u8; 32] = ctx
                 .tx
