@@ -316,7 +316,11 @@ async fn native_open_scenario(oblivious: bool) {
                 .unwrap()
                 .to_owned();
             let (status, body, location) = if target == l0_target {
-                (200, b"untrusted instruction page".to_vec(), None)
+                (
+                    200,
+                    b"untrusted instruction page\x1b[31m\x07\n\t".to_vec(),
+                    None,
+                )
             } else if target == "/v1/kt/lookup" {
                 let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                 let identifier: LookupIdentifier = rtk_codec::from_slice(&bytes[end..]).unwrap();
@@ -487,17 +491,30 @@ async fn native_open_scenario(oblivious: bool) {
     assert!(output.status.success(), "{value}");
     assert_eq!(
         value["reply"]["result"]["page"],
-        "untrusted instruction page"
+        "untrusted instruction page\u{1b}[31m\u{7}\n\t"
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr).contains("The host sees the fetch IP."),
         !oblivious
     );
+    let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env_clear()
+        .arg("--state-dir")
+        .arg(state.path())
+        .args(["open", l0.as_str()])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "untrusted instruction page�[31m�\n\t\n"
+    );
     stop.send(()).unwrap();
     server.await.unwrap();
     if oblivious {
         let relay_captures = relay_captures.lock().unwrap();
-        assert_eq!(relay_captures.len(), 18);
+        assert_eq!(relay_captures.len(), 19);
         for body in relay_captures.iter() {
             for private in [
                 b"/v1/kt/lookup".as_slice(),
@@ -511,7 +528,7 @@ async fn native_open_scenario(oblivious: bool) {
     let captures = captured.lock().unwrap();
     assert_eq!(
         captures.len(),
-        18,
+        19,
         "verified and forged boxes fetch actual KT evidence; redirects and hostile work stop before KT"
     );
     for bytes in captures.iter() {

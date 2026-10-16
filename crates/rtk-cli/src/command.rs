@@ -1886,7 +1886,17 @@ where
                 if cli.json {
                     emit_line(serde_json::json!({"operation":operation, "schema":"cli.json.public-page/1", "reply":{"status":"completed","result":{"page":page,"fetch_protection":protection.as_str()}}}).to_string());
                 } else {
-                    emit_line(page);
+                    emit_line(
+                        page.chars()
+                            .map(|ch| {
+                                if ch.is_control() && ch != '\n' && ch != '\t' {
+                                    '\u{fffd}'
+                                } else {
+                                    ch
+                                }
+                            })
+                            .collect(),
+                    );
                 }
                 0
             }
