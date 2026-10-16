@@ -1463,6 +1463,83 @@ async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_postgres() {
     typed_operations(common::Backend::Postgres).await;
 }
 
+/// A1, interim (§7.11 relay, §23.4): a relay that passes every check of the relayer is refused
+/// `capability-absent`, since this assembly cannot authenticate any recipient custodian's key,
+/// class or consent, and never `unsupported-for-recipient`, which names an actual X0 or SC-3
+/// recipient. The relayer holds `secret:create` and `secret:share` in a team space through its
+/// creator's authority revision, and the creator's policy permits the target.
+#[cfg(target_os = "linux")]
+async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    fixture.record_postures().await;
+    let space = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                name: "relay team".into(),
+                template: "template.team".parse().unwrap(),
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                required_capabilities: Vec::new(),
+                retention: None,
+                policy: None,
+                profile: CryptoProfile::Standard,
+                history_policy: HistoryPolicy::ReShare,
+                archive_custodians: Vec::new(),
+                witnesses: None,
+                kt_max_staleness: None,
+            })
+            .await,
+    )
+    .space;
+    fixture
+        .grant_own_rights(space, &["secret:create", "secret:share"])
+        .await;
+    let target = rtk_proto::RelayTarget::Principal(rtk_types::PrincipalId::from_bytes([64; 16]));
+    let (handle, _) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["space"] = serde_json::json!(space);
+            metadata["policy"]["relay_to"] = serde_json::json!([target.clone()]);
+            metadata["policy"]["max_relay_depth"] = 1.into();
+        })
+        .await;
+    let response = fixture
+        .daemon
+        .call::<ops::SecretRelay>(&SecretRelayRequest {
+            relay: RelayInput {
+                handle,
+                to: target,
+                uses: None,
+                narrowing: None,
+                request_id: rtk_types::RequestId::from_bytes([65; 16]),
+            },
+        })
+        .await;
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::CapabilityAbsent,
+                ..
+            }
+        ),
+        "relay past the relayer's checks: {:?}",
+        response.reply
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_without_authenticated_recipient_custody_is_capability_absent_sqlite() {
+    relay_cannot_authenticate_the_recipient(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_without_authenticated_recipient_custody_is_capability_absent_postgres() {
+    relay_cannot_authenticate_the_recipient(common::Backend::Postgres).await;
+}
+
 /// A fixture holding an activated secret with a sequenced budget of `uses`.
 #[cfg(target_os = "linux")]
 async fn sequenced_fixture(

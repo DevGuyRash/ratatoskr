@@ -29,6 +29,11 @@ fn rtk_ipc_dir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+/// The local org's root key, which signs its deployment declarations (postures). Read only
+/// while no daemon holds the key store.
+pub fn org_root(state: &Path) -> rtk_crypto::SigningKey {
+    keys(state).signing_key("daemon-org-root").unwrap().unwrap()
+}
 /// Signing keys the fixture keeps to play forged or misdirected ceremony inputs. They are read
 /// before either process starts; the daemon holds its key store exclusively while it runs.
 pub struct Keys {

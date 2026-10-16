@@ -129,11 +129,14 @@ pub async fn dispatch(
 }
 
 /// `secret.relay` (§7.11): the relayer must be a recipient holding `secret:share` under fresh
-/// authority, and the creator's policy must be relayable to the target from its depth. The
-/// recipient's custodian key and class come from its KT device set (§4.1, §25 F2) and S2 is
-/// never delivered to an SC-3 custodian (`unsupported-for-recipient`). This build publishes no
-/// custodian key certificate in KT and every daemon custodian declares SC-3, so a relay that
-/// passes the relayer's checks has no recipient custodian it may re-seal to.
+/// authority, and the creator's policy must be relayable to the target from its depth. Then the
+/// relaying custodian checks the recipient's custodian class, from the device-certified
+/// custodian key the recipient publishes in its KT device set (§7.11, §4.1), and the recipient's
+/// consent (§7.11, §12.9). This assembly can authenticate neither: no custodian key certificate
+/// is published to or resolved from the served KT, and no recipient consent to receive secrets
+/// reaches the relayer. That is an absent capability, refused `capability-absent` at the point
+/// it is used (§23.4), not `unsupported-for-recipient`, which §7.11 reserves for a recipient
+/// actually at enforcement class X0 or custodian class SC-3.
 async fn relay(input: rtk_api::dto::RelayInput, context: Arc<DispatchContext>) -> Result<Value> {
     let endpoint = context.endpoint()?;
     let record = crate::secret_state::load(&context.state_dir, input.handle)?;
@@ -164,8 +167,8 @@ async fn relay(input: rtk_api::dto::RelayInput, context: Arc<DispatchContext>) -
         return Err(Error::refused(Outcome::PolicyDenied, "secret relay policy"));
     }
     Err(Error::refused(
-        Outcome::UnsupportedForRecipient,
-        "no KT-published recipient custodian of class SC-1 or SC-2",
+        Outcome::CapabilityAbsent,
+        "recipient custody and consent cannot be authenticated in this assembly",
     ))
 }
 

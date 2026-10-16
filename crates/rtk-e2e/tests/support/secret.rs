@@ -245,6 +245,133 @@ impl Fixture {
         let up = completed(response);
         assert_eq!(up.principal, self.up.principal);
     }
+    /// Stop the daemon and open its endpoint in this process, attached to the broker as the
+    /// daemon would be, for a change the local API does not offer.
+    async fn offline(
+        &mut self,
+    ) -> (
+        rtkd_core::endpoint::EndpointRuntime,
+        std::sync::Arc<rtk_sdk::BrokerClient>,
+    ) {
+        drop(self.daemon.process.take());
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(self.daemon.state.path())
+            .await
+            .unwrap();
+        runtime.start_remote_broker(&self.remote).await.unwrap();
+        let client = runtime.sequencer().await.unwrap();
+        (runtime, client)
+    }
+    /// Register the endpoint's state with the broker after an offline change, as the daemon
+    /// does after each attachment, so the restarted daemon resumes without a safe rejoin; then
+    /// start the daemon again.
+    async fn online(
+        &mut self,
+        runtime: rtkd_core::endpoint::EndpointRuntime,
+        client: std::sync::Arc<rtk_sdk::BrokerClient>,
+    ) {
+        client.register_endpoint_state().await.unwrap();
+        client.stop().await.unwrap();
+        drop(client);
+        drop(runtime);
+        self.restart(None).await;
+    }
+    /// F1 (§12.9): the org's signed posture for each of the principal's devices, its controllers
+    /// at CC-1 and off the agent host, as the deployment authority would record it; a team
+    /// template's floor rights need it.
+    pub async fn record_postures(&mut self) {
+        // The org root is read while neither the daemon nor this process holds the key store.
+        drop(self.daemon.process.take());
+        let root = devices::org_root(self.daemon.state.path());
+        let (runtime, client) = self.offline().await;
+        let identity = runtime.endpoint().identity().await.unwrap();
+        let set = identity.credential.statement.controller_set.unwrap();
+        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        for device in [self.importing, self.confirming] {
+            let posture = rtk_proto::Signed::sign(
+                rtk_sdk::MemberPosture {
+                    principal: self.up.principal,
+                    device,
+                    generation: Generation(1),
+                    at: now,
+                    expires: now.saturating_add(DurationMs::from_days(1)),
+                    declaration: rtk_policy::MemberDeclaration {
+                        controller_separation: ControllerSeparation::Cc1,
+                        ..Default::default()
+                    },
+                    controllers: set
+                        .keys()
+                        .iter()
+                        .cloned()
+                        .map(|key| rtk_sdk::ControllerLocation {
+                            key,
+                            separation: ControllerSeparation::Cc1,
+                            on_agent_host: false,
+                        })
+                        .collect(),
+                },
+                &root,
+            )
+            .unwrap();
+            runtime.endpoint().record_posture(posture).await.unwrap();
+        }
+        self.online(runtime, client).await;
+    }
+    /// As `space`'s creator, publish and sequence an authority revision for itself that adds
+    /// `rights`.
+    pub async fn grant_own_rights(&mut self, space: SpaceId, rights: &[&str]) {
+        let (runtime, client) = self.offline().await;
+        // Publishing authority needs fresh revocation, burn and KT marks, as the daemon's
+        // effect-starting operations do.
+        client.refresh_authority().await.unwrap();
+        let principal = self.up.principal;
+        let generation = runtime
+            .endpoint()
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation;
+        let mut granted = runtime
+            .endpoint()
+            .authority_view(space, principal)
+            .await
+            .unwrap()
+            .rights;
+        granted.extend(
+            rights
+                .iter()
+                .map(|right| rtk_policy::Right::new(*right).unwrap()),
+        );
+        let published = runtime
+            .endpoint()
+            .publish_authority(
+                space,
+                principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(granted),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        client.flush();
+        client.wait_accepted(published, WAIT).await.unwrap();
+        self.online(runtime, client).await;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let view = completed(
+                    self.daemon
+                        .call::<ops::SpaceGet>(&SpaceRequest { space })
+                        .await,
+                );
+                if view.policy_generation > generation {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the authority revision is applied");
+    }
     /// The confirming device also holds the recovery controller, so it signs with both keys.
     pub fn confirming_device_holds_both_controllers(&self) {
         devices::hold_controller(
