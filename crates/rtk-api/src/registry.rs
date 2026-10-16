@@ -603,6 +603,13 @@ catalogue! {
     Inbox: "inbox", 2, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
     InboxWatch: "inbox.watch", 2, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
     Ack: "ack", 2, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
+    SafetyApply: "safety.apply", 1, SafetyRequest => Committed, Request, false, "Sequence cancellation, cleanup or cooperative interrupt reports.";
+    SafetyGet: "safety.get", 1, SafetyGetRequest => Rce<rtk_delivery::SafetyView>, Read, false, "Read durable cancellation or interrupt state, evaluating its deadline.";
+    RequestForceClose: "request.force-close", 1, RequestRef => Rce<rtk_delivery::ForceCloseRecord>, Request, false, "Force-close under operator authority, recording unfinished cleanup and unknown effects.";
+    RequestForceCloseGet: "request.force-close-get", 1, RequestRef => Rce<rtk_delivery::ForceCloseRecord>, Read, false, "Explain unfinished work retained by a force-close authority event.";
+    RequestConstraintsAdd: "request.constraints-add", 1, ConstraintAddRequest => Committed, Request, false, "Add inherited restrictions without removing any parent constraint.";
+    RequestConstraintsGet: "request.constraints-get", 1, RequestRef => Rce<rtk_policy::InheritedConstraints>, Read, false, "Read the accumulated constraints enforced by the request gate.";
+    MessageDerived: "message.derived", 1, DerivedTextRequest => Committed, Send, false, "Send a derived message with authenticated source taint and inherited retention.";
     Summarize: "summarize", 1, SummaryRequest => Committed, Send, false, "Seal a member-produced summary with authenticated source lineage and inherited retention.";
     Floor: "floor", 1, FloorRequest => Rce<rtk_delivery::FloorStatus>, Request, false, "Request, grant or yield the broker-enforced rotating send right.";
     CoordinationApply: "coordination.apply", 1, CoordinationRequest => Committed, Request, false, "Sequence a commit-reveal round, workflow or register-history transition.";

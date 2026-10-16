@@ -209,6 +209,9 @@ fn apply_notice_payload(
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
+            for report in policy.force_closed.values() {
+                crate::safety::apply_force_close(ctx, annotation.space, report)?;
+            }
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
         }

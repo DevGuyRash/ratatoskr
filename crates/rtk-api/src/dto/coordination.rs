@@ -61,3 +61,42 @@ pub struct SummaryRequest {
     pub sources: Vec<MessageRef>,
     pub text: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SafetyRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub command: Rce<rtk_delivery::SafetyCommand>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SafetyGetRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub request: Option<RequestId>,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub interrupt: Option<MessageRef>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConstraintAddRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub additional: Rce<rtk_policy::InheritedConstraints>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedTextRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<rtk_types::ThreadId>")]
+    pub thread: rtk_types::ThreadId,
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub sources: Vec<MessageRef>,
+    pub text: String,
+}
+

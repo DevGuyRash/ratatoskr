@@ -28,6 +28,8 @@ mod outbound;
 mod patterns;
 mod register;
 mod request;
+mod safety;
+pub use safety::{SafetyCommand, SafetyView};
 mod retry;
 mod sequencer;
 

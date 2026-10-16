@@ -94,6 +94,10 @@ pub struct Dispatched {
     pub reply_meta: Option<crate::ops::ReplyMeta>,
     /// The cleared message: content or, for a secret, its handle only.
     pub message_value: DispatchableMessage,
+    /// Active, currently readable notices automatically supplied on each spawn/resume/join dispatch (§14.7).
+    pub active_notices: Vec<crate::NoticeView>,
+    /// Accumulated request constraints for the agent's briefing (§14.9).
+    pub inherited_constraints: rtk_policy::InheritedConstraints,
 }
 
 pub(crate) fn inbox_entry(tx: &Tx<'_>, message: MessageRef) -> Result<Option<InboxEntry>> {
@@ -430,6 +434,21 @@ pub(crate) fn revalidate(
     record: &SpaceRecord,
     message: MessageRef,
 ) -> std::result::Result<ValidatedMessage, Outcome> {
+    revalidate_at(ctx, record, message, false)
+}
+pub(crate) fn revalidate_execution(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    message: MessageRef,
+) -> std::result::Result<ValidatedMessage, Outcome> {
+    revalidate_at(ctx, record, message, true)
+}
+fn revalidate_at(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    message: MessageRef,
+    executing: bool,
+) -> std::result::Result<ValidatedMessage, Outcome> {
     let held = receive::message(ctx.tx, message.space, message.seq)
         .map_err(|e| e.outcome())?
         .ok_or(Outcome::NotFound)?;
@@ -459,7 +478,11 @@ pub(crate) fn revalidate(
         &plaintext,
     )
     .map_err(|e| e.outcome())?;
-    receive::validate_opened(ctx, record, opened, &sender)
+    if executing {
+        receive::validate_opened_execution(ctx, record, opened, &sender)
+    } else {
+        receive::validate_opened(ctx, record, opened, &sender)
+    }
 }
 
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
@@ -886,6 +909,12 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         level: value.level(),
         reply,
         reply_meta,
+        inherited_constraints: if header.kind == Kind::Request {
+            crate::safety::constraints(ctx, message.space, header.request_id)?
+        } else {
+            rtk_policy::InheritedConstraints::default()
+        },
+        active_notices: crate::ops::active_notices(ctx, message.space)?,
         message_value: value,
     })))
 }
@@ -1102,7 +1131,7 @@ impl Endpoint {
                     other => other,
                 }));
             }
-            let validated = match revalidate(ctx, &record, executing) {
+            let validated = match revalidate_execution(ctx, &record, executing) {
                 Ok(validated) => validated,
                 Err(outcome) => return Ok(Err(outcome)),
             };
@@ -1239,6 +1268,8 @@ impl Endpoint {
 /// The sealed structure of a held message for local surfaces. A secret shows only its handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedBodyView {
+    /// Sender-authenticated derived-from references and trust floor (§14.8).
+    pub lineage: rtk_proto::MessageLineage,
     /// Public attachment metadata; keys remain inside the SDK.
     pub attachments: Vec<crate::AttachmentInfo>,
     /// The payload, with a secret's envelopes and policy removed.
@@ -1273,6 +1304,7 @@ impl SealedBodyView {
             other => other.clone(),
         };
         SealedBodyView {
+            lineage: body.lineage.clone(),
             attachments: body
                 .attachments
                 .iter()

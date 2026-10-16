@@ -1555,6 +1555,17 @@ where
             .await;
     }
     match (cap.as_str(), op.as_str()) {
+        (caps::SIGNATURE_BINDING, "request.force-close") => {
+            let change: crate::floor::ForceClose = frame.open()?;
+            let space = handle(shared, change.space);
+            let result = ask_session(session, retry, space, |reply| Command::ForceClose {
+                caller,
+                change,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
         (caps::SIGNATURE_BINDING, "floor.change") => {
             let change: crate::floor::FloorChange = frame.open()?;
             let space = handle(shared, change.space);
@@ -2206,6 +2217,9 @@ where
         return None;
     }
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
+        (caps::SIGNATURE_BINDING, "request.force-close") => {
+            frame.open::<crate::floor::ForceClose>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, "floor.change") => {
             frame.open::<crate::floor::FloorChange>().ok()?.space
         }

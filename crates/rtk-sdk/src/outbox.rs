@@ -115,6 +115,8 @@ pub enum OutboxStatus {
 /// A message to send. Everything sealed (reply, quote, mentions, locators, payload) stays in
 /// the sealed body; the header carries only what the broker enforces or routes on (§6.3).
 pub struct Compose {
+    /// Explicit consumed inputs for authenticated taint/retention propagation (§14.8).
+    pub derived_from: BTreeSet<MessageRef>,
     /// Separately keyed ciphertext uploads prepared for this exact space.
     pub attachments: Vec<crate::PreparedAttachment>,
     /// The space.
@@ -155,6 +157,7 @@ impl Compose {
     /// A plain message of `payload` in `thread`.
     pub fn new(space: SpaceId, thread: ThreadId, payload: Payload) -> Self {
         Compose {
+            derived_from: BTreeSet::new(),
             attachments: Vec::new(),
             space,
             thread,
@@ -410,10 +413,11 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     }
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
-    let burn_class = compose
+    let mut burn_class = compose
         .burn
         .clone()
         .unwrap_or_else(|| record.policy.default_burn.clone());
+    let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
     crate::space_management::check_send(&record, &burn_class)?;
     rtk_retention::policy::check_send(
         &crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?,
@@ -448,6 +452,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
     let kind = compose.payload.kind();
     let mut body = SealedBody::new(compose.payload, franking);
+    body.lineage = lineage;
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());

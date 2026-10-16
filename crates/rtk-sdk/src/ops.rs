@@ -45,6 +45,31 @@ pub(crate) fn consent_config(
     ))
 }
 
+pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<NoticeView>> {
+    let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
+    let mut active = Vec::new();
+    for (key, notice) in all {
+        if notice.cancelled || notice.expiry <= ctx.now {
+            continue;
+        }
+        // Each notice message's retention decision now; a burn removes the notice.
+        if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
+            continue;
+        }
+        let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
+            continue;
+        };
+        active.push(NoticeView {
+            message: notice.message,
+            author: notice.author,
+            text: String::from_utf8_lossy(&text).into_owned(),
+            scope: notice.scope,
+            expiry: notice.expiry,
+        });
+    }
+    Ok(active)
+}
+
 /// A typed request to send (§6.4): `request{op, args, capability_ref, parent_request}`.
 #[derive(Clone, Debug)]
 pub struct RequestSpec {
@@ -452,6 +477,25 @@ pub(crate) fn apply_sequenced(
                 let rotation = record.policy.holds(sender, "space:admin");
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
             }
+            crate::safety::CONTROL if !history_only => {
+                if let Err(error) = crate::safety::receive(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                    annotation.statement.delivered_at,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::safety::CONSTRAINT_CONTROL if !history_only => {
+                if let Err(error) =
+                    crate::safety::receive_constraints(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             crate::coordination::CONTROL if !history_only => {
                 if let Err(error) = crate::coordination::receive(
                     ctx,
@@ -616,6 +660,15 @@ pub(crate) fn apply_sequenced(
                     .put(kind::MESSAGE, &seq_key(target.space, target.seq), &held)?;
             }
         }
+        Payload::Interrupt(payload) if !history_only => {
+            if matches!(&header.statement.audience, Audience::Principals(principals) if !principals.contains(&ctx.principal()?))
+            {
+                return Ok(None);
+            }
+            if let Err(error) = crate::safety::notify(ctx, message, sender, payload) {
+                return Ok(Some(error.outcome()));
+            }
+        }
         Payload::Request(request) => {
             if let Err(error) =
                 crate::request::record(ctx.tx, annotation, header, sender, request, history_only)
@@ -627,6 +680,7 @@ pub(crate) fn apply_sequenced(
             }
             let held_request =
                 crate::request::require(ctx.tx, record.space, header.statement.request_id)?;
+            crate::safety::record_request(ctx, &held_request)?;
             crate::handling::enqueue(ctx, &held_request)?;
             if let Some(key) = &body.effect_key
                 && !history_only
@@ -2216,31 +2270,8 @@ impl Endpoint {
 
     /// The notices in force in a space: not expired, not cancelled, not burned.
     pub async fn notices(&self, space: SpaceId) -> Result<Vec<NoticeView>> {
-        self.run_changed(move |ctx| {
-            let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
-            let mut active = Vec::new();
-            for (key, notice) in all {
-                if notice.cancelled || notice.expiry <= ctx.now {
-                    continue;
-                }
-                // Each notice message's retention decision now; a burn removes the notice.
-                if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
-                    continue;
-                }
-                let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
-                    continue;
-                };
-                active.push(NoticeView {
-                    message: notice.message,
-                    author: notice.author,
-                    text: String::from_utf8_lossy(&text).into_owned(),
-                    scope: notice.scope,
-                    expiry: notice.expiry,
-                });
-            }
-            Ok(active)
-        })
-        .await
+        self.run_changed(move |ctx| active_notices(ctx, space))
+            .await
     }
 
     /// Delete a message: an author-initiated burn (§6.10, §8.4). The author holds `burn` on its

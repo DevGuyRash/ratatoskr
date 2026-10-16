@@ -12,3 +12,14 @@ impl rtk_proto::FrameBody for FloorChange {
     const CAP: &'static str = rtk_proto::caps::SIGNATURE_BINDING;
     const OP: &'static str = "floor.change";
 }
+
+/// The operator's content-free force-close statement; committed as a policy restriction in the authority journal (§14.4, §19).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForceClose {
+    pub space: SpaceId,
+    pub record: rtk_delivery::ForceCloseRecord,
+}
+impl rtk_proto::FrameBody for ForceClose {
+    const CAP: &'static str = rtk_proto::caps::SIGNATURE_BINDING;
+    const OP: &'static str = "request.force-close";
+}

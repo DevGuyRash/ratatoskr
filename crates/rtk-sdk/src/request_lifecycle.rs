@@ -132,10 +132,12 @@ impl Endpoint {
         evidence: Vec<AcceptanceEvidence>,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let generation = load(ctx, &held)?.generation();
             let change = Change::Accept(Signed::sign(
                 AcceptanceStatement {
                     request,
-                    generation: Generation(1),
+                    generation,
                     authority: ctx.principal()?,
                     evidence,
                     at: ctx.now,

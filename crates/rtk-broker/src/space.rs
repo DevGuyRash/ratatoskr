@@ -68,6 +68,11 @@ pub(crate) enum Command {
         local: bool,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
+    ForceClose {
+        caller: Caller,
+        change: crate::floor::ForceClose,
+        reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
+    },
     Floor {
         caller: Caller,
         change: crate::floor::FloorChange,
@@ -413,6 +418,7 @@ where
 
 fn refuse(command: Command, error: BrokerError) {
     match command {
+        Command::ForceClose { reply, .. } => drop(reply.send(Err(error))),
         Command::Floor { reply, .. } => drop(reply.send(Err(error))),
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
@@ -779,7 +785,8 @@ where
 
     async fn handle(&mut self, mut command: Command) {
         let caller = match &mut command {
-            Command::Floor { caller, .. }
+            Command::ForceClose { caller, .. }
+            | Command::Floor { caller, .. }
             | Command::BudgetSettle { caller, .. }
             | Command::Create { caller, .. }
             | Command::Send { caller, .. }
@@ -845,6 +852,15 @@ where
                     }
                     Err(error) => Err(error),
                 };
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
+            Command::ForceClose {
+                caller,
+                change,
+                reply,
+            } => {
+                let result = self.force_close(caller, change).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1365,6 +1381,13 @@ where
         }
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        if self.policy.force_closed.contains_key(&header.request_id)
+            || header
+                .parent_request
+                .is_some_and(|parent| self.policy.force_closed.contains_key(&parent))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         if header.kind != Kind::Reaction
             && self
@@ -2510,6 +2533,44 @@ where
             }
         }
         Ok(())
+    }
+
+    async fn force_close(
+        &mut self,
+        caller: Caller,
+        change: crate::floor::ForceClose,
+    ) -> BrokerResult<AuthorityAck> {
+        self.member_write(&caller).await?;
+        if change.record.at > self.now()
+            || change.record.unknown_attempts.len() > 4096
+            || change.record.outstanding_cleanup.len() > 1024
+        {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        let mut policy = self.policy.clone();
+        if !crate::policy::holds(&policy.rights_of(caller.principal), rights::ADMIN) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if let Some(previous) = policy.force_closed.get(&change.record.request) {
+            if previous != &change.record {
+                return Err(BrokerError::refused(Outcome::CasConflict));
+            }
+        }
+        policy
+            .force_closed
+            .insert(change.record.request, change.record);
+        policy.generation = policy
+            .generation
+            .next()
+            .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+        self.change_policy(
+            caller,
+            crate::wire::PolicyChange {
+                space: self.space,
+                policy,
+            },
+        )
+        .await
     }
 
     async fn change_floor(

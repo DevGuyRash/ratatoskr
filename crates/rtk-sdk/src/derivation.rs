@@ -292,6 +292,7 @@ pub(crate) fn seed_fork(
                 received_at: ctx.now,
             }),
         );
+        compose.derived_from.extend(plan.sources.iter().copied());
         compose.burn = Some(burn);
         let id = crate::outbox::queue(ctx, compose)?;
         if let Some(carrier) = carrier {
@@ -565,6 +566,7 @@ impl ExternalSystem for ExportSystem {
                         received_at: ctx.now,
                     }),
                 );
+                compose.derived_from.extend(plan.sources.iter().copied());
                 compose.attachments = attachments;
                 compose.burn = Some(burn);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox

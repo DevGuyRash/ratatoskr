@@ -59,6 +59,9 @@ impl Cancellation {
     /// Record the first completion time, even when it is late. Persist the changed projection
     /// on `TimedOut` too: it records real completion without claiming the deadline was met.
     /// Replaying a completion never changes its time or its timeliness.
+    pub fn force_close_record(&self) -> Option<&ForceCloseRecord> {
+        self.force_close.as_ref()
+    }
     pub fn complete_cleanup(&mut self, request: RequestId, now: Timestamp) -> Result<()> {
         if self.state != CancellationState::Stopped {
             return Err(Outcome::PolicyDenied.into());
@@ -160,7 +163,7 @@ impl Cancellation {
 }
 /// Request ancestry supplies propagation and boundary gates. A cancellation blocks new child work
 /// immediately, without consulting consent. The caller journals a force-close authority event.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CancellationTree {
     parents: BTreeMap<RequestId, Option<RequestId>>,
     children: BTreeMap<RequestId, BTreeSet<RequestId>>,
@@ -223,6 +226,9 @@ impl CancellationTree {
         } else {
             Ok(())
         }
+    }
+    pub fn cancellation(&self, id: RequestId) -> Option<&Cancellation> {
+        self.cancellations.get(&id)
     }
     pub fn cancellation_mut(&mut self, id: RequestId) -> Option<&mut Cancellation> {
         self.cancellations.get_mut(&id)
@@ -505,13 +511,7 @@ impl NoticeBoard {
         })
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum TrustFloor {
-    External,
-    BridgeAsserted,
-    HostAsserted,
-    MemberVerified,
-}
+pub use rtk_proto::TrustFloor;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintLineage {
     pub derived_from: BTreeSet<MessageRef>,

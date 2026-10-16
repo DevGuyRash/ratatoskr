@@ -1,4 +1,4 @@
-//! The sealed body (§6.3): exactly the ten fields that travel only inside MLS ciphertext.
+//! The sealed body (§6.3, §14.8): content, references and lineage travel only inside MLS ciphertext.
 //! Replies, quotes, mentions, locators, register names, and secret envelopes live here and
 //! never in the public header, so the broker learns none of that structure.
 //!
@@ -28,8 +28,26 @@ use crate::header::SizeBucket;
 use crate::receipt::Receipt;
 use crate::sign::Signed;
 
+/// Provenance order for the lowest-trust input to a message (PRD §14.8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TrustFloor {
+    External,
+    BridgeAsserted,
+    HostAsserted,
+    #[default]
+    MemberVerified,
+}
+/// Authenticated source references and their inherited provenance (PRD §14.8).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageLineage {
+    pub derived_from: std::collections::BTreeSet<MessageRef>,
+    pub trust_floor: TrustFloor,
+}
+
 /// The sealed body.
 pub struct SealedBody {
+    /// Source lineage, authenticated with all other sealed fields (§14.8).
+    pub lineage: MessageLineage,
     /// Text content; the typed operation for a `request`; the register write for `state`; the
     /// secret envelope and use policy for `secret`.
     pub payload: Payload,
@@ -57,6 +75,7 @@ impl SealedBody {
     /// A body carrying `payload` and nothing else, with a fresh franking key the caller drew.
     pub fn new(payload: Payload, franking_key: FrankingKey) -> Self {
         SealedBody {
+            lineage: MessageLineage::default(),
             payload,
             reply_to: None,
             quote: None,
@@ -630,6 +649,7 @@ struct WireAttachment {
 
 #[derive(Serialize)]
 struct WireBodyRef<'a> {
+    lineage: &'a MessageLineage,
     payload: &'a Payload,
     reply_to: &'a Option<MessageRef>,
     quote: &'a Option<Quote>,
@@ -645,6 +665,7 @@ struct WireBodyRef<'a> {
 impl<'a> WireBodyRef<'a> {
     fn of(body: &'a SealedBody) -> Self {
         WireBodyRef {
+            lineage: &body.lineage,
             payload: &body.payload,
             reply_to: &body.reply_to,
             quote: &body.quote,
@@ -671,6 +692,7 @@ impl<'a> WireBodyRef<'a> {
 
 #[derive(Serialize, Deserialize)]
 struct WireBody {
+    lineage: MessageLineage,
     payload: Payload,
     reply_to: Option<MessageRef>,
     quote: Option<Quote>,
@@ -686,6 +708,7 @@ struct WireBody {
 impl WireBody {
     fn into_body(self) -> SealedBody {
         SealedBody {
+            lineage: self.lineage,
             payload: self.payload,
             reply_to: self.reply_to,
             quote: self.quote,

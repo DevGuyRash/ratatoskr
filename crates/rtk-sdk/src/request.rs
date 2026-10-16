@@ -203,6 +203,8 @@ pub(crate) fn check_result(
     let held = load(tx, header.space, payload.request)
         .map_err(|e| rtk_types::HasOutcome::outcome(&e))?
         .ok_or(Outcome::PolicyDenied)?;
+    crate::safety::boundary_for_result(tx, header.space, payload.request)
+        .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
     let claim = held.claim.ok_or(Outcome::Fenced)?;
     if claim.device != header.sender_device || claim.generation != header.claim_generation {
         return Err(Outcome::Fenced);

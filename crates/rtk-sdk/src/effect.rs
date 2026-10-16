@@ -491,12 +491,13 @@ pub(crate) fn verify_local_permit(
     }
     crate::approval::committed(ctx.tx, permit.space, permit.request, &log.approvals)?;
     if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
-        || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.engaged()
+        || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::dispatch::retention_gate(ctx, request.message())?.map_err(SdkError::Outcome)?;
-    crate::dispatch::revalidate(ctx, &space, request.message()).map_err(SdkError::Outcome)?;
+    crate::dispatch::revalidate_execution(ctx, &space, request.message())
+        .map_err(SdkError::Outcome)?;
     Ok(())
 }
 
@@ -762,11 +763,13 @@ impl EffectRunner {
                 crate::recovery_evidence::require_ready(ctx)?;
                 let record = space::load(ctx.tx, message.space)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
-                let authority = crate::dispatch::revalidate(ctx, &record, message).map(|_| ());
+                let authority =
+                    crate::dispatch::revalidate_execution(ctx, &record, message).map(|_| ());
                 // A warning, or an andon in force for this principal, holds every effect: none
                 // starts, and none continues (§20, §14.5).
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
-                    || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?.engaged();
+                    || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?
+                        .stop_execution;
                 let resync = crate::rejoin::rejoin_state(ctx.tx)?.resync_pending;
                 let request = crate::request::require(ctx.tx, message.space, request_id)?;
                 let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
@@ -2283,4 +2286,39 @@ pub(crate) fn receive_disclosure(
         intent.statement.actor,
     )?)?;
     record_disclosure(ctx.tx, &intent)
+}
+
+/// Conservatively retained unresolved attempts for an operator force-close (§14.4).
+pub(crate) fn unresolved_attempts(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<BTreeSet<AttemptId>> {
+    let mut unresolved = BTreeSet::new();
+    if let Some(log) = ctx
+        .tx
+        .get::<AttemptLog>(kind::ATTEMPT, &log_key(space, request))?
+        && log.record_acked
+        && (!log.outcome_acked
+            || log
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.statement.status == OutcomeStatus::Unknown))
+    {
+        unresolved.extend(log.attempts);
+    }
+    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+    for (_, record) in ctx
+        .tx
+        .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
+    {
+        let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+            crate::evidence::OUTCOME,
+            &crate::evidence::outcome_key(space, record.statement.attempt_id),
+        )?;
+        if outcome.is_none_or(|o| o.statement.status == OutcomeStatus::Unknown) {
+            unresolved.insert(record.statement.attempt_id);
+        }
+    }
+    Ok(unresolved)
 }

@@ -95,6 +95,7 @@ impl Endpoint {
                 hide_until_floor: false,
             };
             rtk_retention::policy::check_send(&record.policy.envelope()?, &burn, ctx.now)?;
+            let derived_from = lineage.derived_from.clone();
             let mut compose = Compose::new(
                 space,
                 thread,
@@ -103,6 +104,7 @@ impl Endpoint {
                     body: rtk_codec::to_vec(&SummaryContent { text, lineage })?,
                 }),
             );
+            compose.derived_from = derived_from;
             compose.burn = Some(burn);
             crate::outbox::queue(ctx, compose)
         })
