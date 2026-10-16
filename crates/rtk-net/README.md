@@ -1,6 +1,6 @@
 # rtk-net
 
-rtk-net owns outbound HTTP/1.1, HTTP/2, WebSocket and TLS SMTP/IMAP connections under PRD §5, §7.11, §17.3, §17.6 and §25 A4/C1. Its only first-party dependencies are rtk-types and rtk-env. No first-party unsafe code, raw-socket extraction, TLS verification bypass, automatic effect retry, proxy discovery, or redirect following is exposed.
+rtk-net owns outbound HTTP/1.1, HTTP/2, WebSocket and TLS SMTP/IMAP connections under PRD §5, §7.11, §17.3, §17.6 and §25 A4/C1. Its first-party dependencies are rtk-types and rtk-env, with rtk-crypto enabled for ACME state encryption and OHTTP cryptography. No first-party unsafe code, raw-socket extraction, TLS verification bypass, automatic effect retry, proxy discovery, or redirect following is exposed.
 
 Construct `Network` with immutable `NetworkPolicy`, a `Dns` implementation (`SystemDns` in production), and `tls::ClientTls`. Build the TLS profile with the deployment's injected `Clock`. Public roots are the Mozilla set; `TrustRoots::Private` replaces them entirely. SPKI pinning is an additional leaf-key check after ordinary chain/name/time validation and requires at least one distinct backup pin. Optional client identity and server client-CA roots support mutual TLS. `TlsIdentity` consumes zeroizing PKCS#8 bytes and exposes no secret formatting or serialization.
 
