@@ -824,6 +824,67 @@ async fn an_external_key_is_bound_published_and_revoked_through_ceremonies() {
     let recorded = published(kt.entry.unwrap()).unwrap();
     assert_eq!(recorded.role, "controller");
     assert_eq!(recorded.revoked_at, None);
+    assert_eq!(recorded.expires_at, Some(expiry));
+
+    // Renewal re-signs both directions before the binding expires (§4.5): the same binding
+    // runs to the new expiry, and KT records it.
+    let renewed_from = f.members[0].endpoint().now();
+    let renewed_until = renewed_from.saturating_add(DurationMs::from_days(2));
+    let renewal_attestation = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        material.clone(),
+        renewed_from,
+        renewed_until,
+        &f.working,
+        &external,
+        None,
+    )
+    .unwrap();
+    let renewal = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: material.clone(),
+                validity_start: renewed_from,
+                expiry: renewed_until,
+                status_sources: vec![],
+            }),
+            signed_at: renewed_from,
+        },
+        &[&f.working, &f.recovery],
+    )
+    .unwrap();
+    let proposal = proposed(
+        a.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&renewal).unwrap(),
+            evidence: Rce::new(&renewal_attestation.evidence(None, None)).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let installed = f.members[0].endpoint().external_bindings().await.unwrap();
+    assert_eq!(installed.len(), 1, "renewed in place");
+    assert_eq!(installed[0].expiry(), renewed_until);
+    let kt: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    assert_eq!(
+        published(kt.entry.unwrap()).unwrap().expires_at,
+        Some(renewed_until)
+    );
 
     // Revoking it needs the controller set at its change threshold.
     let binding = f.members[0].endpoint().external_bindings().await.unwrap();
