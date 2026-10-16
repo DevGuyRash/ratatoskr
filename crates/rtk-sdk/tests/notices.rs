@@ -101,6 +101,107 @@ fn notice(pki: &common::Pki, space: SpaceId, seq: u64, notice: Notice) -> Frame 
     Frame::wrap(0, &NoticeDeliver { annotation, notice }).unwrap()
 }
 
+#[tokio::test]
+async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 170, rtk_proto::PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let info = member.endpoint.space_info(space).await.unwrap();
+    let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
+    policy.confidentiality = info.confidentiality;
+    policy.visibility = info.discoverability;
+    let mut initial: NoticeDeliver = notice(&pki, space, 1, Notice::Policy(Box::new(policy)))
+        .open()
+        .unwrap();
+    initial.annotation.statement.epoch = info.epoch;
+    initial.annotation.statement.generation = Generation(7);
+    initial.annotation = Signed::sign(initial.annotation.statement.clone(), &pki.broker).unwrap();
+
+    let mut changed_policy = initial.clone();
+    let Notice::Policy(policy) = &mut changed_policy.notice else {
+        unreachable!()
+    };
+    policy.visibility = rtk_types::Discoverability::Unlisted;
+    changed_policy.annotation.statement.header_digest = changed_policy.notice.digest().unwrap();
+    changed_policy.annotation =
+        Signed::sign(changed_policy.annotation.statement, &pki.broker).unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .apply_initial_broker_notice(changed_policy)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mut changed_epoch = initial.clone();
+    changed_epoch.annotation.statement.epoch = info.epoch + 1;
+    changed_epoch.annotation =
+        Signed::sign(changed_epoch.annotation.statement, &pki.broker).unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .apply_initial_broker_notice(changed_epoch)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::EpochStale
+    );
+    assert_eq!(
+        member.endpoint.space_info(space).await.unwrap().cursor,
+        Seq(0)
+    );
+    member
+        .endpoint
+        .apply_initial_broker_notice(initial)
+        .await
+        .unwrap();
+    let stale: NoticeDeliver = notice(
+        &pki,
+        space,
+        2,
+        Notice::BudgetSettled {
+            request: RequestId::from_bytes([169; 16]),
+            ledger: "generation-fence".into(),
+            settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+        },
+    )
+    .open()
+    .unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .apply_initial_broker_notice(stale.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(
+        member.endpoint.space_info(space).await.unwrap().cursor,
+        Seq(1)
+    );
+    let mut current = stale;
+    current.annotation.statement.generation = Generation(8);
+    current.annotation = Signed::sign(current.annotation.statement, &pki.broker).unwrap();
+    member
+        .endpoint
+        .apply_initial_broker_notice(current)
+        .await
+        .unwrap();
+    assert_eq!(
+        member.endpoint.space_info(space).await.unwrap().cursor,
+        Seq(2)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
     let pki = common::system_pki();

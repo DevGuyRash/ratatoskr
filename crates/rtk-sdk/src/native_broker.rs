@@ -74,6 +74,21 @@ pub(crate) fn apply_notice(
     {
         return Err(Outcome::SignatureInvalid.into());
     }
+    crate::receive::observe_generation(ctx.tx, annotation.space, annotation.generation)?;
+    if let rtk_broker::wire::Notice::Policy(policy) = &notice.notice
+        && annotation.seq == rtk_types::Seq(1)
+    {
+        let record = crate::space::load(ctx.tx, annotation.space)?;
+        if record.cursor != rtk_types::Seq(0)
+            || record.policy.generation != rtk_types::Generation(1)
+            || **policy != crate::local_broker::initial_policy(&record)?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if annotation.epoch != crate::space::info(ctx, annotation.space)?.epoch {
+            return Err(Outcome::EpochStale.into());
+        }
+    }
     let key = crate::store::seq_key(annotation.space, annotation.seq);
     if let Some(old) = ctx
         .tx
