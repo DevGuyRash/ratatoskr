@@ -170,6 +170,33 @@ async fn run_secret(backend: common::Backend) {
             Some("activation already completed".into())
         )
     );
+    // §17.5, §7.11: S2 is never delivered to an unconfined local-API caller (SC-3, X0), even
+    // for this activated, in-policy secret and its own use; nothing reaches the API.
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let response = fixture
+        .daemon
+        .call::<ops::SecretUse>(&SecretUseRequest {
+            space: fixture.up.solo.space,
+            request: RequestId::from_bytes([50; 16]),
+            handle,
+            use_name: policy.uses[0].name.clone(),
+            args: serde_json::json!({}),
+            deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(DurationMs::from_mins(1)),
+        })
+        .await;
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::UnsupportedForRecipient,
+                ..
+            }
+        ),
+        "unconfined secret.use: {:?}",
+        response.reply
+    );
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 0);
     secret::scan_endpoint(&scanner, endpoint_pid);
     // A burn in one of the caller's spaces is ordinary authority-feed content: every later
     // secret use still refreshes its authority from the feed (§8.5, §7.11).
