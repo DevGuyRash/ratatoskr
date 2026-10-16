@@ -280,8 +280,16 @@ async fn run_secret(backend: common::Backend) {
             .find_map(|line| line.strip_prefix("CREDENTIAL="))
             .map(str::to_owned)
     };
+    // The custodian's proxy mints the placeholder random throughout: lowercase base32 of 20
+    // random bytes, with no fixed part a short value could fall into.
+    let minted = |placeholder: &str| {
+        placeholder.len() == 32
+            && placeholder
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    };
     let first = placeholder(&run.output).expect("the tool's environment holds a placeholder");
-    assert!(first.starts_with("rtk-placeholder-"));
+    assert!(minted(&first), "placeholder: {first}");
     assert!(run.output.contains("{\"authorized\":true}"));
     assert!(
         run.output.contains("UNPINNED_CONNECT=403"),
@@ -334,7 +342,7 @@ async fn run_secret(backend: common::Backend) {
     assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
     // Each run's placeholder is fresh: the custodian's proxy mints it for that run only.
     let second = placeholder(&run.output).expect("the second run's placeholder");
-    assert!(second.starts_with("rtk-placeholder-"));
+    assert!(minted(&second), "placeholder: {second}");
     assert_ne!(second, first);
     let (status, response) = fixture.daemon.cli(&once, None).await;
     assert!(!status.success());
