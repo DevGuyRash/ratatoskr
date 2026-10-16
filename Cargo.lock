@@ -5991,6 +5991,7 @@ dependencies = [
  "rtk-custodian",
  "rtk-env",
  "rtk-harness",
+ "rtk-identity",
  "rtk-ipc",
  "rtk-kt",
  "rtk-links",

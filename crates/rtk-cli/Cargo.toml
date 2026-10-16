@@ -18,6 +18,7 @@ rtk-codec.workspace = true
 rtk-crypto.workspace = true
 rtk-custodian.workspace = true
 rtk-env.workspace = true
+rtk-identity.workspace = true
 rtk-ipc.workspace = true
 rtk-kt.workspace = true
 rtk-links.workspace = true

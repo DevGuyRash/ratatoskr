@@ -154,7 +154,7 @@ pub enum Command {
     Andon(JsonArgs),
     Burn(JsonArgs),
     Checkpoint(JsonArgs),
-    Enroll(JsonArgs),
+    Enroll(EnrollArgs),
     Device {
         #[command(subcommand)]
         command: DeviceCommand,
@@ -175,6 +175,17 @@ pub enum Command {
 
 #[derive(Args, Debug)]
 pub struct JsonArgs {
+    /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct EnrollArgs {
+    /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
+    /// the step of the out-of-band device link.
+    #[arg(long)]
+    pub new_device: bool,
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -390,6 +401,23 @@ fn generated_request_id() -> RequestId {
     let mut bytes = [0_u8; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     RequestId::from_bytes(bytes)
+}
+
+/// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device.
+fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
+    let bytes = json_arguments(args.args.as_deref())?;
+    if !args.new_device {
+        return Ok(Invocation::new(OperationId::Enroll, bytes));
+    }
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
+    value["new_device"] = Value::Bool(true);
+    if value.get("display_name").is_none() {
+        value["display_name"] = Value::String(String::new());
+    }
+    Ok(Invocation::new(
+        OperationId::Enroll,
+        serde_json::to_vec(&value).map_err(|_| SurfaceError::Malformed)?,
+    ))
 }
 
 fn install_invocation(args: &InstallArgs) -> Result<Invocation, SurfaceError> {
@@ -1080,7 +1108,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
-        Command::Enroll(args) => generic(OperationId::Enroll, &args).map(Some),
+        Command::Enroll(args) => enroll_invocation(&args).map(Some),
         Command::Device { command } => match command {
             DeviceCommand::List(a) => generic(OperationId::DeviceList, &a),
             DeviceCommand::Get(a) => generic(OperationId::DeviceGet, &a),
@@ -1780,6 +1808,19 @@ where
         }
     };
     let operation = invocation.operation;
+    // §4.4: the workspace identity is checked before anything else runs. Only enrolling the
+    // workspace as a new device proceeds on a machine it is not bound to.
+    let cwd = std::env::current_dir().ok();
+    if let Some(path) = cwd.as_deref().and_then(crate::workspace::find) {
+        let new_device = operation == OperationId::Enroll
+            && serde_json::from_slice::<Value>(&invocation.arguments)
+                .is_ok_and(|value| value["new_device"] == true);
+        if !new_device && let Err(outcome) = crate::workspace::load(&path) {
+            let value = reported(operation, outcome, Some(crate::workspace::NEW_DEVICE_HINT));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    }
     if let Some(key) = invocation.generated_idempotency_key {
         eprintln!("idempotency-key={key}");
     }
@@ -1964,6 +2005,18 @@ where
                     value = reported(operation, error.outcome(), Some("custodian ingestion"))
                 }
             }
+        }
+        if operation == OperationId::Enroll
+            && value["reply"]["status"] == "completed"
+            && value["reply"]["result"]["credential"].is_string()
+            && let Some(cwd) = cwd.as_deref()
+            && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
+                value["reply"]["result"]["device"].clone(),
+            )
+            && let Err(outcome) = crate::workspace::bind(cwd, device)
+        {
+            // The device is enrolled; only the workspace's reference to it could not be kept.
+            value = reported(operation, outcome, Some("workspace identity"));
         }
         emit_line(render(&value, cli.json));
         let code = response_exit_code(&value);

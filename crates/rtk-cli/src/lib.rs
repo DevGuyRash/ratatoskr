@@ -81,6 +81,7 @@ pub(crate) struct NativeOpen {
 }
 
 pub mod command;
+pub mod workspace;
 
 /// Errors at the surface transport boundary. A response received from the daemon is never
 /// converted into one of these values; only an absent, malformed or unauthenticated exchange is.
