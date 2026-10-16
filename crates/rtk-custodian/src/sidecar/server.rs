@@ -843,9 +843,10 @@ struct TypedUse {
 }
 
 /// `secret.use{handle, use, parameters}` from a typed session's confined tool (§7.11 "Using a
-/// secret"). Like an intercepted request it reaches the gate only as its parameters and the
-/// digest of its document, which stays in custody, and is refused here if it carries the value;
-/// the gate journals and authorizes it, and the reply is the adapter's typed projection.
+/// secret"). Like an intercepted request it reaches the gate only as its decoded parameters and
+/// the digest of its document, which stays in custody, and is refused here if what would cross
+/// carries the value; the gate journals and authorizes it, and the reply is the adapter's typed
+/// projection.
 async fn typed_use(
     request: hyper::Request<Incoming>,
     session: Arc<Session>,
@@ -858,7 +859,6 @@ async fn typed_use(
         return Err(Outcome::PolicyInputStale.into());
     }
     let body = read_body(request.into_body()).await?;
-    refuse_carried(&session, &[&body]).await?;
     let typed: TypedUse =
         serde_json::from_slice(&body).map_err(|_| Error::malformed("typed secret use"))?;
     if typed.use_name != session.use_name {
@@ -887,6 +887,26 @@ async fn typed_use(
         .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
         .transpose()
         .map_err(|_| Error::malformed("typed secret use content"))?;
+    // What crosses to the gate are the decoded parameter names and values, as the gate signs
+    // and journals them, so those are what is checked: JSON escapes are already undone here.
+    // The document stays in custody and goes only to the adapter; like a Tier L credential
+    // request's content it is checked only where checking costs no N_try.
+    let rendered: Vec<Vec<u8>> = parameters
+        .values()
+        .map(|value| match value {
+            Parameter::Text(text) => text.as_bytes().to_vec(),
+            Parameter::Integer(number) => number.to_string().into_bytes(),
+            Parameter::Boolean(flag) => flag.to_string().into_bytes(),
+        })
+        .collect();
+    let mut fields: Vec<&[u8]> = parameters.keys().map(|name| name.as_bytes()).collect();
+    fields.extend(rendered.iter().map(Vec::as_slice));
+    if !session.tier_l
+        && let Some(content) = &content
+    {
+        fields.push(content);
+    }
+    refuse_carried(&session, &fields).await?;
     let content_digest = content.as_deref().map(rtk_crypto::sha256);
     let mut signed = parameters.clone();
     if let Some(digest) = &content_digest {

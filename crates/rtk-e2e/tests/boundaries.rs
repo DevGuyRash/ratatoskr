@@ -1189,12 +1189,22 @@ async fn an_adapter_mount_signs_only_modeled_requests_in_custody_postgres() {
 /// parameters}` for a built non-AWS adapter to its session. The custodian builds and signs a
 /// JWT from the typed claims with the imported key; the tool receives only the adapter's
 /// projection, the key never reaches the endpoint, and a use outside the creator's grammar is
-/// refused with nothing signed.
+/// refused with nothing signed. R1: a later typed use in the same run that names the key in a
+/// parameter's value or name, spelled with JSON escapes the session decodes, is refused in custody
+/// before the gate sees it; the endpoint's memory never holds the key.
 #[cfg(target_os = "linux")]
 async fn typed_bound_use(backend: common::Backend) {
     use ed25519_dalek::Verifier;
-    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed[..]);
+    // An ASCII 32-byte key, so a tool can spell it inside a JSON string.
+    let mut random = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    let seed: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
+        data_encoding::HEXLOWER
+            .encode(&random)
+            .into_bytes()
+            .try_into()
+            .unwrap(),
+    );
     let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::with_features(backend, &canary, &["adapter-crypto"]).await;
@@ -1228,21 +1238,22 @@ async fn typed_bound_use(backend: common::Backend) {
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
     let mount = format!("JWT_GATE={handle}@jwt");
-    let run = |body: String| {
+    let run = |bodies: Vec<String>| {
         let mount = mount.clone();
         let fixture = &fixture;
         async move {
-            let arguments = [
-                "run",
-                "--secret",
-                &mount,
-                "--",
-                "/usr/bin/sh",
-                "-c",
-                "curl --fail --silent --show-error --data \"$1\" \"$JWT_GATE\"",
-                "tool",
-                &body,
+            let mut arguments = vec![
+                "run".to_owned(),
+                "--secret".to_owned(),
+                mount,
+                "--".to_owned(),
+                "/usr/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "curl --fail --silent --show-error --data \"$1\" \"$JWT_GATE\"; shift; for body; do printf '\\n'; curl --silent --data \"$body\" \"$JWT_GATE\"; done".to_owned(),
+                "tool".to_owned(),
             ];
+            arguments.extend(bodies);
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
             fixture.daemon.cli(&arguments, None).await.1
         }
     };
@@ -1254,11 +1265,28 @@ async fn typed_bound_use(backend: common::Backend) {
         })
         .to_string()
     };
-    let response = run(use_body("https://issuer.test")).await;
+    let escaped = |text: &str| {
+        text.chars()
+            .map(|c| format!("\\u{:04x}", u32::from(c)))
+            .collect::<String>()
+    };
+    let key = std::str::from_utf8(&seed[..]).unwrap().to_owned();
+    let in_value = use_body("https://issuer.test").replace("agent-2", &escaped(&key));
+    let in_name =
+        use_body("https://issuer.test").replace("\"scope\"", &format!("\"{}\"", escaped(&key)));
+    assert!(!in_value.contains(&key) && !in_name.contains(&key));
+    let response = run(vec![use_body("https://issuer.test"), in_value, in_name]).await;
     let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
         .unwrap_or_else(|_| panic!("typed use run: {response}"));
     assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
-    let projection: serde_json::Value = serde_json::from_str(&result.output)
+    let lines: Vec<&str> = result.output.lines().collect();
+    assert_eq!(
+        lines[1..],
+        ["secret-use-denied", "secret-use-denied"],
+        "the escaped key is refused in custody: {}",
+        result.output
+    );
+    let projection: serde_json::Value = serde_json::from_str(lines[0])
         .unwrap_or_else(|_| panic!("the tool sees the adapter's projection: {}", result.output));
     let token = projection["token"].as_str().unwrap();
     let parts: Vec<_> = token.split('.').collect();
@@ -1291,7 +1319,7 @@ async fn typed_bound_use(backend: common::Backend) {
     assert!(scanner.scan(result.output.as_bytes()).is_empty());
     secret::scan_endpoint(&scanner, endpoint_pid);
     // An issuer the creator did not pin is outside the adapter: refused, nothing signed.
-    let response = run(use_body("https://other.test")).await;
+    let response = run(vec![use_body("https://other.test")]).await;
     assert_eq!(
         response["reply"]["outcome"], "secret-use-denied: outside adapter",
         "forged issuer: {response}"

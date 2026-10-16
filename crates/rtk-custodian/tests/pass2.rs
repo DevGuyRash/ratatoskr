@@ -1369,14 +1369,27 @@ async fn a_typed_session_performs_typed_uses_and_keeps_the_value_in_custody() {
         .verify(signed.as_bytes(), &signature)
         .unwrap();
     assert_eq!(session.emitted.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // The value, in any common encoding, never rides a typed use to the gate.
+    // The value, in any common encoding, never rides a typed use to the gate, including where
+    // the tool spells a parameter's name or value as JSON escapes the session decodes.
     let leaked = typed(&data_encoding::HEXLOWER.encode(&seed), json!(null));
+    let escaped = |text: &str| {
+        text.chars()
+            .map(|c| format!("\\u{:04x}", u32::from(c)))
+            .collect::<String>()
+    };
+    let hex = data_encoding::HEXLOWER.encode(&seed);
+    let escaped_value = typed("agent-2", json!(null)).replace("agent-2", &escaped(&hex));
+    let escaped_name =
+        typed("agent-2", json!(null)).replace("\"scope\"", &format!("\"{}\"", escaped(&hex)));
     let other_use = typed("agent-2", json!({"use": "bound:jwt:other"}));
     let mut digest =
         serde_json::from_str::<serde_json::Value>(&typed("agent-2", json!(null))).unwrap();
     digest["parameters"]["content_sha256"] = json!("00".repeat(32));
+    assert!(!escaped_value.contains(&hex) && !escaped_name.contains(&hex));
     for (body, refused) in [
         (leaked, "secret-use-denied"),
+        (escaped_value, "secret-use-denied"),
+        (escaped_name, "secret-use-denied"),
         (other_use, "secret-use-denied: outside adapter"),
         (digest.to_string(), "secret-use-denied: outside adapter"),
     ] {
