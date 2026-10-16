@@ -197,6 +197,10 @@ impl Pki {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
 
+    pub fn kt_consistency(&self, old: &rtk_kt::LogHead) -> Vec<u8> {
+        self.kt_log.lock().unwrap().consistency(old)
+    }
+
     /// Fresh authority feed heads, as the broker would serve them.
     pub fn feeds(&self, position: u64) -> Signed<AuthorityFeeds> {
         let now = self.now();

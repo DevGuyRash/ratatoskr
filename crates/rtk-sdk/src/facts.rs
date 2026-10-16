@@ -388,8 +388,13 @@ pub(crate) fn record(
         if entry.principal != credential.principal_id {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
-        let known: Option<rtk_kt::CheckpointNote> =
-            tx.get(kind::SINGLETON, crate::verification::KT_NOTE)?;
+        if let Some((left, right)) =
+            crate::verification::kt_conflict(tx, &trust.kt, &proof.checkpoint, now)?
+        {
+            tx.put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
+            return Err(rtk_kt::KtError::Contradicted.into());
+        }
+        let known = crate::verification::known_kt_head(tx)?;
         if known
             .as_ref()
             .is_none_or(|old| old.head().size <= proof.checkpoint.head().size)
@@ -630,6 +635,11 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
 /// nothing and acts on no loosening. Every such action calls this first; the refusal is
 /// `policy-input-stale`.
 pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
+    // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
+    // Every effect/secret boundary using this common gate stops with the affected spaces.
+    if tx.exists(kind::SINGLETON, b"kt-contradiction")? {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
     let marks = marks(tx)?;
     let fresh = |at: Option<Timestamp>, bound: rtk_types::DurationMs| {
         at.is_some_and(|at| at <= now && now.saturating_since(at) <= bound)

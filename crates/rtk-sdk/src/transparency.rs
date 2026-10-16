@@ -90,6 +90,31 @@ fn merge_roles(
     }
 }
 
+pub(crate) fn record_conflict(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    left: CheckpointNote,
+    right: CheckpointNote,
+) -> Result<TransparencyStatus> {
+    ctx.tx
+        .put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
+    for space in crate::space::all(ctx.tx)? {
+        crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
+    }
+    let mut status = ctx
+        .tx
+        .get::<TransparencyStatus>(kind::SINGLETON, STATUS)?
+        .unwrap_or(TransparencyStatus {
+            state: MonitorState::Contradicted,
+            at: ctx.now,
+            alerts: Vec::new(),
+            operator_changes: Vec::new(),
+        });
+    status.state = MonitorState::Contradicted;
+    status.at = ctx.now;
+    ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
+    Ok(status)
+}
+
 impl Endpoint {
     /// One bounded monitoring cycle. The driver owns scheduling; every witness connection
     /// goes directly through rtk-net, independently of the authenticated broker session.
@@ -238,7 +263,7 @@ impl Endpoint {
             Ok((
                 ctx.inner.trust.kt.clone(),
                 expected,
-                ctx.tx.get(kind::SINGLETON, b"verified-kt-checkpoint")?,
+                crate::verification::known_kt_head(ctx.tx)?,
             ))
         })
         .await
@@ -302,17 +327,12 @@ impl Endpoint {
                 return Err(Outcome::SignatureInvalid.into());
             }
             checkpoint.verify_log_signature(&trust.log_key)?;
-            let old: Option<CheckpointNote> =
-                ctx.tx.get(kind::SINGLETON, b"verified-kt-checkpoint")?;
+            let old = crate::verification::known_kt_head(ctx.tx)?;
             let mut reached = trust.witnesses.clone();
             reached.witnesses.clear();
             let mut note = checkpoint.clone();
-            let mut conflict = old
-                .as_ref()
-                .filter(|old| {
-                    old.head().size == note.head().size && old.head().root != note.head().root
-                })
-                .cloned();
+            let mut conflict =
+                crate::verification::kt_conflict(ctx.tx, trust, &checkpoint, ctx.now)?;
             for (name, observed) in direct {
                 let Some(witness) = trust.witnesses.witnesses.iter().find(|w| w.name == name)
                 else {
@@ -326,7 +346,7 @@ impl Endpoint {
                 if observed.head().size == checkpoint.head().size
                     && observed.head().root != checkpoint.head().root
                 {
-                    conflict = Some(observed.clone());
+                    conflict = Some((checkpoint.clone(), observed.clone()));
                 }
                 if observed.head() != checkpoint.head() {
                     continue;
@@ -343,19 +363,8 @@ impl Endpoint {
                     }
                 }
             }
-            if let Some(other) = conflict {
-                ctx.tx
-                    .put(kind::SINGLETON, b"kt-contradiction", &(checkpoint, other))?;
-                for space in crate::space::all(ctx.tx)? {
-                    crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
-                }
-                let status = TransparencyStatus {
-                    state: MonitorState::Contradicted,
-                    at: ctx.now,
-                    alerts: Vec::new(),
-                    operator_changes: Vec::new(),
-                };
-                ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
+            if let Some((left, right)) = conflict {
+                let status = record_conflict(ctx, left, right)?;
                 return Ok(Ok(status));
             }
             if reached.witnesses.len() < usize::from(reached.k) {

@@ -1,76 +1,47 @@
 //! Direct witness paths and sticky owner alerts through the public endpoint API (PRD §7.6).
 mod common;
 use common::{Member, system_pki};
-use rtk_kt::{
-    CheckpointNote, Cosignature, KtEntry, LookupIdentifier, LookupResult, MemoryStore, NoteRole,
-    TransparencyLog, TransparencySigningKey, VrfKey,
-};
+use rtk_kt::{CheckpointNote, NoteRole, TransparencySigningKey};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::MonitorState;
 use rtk_types::{HasOutcome, Outcome};
-fn witnessed(
-    entry: KtEntry,
-    now: rtk_types::Timestamp,
-) -> (CheckpointNote, rtk_kt::LookupResponse) {
-    let principal = entry.principal;
-    let mut log = TransparencyLog::open(
-        "sdk.test/kt",
-        VrfKey::from_secret(&[102; 32]),
-        MemoryStore::new(),
-    )
-    .unwrap();
-    log.append(LookupIdentifier::Principal(principal), entry, now)
-        .unwrap();
-    let key = TransparencySigningKey::from_seed("sdk-kt-log", NoteRole::Log, &[101; 32]).unwrap();
-    let mut note = CheckpointNote::sign(log.head(), &key).unwrap();
-    for seed in [1, 2] {
-        let key =
-            TransparencySigningKey::from_seed(format!("w{seed}"), NoteRole::Witness, &[seed; 32])
-                .unwrap();
-        let sig = Cosignature::sign(&key, &note, now)
-            .unwrap()
-            .to_note_signature(&key.public_key());
-        note = note.with_signature(sig).unwrap();
-    }
-    let LookupResult::Found(lookup) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
-    else {
-        panic!("recorded")
-    };
-    (note, *lookup)
+fn direct(note: &CheckpointNote) -> Vec<(String, CheckpointNote)> {
+    vec![("w1".into(), note.clone()), ("w2".into(), note.clone())]
 }
+
 #[tokio::test]
 async fn broker_cosignatures_alone_never_substitute_for_reaching_the_pinned_witnesses() {
     let pki = system_pki();
     let alice = Member::enroll(&pki, 19001, PrincipalKind::Human).await;
-    let identity = alice.endpoint.identity().await.unwrap();
-    let expected = KtEntry {
-        principal: alice.principal,
-        devices: vec![identity.certificate.statement],
-        custodian_keys: vec![],
-        credentials: vec![],
-        controller_set: identity.credential.statement.controller_set,
-        attributes: vec![],
-    };
+    let proof = alice.facts.kt[0].clone();
     alice
         .endpoint
-        .expect_kt_entry(expected.clone())
+        .expect_kt_entry(proof.lookup.entry.clone())
         .await
         .unwrap();
-    let (note, lookup) = witnessed(expected, pki.now());
     assert_eq!(
         alice
             .endpoint
-            .monitor_transparency(note.clone(), vec![], lookup.clone(), vec![])
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup.clone(),
+                vec![]
+            )
             .await
             .unwrap_err()
             .outcome(),
         Outcome::PolicyInputStale
     );
-    let direct = vec![("w1".into(), note.clone()), ("w2".into(), note.clone())];
     assert_eq!(
         alice
             .endpoint
-            .monitor_transparency(note.clone(), vec![], lookup.clone(), direct)
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup.clone(),
+                direct(&proof.checkpoint)
+            )
             .await
             .unwrap()
             .state,
@@ -81,11 +52,14 @@ async fn broker_cosignatures_alone_never_substitute_for_reaching_the_pinned_witn
         alice.endpoint.transparency_status().await.unwrap().state,
         MonitorState::Stale
     );
-    let forged = vec![("w1".into(), note.clone()), ("w1".into(), note.clone())];
+    let forged = vec![
+        ("w1".into(), proof.checkpoint.clone()),
+        ("w1".into(), proof.checkpoint.clone()),
+    ];
     assert_eq!(
         alice
             .endpoint
-            .monitor_transparency(note, vec![], lookup, forged)
+            .monitor_transparency(proof.checkpoint, vec![], proof.lookup, forged)
             .await
             .unwrap_err()
             .outcome(),
@@ -96,29 +70,30 @@ async fn broker_cosignatures_alone_never_substitute_for_reaching_the_pinned_witn
 async fn unexpected_self_keys_raise_a_persistent_alert_and_observation_never_approves_them() {
     let pki = system_pki();
     let mut alice = Member::enroll(&pki, 19002, PrincipalKind::Human).await;
-    let identity = alice.endpoint.identity().await.unwrap();
-    let expected = KtEntry {
-        principal: alice.principal,
-        devices: vec![identity.certificate.statement.clone()],
-        custodian_keys: vec![],
-        credentials: vec![],
-        controller_set: identity.credential.statement.controller_set,
-        attributes: vec![],
-    };
+    let original = alice.facts.kt[0].clone();
     alice
         .endpoint
-        .expect_kt_entry(expected.clone())
+        .expect_kt_entry(original.lookup.entry)
         .await
         .unwrap();
-    let mut unexpected = identity.certificate.statement;
+    let mut unexpected = alice
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement;
     unexpected.device = rtk_types::DeviceId::from_bytes([198; 16]);
-    let mut observed = expected;
-    observed.devices.push(unexpected);
-    let (note, lookup) = witnessed(observed, pki.now());
-    let direct = vec![("w1".into(), note.clone()), ("w2".into(), note.clone())];
+    let proof = pki.kt(unexpected);
+    let consistency = pki.kt_consistency(original.checkpoint.head());
     let status = alice
         .endpoint
-        .monitor_transparency(note.clone(), vec![], lookup.clone(), direct.clone())
+        .monitor_transparency(
+            proof.checkpoint.clone(),
+            consistency,
+            proof.lookup.clone(),
+            direct(&proof.checkpoint),
+        )
         .await
         .unwrap();
     assert_eq!(status.state, MonitorState::Alert);
@@ -131,10 +106,174 @@ async fn unexpected_self_keys_raise_a_persistent_alert_and_observation_never_app
     assert_eq!(
         alice
             .endpoint
-            .monitor_transparency(note, vec![], lookup, direct)
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup,
+                direct(&proof.checkpoint)
+            )
             .await
             .unwrap()
             .state,
         MonitorState::Alert
+    );
+}
+#[tokio::test]
+async fn authenticated_log_forks_stop_the_common_effect_and_secret_gate() {
+    let pki = system_pki();
+    let alice = Member::enroll(&pki, 19003, PrincipalKind::Human).await;
+    let proof = alice.facts.kt[0].clone();
+    alice
+        .endpoint
+        .expect_kt_entry(proof.lookup.entry)
+        .await
+        .unwrap();
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    assert!(
+        alice
+            .endpoint
+            .secret_gate_state(space, "send".into())
+            .await
+            .is_ok()
+    );
+    let conflict = CheckpointNote::sign(
+        rtk_kt::LogHead {
+            origin: "sdk.test/kt".into(),
+            size: 1,
+            root: [99; 32],
+        },
+        &TransparencySigningKey::from_seed("sdk-kt-log", NoteRole::Log, &[101; 32]).unwrap(),
+    )
+    .unwrap();
+    // There has been no monitoring poll: the remembered admission head is already an anchor.
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency(conflict, vec![], alice.facts.kt[0].lookup.clone(), vec![])
+            .await
+            .unwrap()
+            .state,
+        MonitorState::Contradicted
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .secret_gate_state(space, "send".into())
+            .await
+            .err()
+            .expect("a fork must stop effect-starting authority")
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+}
+#[tokio::test]
+async fn a_larger_head_requires_consistency_with_the_retained_admission_head() {
+    let pki = system_pki();
+    let alice = Member::enroll(&pki, 19004, PrincipalKind::Human).await;
+    let original = alice.facts.kt[0].clone();
+    alice
+        .endpoint
+        .expect_kt_entry(original.lookup.entry)
+        .await
+        .unwrap();
+    let proof = pki.kt(alice
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement);
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup.clone(),
+                direct(&proof.checkpoint)
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                pki.kt_consistency(original.checkpoint.head()),
+                proof.lookup,
+                direct(&proof.checkpoint)
+            )
+            .await
+            .unwrap()
+            .state,
+        MonitorState::Fresh
+    );
+}
+#[tokio::test]
+async fn conflicting_admission_facts_preserve_the_evidence_and_the_prior_device_facts() {
+    let pki = system_pki();
+    let alice = Member::enroll(&pki, 19005, PrincipalKind::Human).await;
+    let mut entry = alice.facts.kt[0].lookup.entry.clone();
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::IdentityAttestation {
+            peer: rtk_types::PrincipalId::from_bytes([195; 16]),
+            digest: [196; 32],
+        });
+    // Deliberate equivocation: a second log history under the same pinned key and origin.
+    let mut fork = rtk_kt::TransparencyLog::open(
+        "sdk.test/kt",
+        rtk_kt::VrfKey::from_secret(&[102; 32]),
+        rtk_kt::MemoryStore::new(),
+    )
+    .unwrap();
+    fork.append(
+        rtk_kt::LookupIdentifier::Principal(alice.principal),
+        entry,
+        pki.now(),
+    )
+    .unwrap();
+    let checkpoint = CheckpointNote::sign(
+        fork.head(),
+        &TransparencySigningKey::from_seed("sdk-kt-log", NoteRole::Log, &[101; 32]).unwrap(),
+    )
+    .unwrap();
+    let rtk_kt::LookupResult::Found(lookup) = fork
+        .lookup(rtk_kt::LookupIdentifier::Principal(alice.principal))
+        .unwrap()
+    else {
+        panic!("recorded")
+    };
+    let mut facts = alice.facts.clone();
+    facts.kt = vec![rtk_sdk::KtProof {
+        checkpoint,
+        lookup: *lookup,
+    }];
+    assert_eq!(
+        alice
+            .endpoint
+            .record_principal(facts)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        alice.endpoint.transparency_status().await.unwrap().state,
+        MonitorState::Contradicted
+    );
+    assert_eq!(
+        alice.endpoint.secret_identity_facts().await.unwrap().kt,
+        alice.facts.kt
     );
 }
