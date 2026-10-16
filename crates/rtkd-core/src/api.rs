@@ -83,6 +83,8 @@ pub fn revoke_agent_token(registry: &TokenRegistry, token: rtk_ipc::TokenId) {
 
 /// Registry entries bind transport credentials to endpoint identities, never a caller's
 /// principal assertion. Only the bootstrap client administers these entries.
+/// The 64-entry bound counts persisted identities, including revoked credentials: revocation
+/// preserves the endpoint and its spaces so the owner can reissue a token for that principal.
 #[derive(Clone, Default)]
 pub struct AgentDirectory(Arc<tokio::sync::Mutex<AgentState>>);
 #[derive(Default)]
@@ -113,17 +115,20 @@ impl AgentDirectory {
         let mut state = directory.0.lock().await;
         for entry in std::fs::read_dir(root)? {
             let entry = entry?;
+            let name = entry.file_name();
+            let id = name.to_str().and_then(|name| {
+                name.parse::<rtk_types::PrincipalId>()
+                    .ok()
+                    .filter(|id| id.to_string() == name)
+            });
+            let Some(_id) = id else {
+                eprintln!("ignoring an unexpected entry in the agent identity directory");
+                continue;
+            };
             if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
                 return Err(Error::denied("agent identity directory"));
             }
-            let name = entry.file_name();
-            let name = name
-                .to_str()
-                .ok_or_else(|| Error::malformed("agent directory name"))?;
-            let id: rtk_types::PrincipalId = name
-                .parse()
-                .map_err(|_| Error::malformed("agent directory name"))?;
-            if id.to_string() != name || state.agents.len() >= 64 {
+            if state.agents.len() >= 64 {
                 return Err(Error::malformed("agent identity directory"));
             }
             let endpoint = Arc::new(crate::endpoint::EndpointRuntime::open(&entry.path()).await?);

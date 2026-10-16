@@ -107,6 +107,12 @@ async fn shipped_tokens_preserve_identity_spaces_and_revocation_across_restarts(
         .await
         .is_err()
     );
+    // Stray files and old non-identity directories are not enrolled identities (§4.9).
+    let agents = daemon.state.path().join("agents");
+    std::fs::write(agents.join("README"), "local notes").unwrap();
+    std::fs::create_dir(agents.join("old-notes")).unwrap();
+    use std::os::unix::ffi::OsStringExt;
+    std::fs::write(agents.join(std::ffi::OsString::from_vec(vec![255])), []).unwrap();
     daemon.restart().await;
     assert_eq!(
         completed(
