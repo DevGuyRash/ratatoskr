@@ -103,13 +103,13 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
     let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(());
     };
-    let set = facts.device_set(ctx.now)?;
-    let Some(signer) = set.recovery_key() else {
+    let Some(signer) = facts.device_set(ctx.now).ok().and_then(|set| {
+        set.recovery_key()
+            .filter(|_| set.device(certificate.statement.device).is_none())
+    }) else {
         return Ok(());
     };
-    if set.device(certificate.statement.device).is_some()
-        || certificate.statement.admitted_by != Admitter::RecoverySigner(principal)
-    {
+    if certificate.statement.admitted_by != Admitter::RecoverySigner(principal) {
         return Ok(());
     }
     facts.chain.push(ChainEntry {
