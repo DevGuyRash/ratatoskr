@@ -1895,7 +1895,7 @@ where
                                     ch
                                 }
                             })
-                            .collect(),
+                            .collect::<String>(),
                     );
                 }
                 0
