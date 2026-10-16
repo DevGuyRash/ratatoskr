@@ -63,11 +63,131 @@ struct Session {
     origin: String,
     intercept: std::collections::BTreeSet<rtk_net::Origin>,
     scrubber: crate::scrub::Scrubber,
+    /// The value and its common encodings only, for the tool's output: its placeholder is not
+    /// a secret and stays visible there.
+    output_scrubber: crate::scrub::Scrubber,
     expires: Timestamp,
     placeholder: String,
     ca: Arc<Mutex<CertifiedIssuer<'static, KeyPair>>>,
     authorize: mpsc::Sender<PendingUse>,
 }
+/// A confined tool's stdout and stderr after its session scrubbed them, and the use-ledger
+/// record of `secret-echo-detected` when the value or a common encoding of it was there.
+pub struct ToolOutput {
+    pub output: Vec<u8>,
+    pub echo: Option<rtk_proto::Signed<crate::UseLedgerEntry>>,
+}
+
+/// Collects a confined tool's stdout and stderr inside its custodian-owned pass-through session
+/// (§7.11 scrubbing, §17.5: the endpoint never receives a value). The comparison scrubbing makes
+/// is admitted by rtk-secrets only for the session's live contained MRA-4 clause and is charged
+/// against that clause's rate, so it is no oracle outside the policy.
+#[derive(Clone)]
+pub struct OutputCollector(Arc<Session>);
+impl OutputCollector {
+    /// Read the tool's output to its end, at most [`crate::protocol::MAX_TOOL_OUTPUT`] bytes,
+    /// and return it scrubbed: the value and its common encodings are replaced by the handle.
+    pub async fn collect(
+        &self,
+        mut output: impl tokio::io::AsyncRead + Unpin,
+    ) -> Result<ToolOutput> {
+        use tokio::io::AsyncReadExt;
+        let limit = crate::protocol::MAX_TOOL_OUTPUT;
+        let mut captured = zeroize::Zeroizing::new(Vec::new());
+        let mut buffer = zeroize::Zeroizing::new([0u8; 8192]);
+        loop {
+            let count = output
+                .read(&mut buffer[..])
+                .await
+                .map_err(|_| Error::failed("tool output"))?;
+            if count == 0 {
+                break;
+            }
+            if captured.len() + count > limit {
+                return Err(Error::new(Outcome::Overloaded, "tool output bounds"));
+            }
+            captured.extend_from_slice(&buffer[..count]);
+        }
+        let session = &self.0;
+        session
+            .custodian
+            .admit_output_comparison(session.handle, &session.use_name)
+            .await?;
+        let (output, echo) = session
+            .output_scrubber
+            .scrub(&captured, session.handle.to_string().as_bytes());
+        if output.len() > 2 * limit {
+            return Err(Error::new(Outcome::Overloaded, "scrubbed output bounds"));
+        }
+        let echo = if echo {
+            Some(
+                session
+                    .custodian
+                    .record_output_echo(session.handle, &session.use_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        Ok(ToolOutput { output, echo })
+    }
+}
+
+impl Custodian {
+    /// Admit the comparison a pass-through session's output scrubbing makes: rtk-secrets
+    /// decides it for a live contained MRA-4 clause and charges the clause's rate.
+    async fn admit_output_comparison(&self, handle: SecretHandleId, use_name: &str) -> Result<()> {
+        let now = self.now();
+        let me = self.inner.keys.custodian_id();
+        self.transact(|txn, _| {
+            let record = txn
+                .handle_mut(&handle)
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let policy = record.bundle.policy.clone();
+            record
+                .state
+                .admit_output_comparison(&policy, me, use_name, now)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record `secret-echo-detected` for a tool output that held the value or a common
+    /// encoding of it: the secret is then to be rotated at its source (§7.11).
+    async fn record_output_echo(
+        &self,
+        handle: SecretHandleId,
+        use_name: &str,
+    ) -> Result<rtk_proto::Signed<crate::UseLedgerEntry>> {
+        let now = self.now();
+        let keys = &self.inner.keys;
+        self.transact(|txn, _| {
+            if let Some(record) = txn.handle_mut(&handle) {
+                record.state.record_echo();
+                record.echoes += 1;
+            }
+            txn.record(
+                keys,
+                crate::UseLedgerEntry {
+                    seq: 0,
+                    use_class: None,
+                    handle,
+                    event: crate::LedgerEvent::Echo,
+                    use_name: use_name.to_owned(),
+                    destination: "tool output".to_owned(),
+                    stamp: None,
+                    at: now,
+                    outcome: None,
+                    reveal_equivalent: false,
+                    echo_detected: true,
+                    attempt: None,
+                },
+            )
+        })
+        .await
+    }
+}
+
 /// A custodian-owned proxy session. Dropping `serve` cancels its JoinSet and closes all client
 /// connections. The caller owns the task running `serve` and its shutdown future.
 pub struct EgressProxy {
@@ -94,6 +214,8 @@ impl EgressProxy {
                     .handles
                     .get(&handle)
                     .ok_or_else(|| Error::from(Outcome::NotFound))?;
+                // A revoked, burned or expired secret opens no session (§7.11 revoke and burn).
+                record.state.live(&record.bundle.policy, now, now)?;
                 let clause = record.bundle.policy.clause(&use_name)?;
                 let cell = state
                     .cells
@@ -201,6 +323,8 @@ impl EgressProxy {
         let mut scrubber =
             crate::scrub::Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
         scrubber.extend(placeholder.as_bytes());
+        let output_scrubber =
+            crate::scrub::Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
         let info = ProxyInfo {
             address: listener
                 .local_addr()
@@ -218,6 +342,7 @@ impl EgressProxy {
                 origin,
                 intercept,
                 scrubber,
+                output_scrubber,
                 expires,
                 placeholder,
                 ca: Arc::new(Mutex::new(issuer)),
@@ -228,6 +353,10 @@ impl EgressProxy {
     }
     pub fn info(&self) -> &ProxyInfo {
         &self.info
+    }
+    /// The collector of this session's tool output: the only way that output leaves custody.
+    pub fn output_collector(&self) -> OutputCollector {
+        OutputCollector(self.session.clone())
     }
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let mut tasks = JoinSet::new();

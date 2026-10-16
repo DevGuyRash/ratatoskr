@@ -287,6 +287,37 @@ impl UseState {
     pub fn rotate_at_source(&self) -> bool {
         self.rotate_at_source
     }
+    /// Admit the scrubbing of a pass-through session's tool output (§7.11 scrubbing), which
+    /// compares that output with the value. It is admitted only for a live contained MRA-4
+    /// clause and counts against that clause's per-custodian rate like a use, so a comparison is
+    /// never available outside the policy, for a revoked, burned or expired handle, or for a
+    /// secret that allows only bound uses.
+    pub fn admit_output_comparison(
+        &mut self,
+        policy: &UsePolicy,
+        custodian: CustodianId,
+        use_name: &str,
+        now: Timestamp,
+    ) -> Result<()> {
+        self.live(policy, now, now)?;
+        let clause = policy.clause(use_name)?;
+        if !matches!(clause.form, UseForm::Contained { .. })
+            || clause.class != UseClass::Mediated(MraClass::Mra4)
+        {
+            return Err(Error::denied("output scrubbing outside a pass-through use"));
+        }
+        let rate = clause
+            .rate
+            .ok_or_else(|| Error::bound(Param::SecretUseRate))?;
+        let mut window = self
+            .rates
+            .get(&(custodian, clause.name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        window.admit(rate, now)?;
+        self.rates.insert((custodian, clause.name.clone()), window);
+        Ok(())
+    }
     pub fn record_echo(&mut self) {
         self.rotate_at_source = true;
     }

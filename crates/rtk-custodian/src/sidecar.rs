@@ -10,7 +10,10 @@ use rtk_secrets::policy::{ContainedForm, Destination, UseClause, UseForm};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 mod server;
-pub use server::{EgressProxy, PendingUse, ProxyInfo, ProxyPermit, authorization_channel};
+pub use server::{
+    EgressProxy, OutputCollector, PendingUse, ProxyInfo, ProxyPermit, ToolOutput,
+    authorization_channel,
+};
 
 pub const MAX_HTTP_BYTES: usize = 512 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;

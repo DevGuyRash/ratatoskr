@@ -3,12 +3,6 @@
 //! encoding); every match is replaced by the handle and recorded as `secret-echo-detected`.
 //! Scrubbing catches accidents. It does not catch a transformed value, and it is never
 //! presented as protection against an agent that tries.
-use crate::custodian::Custodian;
-use crate::error::{Error, Result};
-use crate::protocol::MAX_TOOL_OUTPUT;
-use crate::state::{LedgerEvent, UseLedgerEntry};
-use rtk_proto::Signed;
-use rtk_types::{Outcome, SecretHandleId};
 use zeroize::Zeroizing;
 
 /// The words every handle and `rtk explain secret` use for scrubbing.
@@ -125,79 +119,4 @@ impl Scrubber {
 /// Whether `haystack` holds `value` in any scrubbed encoding.
 pub(crate) fn contains_encoded(haystack: &[u8], value: &[u8]) -> bool {
     Scrubber::new(value).scrub(haystack, b"").1
-}
-
-impl Custodian {
-    /// Scrub a confined tool's stdout and stderr for the secret it was routed with (§7.11): the
-    /// value and its common encodings are replaced by the handle. A match is
-    /// `secret-echo-detected`: it is recorded in the use ledger and the secret is to be rotated
-    /// at its source. The value is opened only inside the scrubbing job.
-    pub async fn scrub_output(
-        &self,
-        handle: SecretHandleId,
-        use_name: String,
-        output: Vec<u8>,
-    ) -> Result<(Vec<u8>, Option<Signed<UseLedgerEntry>>)> {
-        if output.len() > MAX_TOOL_OUTPUT {
-            return Err(Error::new(Outcome::Overloaded, "tool output bounds"));
-        }
-        let record = self
-            .read(|state, _| {
-                state
-                    .handles
-                    .get(&handle)
-                    .cloned()
-                    .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))
-            })
-            .await?;
-        let sealed = record
-            .envelope
-            .ok_or_else(|| Error::denied("secret burned here"))?;
-        let policy = record.bundle.policy;
-        let keys = self.inner.keys.clone();
-        let replacement = handle.to_string();
-        let (output, echo) = self
-            .compute(move || {
-                let value = crate::envelope::open(&keys, &sealed, &policy)?;
-                Ok::<_, Error>(
-                    Scrubber::for_kind(value.expose(), policy.evidence.kind)
-                        .scrub(&output, replacement.as_bytes()),
-                )
-            })
-            .await??;
-        if output.len() > 2 * MAX_TOOL_OUTPUT {
-            return Err(Error::new(Outcome::Overloaded, "scrubbed output bounds"));
-        }
-        if !echo {
-            return Ok((output, None));
-        }
-        let now = self.now();
-        let keys = &self.inner.keys;
-        let ledger = self
-            .transact(|txn, _| {
-                if let Some(record) = txn.handle_mut(&handle) {
-                    record.state.record_echo();
-                    record.echoes += 1;
-                }
-                txn.record(
-                    keys,
-                    UseLedgerEntry {
-                        seq: 0,
-                        use_class: None,
-                        handle,
-                        event: LedgerEvent::Echo,
-                        use_name: use_name.clone(),
-                        destination: "tool output".to_owned(),
-                        stamp: None,
-                        at: now,
-                        outcome: None,
-                        reveal_equivalent: false,
-                        echo_detected: true,
-                        attempt: None,
-                    },
-                )
-            })
-            .await?;
-        Ok((output, Some(ledger)))
-    }
 }

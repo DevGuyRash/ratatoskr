@@ -548,6 +548,91 @@ async fn revoke_then_run(backend: common::Backend) {
     );
     fixture.stop().await;
 }
+/// §7.11 scrubbing, §17.5 (the endpoint never receives a secret value): a pinned destination
+/// that reflects the credential transformed hands the confined tool a value it can recover and
+/// print. Its stdout and stderr go only to the custodian's session, so the endpoint process
+/// never holds the value, even while the tool runs: it receives the output scrubbed.
+#[cfg(target_os = "linux")]
+async fn transformed_echo(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    // The tool undoes the destination's transformation and prints the value, then waits.
+    let tool = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource/echo\" | rev; printf '\\nRECOVERED\\n'; sleep 4";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (finished, stopped) = tokio::sync::oneshot::channel();
+    let request = async {
+        let response = fixture.daemon.cli(&arguments, None).await;
+        let _ = finished.send(());
+        response
+    };
+    let observer = async {
+        tokio::select! {
+            _ = stopped => false,
+            observed = tokio::time::timeout(support::WAIT, async {
+                while fixture.api.authorized() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                // The tool has printed the recovered value by now and is still running.
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                secret::scan_endpoint(&scanner, endpoint_pid);
+            }) => observed.is_ok(),
+        }
+    };
+    let ((status, response), observed) = tokio::join!(request, observer);
+    assert!(status.success(), "echo run: {response}");
+    assert!(
+        observed,
+        "the endpoint was scanned while the tool held the value"
+    );
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    assert!(
+        run.output.contains(&handle.to_string()) && run.output.contains("RECOVERED"),
+        "the recovered value comes back as the handle: {}",
+        run.output
+    );
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    fixture.stop().await;
+    let mut files = 0;
+    scan_files(&scanner, fixture.daemon.state.path(), &mut files);
+    scan_files(&scanner, fixture.env.dir.path(), &mut files);
+    if let Some(pg) = &fixture.env.pg {
+        scan_files(&scanner, pg.cluster.primary().data_dir(), &mut files);
+    }
+    assert!(
+        files > 10,
+        "endpoint, custodian, broker and journal stores were scanned"
+    );
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transformed_echo_never_reaches_the_endpoint_sqlite() {
+    transformed_echo(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transformed_echo_never_reaches_the_endpoint_postgres() {
+    transformed_echo(common::Backend::Postgres).await;
+}
+
 /// §7.11 `reveal: controller`, §12.9, §20.1, §17.5: the creator's separate device generates a
 /// reveal key, confirms a reveal made for exactly that key with the controller's reveal grant,
 /// and is the only place the value is shown. The custodian seals it to that key, so the endpoint

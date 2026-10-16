@@ -6907,6 +6907,7 @@ dependencies = [
  "rustls",
  "seccompiler",
  "serde",
+ "serde_bytes",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

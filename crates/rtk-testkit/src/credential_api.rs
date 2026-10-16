@@ -31,6 +31,7 @@ impl CredentialApi {
         });
         let router = Router::new()
             .route("/resource", get(resource))
+            .route("/resource/echo", get(echo))
             .with_state(state.clone());
         Self {
             server: HttpsServer::start(ca, router).await,
@@ -64,5 +65,23 @@ async fn resource(
     } else {
         state.refused.fetch_add(1, Ordering::SeqCst);
         (StatusCode::UNAUTHORIZED, "credential-refused")
+    }
+}
+
+/// A destination that reflects the credential transformed (its bytes reversed), which no
+/// response scrubbing can recognize; a tool that undoes the transformation holds the value.
+async fn echo(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> (StatusCode, Vec<u8>) {
+    match headers
+        .get("authorization")
+        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
+    {
+        Some(value) if value == state.expected.as_slice() => {
+            state.authorized.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::OK, value.iter().rev().copied().collect())
+        }
+        _ => {
+            state.refused.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::UNAUTHORIZED, b"credential-refused".to_vec())
+        }
     }
 }

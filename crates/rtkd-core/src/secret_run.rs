@@ -65,11 +65,11 @@ mod implementation {
     use crate::{
         platform::{AgentPlacement, ClassContext, classify, probe_host},
         sandbox::{SandboxLauncher, SandboxRequest, ToolBootstrap},
-        secret_proxy::{ProxyConnection, ProxyRequest},
+        secret_proxy::{ProxyConnection, ProxyEvent, ProxyRequest},
     };
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::{
-        protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, MAX_TOOL_OUTPUT, UseCall},
+        protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
         sidecar::{HttpOutput, HttpUse},
     };
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
@@ -89,7 +89,6 @@ mod implementation {
         },
         time::Duration,
     };
-    use tokio::io::AsyncReadExt;
     const WAIT: Duration = Duration::from_secs(30);
 
     fn random_id() -> RequestId {
@@ -567,49 +566,36 @@ mod implementation {
                 GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
                 _ => return Err(Error::malformed("controller grant ledger")),
             }
-            let proxy = peer.proxy(ProxyRequest { handle: mount.handle, use_name: binding.clause.name.clone(), cell_key: binding.key.verifying_key(), expires }, listener).await?;
+            // The session owns the tool's output socket: stdout and stderr reach this endpoint
+            // only scrubbed by the custodian (§7.11 scrubbing, §17.5).
+            let proxy = peer.proxy(ProxyRequest { handle: mount.handle, use_name: binding.clause.name.clone(), cell_key: binding.key.verifying_key(), expires }, listener, gate.try_clone()?).await?;
             let ca = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", data_encoding::BASE64.encode(&proxy.info.ca_der));
             let address = format!("http://{}", proxy.info.address);
             let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), proxy.info.placeholder.clone()), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
             let bootstrap = serde_json::to_vec(&ToolBootstrap { environment, ca_pem: ca }).map_err(|_| Error::malformed("tool bootstrap"))?;
             gate.write_all(&(bootstrap.len() as u32).to_be_bytes())?;
             gate.write_all(&bootstrap)?;
-            gate.set_nonblocking(true)?;
-            let mut output = tokio::net::UnixStream::from_std(gate)?;
-            // Held only until the custodian has scrubbed it; none of it is written anywhere.
-            let mut captured = zeroize::Zeroizing::new(Vec::new());
+            drop(gate);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let mut buffer = [0; 8192];
-            let mut pending = next_request(proxy.clone());
-            loop {
+            let mut pending = next_event(proxy.clone());
+            let output = loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => return Err(Error::refused(Outcome::TimedOut, "tool run deadline")),
-                    ready = &mut pending => {
-                        let ready = ready.map_err(|_| Error::refused(Outcome::Failed, "proxy request task"))??;
-                        if !ready.credential_required { proxy.refuse(Outcome::SecretUseDenied { reason: None }).await?; }
-                        else { Box::pin(execute_request(&binding, proxy.clone(), ready.request, &client)).await?; }
-                        pending = next_request(proxy.clone());
-                    },
-                    bytes = output.read(&mut buffer) => {
-                        let count = bytes?;
-                        if count == 0 { break; }
-                        if captured.len() + count > MAX_TOOL_OUTPUT { return Err(Error::refused(Outcome::Overloaded, "tool output bounds")); }
-                        captured.extend_from_slice(&buffer[..count]);
+                    event = &mut pending => match event.map_err(|_| Error::refused(Outcome::Failed, "proxy event task"))?? {
+                        ProxyEvent::Use(ready) => {
+                            if !ready.credential_required { proxy.refuse(Outcome::SecretUseDenied { reason: None }).await?; }
+                            else { Box::pin(execute_request(&binding, proxy.clone(), ready.request, &client)).await?; }
+                            pending = next_event(proxy.clone());
+                        }
+                        ProxyEvent::Output(scrubbed) => {
+                            let scrubbed = scrubbed.map_err(|outcome| Error::refused(outcome, "tool output"))?;
+                            if let Some(ledger) = scrubbed.echo { binding.ledger(ledger, &client).await?; }
+                            break scrubbed.output;
+                        }
                     },
                 }
-            }
-            let status = child.wait()?;
-            // §7.11 advisory scrubbing: stdout and stderr return only through the custodian,
-            // which replaces the value and its common encodings and records an echo.
-            let scrub = GateCall::ScrubOutput { handle: mount.handle, use_name: binding.clause.name.clone(), output: std::mem::take(&mut *captured) };
-            let output = match peer.gate(scrub).await? {
-                GateAnswer::Scrubbed { output, echo } => {
-                    if let Some(ledger) = echo { binding.ledger(ledger, &client).await?; }
-                    output
-                }
-                GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "tool output scrubbing")),
-                _ => return Err(Error::malformed("tool output scrubbing")),
             };
+            let status = child.wait()?;
             Ok((status.code(), String::from_utf8_lossy(&output).into_owned()))
         }.await;
         let terminated = child.terminate();
@@ -633,9 +619,11 @@ mod implementation {
             },
         )
     }
-    fn next_request(
+    fn next_event(
         proxy: ProxyConnection,
-    ) -> tokio_util::task::AbortOnDropHandle<Result<crate::secret_proxy::ProxyUse>> {
-        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move { proxy.pending().await }))
+    ) -> tokio_util::task::AbortOnDropHandle<Result<ProxyEvent>> {
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            async move { proxy.next_event().await },
+        ))
     }
 }

@@ -807,6 +807,176 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     tasks.shutdown().await;
 }
 
+/// Open a pass-through proxy session as the gate would, without a request channel.
+async fn output_session(
+    custodian: &Custodian,
+    handle: rtk_types::SecretHandleId,
+    use_name: &str,
+    cell_key: rtk_crypto::VerifyingKey,
+    expires: rtk_types::Timestamp,
+) -> rtk_custodian::Result<rtk_custodian::sidecar::EgressProxy> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    rtk_custodian::sidecar::EgressProxy::new(
+        custodian.clone(),
+        listener,
+        handle,
+        use_name.into(),
+        cell_key,
+        expires,
+        rtk_custodian::sidecar::authorization_channel().0,
+    )
+    .await
+}
+
+/// §7.11 scrubbing and §17.5 (the endpoint never receives a value): a confined tool's stdout
+/// and stderr leave custody only through its live pass-through session, scrubbed, with an echo
+/// recorded. The comparison is charged against the clause's rate and refused once the secret is
+/// revoked; no session opens for a bound-only clause, an unknown cell, a lifetime beyond the
+/// policy or a revoked secret, so scrubbing is never a comparison outside the policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tool_output_leaves_custody_only_scrubbed_inside_a_live_pass_through_session() {
+    use rtk_secrets::policy::{ContainedForm, Destination, UseForm};
+    let env = Env::new();
+    let custodian = Custodian::open(env.config()).await.unwrap();
+    let creator = Creator::new(1);
+    let destination = Destination::Origin {
+        origin: "https://api.example".into(),
+        identity_pin: [0; 32],
+    };
+    let mut clause = bound(
+        "none",
+        "none",
+        "none",
+        destination.clone(),
+        MraClass::Mra4,
+        EffectClass::E3,
+    );
+    clause.name = "http-header".into();
+    clause.form = UseForm::Contained {
+        form: ContainedForm::HttpHeader,
+        position: "authorization".into(),
+        method: Some("GET".into()),
+        path_prefix: None,
+    };
+    clause.rate = Some(rtk_secrets::budget::Rate {
+        count: 1,
+        per: rtk_types::DurationMs::from_mins(1),
+    });
+    let bound_only = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        destination,
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone(), bound_only.clone()],
+        Some(5),
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let key = cell.key.verifying_key();
+    let proxy = output_session(&custodian, p.handle, &clause.name, key, p.expires)
+        .await
+        .unwrap();
+    let later = output_session(&custodian, p.handle, &clause.name, key, p.expires)
+        .await
+        .unwrap();
+    // The value echoed raw and in a common encoding comes back as the handle, recorded.
+    let echoed = format!(
+        "token={value} hex={}\n",
+        data_encoding::HEXUPPER.encode(value.as_bytes())
+    );
+    let collected = proxy
+        .output_collector()
+        .collect(echoed.as_bytes())
+        .await
+        .unwrap();
+    let handle = p.handle.to_string();
+    assert_eq!(
+        collected.output,
+        format!("token={handle} hex={handle}\n").into_bytes()
+    );
+    let echo = collected
+        .echo
+        .expect("the echo is in the use ledger")
+        .statement;
+    assert!(echo.echo_detected);
+    assert!(matches!(echo.event, rtk_custodian::LedgerEvent::Echo));
+    // Each comparison is charged against the clause's rate (here one a minute).
+    let limited = later
+        .output_collector()
+        .collect(&b"clean output"[..])
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(limited.reason, "per-custodian rate exhausted");
+    // No session for a bound-only clause, an unknown cell or a lifetime beyond the policy.
+    let outside = output_session(&custodian, p.handle, &bound_only.name, key, p.expires)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        outside.outcome,
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter)
+        }
+    ));
+    let stranger = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::rand_core::OsRng,
+        rtk_crypto::KeyClass::Session,
+    );
+    assert_eq!(
+        output_session(
+            &custodian,
+            p.handle,
+            &clause.name,
+            stranger.verifying_key(),
+            p.expires
+        )
+        .await
+        .err()
+        .unwrap()
+        .reason,
+        "unknown proxy cell"
+    );
+    let beyond = p
+        .expires
+        .saturating_add(rtk_types::DurationMs::from_mins(1));
+    assert!(
+        output_session(&custodian, p.handle, &clause.name, key, beyond)
+            .await
+            .is_err()
+    );
+    // A revoked secret: no new session, and an open one compares nothing more.
+    custodian.revoke(p.handle).await.unwrap();
+    assert_eq!(
+        output_session(&custodian, p.handle, &clause.name, key, p.expires)
+            .await
+            .err()
+            .unwrap()
+            .reason,
+        "expired, revoked or burned handle"
+    );
+    assert_eq!(
+        proxy
+            .output_collector()
+            .collect(echoed.as_bytes())
+            .await
+            .err()
+            .unwrap()
+            .reason,
+        "expired, revoked or burned handle"
+    );
+}
+
 fn client_identity() -> (
     rtk_net::tls::TlsIdentity,
     rustls::pki_types::CertificateDer<'static>,

@@ -210,6 +210,7 @@ impl CustodianPeer {
         &self,
         request: crate::secret_proxy::ProxyRequest,
         listener: std::net::TcpListener,
+        output: std::os::unix::net::UnixStream,
     ) -> Result<crate::secret_proxy::ProxyConnection> {
         let mut seed = Zeroizing::new([0; 32]);
         rand_core::OsRng
@@ -221,7 +222,8 @@ impl CustodianPeer {
         bytes.extend_from_slice(&*seed);
         match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => {
-                crate::secret_proxy::ProxyConnection::connect(&socket, token, listener).await
+                crate::secret_proxy::ProxyConnection::connect(&socket, token, listener, output)
+                    .await
             }
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian proxy")),
             _ => Err(Error::malformed("custodian proxy reply")),

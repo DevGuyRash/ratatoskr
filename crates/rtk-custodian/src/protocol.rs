@@ -3,8 +3,7 @@
 //! RCE encoding of one call or answer; the core messages are `rtk-proto`'s custodian protocol,
 //! wrapped here with the authenticated context the custodian needs. No call or answer carries a
 //! secret value, except the raw value frames that follow a `Put` on the ingest socket and go
-//! nowhere but the custodian, and a confined tool's output sent for scrubbing, which holds the
-//! value only if the tool echoed it; the scrubbed answer never does.
+//! nowhere but the custodian.
 use crate::state::{CellKind, UseLedgerEntry};
 use rtk_crypto::{VerifyingKey, X25519Public};
 use rtk_policy::CapabilityRoot;
@@ -23,8 +22,9 @@ use serde::{Deserialize, Serialize};
 /// Largest call frame either socket accepts (the value itself streams separately).
 pub const MAX_CALL_BYTES: usize = 1024 * 1024;
 
-/// Largest stdout and stderr of one confined tool run the gate scrubs and returns (§7.11
-/// advisory scrubbing). Scrubbed, it stays within twice this, so the run's reply fits one frame.
+/// Largest stdout and stderr of one confined tool run that its pass-through session collects,
+/// scrubs and returns (§7.11 advisory scrubbing). Scrubbed, it stays within twice this, so the
+/// run's reply fits one frame.
 pub const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 
 /// The constant `sealed` output a use returns when its result is withheld (a twin-gated read
@@ -428,17 +428,6 @@ pub enum GateCall {
     Relay(Box<RelayCall>),
     /// A ceremony-confirmed reveal to the confirming device's key.
     Reveal(Box<RevealCall>),
-    /// Scrub a confined tool's stdout and stderr for the secret it was routed with (§7.11
-    /// advisory scrubbing), before any of it is returned.
-    ScrubOutput {
-        /// The secret.
-        handle: SecretHandleId,
-        /// The use the tool ran under.
-        use_name: String,
-        /// The tool's output, at most [`MAX_TOOL_OUTPUT`] bytes.
-        #[serde(with = "serde_bytes")]
-        output: Vec<u8>,
-    },
     /// Revoke a secret: no further uses here.
     Revoke {
         /// The secret.
@@ -497,15 +486,6 @@ pub enum GateAnswer {
         transferred: u64,
         /// The ledger record of the relay.
         ledger: Signed<UseLedgerEntry>,
-    },
-    /// Scrubbed tool output, and the use-ledger record of `secret-echo-detected` when the value
-    /// or one of its common encodings was in it.
-    Scrubbed {
-        /// The output with every match replaced by the handle.
-        #[serde(with = "serde_bytes")]
-        output: Vec<u8>,
-        /// The ledger record of the echo, if there was one.
-        echo: Option<Signed<UseLedgerEntry>>,
     },
     /// A revealed value sealed to the confirming device's key, and the ledger record of it.
     Revealed {
