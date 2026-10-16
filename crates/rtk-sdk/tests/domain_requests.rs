@@ -6,12 +6,92 @@ use rtk_broker::{BrokerBuilder, BrokerKeys, Leases, ProviderPush, TrustAnchor};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_net::{Destination, Limits};
 use rtk_proto::{Frame, PrincipalKind, Signed};
+#[cfg(feature = "gateway")]
+use rtk_proto::{FrameTransport, TransportError};
+#[cfg(feature = "gateway")]
+use rtk_sdk::Connector;
 use rtk_sdk::{BrokerClient, WssConnector};
 use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
 use rtk_testkit::TestCa;
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+// Keep one policy notice at the transport boundary while acknowledgments and unrelated
+// replies continue over the real TLS session.
+#[cfg(feature = "gateway")]
+struct PolicyNoticeConnector {
+    inner: WssConnector,
+    release: tokio::sync::watch::Receiver<bool>,
+    blocked: Arc<tokio::sync::Notify>,
+}
+#[cfg(feature = "gateway")]
+struct PolicyNoticeTransport {
+    inner: rtk_sdk::WssTransport,
+    release: tokio::sync::watch::Receiver<bool>,
+    blocked: Arc<tokio::sync::Notify>,
+    pending: Option<Frame>,
+}
+#[cfg(feature = "gateway")]
+impl Connector for PolicyNoticeConnector {
+    type Transport = PolicyNoticeTransport;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (inner, exporter) = self.inner.connect().await?;
+        Ok((
+            PolicyNoticeTransport {
+                inner,
+                release: self.release.clone(),
+                blocked: self.blocked.clone(),
+                pending: None,
+            },
+            exporter,
+        ))
+    }
+}
+#[cfg(feature = "gateway")]
+impl FrameTransport for PolicyNoticeTransport {
+    fn max_frame_len(&self) -> usize {
+        self.inner.max_frame_len()
+    }
+
+    async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+        self.inner.send(frame).await
+    }
+
+    async fn recv(&mut self) -> Result<Frame, TransportError> {
+        loop {
+            let released = *self.release.borrow();
+            if released && let Some(frame) = self.pending.take() {
+                return Ok(frame);
+            }
+            let frame = tokio::select! {
+                released = self.release.changed(), if self.pending.is_some() => {
+                    released.map_err(|_| TransportError::Closed)?;
+                    continue;
+                }
+                frame = self.inner.recv() => frame?,
+            };
+            let hold = frame
+                .open::<rtk_broker::wire::NoticeDeliver>()
+                .ok()
+                .is_some_and(|delivery| {
+                    matches!(delivery.notice,
+                    rtk_broker::wire::Notice::Policy(policy)
+                        if policy.generation == rtk_types::Generation(2))
+                });
+            if hold && !*self.release.borrow() {
+                if self.pending.is_none() {
+                    self.pending = Some(frame);
+                    self.blocked.notify_one();
+                }
+                continue;
+            }
+            return Ok(frame);
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct Probe(u64);
 impl rtk_proto::Statement for Probe {
@@ -117,6 +197,16 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         Limits::default(),
     );
     #[cfg(feature = "gateway")]
+    let (release_policy, policy_release) = tokio::sync::watch::channel(false);
+    #[cfg(feature = "gateway")]
+    let policy_blocked = Arc::new(tokio::sync::Notify::new());
+    #[cfg(feature = "gateway")]
+    let connector = PolicyNoticeConnector {
+        inner: connector,
+        release: policy_release,
+        blocked: policy_blocked.clone(),
+    };
+    #[cfg(feature = "gateway")]
     let client = BrokerClient::start_gateway(alice.endpoint.clone(), connector);
     #[cfg(not(feature = "gateway"))]
     let client = BrokerClient::start(alice.endpoint.clone(), connector);
@@ -211,6 +301,75 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             repeated, annotation,
             "journal deduplication preserves the original burn sequence"
         );
+
+        let (outbox, generation) = alice
+            .endpoint
+            .change_space_policy(
+                space,
+                rtk_types::Generation(1),
+                rtk_sdk::space_management::PolicyChange {
+                    retention: rtk_types::RetentionClass::new(
+                        rtk_types::DurationMs::from_millis(1),
+                        None,
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        client.wait_accepted(outbox, WAIT).await.unwrap();
+        common::eventually(&alice.endpoint, || async {
+            alice
+                .endpoint
+                .space_info(space)
+                .await
+                .unwrap()
+                .policy_generation
+                == generation
+        })
+        .await;
+        let publication = alice.endpoint.publish_managed_policy(&client, space);
+        tokio::pin!(publication);
+        tokio::time::timeout(WAIT, async {
+            tokio::select! {
+                result = &mut publication => panic!("publication finished before notice release: {result:?}"),
+                _ = policy_blocked.notified() => {}
+            }
+        })
+        .await
+        .unwrap();
+        // This later reply proves the driver processed the preceding policy acknowledgment.
+        client
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                "test.domain".into(),
+                Probe(75),
+            )
+            .await
+            .unwrap();
+        rtk_testkit::assert_pending(publication.as_mut()).await;
+        release_policy.send(true).unwrap();
+        tokio::time::timeout(WAIT, &mut publication)
+            .await
+            .unwrap()
+            .unwrap();
+        let (next, next_generation) = alice
+            .endpoint
+            .change_space_policy(
+                space,
+                generation,
+                rtk_sdk::space_management::PolicyChange {
+                    retention: rtk_types::RetentionClass::new(
+                        rtk_types::DurationMs::from_millis(2),
+                        None,
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(next_generation, rtk_types::Generation(3));
+        client.wait_accepted(next, WAIT).await.unwrap();
     }
     client.close().await;
     broker.shutdown().await;

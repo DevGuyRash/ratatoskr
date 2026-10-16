@@ -618,6 +618,8 @@ impl Endpoint {
         .await
     }
     /// Synchronize the broker generation after the sealed policy/MLS commit is accepted.
+    ///
+    /// A shared deadline of 15 seconds covers acknowledgment and readiness for subsequent writes.
     pub async fn publish_managed_policy(
         &self,
         client: &crate::BrokerClient,
@@ -626,13 +628,33 @@ impl Endpoint {
         let policy = self
             .run(move |ctx| crate::local_broker::initial_policy(&space::load(ctx.tx, space)?))
             .await?;
-        let _: rtk_broker::wire::AuthorityAck = client
-            .request(
-                &rtk_broker::wire::PolicyChange { space, policy },
-                std::time::Duration::from_secs(15),
-            )
-            .await?;
-        Ok(())
+        let generation = policy.generation;
+        let mut changes = self.changes();
+        let budget = std::time::Duration::from_secs(15);
+        tokio::time::timeout(budget, async {
+            let _: rtk_broker::wire::AuthorityAck = client
+                .request(&rtk_broker::wire::PolicyChange { space, policy }, budget)
+                .await?;
+            // Wait for the policy notice to install the acknowledged broker fence before
+            // allowing subsequent writes to use it.
+            loop {
+                let observed = self
+                    .run(move |ctx| {
+                        let record = space::load(ctx.tx, space)?;
+                        space::header_generation(ctx.tx, &record)
+                    })
+                    .await?;
+                if observed >= generation {
+                    return Ok(());
+                }
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+            }
+        })
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
     }
 }
 
