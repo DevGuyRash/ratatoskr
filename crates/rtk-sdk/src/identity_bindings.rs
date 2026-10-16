@@ -8,11 +8,12 @@
 //! keeps that evidence and the inputs it was verified with; every read rebuilds the binding
 //! through the same constructors, so no stored record can grant more than its evidence proves.
 //! A revocation is an authority event the principal's sequencer journals before it is recorded
-//! here; its `compromised-since` time makes statements signed by the key after it suspect.
+//! here, once the replay of the journal found its proof authorizes it at its journal position;
+//! its `compromised-since` time makes statements signed by the key after it suspect.
 
 use rtk_identity::{
     BindingEvidence, BindingRevocation, BindingRevocationProof, ExternalRoleBinding,
-    IdentityAttestation, IdentityState, StatementState,
+    IdentityAttestation, IdentityState, RevocationState, StatementState,
 };
 use rtk_proto::{
     ConsentManifest, ControllerKeyId, ControllerSet, ControllerStatementBody, KeyMaterial,
@@ -483,29 +484,44 @@ pub(crate) fn install_authorized(
     Ok(())
 }
 
-/// Record the binding revocations `principal`'s journal holds (this endpoint's own principal,
-/// or one it is the org identity authority of) against the installed bindings they revoke, from
-/// their sequencing time, whichever device of the principal journaled them; `true` when one was
-/// new here. A revocation of a binding not installed here yet waits.
-pub(crate) fn apply_journaled_revocations(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
-    let own = principal == ctx.principal()?;
+/// Record the binding revocations of `principal` (this endpoint's own principal, or one it is
+/// the org identity authority of) that the replay of its journal, `state`, authorized at their
+/// journal positions, against the installed bindings they revoke, from their sequencing time,
+/// whichever device of the principal journaled them; `true` when one was new here. A journal
+/// receipt grants no authority: a revocation whose proof does not authorize it is never
+/// recorded, and one of a binding not installed here yet waits.
+pub(crate) fn apply_journaled_revocations(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    state: &IdentityState,
+) -> Result<bool> {
     let (store, prefix) = store_of(ctx, principal)?;
     let mut changed = false;
-    for (at, record) in crate::identity_journal::journal_records(ctx.tx, principal, own)? {
-        let rtk_identity::IdentityRecord::BindingRevocation { proof, revocation } = record else {
-            continue;
-        };
+    for record in &state.revocations {
+        match &record.state {
+            RevocationState::Authorized => {}
+            RevocationState::Unbound => continue,
+            RevocationState::Refused(error) => {
+                tracing::debug!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(error), "a journaled binding revocation is not authorized");
+                continue;
+            }
+        }
+        let revocation = &record.revocation;
         let key = [prefix.as_slice(), &revocation.binding].concat();
         let Some(mut installed) = ctx.tx.get::<BindingRecord>(store, &key)? else {
             continue;
         };
-        if installed.revocations.iter().any(|old| old.proof == proof) {
+        if installed
+            .revocations
+            .iter()
+            .any(|old| old.proof == record.proof)
+        {
             continue;
         }
         installed.revocations.push(RevocationRecord {
-            proof,
+            proof: record.proof.clone(),
             statement: revocation.clone(),
-            at,
+            at: record.sequenced_at,
         });
         let earlier: Vec<_> = live(ctx, principal)?
             .into_iter()
@@ -654,9 +670,22 @@ impl Endpoint {
                                 requested_at,
                                 ctx.now.max(requested_at),
                             )?;
-                            binding.revocation_statement(binding.compromised_since())?
+                            // The compromise time its own evidence shows (§4.11).
+                            binding.revocation_statement(
+                                rtk_identity::verify_openpgp_revocation(
+                                    binding.key(),
+                                    certificate,
+                                    revocation,
+                                    requested_at,
+                                )?,
+                            )?
                         }
                     };
+                    // Nothing is revoked at the authority that the principal's journal would
+                    // not honor.
+                    crate::identity_journal::require_authorized_revocation(
+                        ctx, &proof, &statement,
+                    )?;
                     Ok((ctx.principal()?, statement, id))
                 }
             })

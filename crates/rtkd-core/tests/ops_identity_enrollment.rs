@@ -1224,8 +1224,10 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
         Some(renewed.saturating_add(DurationMs::from_days(2)))
     );
 
-    // Revoked as compromised since before it signed the set change: KT records the revocation
-    // and the set returns to its version before the range.
+    // A revocation without the signatures it needs revokes nothing (§4.11). The endpoint
+    // refuses to journal it, and one sent around the endpoint straight to the sequencer is
+    // journaled there but honored neither by the identity authority, which keeps the binding
+    // and the controller set it published, nor by the principal's device.
     let revocation = rtk_identity::BindingRevocation {
         principal,
         binding: d_runtime.endpoint().external_bindings().await.unwrap()[0]
@@ -1233,6 +1235,60 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
             .unwrap(),
         compromised_since: Some(compromised_since),
     };
+    let unsigned = rtk_identity::IdentityRecord::BindingRevocation {
+        proof: rtk_identity::BindingRevocationProof::Controllers {
+            statement: revocation.clone(),
+            signatures: vec![],
+        },
+        revocation: revocation.clone(),
+    };
+    let d_client = d_runtime.sequencer().await.unwrap();
+    let refused = d_runtime
+        .endpoint()
+        .submit_identity_record(&d_client, unsigned.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused),
+        Outcome::PolicyDenied
+    );
+    let _: rtk_broker::wire::IdentityReceipt = d_client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: rtk_identity::IdentityEvent::Record(unsigned)
+                    .to_authority()
+                    .unwrap(),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let journaled = d_runtime.endpoint().identity_state().await.unwrap();
+    assert!(matches!(
+        journaled.revocations.as_slice(),
+        [record] if record.state == rtk_identity::RevocationState::Refused(rtk_identity::IdentityError::PolicyDenied)
+    ));
+    assert_eq!(journaled.controller_set.unwrap().version(), 3);
+    assert_eq!(
+        d_runtime.endpoint().external_bindings().await.unwrap()[0].revoked_at(),
+        None
+    );
+    assert!(
+        d_runtime
+            .endpoint()
+            .controller_suspect_ranges()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (binding, version) = published().await;
+    assert_eq!(binding.unwrap().revoked_at, None);
+    assert_eq!(version, 3);
+
+    // Revoked as compromised since before it signed the set change: KT records the revocation
+    // and the set returns to its version before the range.
     let sign = |key: &SigningKey| {
         (
             KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),

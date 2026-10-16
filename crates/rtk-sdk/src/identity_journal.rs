@@ -338,7 +338,7 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
                     .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
             }
         }
-        changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal)?;
+        changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal, &state)?;
         if !changed {
             break;
         }
@@ -380,7 +380,7 @@ pub(crate) fn settle_peer(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Ident
                     .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
             }
         }
-        changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal)?;
+        changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal, &state)?;
         if !changed {
             break;
         }
@@ -803,6 +803,7 @@ fn replay(
                 rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
                 ctx.now,
             )?,
+            revocations: Vec::new(),
         });
     };
     let bindings = crate::identity_bindings::live(ctx, principal)?;
@@ -867,6 +868,45 @@ fn stopped(state: &IdentityState, target: [u8; 32]) -> bool {
     })
 }
 
+/// Refuse a binding revocation whose proof the replay did not find authorizes it at its
+/// journal position (§4.11): its journal receipt would grant it nothing.
+fn authorized(
+    state: &IdentityState,
+    proof: &rtk_identity::BindingRevocationProof,
+    revocation: &rtk_identity::BindingRevocation,
+) -> Result<()> {
+    match state
+        .revocations
+        .iter()
+        .rev()
+        .find(|record| record.proof == *proof && record.revocation == *revocation)
+        .map(|record| &record.state)
+    {
+        Some(rtk_identity::RevocationState::Authorized) => Ok(()),
+        Some(rtk_identity::RevocationState::Refused(error)) => {
+            Err(SdkError::Identity(error.clone()))
+        }
+        Some(rtk_identity::RevocationState::Unbound) | None => Err(Outcome::NotFound.into()),
+    }
+}
+
+/// Refuse a binding revocation of this principal that its proof would not authorize if it were
+/// journaled now, so nothing is submitted for it that its journal would not honor.
+pub(crate) fn require_authorized_revocation(
+    ctx: &Ctx<'_>,
+    proof: &rtk_identity::BindingRevocationProof,
+    revocation: &rtk_identity::BindingRevocation,
+) -> Result<()> {
+    let state = dry_run(
+        ctx,
+        &IdentityEvent::Record(IdentityRecord::BindingRevocation {
+            proof: proof.clone(),
+            revocation: revocation.clone(),
+        }),
+    )?;
+    authorized(&state, proof, revocation)
+}
+
 /// What an identity submission is.
 enum Submission {
     Statement([u8; 32]),
@@ -902,7 +942,16 @@ impl Endpoint {
                     Submission::Veto(target) if !stopped(&state, target) => {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    Submission::Veto(_) | Submission::Record => {}
+                    Submission::Veto(_) => {}
+                    Submission::Record => {
+                        if let IdentityEvent::Record(IdentityRecord::BindingRevocation {
+                            proof,
+                            revocation,
+                        }) = &check
+                        {
+                            authorized(&state, proof, revocation)?;
+                        }
+                    }
                 }
                 Ok(())
             })
