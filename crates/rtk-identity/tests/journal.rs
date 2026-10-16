@@ -593,6 +593,35 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
         p.recoveries(&devices, &entries, 82 * HOUR),
         vec![RecoveryState::Applied { at: at(82 * HOUR) }]
     );
+    // The approving device rotating its key later (§4.5) leaves the announcement its previous
+    // key signed standing: the window stays open, and so does the withholding.
+    let mut rotated = devices.clone();
+    rotated
+        .apply_device_key_rotation(
+            rtk_identity::DeviceKeyRotation::sign(
+                surviving,
+                &p.device,
+                SigningKey::generate(&mut SeededRng::from_u64(4151), KeyClass::Device)
+                    .verifying_key(),
+                at(20 * HOUR),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        p.replay_with(&rotated, &set, &entries, &[], 21 * HOUR)
+            .recoveries[0]
+            .state,
+        RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }
+    );
+    assert_eq!(
+        p.recoveries(&rotated, &entries, 21 * HOUR),
+        vec![RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }]
+    );
 
     // The surviving device vetoes it inside the window: it never applies.
     let digest = open.recoveries[0].event.as_ref().unwrap().digest().unwrap();

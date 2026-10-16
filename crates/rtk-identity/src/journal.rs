@@ -132,11 +132,13 @@ impl RecoveryAnnouncement {
                 if announcement.approving_device != Some(approver) {
                     return Err(IdentityError::PolicyDenied);
                 }
+                // The key the approving device held when the announcement was sequenced: a
+                // rotation since then never takes back what it signed (§4.5).
                 let approving = device_set
-                    .device(approver)
+                    .device_key_at(approver, sequenced_at)
                     .ok_or(IdentityError::NotAdmitted)?;
                 signed
-                    .verify(&approving.current_key())
+                    .verify(&approving)
                     .map_err(|_| IdentityError::SignatureInvalid)?;
                 let replacement = announcement.device.ok_or(IdentityError::Invalid(
                     "replacement announcement names no device",
@@ -187,8 +189,11 @@ impl RecoveryAnnouncement {
                 if recovered.certificate().admitted_by != Admitter::RecoverySigner(principal) {
                     return Err(IdentityError::PolicyDenied);
                 }
+                let key = device_set
+                    .device_key_at(device, sequenced_at)
+                    .ok_or(IdentityError::NotAdmitted)?;
                 signed
-                    .verify(&recovered.certificate().device_key)
+                    .verify(&key)
                     .map_err(|_| IdentityError::SignatureInvalid)?;
                 recovery_event(
                     principal,
