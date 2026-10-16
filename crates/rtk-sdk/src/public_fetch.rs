@@ -357,25 +357,6 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
     std::fs::File::open(state)
         .and_then(|file| file.sync_all())
         .map_err(file_error)?;
-    let accepted_config = match config_result {
-        Ok(config) => config,
-        Err(error)
-            if matches!(
-                error.kind,
-                rtk_net::ErrorKind::GatewaySuspended | rtk_net::ErrorKind::GatewayConfigStale
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let fresh = fresh.ok_or(rtk_types::Outcome::PolicyInputStale)?;
-    let current = gateway
-        .current(now)
-        .ok_or(rtk_types::Outcome::PolicyInputStale)?;
-    if current.key_config_digest != rtk_crypto::sha256(&proof.gateway_key_config) {
-        return Err(rtk_types::Outcome::SignatureInvalid.into());
-    }
     let mut sources = Vec::new();
     if !proof.release_relays.is_empty() {
         sources.push(kt::RelaySource::ReleaseChannel {
@@ -413,6 +394,25 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
         Some(&statement.independence.hosting_account),
         now,
     )?;
+    let accepted_config = match config_result {
+        Ok(config) => config,
+        Err(error)
+            if matches!(
+                error.kind,
+                rtk_net::ErrorKind::GatewaySuspended | rtk_net::ErrorKind::GatewayConfigStale
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let fresh = fresh.ok_or(rtk_types::Outcome::PolicyInputStale)?;
+    let current = gateway
+        .current(now)
+        .ok_or(rtk_types::Outcome::PolicyInputStale)?;
+    if current.key_config_digest != rtk_crypto::sha256(&proof.gateway_key_config) {
+        return Err(rtk_types::Outcome::SignatureInvalid.into());
+    }
     let Some(endpoint) = selection.relay else {
         return Ok(None);
     };
