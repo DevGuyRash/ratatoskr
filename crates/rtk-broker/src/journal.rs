@@ -1189,8 +1189,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
                 return Err(StoreError::Refused(Outcome::Malformed));
             };
-            tx.put_sequenced(
-                StateTable::Registers,
+            tx.put(
                 crate::retention_policy::key(),
                 store_encode(&(*generation, retention))?,
             )

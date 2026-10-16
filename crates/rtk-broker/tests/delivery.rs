@@ -14,6 +14,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 
 on_both! {
+    legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
     automatic_time_triggers_retain_checkable_proofs => automatic_time_burn;
     send_commit_ambiguity_is_typed_and_retries_preserve_the_result => send_commit_ambiguity;
     acknowledged_queues_remain_bounded_across_batches_and_restart => acknowledged_queues;
@@ -1524,5 +1525,150 @@ async fn automatic_time_burn(env: Env) {
         rtk_proto::BurnAuthorization::TimeBased { .. }
     ));
     owner.close().await;
+    broker.stop().await;
+}
+
+/// A later legal hold is a journaled envelope change. It must supersede an old signed
+/// ceiling after restart, and a fresh cursor read exercises the actual delivery guard (§8.3).
+async fn hold_before_automatic_expiry(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(options()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut client).await;
+    let header = altered_header(
+        &id,
+        space,
+        &Spec::text(),
+        b"held beyond its original ceiling",
+        |h| {
+            h.retention_class =
+                rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(5)))
+                    .unwrap();
+        },
+    );
+    let accepted: SendAccepted = open_or_refusal(
+        &client
+            .call(&message_with(
+                header,
+                space,
+                0,
+                b"held beyond its original ceiling",
+            ))
+            .await,
+    )
+    .unwrap();
+    let target = accepted.annotation.statement.message_ref();
+    clock.advance(DurationMs::from_secs(2));
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = rtk_types::Generation(2);
+    let hold =
+        rtk_types::RetentionClass::new(DurationMs::from_secs(10), Some(DurationMs::from_secs(10)))
+            .unwrap();
+    let change = rtk_broker::retention_policy::Change {
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention: hold,
+    };
+    let frame = Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 901,
+        body: rtk_codec::to_vec(&Signed::sign(change, &id.key).unwrap()).unwrap(),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call_frame(frame).await).unwrap();
+    clock.set(
+        accepted
+            .annotation
+            .statement
+            .delivered_at
+            .saturating_add(DurationMs::from_secs(5)),
+    );
+    let fresh = client
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(target.seq.0 - 1),
+            max: 1,
+        })
+        .await;
+    assert_eq!(
+        Item::from_frame(&fresh).and_then(|item| item.body()),
+        Some(b"held beyond its original ceiling".to_vec())
+    );
+    client.close().await;
+    broker.stop().await;
+    let scope = SqlParam::Bytes(rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap());
+    for sql in [
+        "DELETE FROM journal_state WHERE kind='authority' AND scope=$1",
+        "DELETE FROM journal_progress WHERE kind='authority' AND scope=$1",
+    ] {
+        env.execute(Db::Primary, sql, std::slice::from_ref(&scope))
+            .await;
+    }
+    let broker = env.start(options()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let fresh = client
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(target.seq.0 - 1),
+            max: 1,
+        })
+        .await;
+    assert_eq!(
+        Item::from_frame(&fresh).and_then(|item| item.body()),
+        Some(b"held beyond its original ceiling".to_vec()),
+        "journal replay must restore the hold"
+    );
+    clock.set(
+        accepted
+            .annotation
+            .statement
+            .delivered_at
+            .saturating_add(DurationMs::from_secs(10)),
+    );
+    let _ = client
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(target.seq.0 - 1),
+            max: 1,
+        })
+        .await;
+    let query = rtk_broker::burn_feed::Query {
+        space,
+        after: 0,
+        nonce: [34; 32],
+    };
+    let frame = Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "burn.sync".into(),
+        corr: 902,
+        body: rtk_codec::to_vec(&Signed::sign(query, &id.key).unwrap()).unwrap(),
+    };
+    let response = client.call_frame(frame).await;
+    let page: Signed<rtk_broker::burn_feed::Page> = rtk_codec::from_slice(&response.body).unwrap();
+    let page = page.verify(&broker.key).unwrap();
+    let proof = page
+        .entries
+        .iter()
+        .find_map(|entry| rtk_broker::burn_feed::proof(entry.body()).unwrap())
+        .unwrap();
+    assert_eq!(
+        proof.0.statement.burn_authorization,
+        rtk_proto::BurnAuthorization::Ceiling {
+            policy_generation: rtk_types::Generation(2)
+        }
+    );
+    assert!(
+        proof.0.statement.time
+            >= accepted
+                .annotation
+                .statement
+                .delivered_at
+                .saturating_add(DurationMs::from_secs(10))
+    );
+    client.close().await;
     broker.stop().await;
 }
