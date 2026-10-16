@@ -90,8 +90,8 @@ pub(crate) mod kind {
     /// This principal's identity journal entries with their sequencer receipts, by
     /// `principal ‖ position`.
     pub const IDENTITY_JOURNAL: &str = "identity-journal";
-    /// Other principals' identity events received as broadcast notices, by
-    /// `principal ‖ position`.
+    /// Other principals' identity events received as broadcast notices or read from their
+    /// journals, by `principal ‖ position`.
     pub const IDENTITY_NOTICE: &str = "identity-notice";
     /// Statements whose local effect was applied, by digest, with the refusal if it failed.
     pub const IDENTITY_EFFECT: &str = "identity-effect";
@@ -101,8 +101,8 @@ pub(crate) mod kind {
     /// Changes this device made to its principal's device set, waiting to be journaled, in
     /// order.
     pub const DEVICE_SET_PENDING: &str = "device-set-pending";
-    /// How far this endpoint, as their org's identity authority, has read other principals'
-    /// identity journals, by principal.
+    /// How far this endpoint has read other principals' identity journals, as their org's
+    /// identity authority or as a member of their spaces, by principal.
     pub const AUTHORITY_CURSOR: &str = "authority-cursor";
     /// Live pinned org roots, by org.
     pub const ORG_ROOT: &str = "org-root";

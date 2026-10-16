@@ -2617,10 +2617,11 @@ async fn a_principal_without_a_controller_set_sees_and_vetoes_its_re_issuance() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
     use rtk_crypto::X25519Secret;
-    let mut f = Fixture::with_members(4).await;
+    let mut f = Fixture::with_members(5).await;
     let (target, device) = (f.members[1].principal(), f.members[1].device());
     // The authority's space holds the target and a member; the member's own space holds the
-    // target and a fourth principal, not the authority.
+    // target and a fourth principal, not the authority; a fifth principal shares a third space
+    // with the target alone, which no other principal is a member of.
     admit(
         &f.members[0],
         &f.members[2],
@@ -2628,17 +2629,21 @@ async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
         f.members[2].principal(),
     )
     .await;
-    let other = f.members[2]
-        .endpoint()
-        .create_space(
-            f.members[2]
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
-            rtk_sdk::SpaceKind::Group,
-        )
-        .await
-        .unwrap();
-    f.members[2].publish_space(other).await.unwrap();
+    let new_space = async |owner: &EndpointRuntime| {
+        let space = owner
+            .endpoint()
+            .create_space(
+                owner
+                    .release_template(rtk_policy::SpaceTemplate::Team)
+                    .unwrap(),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        owner.publish_space(space).await.unwrap();
+        space
+    };
+    let other = new_space(&f.members[2]).await;
     admit(&f.members[2], &f.members[1], other, target).await;
     admit(
         &f.members[2],
@@ -2647,6 +2652,8 @@ async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
         f.members[3].principal(),
     )
     .await;
+    let apart = new_space(&f.members[4]).await;
+    admit(&f.members[4], &f.members[1], apart, target).await;
 
     // Every device of the target is lost.
     let placeholder = f.members[0].clone();
@@ -2664,10 +2671,15 @@ async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
         .await,
     );
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
-    for member in [&f.members[2], &f.members[3]] {
+    // Every member of every space the target belongs to learns of it in its own maintenance,
+    // holding no org key, while the window is open and before any readmission, and withholds
+    // the target's high-risk rights.
+    for member in [&f.members[2], &f.members[3], &f.members[4]] {
         let client = member.sequencer().await.unwrap();
         until(async || {
-            let _ = rtkd_core::identity::maintain_with(member.endpoint(), &client, None).await;
+            rtkd_core::identity::maintain_with(member.endpoint(), &client, None)
+                .await
+                .unwrap();
             member
                 .endpoint()
                 .high_risk_withheld(target, device)

@@ -123,6 +123,12 @@ async fn publish_with(
         .await
         .map_err(domain)?;
     endpoint.sync_identity(client).await.map_err(domain)?;
+    // The other principals of this device's spaces may have no device left to broadcast a
+    // recovery or re-issuance: their journals are read here too (§4.6, §12.9).
+    endpoint
+        .sync_member_identities(client)
+        .await
+        .map_err(domain)?;
     let Some(authority) = authority else {
         return Ok(None);
     };
