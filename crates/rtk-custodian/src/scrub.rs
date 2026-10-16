@@ -95,6 +95,17 @@ impl Scrubber {
         Self { patterns }
     }
 
+    /// The whole-value comparisons scrubbing `len` bytes makes: one for each place each of the
+    /// value's encodings fits.
+    #[cfg(feature = "egress-proxy")]
+    pub(crate) fn comparisons(&self, len: usize) -> u64 {
+        self.patterns
+            .iter()
+            .filter(|pattern| pattern.len() <= len)
+            .map(|pattern| (len - pattern.len() + 1) as u64)
+            .sum()
+    }
+
     /// Replace every match with `replacement`; `true` when anything matched.
     pub(crate) fn scrub(&self, data: &[u8], replacement: &[u8]) -> (Vec<u8>, bool) {
         let mut out = Vec::with_capacity(data.len());

@@ -292,6 +292,13 @@ impl BoundAdapter for Adapter {
     }
 }
 
+/// The secret part of a well-formed AWS credential triple: its secret-access key.
+pub(crate) fn secret_access_key(value: &[u8]) -> Option<&[u8]> {
+    let owned = SecretValue::new(Zeroizing::new(value.to_vec()));
+    credentials(&owned).ok()?;
+    value.split(|b| *b == b'\n').nth(1)
+}
+
 /// Add the credential's components to `scrubber`: the access-key ID, the secret-access key and
 /// any session token each appear on their own, never as the stored triple.
 pub(crate) fn extend_scrubber(

@@ -174,6 +174,26 @@ fn patterned(value: &[u8]) -> bool {
     })
 }
 
+/// An adapter's documented credential structure supplies the secret part: an AWS credential's
+/// is its secret-access key, the access-key ID being public structure. Otherwise as
+/// [`estimate_kind`].
+pub(crate) fn estimate_for_policy(
+    value: &[u8],
+    kind: SecretKind,
+    policy: &rtk_secrets::policy::UsePolicy,
+) -> u32 {
+    #[cfg(feature = "adapter-aws")]
+    if policy.uses.iter().any(|clause| {
+        matches!(&clause.form, rtk_secrets::policy::UseForm::Bound { adapter, .. } if adapter == "aws-sigv4")
+    }) && let Some(key) = crate::adapter::aws::secret_access_key(value)
+    {
+        return estimate(key);
+    }
+    #[cfg(not(feature = "adapter-aws"))]
+    let _ = policy;
+    estimate_kind(value, kind)
+}
+
 /// Login names are public structure, not password entropy. Unknown compound token encodings
 /// stay at Tier L until an adapter supplies a documented secret-part estimate.
 pub(crate) fn estimate_kind(value: &[u8], kind: SecretKind) -> u32 {

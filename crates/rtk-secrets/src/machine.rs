@@ -287,17 +287,20 @@ impl UseState {
     pub fn rotate_at_source(&self) -> bool {
         self.rotate_at_source
     }
-    /// Admit the scrubbing of a pass-through session's tool output (§7.11 scrubbing), which
-    /// compares that output with the value. It is admitted only for a live reveal-equivalent
-    /// (MRA-4) clause, pass-through or an unreviewed adapter's, and counts against that clause's
-    /// per-custodian rate like a use, so a comparison is never available outside the policy, for
-    /// a revoked, burned or expired handle, or against a use whose opacity it would weaken.
+    /// Admit the scrubbing of the tool output an already admitted reveal-equivalent (MRA-4) use
+    /// returns (§7.11 step 7), which compares that output, `candidates` whole-value comparisons
+    /// in all, with the value. The use's own admission already charged its rate, so a Tier H or
+    /// M value is charged nothing more. Against a Tier L value each candidate comparison counts
+    /// against N_try and the rate (§7.11 Tier L), and a refusal changes nothing. It is never
+    /// available for a revoked, burned or expired handle, or for a use with any opacity.
     pub fn admit_output_comparison(
         &mut self,
         policy: &UsePolicy,
         custodian: CustodianId,
         use_name: &str,
         now: Timestamp,
+        candidates: u64,
+        ledger: &mut LeakageLedger,
     ) -> Result<()> {
         self.live(policy, now, now)?;
         let clause = policy.clause(use_name)?;
@@ -308,6 +311,12 @@ impl UseState {
                 "output scrubbing outside a reveal-equivalent use",
             ));
         }
+        if ledger.id() != policy.lineage {
+            return Err(Error::denied("wrong output-comparison lineage"));
+        }
+        if ledger.tier() != crate::ledger::Tier::L || candidates == 0 {
+            return Ok(());
+        }
         let rate = clause
             .rate
             .ok_or_else(|| Error::bound(Param::SecretUseRate))?;
@@ -316,7 +325,12 @@ impl UseState {
             .get(&(custodian, clause.name.clone()))
             .cloned()
             .unwrap_or_default();
-        window.admit(rate, now)?;
+        let mut next = ledger.clone();
+        for _ in 0..candidates {
+            next.candidate_comparison()?;
+            window.admit(rate, now)?;
+        }
+        *ledger = next;
         self.rates.insert((custodian, clause.name.clone()), window);
         Ok(())
     }

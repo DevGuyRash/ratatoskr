@@ -850,26 +850,106 @@ async fn output_session(
     .await
 }
 
-/// §7.11 scrubbing and §17.5 (the endpoint never receives a value): a confined tool's stdout
-/// and stderr leave custody only through its live pass-through session, scrubbed, with an echo
-/// recorded. The comparison is charged against the clause's rate and refused once the secret is
-/// revoked; no session opens for a bound-only clause, an unknown cell, a lifetime beyond the
-/// policy or a revoked secret, so scrubbing is never a comparison outside the policy.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tool_output_leaves_custody_only_scrubbed_inside_a_live_pass_through_session() {
-    use rtk_secrets::policy::{ContainedForm, Destination, UseForm};
-    let env = Env::new();
-    let custodian = Custodian::open(env.config()).await.unwrap();
-    let creator = Creator::new(1);
-    let destination = Destination::Origin {
-        origin: "https://api.example".into(),
-        identity_pin: [0; 32],
-    };
+/// A live proxy session for `clause` whose gate permits each credential request with a fresh
+/// journaled passport over the content digest the session hands it, as `rtk run`'s gate does.
+struct LiveSession {
+    info: rtk_custodian::sidecar::ProxyInfo,
+    collector: rtk_custodian::sidecar::OutputCollector,
+    tasks: tokio::task::JoinSet<()>,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+impl LiveSession {
+    async fn start(
+        env: &Env,
+        custodian: &Custodian,
+        creator: u8,
+        p: &UsePolicy,
+        clause: &UseClause,
+        grant: Option<GrantFacts>,
+        fixed_parameters: rtk_custodian::adapter::ParamMap,
+    ) -> Self {
+        use rtk_custodian::sidecar::{EgressProxy, ProxyPermit, authorization_channel};
+        let cell = Cell::register(custodian, env.now()).await;
+        let (authorize, mut pending) = authorization_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = EgressProxy::new(
+            custodian.clone(),
+            listener,
+            p.handle,
+            clause.name.clone(),
+            cell.key.verifying_key(),
+            p.expires,
+            authorize,
+        )
+        .await
+        .unwrap();
+        let info = proxy.info().clone();
+        let collector = proxy.output_collector();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = proxy
+                .serve(async {
+                    let _ = shutdown.await;
+                })
+                .await;
+        });
+        let (clock, p, clause) = (env.clock.clone(), p.clone(), clause.clone());
+        tasks.spawn(async move {
+            use rtk_env::Clock;
+            let creator = Creator::new(creator);
+            while let Some(job) = pending.recv().await {
+                let mut arguments = fixed_parameters.clone();
+                arguments.insert(
+                    "content_sha256".into(),
+                    text(&data_encoding::HEXLOWER.encode(&job.content_digest)),
+                );
+                let mut call = cell.call(
+                    &creator,
+                    &p,
+                    &clause.name,
+                    &arguments,
+                    effect(),
+                    None,
+                    clock.now(),
+                );
+                call.facts.grant = grant.clone();
+                let _ = job
+                    .authorize
+                    .send(Ok(ProxyPermit::Credential(Box::new(call))));
+                let _ = job.completed.await;
+            }
+        });
+        Self {
+            info,
+            collector,
+            tasks,
+            _stop: stop,
+        }
+    }
+    /// One tool request to `origin` through the session; the status the tool saw.
+    async fn request(&mut self, origin: &str, path: &str) -> u16 {
+        let mut client = proxy_client(&self.info, origin, &mut self.tasks).await;
+        proxy_get(&mut client, origin, path, &self.info.placeholder)
+            .await
+            .0
+    }
+}
+
+/// A pass-through clause toward `destination` at `rate` uses a minute, and its policy.
+fn pass_through_policy(
+    custodian: &Custodian,
+    creator: &Creator,
+    destination: rtk_secrets::policy::Destination,
+    rate: u64,
+    now: rtk_types::Timestamp,
+) -> (UsePolicy, UseClause) {
+    use rtk_secrets::policy::{ContainedForm, UseForm};
     let mut clause = bound(
         "none",
         "none",
         "none",
-        destination.clone(),
+        destination,
         MraClass::Mra4,
         EffectClass::E3,
     );
@@ -881,46 +961,89 @@ async fn tool_output_leaves_custody_only_scrubbed_inside_a_live_pass_through_ses
         path_prefix: None,
     };
     clause.rate = Some(rtk_secrets::budget::Rate {
-        count: 1,
+        count: rate,
         per: rtk_types::DurationMs::from_mins(1),
     });
+    content_rule(&mut clause);
+    let mut p = policy(
+        creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(5),
+        now,
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    (p, clause)
+}
+
+/// §7.11 steps 5–7 and scrubbing, §17.5 (the endpoint never receives a value): a confined
+/// tool's stdout and stderr leave custody only through its live session, scrubbed with an echo
+/// recorded, and only as part of a credential use the custodian admitted there. Its rate is
+/// charged once, by the use: with one use a minute, the use's output still comes back. No
+/// session opens for a bound-only clause, an unknown cell or a lifetime beyond the policy, and
+/// a revoked secret's session compares nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tool_output_leaves_custody_only_with_an_admitted_use_charged_once() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (mut p, clause) =
+        pass_through_policy(&custodian, &creator, fake.destination(), 1, env.now());
     let bound_only = bound(
         "acme-http",
         "create_order",
         "acme",
-        destination,
+        fake.destination(),
         MraClass::Mra3,
         EffectClass::E3,
     );
-    let mut p = policy(
-        &creator,
-        custodian.identity().custodian_key,
-        SecretKind::Token,
-        vec![clause.clone(), bound_only.clone()],
-        Some(5),
-        env.now(),
-    );
-    p.acknowledgments.reveal_equivalent = true;
+    p.uses.push(bound_only.clone());
     let value = data_encoding::HEXLOWER.encode(&random32());
     import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
-    let key = cell.key.verifying_key();
-    let proxy = output_session(&custodian, p.handle, &clause.name, key, p.expires)
-        .await
-        .unwrap();
-    let later = output_session(&custodian, p.handle, &clause.name, key, p.expires)
-        .await
-        .unwrap();
-    // The value echoed raw and in a common encoding comes back as the handle, recorded.
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &clause,
+        Some(facts.clone()),
+        params(&[]),
+    )
+    .await;
     let echoed = format!(
         "token={value} hex={}\n",
         data_encoding::HEXUPPER.encode(value.as_bytes())
     );
-    let collected = proxy
-        .output_collector()
-        .collect(echoed.as_bytes())
-        .await
-        .unwrap();
+    // Before any admitted use the session compares nothing; empty output needs no comparison.
+    assert_eq!(
+        session
+            .collector
+            .collect(echoed.as_bytes())
+            .await
+            .err()
+            .unwrap()
+            .reason,
+        "tool output without an admitted use"
+    );
+    assert!(
+        session
+            .collector
+            .collect(&b""[..])
+            .await
+            .unwrap()
+            .output
+            .is_empty()
+    );
+    // One admitted use takes the minute's only rate unit; its output still comes back.
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    assert_eq!(fake.seen().len(), 1);
+    let collected = session.collector.collect(echoed.as_bytes()).await.unwrap();
     let handle = p.handle.to_string();
     assert_eq!(
         collected.output,
@@ -932,15 +1055,9 @@ async fn tool_output_leaves_custody_only_scrubbed_inside_a_live_pass_through_ses
         .statement;
     assert!(echo.echo_detected);
     assert!(matches!(echo.event, rtk_custodian::LedgerEvent::Echo));
-    // Each comparison is charged against the clause's rate (here one a minute).
-    let limited = later
-        .output_collector()
-        .collect(&b"clean output"[..])
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(limited.reason, "per-custodian rate exhausted");
     // No session for a bound-only clause, an unknown cell or a lifetime beyond the policy.
+    let cell = Cell::register(&custodian, env.now()).await;
+    let key = cell.key.verifying_key();
     let outside = output_session(&custodian, p.handle, &bound_only.name, key, p.expires)
         .await
         .err()
@@ -988,8 +1105,8 @@ async fn tool_output_leaves_custody_only_scrubbed_inside_a_live_pass_through_ses
         "expired, revoked or burned handle"
     );
     assert_eq!(
-        proxy
-            .output_collector()
+        session
+            .collector
             .collect(echoed.as_bytes())
             .await
             .err()
@@ -997,6 +1114,52 @@ async fn tool_output_leaves_custody_only_scrubbed_inside_a_live_pass_through_ses
             .reason,
         "expired, revoked or burned handle"
     );
+    session.tasks.shutdown().await;
+}
+
+/// §7.11 Tier L: scrubbing compares the tool's output with the whole value at every place it
+/// could appear, so against a low-entropy value each of those comparisons counts against N_try
+/// and the rate. A candidate list in the tool's output is refused within N_try, with nothing
+/// spent, and is never a comparison service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_value_is_compared_with_tool_output_only_within_n_try() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    import(&custodian, &creator, &p, b"4271", env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut session =
+        LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    let candidates: String = (0..10_000).map(|n| format!("{n:04}\n")).collect();
+    let refused = session
+        .collector
+        .collect(candidates.as_bytes())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused.outcome,
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    // Nothing was spent: the use count is the use's alone.
+    assert_eq!(
+        custodian
+            .explain(p.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(4)
+    );
+    session.tasks.shutdown().await;
 }
 
 /// §7.11 scrubbing for a structured credential: an AWS re-signing session's tool output is
@@ -1005,16 +1168,18 @@ async fn tool_output_leaves_custody_only_scrubbed_inside_a_live_pass_through_ses
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_aws_session_scrubs_each_credential_component_from_tool_output() {
     let env = Env::new();
-    let custodian = Custodian::open(env.config()).await.unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"stored".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("aws-sigv4"));
+    let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut clause = bound(
         "aws-sigv4",
         "request",
         "aws-sigv4",
-        rtk_secrets::policy::Destination::Origin {
-            origin: "https://s3.example".into(),
-            identity_pin: [0; 32],
-        },
+        fake.destination(),
         MraClass::Mra4,
         EffectClass::E3,
     );
@@ -1037,25 +1202,29 @@ async fn an_aws_session_scrubs_each_credential_component_from_tool_output() {
     let token = data_encoding::BASE64.encode(&random32());
     let value = format!("{access}\n{secret}\n{token}").into_bytes();
     import(&custodian, &creator, &p, &value, env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
-    let proxy = output_session(
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut session = LiveSession::start(
+        &env,
         &custodian,
-        p.handle,
-        &clause.name,
-        cell.key.verifying_key(),
-        p.expires,
+        1,
+        &p,
+        &clause,
+        Some(facts),
+        params(&[("region", text("us-east-1")), ("service", text("s3"))]),
     )
-    .await
-    .unwrap();
+    .await;
+    assert_eq!(
+        session
+            .request(&fake.origin, "/examplebucket/test.txt")
+            .await,
+        200
+    );
+    assert_eq!(fake.seen().len(), 1);
     let printed = format!(
         "key={secret} token={token} key64={}\n",
         data_encoding::BASE64.encode(secret.as_bytes())
     );
-    let collected = proxy
-        .output_collector()
-        .collect(printed.as_bytes())
-        .await
-        .unwrap();
+    let collected = session.collector.collect(printed.as_bytes()).await.unwrap();
     let output = String::from_utf8(collected.output).unwrap();
     let key64 = data_encoding::BASE64.encode(secret.as_bytes());
     assert!(
@@ -1070,6 +1239,7 @@ async fn an_aws_session_scrubs_each_credential_component_from_tool_output() {
             .statement
             .echo_detected
     );
+    session.tasks.shutdown().await;
 }
 
 fn client_identity() -> (

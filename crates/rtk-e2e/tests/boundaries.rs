@@ -496,6 +496,48 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
     );
 }
 
+/// §7.11 steps 5–7: a use's rate is charged once, when the use is admitted; returning that
+/// use's scrubbed output is part of the same use. With a rate of one use a minute, the one
+/// permitted use reaches the destination and the run returns its scrubbed output.
+#[cfg(target_os = "linux")]
+async fn one_use_per_minute(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["contained_uses"][0]["rate"] =
+                serde_json::json!({"uses": 1, "per": 60_000});
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let response = use_once(&fixture, handle).await;
+    assert!(
+        ran(&response),
+        "a single admitted use returns its scrubbed output: {response}"
+    );
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert!(
+        run.output.contains("{\"authorized\":true}"),
+        "{}",
+        run.output
+    );
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_permitted_use_returns_its_scrubbed_output_sqlite() {
+    one_use_per_minute(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_permitted_use_returns_its_scrubbed_output_postgres() {
+    one_use_per_minute(common::Backend::Postgres).await;
+}
+
 /// §20.1 (the decision is the exact authorized one, within its expiry): a confirmation that
 /// was valid when the separate device signed it activates nothing once its proposal expired.
 #[cfg(target_os = "linux")]
@@ -1027,9 +1069,6 @@ async fn adapter_mount(backend: common::Backend) {
     let origin = fixture.api.origin();
     let (handle, proposal) = fixture
         .import_value(&value, |metadata| {
-            // The credential triple is a compound value the custodian keeps at Tier L (no
-            // documented secret-part estimate); its lineage takes no lower Q_L ceiling.
-            metadata["policy"]["q_l"] = serde_json::Value::Null;
             metadata["policy"]["contained_uses"] = serde_json::json!([]);
             metadata["policy"]["bound_uses"] = serde_json::json!([{
                 "adapter": "aws-sigv4",

@@ -77,7 +77,10 @@ impl Custodian {
         ) {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
-        let estimated = crate::entropy::estimate_kind(&value, request.kind);
+        let estimated = match crate::envelope::PolicyBundle::decode(&request.policy) {
+            Ok(bundle) => crate::entropy::estimate_for_policy(&value, request.kind, &bundle.policy),
+            Err(_) => crate::entropy::estimate_kind(&value, request.kind),
+        };
         self.create(
             creator,
             request,

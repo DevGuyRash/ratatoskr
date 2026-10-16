@@ -89,6 +89,9 @@ struct Session {
     output_scrubber: crate::scrub::Scrubber,
     /// The tool sent the value, a component or an encoding in a request: recorded as an echo.
     echoed: std::sync::atomic::AtomicBool,
+    /// Credential uses the custodian admitted and performed in this session. The tool's output
+    /// is returned only as part of such a use (§7.11 step 7).
+    admitted: std::sync::atomic::AtomicU64,
     expires: Timestamp,
     placeholder: String,
     ca: Arc<Mutex<CertifiedIssuer<'static, KeyPair>>>,
@@ -101,10 +104,11 @@ pub struct ToolOutput {
     pub echo: Option<rtk_proto::Signed<crate::UseLedgerEntry>>,
 }
 
-/// Collects a confined tool's stdout and stderr inside its custodian-owned pass-through session
-/// (§7.11 scrubbing, §17.5: the endpoint never receives a value). The comparison scrubbing makes
-/// is admitted by rtk-secrets only for the session's live contained MRA-4 clause and is charged
-/// against that clause's rate, so it is no oracle outside the policy.
+/// Collects a confined tool's stdout and stderr inside its custodian-owned session (§7.11
+/// scrubbing, §17.5: the endpoint never receives a value). The output is returned, scrubbed, only
+/// as part of a credential use the custodian admitted in this session, under its live
+/// reveal-equivalent clause; against a Tier L value every whole-value comparison the scrubbing
+/// makes counts against N_try and the rate, so the collector is no comparison service.
 #[derive(Clone)]
 pub struct OutputCollector(Arc<Session>);
 impl OutputCollector {
@@ -132,9 +136,34 @@ impl OutputCollector {
             captured.extend_from_slice(&buffer[..count]);
         }
         let session = &self.0;
+        if captured.is_empty() {
+            return Ok(ToolOutput {
+                output: Vec::new(),
+                echo: if session.echoed.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some(
+                        session
+                            .custodian
+                            .record_output_echo(session.handle, &session.use_name)
+                            .await?,
+                    )
+                } else {
+                    None
+                },
+            });
+        }
+        if session.admitted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Err(Error::new(
+                Outcome::SecretUseDenied { reason: None },
+                "tool output without an admitted use",
+            ));
+        }
         session
             .custodian
-            .admit_output_comparison(session.handle, &session.use_name)
+            .admit_output_comparison(
+                session.handle,
+                &session.use_name,
+                session.output_scrubber.comparisons(captured.len()),
+            )
             .await?;
         let (output, echo) = session
             .output_scrubber
@@ -157,19 +186,40 @@ impl OutputCollector {
 }
 
 impl Custodian {
-    /// Admit the comparison a pass-through session's output scrubbing makes: rtk-secrets
-    /// decides it for a live contained MRA-4 clause and charges the clause's rate.
-    async fn admit_output_comparison(&self, handle: SecretHandleId, use_name: &str) -> Result<()> {
+    /// Admit the comparisons a session's output scrubbing makes: rtk-secrets decides them for
+    /// a live reveal-equivalent clause, charging a Tier L value's N_try and rate per candidate.
+    async fn admit_output_comparison(
+        &self,
+        handle: SecretHandleId,
+        use_name: &str,
+        candidates: u64,
+    ) -> Result<()> {
         let now = self.now();
         let me = self.inner.keys.custodian_id();
         self.transact(|txn, _| {
-            let record = txn
-                .handle_mut(&handle)
+            let mut record = txn
+                .handle(&handle)
+                .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let mut ledger = txn
+                .registry()
+                .ledgers()
+                .get(&record.lineage)
+                .cloned()
+                .ok_or_else(|| Error::denied("lineage ledger missing"))?;
             let policy = record.bundle.policy.clone();
-            record
-                .state
-                .admit_output_comparison(&policy, me, use_name, now)?;
+            record.state.admit_output_comparison(
+                &policy,
+                me,
+                use_name,
+                now,
+                candidates,
+                &mut ledger,
+            )?;
+            txn.registry_mut()
+                .ledgers_mut()
+                .insert(record.lineage, ledger);
+            txn.put_handle(handle, record);
             Ok(())
         })
         .await
@@ -373,6 +423,7 @@ impl EgressProxy {
                 scrubber,
                 output_scrubber,
                 echoed: std::sync::atomic::AtomicBool::new(false),
+                admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
                 placeholder,
                 ca: Arc::new(Mutex::new(issuer)),
@@ -638,7 +689,13 @@ async fn request_use(
                 return Err(Outcome::HeaderMismatch.into());
             }
             call.content = Some(content.into());
-            session.custodian.use_secret(*call).await
+            let answer = session.custodian.use_secret(*call).await;
+            if matches!(answer.result, UseResult::Done { .. }) {
+                session
+                    .admitted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            answer
         }
         ProxyPermit::Public(permit) if !credential_required => {
             match forward_public(&session, original, permit).await {
