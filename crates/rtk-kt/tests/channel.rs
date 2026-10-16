@@ -182,3 +182,35 @@ fn record_log_rebuilds_adopted_roots_and_cannot_overwrite_another_writer() {
         head
     );
 }
+
+#[test]
+fn installer_version_is_an_immutable_floor_before_the_first_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("installer.db");
+    let now = Timestamp::from_millis(1_000_000);
+    let mut log = RecordLog::open(trust().origin.clone(), MemoryStore::new()).unwrap();
+    let installer = ReleaseArtifact {
+        version: 3,
+        digest: rtk_crypto::sha256(b"installer release three"),
+    };
+    let mut channel = ReleaseChannel::open(&path, trust()).unwrap();
+    channel.pin_installer_artifact(&installer).unwrap();
+    drop(channel);
+    let mut channel = ReleaseChannel::open(&path, trust()).unwrap();
+    assert_eq!(
+        channel.installed_artifact().unwrap(),
+        Some(installer.clone())
+    );
+    let mut lower = installer;
+    lower.version = 1;
+    assert!(channel.pin_installer_artifact(&lower).is_err());
+    let offered = update(&mut log, 2, b"release two", None, now);
+    assert_eq!(
+        channel.accept(&offered, b"release two", now),
+        Err(KtError::ReleaseRollbackRefused)
+    );
+    assert_eq!(channel.accepted().unwrap(), None);
+    let newer = update(&mut log, 4, b"release four", None, now);
+    channel.accept(&newer, b"release four", now).unwrap();
+    assert_eq!(channel.installed_artifact().unwrap(), Some(newer.artifact));
+}

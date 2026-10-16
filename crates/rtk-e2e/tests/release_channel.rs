@@ -145,17 +145,14 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
             .public_key(),
         max_staleness: DurationMs::from_hours(1),
     };
-    std::fs::write(
-        &configuration,
-        rtk_codec::to_vec(&ReleaseConfiguration {
-            trust,
-            endpoint: format!("https://{address}/channel"),
-            ca: vec![ca.cert_der().as_ref().to_vec()],
-            addresses: vec![address.ip()],
-        })
-        .unwrap(),
-    )
-    .unwrap();
+    let mut channel_config = ReleaseConfiguration {
+        trust,
+        installer_artifact: None,
+        endpoint: format!("https://{address}/channel"),
+        ca: vec![ca.cert_der().as_ref().to_vec()],
+        addresses: vec![address.ip()],
+    };
+    std::fs::write(&configuration, rtk_codec::to_vec(&channel_config).unwrap()).unwrap();
     let run = || {
         let mut cmd = tokio::process::Command::new(&binary);
         cmd.arg("release-update")
@@ -219,6 +216,44 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
         String::from_utf8_lossy(&accepted.stderr)
     );
     assert_eq!(std::fs::read(&installed).unwrap(), offered.artifact);
+    // A separately installed native artifact already has a version, even with no updater DB.
+    let installer = package(&mut log, 3, b"installer release three", None);
+    let existing = directory.path().join("existing-installation");
+    std::fs::write(&existing, &installer.artifact).unwrap();
+    let fresh_state = directory.path().join("new-updater-state");
+    let first_update = || {
+        let mut cmd = tokio::process::Command::new(&binary);
+        cmd.arg("release-update")
+            .arg("--state-dir")
+            .arg(&fresh_state)
+            .arg("--channel")
+            .arg(&configuration)
+            .arg("--install")
+            .arg(&existing);
+        cmd
+    };
+    *served.lock().unwrap() = rtk_codec::to_vec(&first).unwrap();
+    assert!(
+        !first_update().output().await.unwrap().status.success(),
+        "unknown installed versions must fail closed"
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), installer.artifact);
+    channel_config.installer_artifact = Some(installer.update.artifact);
+    std::fs::write(&configuration, rtk_codec::to_vec(&channel_config).unwrap()).unwrap();
+    assert!(
+        !first_update().output().await.unwrap().status.success(),
+        "a fresh updater cannot roll installer version three back to two"
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), installer.artifact);
+    let newest = package(&mut log, 4, b"release four", None);
+    *served.lock().unwrap() = rtk_codec::to_vec(&newest).unwrap();
+    let accepted = first_update().output().await.unwrap();
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert_eq!(std::fs::read(existing).unwrap(), newest.artifact);
     cancel.cancel();
     server.await.unwrap();
 }

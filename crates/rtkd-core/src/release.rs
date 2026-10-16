@@ -10,6 +10,9 @@ use std::{net::IpAddr, path::Path, sync::Arc};
 #[serde(deny_unknown_fields)]
 pub struct ReleaseConfiguration {
     pub trust: rtk_kt::ReleaseTrust,
+    /// Public release descriptor delivered by the signed installer, before update state exists.
+    #[serde(default)]
+    pub installer_artifact: Option<rtk_kt::ReleaseArtifact>,
     pub endpoint: String,
     pub ca: Vec<Vec<u8>>,
     pub addresses: Vec<IpAddr>,
@@ -127,6 +130,32 @@ pub async fn refresh(
         std::fs::create_dir_all(&state)?;
         let mut channel =
             rtk_kt::ReleaseChannel::open(state.join("release.db"), config.trust).map_err(domain)?;
+        if channel.accepted().map_err(domain)?.is_none() {
+            let installer = channel
+                .installed_artifact()
+                .map_err(domain)?
+                .or(config.installer_artifact);
+            if let Some(installer) = installer {
+                if destination.exists() {
+                    let metadata = std::fs::metadata(&destination)?;
+                    if !metadata.is_file()
+                        || metadata.len() > 64 * 1024 * 1024
+                        || rtk_crypto::sha256(&std::fs::read(&destination)?) != installer.digest
+                    {
+                        return Err(Error::refused(
+                            Outcome::PolicyDenied,
+                            "installed artifact does not match installer pin",
+                        ));
+                    }
+                }
+                channel.pin_installer_artifact(&installer).map_err(domain)?;
+            } else if destination.exists() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "existing installation needs its installer artifact pin",
+                ));
+            }
+        }
         for (next, signatures) in &package.rotations {
             channel.rotate(next, signatures).map_err(domain)?;
         }

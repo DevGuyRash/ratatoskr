@@ -74,6 +74,65 @@ impl ReleaseChannel {
             .transpose()
     }
 
+    /// The version authority is a verified update or the signed installer's pinned artifact.
+    /// A fresh updater database must not treat an existing installation as version zero.
+    pub fn installed_artifact(&self) -> Result<Option<ReleaseArtifact>, KtError> {
+        if let Some(accepted) = self.accepted()? {
+            return Ok(Some(accepted));
+        }
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM release_state WHERE key='installer'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        bytes
+            .as_deref()
+            .map(rtk_codec::from_slice)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// The native driver checks an existing destination against this installer-provisioned
+    /// public descriptor. Once recorded, the installer pin cannot be replaced.
+    pub fn pin_installer_artifact(&mut self, artifact: &ReleaseArtifact) -> Result<(), KtError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let bytes: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT value FROM release_state WHERE key='installer'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if bytes
+            .as_deref()
+            .map(rtk_codec::from_slice::<ReleaseArtifact>)
+            .transpose()?
+            .as_ref()
+            .is_some_and(|old| old != artifact)
+        {
+            return Err(KtError::ReleaseSignatureInvalid);
+        }
+        let accepted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM release_state WHERE key='accepted')",
+            [],
+            |r| r.get(0),
+        )?;
+        if accepted {
+            return Err(KtError::ReleaseRollbackRefused);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO release_state(key,value) VALUES('installer',?1)",
+            [rtk_codec::to_vec(artifact)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn rotate(
         &mut self,
         next: &ReleaseSignerSet,
@@ -144,9 +203,20 @@ impl ReleaseChannel {
             .as_deref()
             .map(rtk_codec::from_slice::<Accepted>)
             .transpose()?;
-        if old.as_ref().is_some_and(|old| {
-            old.artifact.version == update.artifact.version
-                && old.artifact.digest != update.artifact.digest
+        let installer: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT value FROM release_state WHERE key='installer'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let installer = installer
+            .as_deref()
+            .map(rtk_codec::from_slice::<ReleaseArtifact>)
+            .transpose()?;
+        let installed = old.as_ref().map(|old| &old.artifact).or(installer.as_ref());
+        if installed.is_some_and(|old| {
+            old.version == update.artifact.version && old.digest != update.artifact.digest
         }) {
             return Err(KtError::ReleaseRollbackRefused);
         }
@@ -164,7 +234,7 @@ impl ReleaseChannel {
             .unwrap_or_else(|| self.trust.signers.clone());
         crate::verify_release_update(
             update,
-            old.as_ref().map_or(0, |s| s.artifact.version),
+            installed.map_or(0, |artifact| artifact.version),
             &signers,
             &self.trust.witnesses,
             old.as_ref().map(|s| &s.checkpoint),
