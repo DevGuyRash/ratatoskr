@@ -299,6 +299,9 @@ impl Custodian {
                     Ok(commands)
                 },
                 |txn, durable, grants| {
+                    if txn.registry().slot_terminated(policy.handle) {
+                        return Err(Error::denied("expired, revoked or burned handle"));
+                    }
                     let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
                     let version = version_id(policy.handle, policy.generation);

@@ -494,7 +494,7 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
 /// first; this build's brokers supply no secret-revocation authority service, so publishing to
 /// the authority journal is refused and reported as that refusal.
 #[cfg(target_os = "linux")]
-async fn revoke_then_run(backend: common::Backend) {
+async fn revoke_then_run(backend: common::Backend, used_first: bool) {
     use rtk_types::*;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(backend, &canary).await;
@@ -515,10 +515,14 @@ async fn revoke_then_run(backend: common::Backend) {
         "tool",
         &pinned,
     ];
-    let (status, response) = fixture.daemon.cli(&once, None).await;
-    assert!(status.success(), "use before revocation: {response}");
-    assert_eq!(response["reply"]["result"]["exit"], 0, "{response}");
-    assert_eq!(fixture.api.authorized(), 1);
+    if used_first {
+        let (status, response) = fixture.daemon.cli(&once, None).await;
+        assert!(status.success(), "use before revocation: {response}");
+        assert_eq!(response["reply"]["result"]["exit"], 0, "{response}");
+        assert_eq!(fixture.api.authorized(), 1);
+    }
+    // Before the first use the creator's custodian does not hold the secret yet: it records
+    // the revocation as terminal, so the envelope the endpoint carries is never accepted.
     let revoked = fixture
         .daemon
         .call::<ops::SecretRevoke>(&SecretRequest { handle })
@@ -543,7 +547,7 @@ async fn revoke_then_run(backend: common::Backend) {
     );
     assert_eq!(
         fixture.api.authorized(),
-        1,
+        usize::from(used_first),
         "a revoked secret is never used"
     );
     fixture.stop().await;
@@ -743,12 +747,22 @@ async fn a_secret_is_revealed_only_on_the_confirming_device_postgres() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_secret_stops_later_runs_sqlite() {
-    revoke_then_run(common::Backend::Sqlite).await;
+    revoke_then_run(common::Backend::Sqlite, true).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_revoked_before_its_first_use_is_never_used_sqlite() {
+    revoke_then_run(common::Backend::Sqlite, false).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_revoked_before_its_first_use_is_never_used_postgres() {
+    revoke_then_run(common::Backend::Postgres, false).await;
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_secret_stops_later_runs_postgres() {
-    revoke_then_run(common::Backend::Postgres).await;
+    revoke_then_run(common::Backend::Postgres, true).await;
 }
 
 #[cfg(target_os = "linux")]

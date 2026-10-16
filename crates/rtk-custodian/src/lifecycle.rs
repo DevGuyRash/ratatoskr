@@ -107,11 +107,14 @@ impl Custodian {
         let keys = &self.inner.keys;
         self.transact(|txn, _| {
             let Some(record) = txn.handle_mut(&handle) else {
-                // The staged value of a pending import is its only envelope here.
-                if txn.pending(&handle).is_none() {
-                    return Err(Error::new(Outcome::NotFound, "unknown handle"));
+                // The staged value of a pending import is its only envelope here. An activated
+                // import not held yet has its envelope at its creator's endpoint: the revocation
+                // or burn is recorded as terminal, so that envelope is never accepted here.
+                if txn.pending(&handle).is_some() {
+                    txn.remove_pending(handle);
+                } else {
+                    txn.registry_mut().terminate_slot(handle)?;
                 }
-                txn.remove_pending(handle);
                 txn.record(
                     keys,
                     UseLedgerEntry {

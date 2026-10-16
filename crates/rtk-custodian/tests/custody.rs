@@ -507,6 +507,37 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
     );
 }
 
+/// §7.11 revoke: a secret revoked after its activation but before this custodian first held it
+/// is never accepted here, so the envelope its creator's endpoint still carries cannot become
+/// usable; a handle this custodian never created cannot be revoked here.
+#[tokio::test]
+async fn a_secret_revoked_before_it_is_held_is_never_accepted() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let now = env.now();
+    let policy = policy_for_token(&creator, key, now);
+    let payload = import_payload(&custodian, &creator, &policy, &bearer(), now).await;
+    custodian.revoke(policy.handle).await.unwrap();
+    assert_eq!(
+        custodian
+            .accept(payload, creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap_err()
+            .reason,
+        "expired, revoked or burned handle"
+    );
+    assert_eq!(
+        custodian
+            .revoke(rtk_types::SecretHandleId::from_bytes([7; 16]))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
+}
+
 /// §20.1 "what is shown is what is signed": a pass-through (MRA-4) use is granted at activation,
 /// so such a policy activates only with a confirmation over the whole policy and the controller
 /// grants, never with the bare activation digest, which covers neither destinations, uses nor
