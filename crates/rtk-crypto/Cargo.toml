@@ -32,6 +32,9 @@ opaque-ke = { workspace = true, optional = true }
 ssh-key = { workspace = true, optional = true }
 pgp = { workspace = true, optional = true }
 rsa = { workspace = true, optional = true }
+passkey-auth = { workspace = true, optional = true }
+data-encoding = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [features]
 # OPAQUE (draft-irtf-cfrg-opaque-16, as opaque-ke 3.0 implements it) for the two §4.11 uses:
@@ -41,6 +44,8 @@ opaque = ["dep:opaque-ke"]
 sshsig = ["dep:ssh-key"]
 # OpenPGP detached-signature verification with subkey binding and back-signature checks (§4.11).
 openpgp = ["dep:pgp", "dep:rsa"]
+# Passkey (WebAuthn) assertion verification for a relying party (§4.2, §4.11).
+webauthn = ["dep:passkey-auth", "dep:data-encoding", "dep:url"]
 
 [dev-dependencies]
 # Build FIDO-backed and forged SSH signatures, and check stored seeds, in tests.
