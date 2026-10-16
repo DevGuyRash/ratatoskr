@@ -89,7 +89,20 @@ async fn run_broker(
     std::fs::write(&file, toml::to_string(&configuration).unwrap()).unwrap();
     // Structural validation uses the same public contract the executable will consume.
     rtk_broker::BrokerConfig::load(&file).unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtkd"))
+    // PRD §4.9/§5: run the real listener with the backend this fixture exercises.
+    // Other process tests rebuild the shared Cargo binary with default features;
+    // retain the testkit's feature-specific copy rather than that mutable path.
+    let backend = if cfg!(feature = "postgres") {
+        "postgres"
+    } else {
+        "broker"
+    };
+    let executable = tokio::task::spawn_blocking(move || {
+        rtk_testkit::bin_path_with_features("rtkd", "rtkd", &[backend])
+    })
+    .await
+    .unwrap();
+    let mut child = tokio::process::Command::new(executable)
         .args(["broker", "--config"])
         .arg(&file)
         .env_clear()
