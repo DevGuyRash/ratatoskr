@@ -275,6 +275,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
         IdentityEvent::Record(IdentityRecord::Recovery {
             announcement: announcement.clone(),
             authority: Some(p.certificate.clone()),
+            certificate: None,
         }),
     ));
     let open = p.replay(&set, &entries, &[], 21 * HOUR);
@@ -294,6 +295,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
         IdentityEvent::Record(IdentityRecord::Recovery {
             announcement: forged,
             authority: Some(p.certificate.clone()),
+            certificate: None,
         }),
     ));
     let refused = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
@@ -497,6 +499,7 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
     let event = IdentityEvent::Record(IdentityRecord::Recovery {
         announcement,
         authority: None,
+        certificate: None,
     });
     let entries = [(10 * HOUR, event.clone())];
     let open = p.replay_with(&devices, &set, &entries, &[], 11 * HOUR);

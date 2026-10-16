@@ -19,8 +19,8 @@
 
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{
-    Admitter, AuthorityEvent, ControllerKeyId, ControllerSet, ControllerStatementBody, Signed,
-    SignedControllerStatement, Statement,
+    Admitter, AuthorityEvent, ControllerKeyId, ControllerSet, ControllerStatementBody,
+    DeviceCertificate, Signed, SignedControllerStatement, Statement,
 };
 use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -263,6 +263,10 @@ pub enum IdentityRecord {
         announcement: Signed<RecoveryAnnouncement>,
         /// The authority key for an authority-signed announcement.
         authority: Option<IdentityAuthorityKeyCertificate>,
+        /// The certificate the recovery signer signed for the device it recovered the
+        /// principal to, so every device and member that had not seen that admission records
+        /// it, checked against the recovery signer it holds, before checking the announcement.
+        certificate: Option<Signed<DeviceCertificate>>,
     },
 }
 
@@ -1104,6 +1108,7 @@ pub fn replay_identity(
             IdentityEvent::Record(IdentityRecord::Recovery {
                 announcement,
                 authority,
+                ..
             }) => {
                 if announcement.statement.principal == cx.owner {
                     replay.recovery(

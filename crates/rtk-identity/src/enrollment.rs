@@ -262,6 +262,21 @@ pub struct LinkApproval {
     pub facts: Vec<u8>,
 }
 
+/// The second loss case of §4.6, as a new device carries it to its principal's identity
+/// authority: its certificate and the rotation of the recovery signer to a fresh code, both
+/// signed by the recovery signer a native client derived locally from the code, and the new
+/// device's own signature over the rotation. The code is consumed: once the rotation is
+/// recorded, the old code admits nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryAdmission {
+    /// The new device's certificate, admitted by the recovery signer.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The recovery signer's rotation to the key of the next code.
+    pub rotation: Signed<crate::core::RecoveryKeyRotation>,
+    /// The new device's signature over the rotation.
+    pub device_signature: Signature,
+}
+
 /// The value signed by a newly generated device key to prove possession.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentProof {

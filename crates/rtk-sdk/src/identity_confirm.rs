@@ -204,6 +204,7 @@ impl Endpoint {
                 IdentityRecord::Recovery {
                     announcement: announcement.clone(),
                     authority: None,
+                    certificate: None,
                 },
             )
             .await?;
