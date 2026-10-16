@@ -192,30 +192,42 @@ fn external_binding_is_live(
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
 ) -> Result<bool, IdentityError> {
-    let Some(binding) = bindings.iter().find(|binding| {
-        binding.principal() == principal
-            && binding.role() == rtk_proto::BindingRole::Controller
-            && binding.key() == key
-    }) else {
+    let mut matching = bindings
+        .iter()
+        .filter(|binding| {
+            binding.principal() == principal
+                && binding.role() == rtk_proto::BindingRole::Controller
+                && binding.key() == key
+        })
+        .peekable();
+    if matching.peek().is_none() {
         return Ok(false);
-    };
+    }
     if kt_head_at > now || sequenced_at > now || now.saturating_since(kt_head_at) > kt_max_staleness
     {
         return Err(IdentityError::PolicyInputStale);
     }
-    if kt_head_at >= binding.expiry() || binding.revoked_at().is_some_and(|at| at <= kt_head_at) {
-        return Ok(false);
+    // The key holds its role while any of its bindings is live: a key bound again after an
+    // earlier binding of it expired signs through the new one.
+    for binding in matching {
+        if kt_head_at >= binding.expiry() || binding.revoked_at().is_some_and(|at| at <= kt_head_at)
+        {
+            continue;
+        }
+        if matches!(
+            binding.state(
+                now,
+                rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
+                sequenced_at,
+                kt_head_at,
+                kt_max_staleness,
+            )?,
+            crate::handles::BindingState::Live | crate::handles::BindingState::ExternalStatusStale
+        ) {
+            return Ok(true);
+        }
     }
-    Ok(matches!(
-        binding.state(
-            now,
-            rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
-            sequenced_at,
-            kt_head_at,
-            kt_max_staleness,
-        )?,
-        crate::handles::BindingState::Live | crate::handles::BindingState::ExternalStatusStale
-    ))
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
