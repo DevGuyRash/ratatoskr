@@ -942,6 +942,52 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     }
 }
 
+/// The secret proposal lookup reads only `<handle>.rce` policy records: another file in that
+/// directory does not make every proposal unreadable.
+#[tokio::test]
+async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    let Reply::Completed { result: plan } = daemon
+        .client
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                metadata: import_metadata(&up),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("import plan");
+    };
+    std::fs::write(
+        state.path().join("secret-policies").join("notes.rce"),
+        b"not a policy record",
+    )
+    .unwrap();
+    let response = daemon
+        .client
+        .call::<ops::ProposalGet>(
+            &ProposalRequest {
+                proposal: plan.proposal.unwrap(),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("activation proposal: {:?}", response.reply);
+    };
+    assert_eq!(
+        result.proposal.decode().unwrap().class,
+        rtk_proto::CeremonyClass::SecretActivation
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
     let state = tempfile::tempdir().unwrap();

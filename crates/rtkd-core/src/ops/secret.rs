@@ -741,11 +741,14 @@ pub(super) fn find_proposal(
         if path.extension().is_none_or(|extension| extension != "rce") {
             continue;
         }
-        let handle = path
+        // Only `<handle>.rce` is a secret policy record; another file there is not one.
+        let Some(handle) = path
             .file_stem()
             .and_then(|name| name.to_str())
             .and_then(|name| name.parse::<SecretHandleId>().ok())
-            .ok_or_else(|| Error::malformed("secret policy path"))?;
+        else {
+            continue;
+        };
         let record = crate::secret_state::load(state, handle)?;
         if record.proposal.id == proposal
             || record
