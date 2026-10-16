@@ -21,6 +21,7 @@ pub enum ErrorKind {
     Redirect,
     Transport,
     CapabilityAbsent,
+    Overloaded,
     InvalidOhttp,
     RelayNotAllowed,
     RelayUnavailable,
@@ -92,6 +93,7 @@ impl HasOutcome for Error {
             | ErrorKind::Deadline
             | ErrorKind::Transport => Outcome::TargetUnavailable,
             ErrorKind::CapabilityAbsent => Outcome::CapabilityAbsent,
+            ErrorKind::Overloaded => Outcome::Overloaded,
             ErrorKind::GatewayConfigStale => Outcome::PolicyInputStale,
             ErrorKind::InvalidRequest
             | ErrorKind::InvalidTlsConfiguration

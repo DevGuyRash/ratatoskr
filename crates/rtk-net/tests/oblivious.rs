@@ -451,8 +451,10 @@ proptest::proptest! {
     #[test]
     fn hostile_ohttp_and_decrypted_bhttp_parsers_are_total(input in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2048)) {
         let gateway = gateway(1,NOW); let _ = gateway.decapsulate(&input,NOW);
+        let _ = gateway.decapsulate_public_request(&input,NOW);
         let (encrypted,_) = ohttp::ClientRequest::from_encoded_config(gateway.configuration()).unwrap().encapsulate(&input).unwrap();
         let _ = gateway.decapsulate(&encrypted,NOW);
+        let _ = gateway.decapsulate_public_request(&encrypted,NOW);
         let mut state = GatewayKeyState::new(origin()); let mut record = statement(&gateway,NOW); record.configurations[0].1 = input;
         if let Err(error) = state.observe(record,NOW,DurationMs::from_hours(1)) { let _ = error.outcome(); }
     }

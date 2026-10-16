@@ -11,7 +11,7 @@ publish.workspace = true
 [features]
 default = []
 acme = ["dep:instant-acme", "dep:serde_json", "dep:serde", "dep:rcgen", "dep:rtk-crypto", "dep:rand_core", "dep:tempfile", "dep:tokio-util", "dep:tracing"]
-ohttp = ["dep:ohttp", "dep:bhttp", "dep:serde", "dep:serde_json", "dep:rand_core"]
+ohttp = ["dep:ohttp", "dep:bhttp", "dep:serde", "dep:serde_json", "dep:rand_core", "dep:rtk-crypto"]
 
 [dependencies]
 rtk-types.workspace = true

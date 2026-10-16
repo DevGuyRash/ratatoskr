@@ -37,6 +37,7 @@ pub mod acme;
 mod destination;
 mod dns;
 mod error;
+pub mod fetch;
 mod http2;
 mod http_client;
 #[cfg(feature = "ohttp")]

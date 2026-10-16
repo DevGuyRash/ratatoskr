@@ -22,8 +22,14 @@ use std::sync::{
 use zeroize::Zeroizing;
 
 const MAX_ENCAPSULATED: usize = 1024 * 1024;
+/// Transport response ceiling, above the native link-box bound; callers retain their
+/// own smaller response limit. Requests keep their independent 1 MiB safety cap.
+pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENCAPSULATED_RESPONSE: usize = MAX_RESPONSE_BYTES + 1024;
 const MAX_CONFIG: usize = 4096;
-pub const DIRECT_FETCH_DISCLOSURE: &str = "The host sees the fetch IP.";
+/// Fixed safety bound for authenticated native relay lists.
+pub const MAX_RELAYS: usize = 128;
+pub use crate::fetch::{DIRECT_FETCH_DISCLOSURE, DirectFetchNotice, DirectFetchPermit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UtcDay(u64);
@@ -90,7 +96,7 @@ impl VerifiedRelayList {
         expires: Timestamp,
         relays: Vec<RelayRecord>,
     ) -> Result<Self> {
-        if relays.len() > 128
+        if relays.len() > MAX_RELAYS
             || relays
                 .iter()
                 .any(|relay| relay.destination.protocol() != Protocol::Https)
@@ -342,6 +348,19 @@ impl EncapsulatedRequest {
         destination: &Destination,
         now: Timestamp,
     ) -> Result<Self> {
+        let request = HttpRequest::new(
+            http::Method::GET,
+            destination.clone(),
+            Zeroizing::new(Vec::new()),
+        );
+        Self::create_request(config, &request, now)
+    }
+    pub fn create_request(
+        config: &AcceptedGatewayConfig,
+        request: &HttpRequest,
+        now: Timestamp,
+    ) -> Result<Self> {
+        let destination = &request.destination;
         config.check(now)?;
         if destination.protocol() != Protocol::Https || destination.origin() != &config.broker {
             return Err(Error::new(ErrorKind::InvalidOhttp));
@@ -351,12 +370,16 @@ impl EncapsulatedRequest {
             path.push('?');
             path.push_str(query);
         }
-        let message = bhttp::Message::request(
-            b"GET".to_vec(),
+        let mut message = bhttp::Message::request(
+            request.method.as_str().as_bytes().to_vec(),
             b"https".to_vec(),
             destination.authority().as_bytes().to_vec(),
             path.into_bytes(),
         );
+        if !request.headers.is_empty() || request.body.len() > MAX_ENCAPSULATED / 2 {
+            return Err(Error::new(ErrorKind::InvalidOhttp));
+        }
+        message.write_content(&request.body);
         let mut bytes = Zeroizing::new(Vec::new());
         message
             .write_bhttp(bhttp::Mode::KnownLength, &mut *bytes)
@@ -367,7 +390,7 @@ impl EncapsulatedRequest {
         Ok(Self { body, response })
     }
     pub fn decapsulate(self, response: &[u8], limits: Limits) -> Result<HttpResponse> {
-        if response.len() > MAX_ENCAPSULATED {
+        if response.len() > MAX_ENCAPSULATED_RESPONSE {
             return Err(Error::new(ErrorKind::ResponseTooLarge));
         }
         let decoded = Zeroizing::new(
@@ -460,6 +483,26 @@ impl Gateway {
         body: &[u8],
         now: Timestamp,
     ) -> Result<(Destination, GatewayResponse)> {
+        let (request, response) = self.decapsulate_request(body, now)?;
+        if request.method != http::Method::GET || !request.body.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidOhttp));
+        }
+        Ok((request.destination, response))
+    }
+    pub fn decapsulate_public_request(
+        &self,
+        body: &[u8],
+        now: Timestamp,
+    ) -> Result<(HttpRequest, GatewayResponse)> {
+        let (request, response) = self.decapsulate_request(body, now)?;
+        crate::fetch::check_read(&request)?;
+        Ok((request, response))
+    }
+    pub fn decapsulate_request(
+        &self,
+        body: &[u8],
+        now: Timestamp,
+    ) -> Result<(HttpRequest, GatewayResponse)> {
         if UtcDay::at(now) != self.day || body.len() > MAX_ENCAPSULATED {
             return Err(Error::new(ErrorKind::InvalidOhttp));
         }
@@ -471,9 +514,7 @@ impl Gateway {
         let message = bhttp::Message::read_bhttp(&mut Cursor::new(&request[..]))
             .map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
         let control = message.control();
-        if control.method() != Some(b"GET".as_slice())
-            || control.scheme() != Some(b"https".as_slice())
-            || !message.content().is_empty()
+        if control.scheme() != Some(b"https".as_slice())
             || !message.trailer().is_empty()
             || !message.header().fields().is_empty()
         {
@@ -492,13 +533,29 @@ impl Gateway {
         if destination.origin() != &self.origin {
             return Err(Error::new(ErrorKind::InvalidOhttp));
         }
-        Ok((destination, GatewayResponse(response)))
+        let method = http::Method::from_bytes(
+            control
+                .method()
+                .ok_or_else(|| Error::new(ErrorKind::InvalidOhttp))?,
+        )
+        .map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
+        let request = HttpRequest::new(
+            method,
+            destination,
+            Zeroizing::new(message.content().to_vec()),
+        );
+        // The legacy GET API permits a service-selected GET path. The production
+        // gateway route additionally checks the named public-fetch paths.
+        if request.method != http::Method::GET {
+            crate::fetch::check_read(&request)?;
+        }
+        Ok((request, GatewayResponse(response)))
     }
 }
 pub struct GatewayResponse(ServerResponse);
 impl GatewayResponse {
     pub fn encapsulate(self, status: http::StatusCode, body: &[u8]) -> Result<Vec<u8>> {
-        if body.len() > MAX_ENCAPSULATED - 1024 {
+        if body.len() > MAX_RESPONSE_BYTES {
             return Err(Error::new(ErrorKind::ResponseTooLarge));
         }
         let status = status
@@ -564,7 +621,7 @@ async fn post_ohttp(
                 response_bytes: limits
                     .response_bytes
                     .saturating_add(1024)
-                    .min(MAX_ENCAPSULATED),
+                    .min(MAX_ENCAPSULATED_RESPONSE),
                 ..limits
             },
             SendProgress::default(),
@@ -581,7 +638,7 @@ async fn post_ohttp(
         .get(http::header::CONTENT_TYPE)
         .is_none_or(|value| value != "message/ohttp-res")
     {
-        return Err(Error::new(ErrorKind::InvalidOhttp));
+        return Err(Error::new(ErrorKind::InvalidOhttp).with_progress(response.first_byte_written));
     }
     Ok(response.body)
 }
@@ -594,6 +651,45 @@ pub struct ObliviousFetch<'a> {
     pub disclosure: Option<&'a DirectFetchPermit>,
 }
 impl Network {
+    /// Header-free requests used by the named native fetch surfaces (§5).
+    #[allow(clippy::too_many_arguments)] // one accepted route, request bounds and its existing CPU owner
+    pub(crate) async fn oblivious_request(
+        &self,
+        relay: &SelectedRelay,
+        config: &AcceptedGatewayConfig,
+        request: &HttpRequest,
+        now: Timestamp,
+        limits: Limits,
+        disclosure: Option<&DirectFetchPermit>,
+        pool: &rtk_crypto::ComputePool,
+    ) -> Result<HttpResponse> {
+        crate::fetch::check_read(request)?;
+        request.check(limits)?;
+        if now >= relay.expires || relay.target != *config.gateway().origin() {
+            return Err(Error::new(ErrorKind::RelayNotAllowed));
+        }
+        if relay.protection != RelayProtection::ObliviousConditional
+            && disclosure.is_none_or(|permit| &permit.origin != request.destination.origin())
+        {
+            return Err(Error::new(ErrorKind::DirectFetchDisclosureRequired));
+        }
+        let encapsulated = EncapsulatedRequest::create_request(config, request, now)?;
+        let response =
+            post_ohttp(self, relay.destination.clone(), &encapsulated.body, limits).await?;
+        let failed = |error| {
+            let kind = if matches!(error, rtk_crypto::PoolError::Saturated) {
+                ErrorKind::Overloaded
+            } else {
+                ErrorKind::Transport
+            };
+            Error::new(kind).with_progress(true)
+        };
+        pool.submit(move || encapsulated.decapsulate(&response, limits))
+            .map_err(failed)?
+            .await
+            .map_err(failed)?
+            .map_err(|error| error.with_progress(true))
+    }
     pub async fn oblivious_fetch(&self, fetch: ObliviousFetch<'_>) -> Result<HttpResponse> {
         let ObliviousFetch {
             relay,
@@ -614,7 +710,9 @@ impl Network {
         let encapsulated = EncapsulatedRequest::create(config, destination, now)?;
         let response =
             post_ohttp(self, relay.destination.clone(), &encapsulated.body, limits).await?;
-        encapsulated.decapsulate(&response, limits)
+        encapsulated
+            .decapsulate(&response, limits)
+            .map_err(|error| error.with_progress(true))
     }
     pub async fn direct_fetch(
         &self,
@@ -631,25 +729,5 @@ impl Network {
             SendProgress::default(),
         )
         .await
-    }
-}
-pub struct DirectFetchNotice {
-    origin: Origin,
-}
-pub struct DirectFetchPermit {
-    origin: Origin,
-}
-impl DirectFetchNotice {
-    pub fn new(origin: Origin) -> Self {
-        Self { origin }
-    }
-    pub fn text(&self) -> &'static str {
-        DIRECT_FETCH_DISCLOSURE
-    }
-    /// The native UI/CLI calls this only after displaying `text` to the fetcher.
-    pub fn displayed(self) -> DirectFetchPermit {
-        DirectFetchPermit {
-            origin: self.origin,
-        }
     }
 }
