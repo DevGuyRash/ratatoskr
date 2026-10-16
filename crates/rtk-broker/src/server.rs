@@ -61,9 +61,11 @@ use crate::session::{
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 type Incoming = UnsyncBoxBody<Bytes, hyper::Error>;
 
+// One relay aggregates many anonymous clients while keeping every configured rate bound.
+const RELAY_RATE_MULTIPLIER: u32 = 50;
+
 /// The TLS exporter label binding a session proof to its connection (§4.9).
-pub const RELAY_RATE_MULTIPLIER: u32 = 50;
-const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
 /// The header carrying an HTTPS request's proof of possession.
 pub const PROOF_HEADER: &str = "rtk-proof";
 
