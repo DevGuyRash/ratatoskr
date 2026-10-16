@@ -1,0 +1,162 @@
+//! PRD §4.9/§5: public renewal ownership, crash recovery and preserved TLS client roots.
+#![cfg(feature = "acme")]
+#[path = "common/acme_ca.rs"]
+mod acme_ca;
+mod common;
+use common::*;
+use rtk_net::{acme::CertificateLifecycle, renewal::CertificateRenewal};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+#[tokio::test]
+async fn one_owner_cancels_pending_io_resumes_the_same_order_and_restores_after_bootstrap_expiry() {
+    let pki = Ca::new();
+    let state = tempfile::tempdir().unwrap();
+    let reserved = listener().await;
+    let challenge_address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut ca = acme_ca::AcmeCa::start(&pki, challenge_address, acme_ca::HOLD).await;
+    let config = acme_ca::config(&ca, state.path(), challenge_address, &pki);
+    let owner =
+        CertificateRenewal::new(config.clone(), &pki.identity, None, pki.clock.clone()).unwrap();
+    let observer = owner.tls();
+    let original = observer.current().unwrap();
+    assert!(
+        CertificateRenewal::new(config.clone(), &pki.identity, None, pki.clock.clone()).is_err(),
+        "the state has exactly one renewal owner"
+    );
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(owner.run(stop.clone()));
+    ca.event("challenged").await;
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&original, &observer.current().unwrap()));
+    let reserved = tokio::net::TcpListener::bind(challenge_address)
+        .await
+        .unwrap();
+    drop(reserved);
+    let saved = std::fs::read(config.state_dir.join("order")).unwrap();
+    assert!(
+        !saved
+            .windows(ca.directory.len())
+            .any(|w| w == ca.directory.as_bytes()),
+        "pending order metadata and private key are encrypted"
+    );
+    ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+    let owner =
+        CertificateRenewal::new(config.clone(), &pki.identity, None, pki.clock.clone()).unwrap();
+    let observer = owner.tls();
+    let before_restart = observer.current().unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(owner.run(stop.clone()));
+    ca.event("issued").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !Arc::ptr_eq(&before_restart, &observer.current().unwrap()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ca.orders.load(Ordering::SeqCst),
+        1,
+        "retry resumes the persisted URL, CSR and key"
+    );
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    pki.clock
+        .set(rtk_types::Timestamp::from_millis(1_798_761_600_001)); // 2027-01-01 plus 1 ms
+    assert!(CertificateLifecycle::new(&pki.identity, pki.clock.clone()).is_err());
+    let restored = CertificateRenewal::new(config, &pki.identity, None, pki.clock.clone()).unwrap();
+    assert!(
+        restored.tls().current().is_some(),
+        "persisted renewal is loaded before checking the expired bootstrap certificate"
+    );
+    drop(restored);
+    ca.shutdown().await;
+}
+
+#[tokio::test]
+async fn atomic_replacement_preserves_required_client_certificate_authentication() {
+    let pki = Ca::new();
+    let mut lifecycle = CertificateLifecycle::with_client_roots(
+        &pki.identity,
+        Some(rtk_net::tls::TrustRoots::Private(vec![pki.root.clone()])),
+        pki.clock.clone(),
+    )
+    .unwrap();
+    let observer = lifecycle.clone();
+    let old = observer.current().unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["sink.test".into()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+    let cert = params.signed_by(&key, &pki.issuer).unwrap();
+    let next = rtk_net::tls::TlsIdentity::from_pkcs8(
+        vec![cert.der().clone()],
+        Zeroizing::new(key.serialize_der()),
+    )
+    .unwrap();
+    lifecycle.install(&next).unwrap();
+    assert!(!Arc::ptr_eq(&old, &observer.current().unwrap()));
+    let listener = listener().await;
+    let destination = destination(&listener, "https", "/r");
+    let config = observer.current().unwrap();
+    let server = tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        for _ in 0..2 {
+            let socket = listener.accept().await.unwrap().0;
+            if let Ok(mut tls) = acceptor.accept(socket).await {
+                let _ = read_http(&mut tls).await;
+                write_http(&mut tls, 200, &[], b"mutually authenticated").await;
+            }
+        }
+    });
+    for authenticated in [false, true] {
+        let tls = rtk_net::tls::ClientTls::new(
+            rtk_net::tls::TrustRoots::Private(vec![pki.root.clone()]),
+            None,
+            authenticated.then_some(&pki.identity),
+            pki.clock.clone(),
+        )
+        .unwrap();
+        let network = rtk_net::Network::new(
+            policy(&[destination.origin().clone()]),
+            FakeDns::loopback(),
+            tls,
+        );
+        let response = network
+            .send(
+                rtk_net::HttpRequest::new(
+                    http::Method::GET,
+                    destination.clone(),
+                    Zeroizing::new(Vec::new()),
+                ),
+                rtk_net::Limits::default(),
+                rtk_net::SendProgress::default(),
+            )
+            .await;
+        if authenticated {
+            assert_eq!(response.unwrap().body.as_slice(), b"mutually authenticated");
+        } else {
+            assert!(
+                response.is_err(),
+                "renewal must retain proxy/private-client CA enforcement"
+            );
+        }
+    }
+    server.await.unwrap();
+}
