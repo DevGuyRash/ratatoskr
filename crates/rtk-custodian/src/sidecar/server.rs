@@ -31,6 +31,9 @@ pub struct PendingUse {
     pub use_name: String,
     pub cell_key: VerifyingKey,
     pub request: HttpUse,
+    /// The use's exact `content`, whose digest the passport signs: the credential-free request
+    /// for a pass-through use, the adapter's own request for an adapter-backed one.
+    pub content: Vec<u8>,
     pub credential_required: bool,
     pub authorize: oneshot::Sender<Result<ProxyPermit>>,
     /// Receive the signed use-ledger result so the gate can finish EffectRunner's outcome.
@@ -55,10 +58,22 @@ pub struct ProxyInfo {
     pub placeholder: String,
 }
 
+/// How a session's credential requests reach the destination.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Pass-through (MRA-4): the custodian substitutes the credential at the declared position.
+    Substitute,
+    /// The AWS SigV4 adapter (§25 E1): the custodian re-signs the tool's request, admitted only
+    /// within the pinned S3 model, and returns the adapter's projection.
+    #[cfg(feature = "adapter-aws")]
+    Resign,
+}
+
 struct Session {
     custodian: Custodian,
     handle: SecretHandleId,
     use_name: String,
+    route: Route,
     cell_key: VerifyingKey,
     origin: String,
     intercept: std::collections::BTreeSet<rtk_net::Origin>,
@@ -208,7 +223,7 @@ impl EgressProxy {
         authorize: mpsc::Sender<PendingUse>,
     ) -> Result<Self> {
         let now = custodian.now();
-        let (origin, record) = custodian
+        let (origin, record, route) = custodian
             .read(|state, _| {
                 let record = state
                     .handles
@@ -233,15 +248,21 @@ impl EgressProxy {
                 {
                     return Err(Error::denied("proxy session lifetime or principal"));
                 }
-                if !matches!(clause.form, UseForm::Contained { .. }) {
-                    return Err(crate::adapter::schema::outside());
-                }
+                let route = match &clause.form {
+                    UseForm::Contained { .. } => Route::Substitute,
+                    #[cfg(feature = "adapter-aws")]
+                    UseForm::Bound {
+                        adapter, operation, ..
+                    } if adapter == "aws-sigv4" && operation == "request" => Route::Resign,
+                    _ => return Err(crate::adapter::schema::outside()),
+                };
                 let Destination::Origin { origin, .. } = &clause.destination else {
                     return Err(crate::adapter::schema::outside());
                 };
                 Ok((
                     rtk_net::Origin::parse(origin)?.as_str().to_owned(),
                     record.clone(),
+                    route,
                 ))
             })
             .await?;
@@ -338,6 +359,7 @@ impl EgressProxy {
                 custodian,
                 handle,
                 use_name,
+                route,
                 cell_key,
                 origin,
                 intercept,
@@ -557,8 +579,13 @@ async fn request_use(
         body,
         placeholder: session.placeholder.clone(),
     };
-    let content = request.encode()?;
     let credential_required = origin == session.origin;
+    let resigned = credential_required && session.route != Route::Substitute;
+    let content = if resigned {
+        adapter_request(&request)?
+    } else {
+        request.encode()?
+    };
     let original = request.clone();
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();
@@ -569,6 +596,7 @@ async fn request_use(
             use_name: session.use_name.clone(),
             cell_key: session.cell_key,
             request,
+            content: content.clone(),
             credential_required,
             authorize,
             completed,
@@ -615,8 +643,11 @@ async fn request_use(
         };
         return Err(outcome.into());
     };
-    let output: HttpOutput =
-        rtk_codec::from_slice(&output).map_err(|_| Error::malformed("proxy output"))?;
+    let output: HttpOutput = if resigned {
+        projected_response(&output)?
+    } else {
+        rtk_codec::from_slice(&output).map_err(|_| Error::malformed("proxy output"))?
+    };
     let mut response = hyper::Response::builder().status(output.status);
     for (name, value) in output.headers {
         response = response.header(name, value);
@@ -625,6 +656,70 @@ async fn request_use(
         .body(Full::new(Bytes::from(output.body)))
         .map_err(|_| Error::malformed("proxy output headers"))
 }
+/// The adapter's own request for a re-signed use: the tool's request without any credential,
+/// signature or transport framing. The custodian signs everything that remains.
+#[cfg(feature = "adapter-aws")]
+fn adapter_request(request: &HttpUse) -> Result<Vec<u8>> {
+    let mut headers = std::collections::BTreeMap::new();
+    for (name, value) in &request.headers {
+        let name = name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "authorization"
+                | "host"
+                | "x-amz-date"
+                | "x-amz-content-sha256"
+                | "x-amz-security-token"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "upgrade"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "user-agent"
+        ) {
+            continue;
+        }
+        if headers.insert(name, value.clone()).is_some() {
+            return Err(crate::adapter::schema::outside());
+        }
+    }
+    Ok(rtk_codec::to_vec(&crate::adapter::aws::Request {
+        method: request.method.clone(),
+        path: request.path.clone(),
+        headers,
+        body: request.body.clone(),
+    })?)
+}
+#[cfg(not(feature = "adapter-aws"))]
+fn adapter_request(_: &HttpUse) -> Result<Vec<u8>> {
+    Err(crate::adapter::schema::outside())
+}
+
+/// The adapter's projection (`status`, `body_base64`) as the tool's response: nothing else
+/// of the destination's response is returned.
+fn projected_response(output: &[u8]) -> Result<HttpOutput> {
+    let projection: serde_json::Value =
+        serde_json::from_slice(output).map_err(|_| Error::malformed("adapter projection"))?;
+    let status = projection["status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok())
+        .ok_or_else(|| Error::malformed("adapter projection status"))?;
+    let body = data_encoding::BASE64
+        .decode(
+            projection["body_base64"]
+                .as_str()
+                .ok_or_else(|| Error::malformed("adapter projection body"))?
+                .as_bytes(),
+        )
+        .map_err(|_| Error::malformed("adapter projection body"))?;
+    Ok(HttpOutput {
+        status,
+        headers: Vec::new(),
+        body,
+    })
+}
+
 fn refusal(outcome: Outcome) -> hyper::Response<Body> {
     let mut response = hyper::Response::new(Full::new(Bytes::from(outcome.to_string())));
     *response.status_mut() = http::StatusCode::FORBIDDEN;

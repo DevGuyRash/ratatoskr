@@ -79,6 +79,14 @@ pub fn review_identity(adapter: &str) -> String {
     )
 }
 
+/// The manifest of an adapter compiled into this build (`secret.adapter.<id>`), or `None` when
+/// this build does not include it (§23.4: an absent optional capability).
+pub fn built(id: &str) -> Option<&'static AdapterManifest> {
+    Registry::compiled()
+        .get(id)
+        .map(|adapter| adapter.manifest())
+}
+
 /// The adapters compiled into this build.
 pub(crate) struct Registry {
     adapters: BTreeMap<&'static str, Arc<dyn BoundAdapter>>,
