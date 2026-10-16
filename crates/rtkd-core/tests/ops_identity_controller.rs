@@ -798,6 +798,69 @@ async fn an_external_key_is_bound_published_and_revoked_through_ceremonies() {
         cursor: None,
         limit: 10,
     };
+    // A binding signed in one direction only is never journaled, so never shown as bound.
+    let impostor = SigningKey::generate(&mut SeededRng::from_u64(75), KeyClass::Controller);
+    let other = SigningKey::generate(&mut SeededRng::from_u64(76), KeyClass::Controller);
+    let other_material = KeyMaterial::ExternalEd25519(other.verifying_key());
+    let one_way = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        other_material.clone(),
+        now,
+        expiry,
+        &f.working,
+        &impostor,
+        None,
+    )
+    .unwrap();
+    let one_way_statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: other_material.clone(),
+                validity_start: now,
+                expiry,
+                status_sources: vec![],
+            }),
+            signed_at: now,
+        },
+        &[&f.working, &f.recovery],
+    )
+    .unwrap();
+    let proposal = proposed(
+        a.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&one_way_statement).unwrap(),
+            evidence: Rce::new(&one_way.evidence(None, None)).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    let refused = a
+        .call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(
+                confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+            ),
+            proposal,
+        })
+        .await;
+    assert!(
+        !matches!(
+            refused.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    let other_id: ControllerKeyId = other_material.id().unwrap().into();
+    assert!(
+        !keys(a.call::<ops::KeyList>(&request).await)
+            .iter()
+            .any(|key| key.key == other_id)
+    );
+
     let bound = keys(a.call::<ops::KeyList>(&request).await);
     let view = bound.iter().find(|key| key.key == id).unwrap();
     assert_eq!(view.bindings.len(), 1);
@@ -1098,6 +1161,38 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
         Outcome::CeremonyRequired,
     ))
     .await;
+    assert_eq!(version().await, old.version);
+    // After its revocation, the key's statements are rejected.
+    let statement = rtk_proto::ControllerStatement {
+        principal,
+        body: ControllerStatementBody::ConsentLoosen(rtk_proto::ConsentManifest {
+            version: old.version + 1,
+            base_version: Some(old.version),
+            ..old.clone()
+        }),
+        signed_at: endpoint.now(),
+    };
+    let alone = rtk_proto::SignedControllerStatement {
+        signatures: vec![(
+            key_id,
+            rtk_proto::ControllerSignature::Ed25519(
+                external
+                    .sign(
+                        rtk_proto::Statement::statement_class(&statement),
+                        &statement,
+                    )
+                    .unwrap(),
+            ),
+        )],
+        statement,
+    };
+    reported(
+        a.call::<ops::ConsentLoosen>(&ControllerStatementRequest {
+            statement: Rce::new(&alone).unwrap(),
+        })
+        .await,
+        Outcome::PolicyDenied,
+    );
     assert_eq!(version().await, old.version);
 
     // `explain` names the suspect range and what happened inside it.
