@@ -821,6 +821,11 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
         panic!("activation proposal");
     };
     let proposal = result.proposal.decode().unwrap();
+    assert_eq!(
+        proposal.class,
+        rtk_proto::CeremonyClass::SecretActivation,
+        "an import is activated by its own ceremony class (§7.11)"
+    );
     rtk_codec::from_slice::<UsePolicy>(&proposal.decision)
         .unwrap()
         .handle

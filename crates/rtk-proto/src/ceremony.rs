@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::ProtoError;
 use crate::sign::{Statement, classes, tagged_digest};
 
-/// The decisions that need a ceremony (§20.1, CER-1 to CER-8, plus enrollment).
+/// The decisions that need a ceremony (§20.1, CER-1 to CER-8, plus enrollment and the import
+/// activation that §7.11 names a ceremony).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CeremonyClass {
@@ -61,6 +62,9 @@ pub enum CeremonyClass {
     SecretReveal,
     /// First-device enrollment.
     FirstDeviceEnrollment,
+    /// §7.11 CI-3′: the separate authorization ceremony that makes an imported secret usable
+    /// under its creator's policy, signing the controller grants of its pass-through uses.
+    SecretActivation,
 }
 
 /// A pending human decision. `decision` is the typed decision the owning crate defines (an

@@ -294,7 +294,7 @@ async fn prepare_put(
                 .try_into()
                 .map_err(|_| Error::malformed("activation proposal"))?,
         ),
-        class: rtk_proto::CeremonyClass::AcknowledgeReissue,
+        class: rtk_proto::CeremonyClass::SecretActivation,
         principal,
         decision: rtk_codec::to_vec(&policy).map_err(domain)?,
         created_at: endpoint.endpoint().now(),
@@ -673,7 +673,7 @@ pub fn render_activation(
 ) -> Result<(String, rtk_proto::RenderedDigest)> {
     let policy: UsePolicy = rtk_codec::from_slice(&proposal.decision)
         .map_err(|_| Error::malformed("secret activation policy"))?;
-    if proposal.class != rtk_proto::CeremonyClass::AcknowledgeReissue
+    if proposal.class != rtk_proto::CeremonyClass::SecretActivation
         || policy.creator != proposal.principal
     {
         return Err(Error::malformed("secret activation proposal"));
