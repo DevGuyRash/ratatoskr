@@ -184,6 +184,13 @@ pub struct DeviceSet {
     org_enrollment_org: Option<OrgId>,
     org_enrollment_expiry: Option<Timestamp>,
     principal_kind: Option<PrincipalKind>,
+    /// When the principal's identity journal sequenced each key rotation and removal of the
+    /// set, by entry position, once the set is read against that journal
+    /// ([`Self::sequenced_by`]). Such a change is then in force from the time it was sequenced,
+    /// and one the journal does not hold is in force at no point of it: the time its signer put
+    /// in it is informational (§4.11). `None` for a set read on its own, whose changes are in
+    /// force from their signers' times.
+    sequenced: Option<BTreeMap<u64, Timestamp>>,
 }
 
 impl DeviceSet {
@@ -215,6 +222,7 @@ impl DeviceSet {
             org_enrollment_org: None,
             org_enrollment_expiry: None,
             principal_kind: None,
+            sequenced: None,
         };
         if matches!(certificate.admitted_by, Admitter::OrgEnrollment(_)) {
             return Err(IdentityError::PolicyDenied);
@@ -258,6 +266,7 @@ impl DeviceSet {
             org_enrollment_org: Some(authority_key.org),
             org_enrollment_expiry: Some(authority_key.expiry),
             principal_kind: Some(principal_kind),
+            sequenced: None,
         };
         set.append_certificate(signed, certificate)?;
         Ok(set)
@@ -300,10 +309,12 @@ impl DeviceSet {
         self.devices.keys().filter_map(move |device| {
             let removed = self.entries.iter().any(|entry| match &entry.kind {
                 DeviceSetEntryKind::Removal(removal) => {
-                    removal.statement.device == *device && removal.statement.removed_at <= at
+                    removal.statement.device == *device
+                        && self.in_force(entry, removal.statement.removed_at, at)
                 }
                 DeviceSetEntryKind::RecoveryRemoval(removal) => {
-                    removal.statement.device == *device && removal.statement.removed_at <= at
+                    removal.statement.device == *device
+                        && self.in_force(entry, removal.statement.removed_at, at)
                 }
                 _ => false,
             });
@@ -316,17 +327,39 @@ impl DeviceSet {
     }
 
     /// The recovery signer's key in force at `at`: the enrolled key, replaced by each rotation
-    /// from its rotation time.
+    /// once it is in force.
     pub fn recovery_key_at(&self, at: Timestamp) -> Option<VerifyingKey> {
         let mut key = self.initial_recovery_key;
         for entry in &self.entries {
             if let DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } = &entry.kind
-                && recovery.statement.rotated_at <= at
+                && self.in_force(entry, recovery.statement.rotated_at, at)
             {
                 key = Some(recovery.statement.new_key);
             }
         }
         key
+    }
+
+    /// This set read against its principal's identity journal: the key rotation or removal at
+    /// each entry position in `sequenced` is in force from the time the journal sequenced it,
+    /// and every other one at no time of the journal (§4.11).
+    pub(crate) fn sequenced_by(&self, sequenced: BTreeMap<u64, Timestamp>) -> Self {
+        Self {
+            sequenced: Some(sequenced),
+            ..self.clone()
+        }
+    }
+
+    /// Whether the change at `entry`, which its signer dated `signed_at`, is in force at `at`.
+    /// Read against the journal, a change is in force only after the time it was sequenced: one
+    /// sequenced in the same instant as what it is checked for is not taken to precede it.
+    fn in_force(&self, entry: &DeviceSetEntry, signed_at: Timestamp, at: Timestamp) -> bool {
+        match &self.sequenced {
+            None => signed_at <= at,
+            Some(sequenced) => sequenced
+                .get(&entry.position)
+                .is_some_and(|time| *time < at),
+        }
     }
 
     /// Returns a device record when it is present in the authenticated chain.
@@ -644,6 +677,8 @@ impl DeviceSet {
         Ok(())
     }
 
+    /// The key `device` held at `at`: its certified key, replaced by each of its rotations once
+    /// the rotation is in force.
     pub(crate) fn device_key_at(&self, device: DeviceId, at: Timestamp) -> Option<VerifyingKey> {
         let device_record = self.devices.get(&device)?;
         if at < device_record.certificate.issued_at {
@@ -653,7 +688,7 @@ impl DeviceSet {
         for entry in &self.entries {
             if let DeviceSetEntryKind::DeviceKeyRotation(rotation) = &entry.kind
                 && rotation.device == device
-                && rotation.rotated_at <= at
+                && self.in_force(entry, rotation.rotated_at, at)
             {
                 key = rotation.new_key;
             }

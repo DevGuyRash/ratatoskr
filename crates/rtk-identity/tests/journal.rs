@@ -626,6 +626,92 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
             until: at(82 * HOUR)
         }]
     );
+    // A rotation journaled after the announcement takes effect where the journal sequenced it,
+    // whatever earlier time its signer put in it (§4.11): the announcement the previous key
+    // signed stands, and so do the window and the withholding.
+    let backdated = rtk_identity::DeviceKeyRotation::sign(
+        surviving,
+        &p.device,
+        SigningKey::generate(&mut SeededRng::from_u64(4152), KeyClass::Device).verifying_key(),
+        at(9 * HOUR),
+    )
+    .unwrap();
+    let mut rotated = devices.clone();
+    rotated
+        .apply_device_key_rotation(backdated.clone())
+        .unwrap();
+    let journaled = [
+        (10 * HOUR, event.clone()),
+        (
+            11 * HOUR,
+            IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+                principal: p.id,
+                rotation: backdated,
+            })),
+        ),
+    ];
+    let state = p.replay_with(&rotated, &set, &journaled, &[], 21 * HOUR);
+    assert_eq!(
+        state.recoveries[0].state,
+        RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }
+    );
+    assert_eq!(state.high_risk_withheld_until(), Some(at(82 * HOUR)));
+    assert_eq!(
+        p.recoveries(&rotated, &journaled, 21 * HOUR),
+        vec![RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }]
+    );
+    // A rotation journaled before an announcement is in force for it: the new key signs it.
+    let next = SigningKey::generate(&mut SeededRng::from_u64(4153), KeyClass::Device);
+    let earlier = rtk_identity::DeviceKeyRotation::sign(
+        surviving,
+        &p.device,
+        next.verifying_key(),
+        at(8 * HOUR),
+    )
+    .unwrap();
+    let mut rotated = devices.clone();
+    rotated.apply_device_key_rotation(earlier.clone()).unwrap();
+    let signed_by = |key: &SigningKey| {
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement: Signed::sign(
+                RecoveryAnnouncement {
+                    principal: p.id,
+                    kind: RecoveryEventKind::NewDevice,
+                    signer: AnnouncementSigner::Device(surviving),
+                    device: Some(replacement_id),
+                    approving_device: Some(surviving),
+                    removed_device: None,
+                    org: Some(p.org),
+                    controller_set: None,
+                    proposed_at: at(9 * HOUR),
+                },
+                key,
+            )
+            .unwrap(),
+            authority: None,
+            certificate: None,
+        })
+    };
+    let rotation = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+        principal: p.id,
+        rotation: earlier,
+    }));
+    let after = [(9 * HOUR, rotation.clone()), (10 * HOUR, signed_by(&next))];
+    assert_eq!(
+        p.recoveries(&rotated, &after, 11 * HOUR),
+        vec![RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }]
+    );
+    let stale = [(9 * HOUR, rotation), (10 * HOUR, signed_by(&p.device))];
+    assert!(matches!(
+        p.recoveries(&rotated, &stale, 11 * HOUR).as_slice(),
+        [RecoveryState::Refused(IdentityError::SignatureInvalid)]
+    ));
 
     // The surviving device vetoes it inside the window: it never applies.
     let digest = open.recoveries[0].event.as_ref().unwrap().digest().unwrap();
@@ -700,7 +786,7 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
     ));
     let entries = [
         (10 * HOUR, IdentityEvent::Statement(change.clone())),
-        (11 * HOUR, device_veto),
+        (11 * HOUR, device_veto.clone()),
     ];
     assert_eq!(
         state(
@@ -709,29 +795,64 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
         ),
         StatementState::Vetoed
     );
-    devices
-        .remove(
-            Signed::sign(
-                DeviceSetRemoval {
-                    principal: p.id,
-                    device: second,
-                    removed_at: at(13 * HOUR),
-                },
-                &p.device,
-            )
-            .unwrap(),
-            &p.device.verifying_key(),
+    let removal = |removed_at: u64| {
+        Signed::sign(
+            DeviceSetRemoval {
+                principal: p.id,
+                device: second,
+                removed_at: at(removed_at),
+            },
+            &p.device,
         )
-        .unwrap();
+        .unwrap()
+    };
+    let removed = |removal: &Signed<DeviceSetRemoval>| {
+        let mut devices = devices.clone();
+        devices
+            .remove(removal.clone(), &p.device.verifying_key())
+            .unwrap();
+        devices
+    };
+    let journaled = |removal: &Signed<DeviceSetRemoval>| {
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: removal.clone(),
+            signer: p.device.verifying_key(),
+        }))
+    };
+    let later = removal(13 * HOUR);
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, device_veto.clone()),
+        (13 * HOUR, journaled(&later)),
+    ];
     for now in [20 * HOUR, 200 * HOUR] {
         assert_eq!(
-            state(&p.replay_with(&devices, &set, &entries, &[], now), &change),
+            state(
+                &p.replay_with(&removed(&later), &set, &entries, &[], now),
+                &change
+            ),
             StatementState::Vetoed
         );
     }
+    // A removal journaled after the veto takes effect where the journal sequenced it, whatever
+    // earlier time its signer put in it (§4.11): the veto stands.
+    let backdated = removal(10 * HOUR + 1);
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, device_veto),
+        (13 * HOUR, journaled(&backdated)),
+    ];
+    assert_eq!(
+        state(
+            &p.replay_with(&removed(&backdated), &set, &entries, &[], 200 * HOUR),
+            &change
+        ),
+        StatementState::Vetoed
+    );
     // A device removed before it vetoed stops nothing.
     let entries = [
         (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (13 * HOUR, journaled(&later)),
         (
             14 * HOUR,
             IdentityEvent::Record(IdentityRecord::DeviceVeto(
@@ -748,14 +869,14 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
     ];
     assert!(matches!(
         state(
-            &p.replay_with(&devices, &set, &entries, &[], 200 * HOUR),
+            &p.replay_with(&removed(&later), &set, &entries, &[], 200 * HOUR),
             &change
         ),
         StatementState::Applied { .. }
     ));
 
-    // The recovery signer vetoes at hour 11; at hour 13 it is rotated to a new key.
-    let mut devices = p.devices.clone();
+    // The recovery signer vetoes at hour 11.
+    let devices = p.devices.clone();
     let recovery_veto = IdentityEvent::Record(IdentityRecord::RecoveryVeto(
         Signed::sign(
             RecoveryControllerVeto {
@@ -767,29 +888,43 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
         .unwrap(),
     ));
     let next = SigningKey::generate(&mut SeededRng::from_u64(4161), KeyClass::RecoverySigner);
-    let rotation = RecoveryKeyRotation {
-        principal: p.id,
-        new_key: next.verifying_key(),
-        rotated_at: at(13 * HOUR),
-    };
-    devices
-        .rotate_recovery_key(
-            Signed::sign(rotation.clone(), &p.recovery).unwrap(),
-            p.device
-                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
-                .unwrap(),
-            &p.device.verifying_key(),
-        )
-        .unwrap();
-    let entries = [
-        (10 * HOUR, IdentityEvent::Statement(change.clone())),
-        (11 * HOUR, recovery_veto),
-    ];
-    for now in [20 * HOUR, 200 * HOUR] {
-        assert_eq!(
-            state(&p.replay_with(&devices, &set, &entries, &[], now), &change),
-            StatementState::Vetoed
-        );
+    // Rotated at hour 13, or rotated with a claimed time before the veto, journaled at hour 13
+    // either way: the veto the previous signer made stands (§4.11).
+    for rotated_at in [13 * HOUR, 10 * HOUR + 1] {
+        let rotation = RecoveryKeyRotation {
+            principal: p.id,
+            new_key: next.verifying_key(),
+            rotated_at: at(rotated_at),
+        };
+        let signed = Signed::sign(rotation.clone(), &p.recovery).unwrap();
+        let device_signature = p
+            .device
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap();
+        let mut devices = devices.clone();
+        devices
+            .rotate_recovery_key(signed.clone(), device_signature, &p.device.verifying_key())
+            .unwrap();
+        let entries = [
+            (10 * HOUR, IdentityEvent::Statement(change.clone())),
+            (11 * HOUR, recovery_veto.clone()),
+            (
+                13 * HOUR,
+                IdentityEvent::Record(IdentityRecord::DeviceSet(
+                    DeviceSetChange::RecoveryRotated {
+                        rotation: signed,
+                        device_signature,
+                        signer: p.device.verifying_key(),
+                    },
+                )),
+            ),
+        ];
+        for now in [20 * HOUR, 200 * HOUR] {
+            assert_eq!(
+                state(&p.replay_with(&devices, &set, &entries, &[], now), &change),
+                StatementState::Vetoed
+            );
+        }
     }
 }
 

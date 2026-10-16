@@ -31,7 +31,7 @@ use crate::controller::{
     effective_without_window, evaluate_controller_change, evaluate_high_risk_statement,
     objection_window_end, statement_risk, valid_controller_signers,
 };
-use crate::core::DeviceSet;
+use crate::core::{DeviceSet, DeviceSetEntryKind};
 use crate::error::IdentityError;
 use crate::handles::ExternalRoleBinding;
 use crate::org::{IdentityAuthorityKeyCertificate, OrgRoot};
@@ -343,6 +343,29 @@ impl DeviceSetChange {
             Self::Removed { removal, .. } => removal.statement.principal,
             Self::KeyRotated { principal, .. } => *principal,
             Self::RecoveryRotated { rotation, .. } => rotation.statement.principal,
+        }
+    }
+
+    /// Whether this journals the device-set chain entry `kind`: the same key rotation, removal
+    /// or recovery-signer rotation.
+    fn journals(&self, kind: &DeviceSetEntryKind) -> bool {
+        match (self, kind) {
+            (Self::KeyRotated { rotation, .. }, DeviceSetEntryKind::DeviceKeyRotation(held)) => {
+                rotation == held
+            }
+            (Self::Removed { removal, .. }, DeviceSetEntryKind::Removal(held)) => removal == held,
+            (
+                Self::RecoveryRotated {
+                    rotation,
+                    device_signature,
+                    ..
+                },
+                DeviceSetEntryKind::RecoveryKeyRotation {
+                    recovery,
+                    device_signature: held,
+                },
+            ) => rotation == recovery && device_signature == held,
+            _ => false,
         }
     }
 }
@@ -1212,6 +1235,29 @@ fn in_effect(
     Ok(ordered)
 }
 
+/// `device_set` read against its principal's journal `ordered`: each key rotation and removal
+/// in force from the time the journal sequenced it, never from the time its signer put in it
+/// (§4.11), and one the journal does not hold in force at no point of it. An announcement or a
+/// veto is thereby checked against the keys and members the set had at its own journal
+/// position, so a change journaled after it, whatever time it claims, never decides it.
+fn sequenced_device_set(device_set: &DeviceSet, ordered: &[&JournaledIdentity]) -> DeviceSet {
+    let mut sequenced = std::collections::BTreeMap::new();
+    for entry in device_set.entries() {
+        let journaled = ordered.iter().find_map(|journaled| match &journaled.event {
+            IdentityEvent::Record(IdentityRecord::DeviceSet(change))
+                if change.journals(&entry.kind) =>
+            {
+                Some(journaled.sequenced_at)
+            }
+            _ => None,
+        });
+        if let Some(at) = journaled {
+            sequenced.insert(entry.position, at);
+        }
+    }
+    device_set.sequenced_by(sequenced)
+}
+
 /// Every veto in `owner`'s journal, with its sequencing time.
 fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
     let mut vetoes = Vetoes::default();
@@ -1263,8 +1309,9 @@ pub fn replay_recoveries(
     }
     let ordered = in_effect(entries, now)?;
     let vetoes = vetoes_of(&ordered, owner);
+    let device_set = sequenced_device_set(device_set, &ordered);
     let inputs = RecoveryInputs {
-        device_set,
+        device_set: &device_set,
         root,
         window,
         now,
@@ -1303,6 +1350,11 @@ pub fn replay_identity(
     }
     let ordered = in_effect(entries, now)?;
     let vetoes = vetoes_of(&ordered, cx.owner);
+    let device_set = sequenced_device_set(cx.device_set, &ordered);
+    let cx = &IdentityContext {
+        device_set: &device_set,
+        ..*cx
+    };
     let mut replay = Replay {
         cx,
         now,
