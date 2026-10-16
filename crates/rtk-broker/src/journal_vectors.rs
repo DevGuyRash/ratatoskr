@@ -1,5 +1,5 @@
 //! Notice and authority-journal compatibility and golden bytes (architecture §4.2,
-//! PRD §8.5–§8.6, §19). Legacy schemas are specified independently of the current structs.
+//! PRD §8.5–§8.6, §19, §22.8). Legacy schemas are specified independently of the current structs.
 
 use super::{AuthorityData, AuthorityRecord, authority_record};
 use crate::wire::{LogRecord, Notice, NoticeDeliver, NoticeRecord};
@@ -225,4 +225,16 @@ fn compatibility_does_not_default_other_missing_fields_or_accept_unknown_fields(
         rtk_codec::from_slice::<AuthorityData>(&bytes),
         Err(rtk_codec::Error::TrailingBytes(_))
     ));
+}
+
+proptest::proptest! {
+    #[test]
+    fn untrusted_notice_and_journal_bytes_never_panic(
+        bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..4096),
+    ) {
+        // §22.8 requires typed refusal, without a panic, for hostile parser input.
+        let _ = rtk_codec::from_slice::<NoticeDeliver>(&bytes);
+        let _ = rtk_codec::from_slice::<NoticeRecord>(&bytes);
+        let _ = rtk_codec::from_slice::<AuthorityData>(&bytes);
+    }
 }
