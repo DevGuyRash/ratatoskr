@@ -1342,7 +1342,9 @@ impl Endpoint {
                 .tx
                 .get(SUBMISSIONS, &submission_key(ctx, space, idempotency_key))?
                 .ok_or(Outcome::NotFound)?;
-            if load(ctx.tx, submission.outbox)?.is_none_or(|entry| entry.space != space) { return Err(Outcome::TargetMismatch.into()); }
+            if load(ctx.tx, submission.outbox)?.is_none_or(|entry| entry.space != space) {
+                return Err(Outcome::TargetMismatch.into());
+            }
             redrive_entry(ctx, submission.outbox)
         })
         .await

@@ -23,11 +23,7 @@ pub(crate) fn policy(ctx: &Ctx<'_>) -> Result<RetryPolicy> {
 fn queue(ctx: &Ctx<'_>, message: MessageRef) -> Result<DeliveryQueue> {
     let key = crate::store::seq_key(message.space, message.seq);
     let entry: Option<DeliveryEntry> = ctx.tx.get(ROW, &key)?.or(ctx.tx.get(ARCHIVE, &key)?);
-    Ok(DeliveryQueue::from_stored(
-        policy(ctx)?,
-        1,
-        entry,
-    )?)
+    Ok(DeliveryQueue::from_stored(policy(ctx)?, 1, entry)?)
 }
 fn save(ctx: &Ctx<'_>, queue: &DeliveryQueue, message: MessageRef) -> Result<()> {
     let key = crate::store::seq_key(message.space, message.seq);
@@ -61,21 +57,25 @@ pub(crate) fn ready(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
     Ok(ready)
 }
 pub(crate) fn terminal_outcome(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<Outcome>> {
-    Ok(queue(ctx, message)?.entry(message).filter(|entry| matches!(entry.state(), DeliveryState::Handled | DeliveryState::Quarantined | DeliveryState::DeadLettered))
+    Ok(queue(ctx, message)?
+        .entry(message)
+        .filter(|entry| {
+            matches!(
+                entry.state(),
+                DeliveryState::Handled | DeliveryState::Quarantined | DeliveryState::DeadLettered
+            )
+        })
         .map(|entry| entry.outcome().cloned().unwrap_or(Outcome::Failed)))
 }
 
 pub(crate) fn retrying(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
-    Ok(queue(ctx, message)?
-        .entry(message)
-        .is_some_and(|entry| {
-            entry.state() == DeliveryState::RetryPending
-                || (entry.state() == DeliveryState::Scheduled && entry.dead_letter().is_some())
-        })
-        || ctx.tx.exists(
-            DISPATCH_FAILURE,
-            &crate::store::seq_key(message.space, message.seq),
-        )?)
+    Ok(queue(ctx, message)?.entry(message).is_some_and(|entry| {
+        entry.state() == DeliveryState::RetryPending
+            || (entry.state() == DeliveryState::Scheduled && entry.dead_letter().is_some())
+    }) || ctx.tx.exists(
+        DISPATCH_FAILURE,
+        &crate::store::seq_key(message.space, message.seq),
+    )?)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -141,7 +141,12 @@ pub(crate) fn dispatch_failed(
         _ => {
             entry.quarantined = true;
             let mut queue = queue(ctx, message)?;
-            if queue.entry(message).is_some_and(|e| matches!(e.state(), DeliveryState::Scheduled | DeliveryState::RetryPending)) {
+            if queue.entry(message).is_some_and(|e| {
+                matches!(
+                    e.state(),
+                    DeliveryState::Scheduled | DeliveryState::RetryPending
+                )
+            }) {
                 queue.dead_letter(message, reason, ctx.now)?;
                 save(ctx, &queue, message)?;
             }
@@ -453,7 +458,8 @@ impl Endpoint {
                 &crate::store::seq_key(space, message.seq),
                 &(),
             )?;
-            ctx.tx.delete(DISPATCH_FAILURE, &crate::store::seq_key(space, message.seq))?;
+            ctx.tx
+                .delete(DISPATCH_FAILURE, &crate::store::seq_key(space, message.seq))?;
             save(ctx, &queue, message)?;
             if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
                 inbox.state = crate::InboxState::Pending;

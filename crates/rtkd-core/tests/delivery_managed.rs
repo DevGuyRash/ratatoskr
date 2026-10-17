@@ -39,7 +39,20 @@ async fn agent_tokens_cannot_administer_budgets_or_force_close_even_their_own_re
             .unwrap(),
         Outcome::PolicyDenied,
     );
-    let space = completed(agent.call::<ops::Up>(&UpRequest { broker: None, display_name: None }, Duration::from_secs(60)).await.unwrap()).solo.space;
+    let space = completed(
+        agent
+            .call::<ops::Up>(
+                &UpRequest {
+                    broker: None,
+                    display_name: None,
+                },
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap(),
+    )
+    .solo
+    .space;
     let thread = completed(
         agent
             .call::<ops::ThreadList>(&support::page(Some(space), 10), Duration::from_secs(30))

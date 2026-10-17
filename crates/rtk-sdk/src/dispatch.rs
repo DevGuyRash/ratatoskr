@@ -624,7 +624,11 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
             return Ok(Gate::Settled(InboxState::Pending));
         }
         if !crate::handling::ready(ctx, entry.message)? {
-            return Ok(Gate::Settled(crate::handling::terminal_outcome(ctx, entry.message)?.map(InboxState::Held).unwrap_or(InboxState::Pending)));
+            return Ok(Gate::Settled(
+                crate::handling::terminal_outcome(ctx, entry.message)?
+                    .map(InboxState::Held)
+                    .unwrap_or(InboxState::Pending),
+            ));
         }
     }
     let handling_retry = crate::handling::retrying(ctx, entry.message)?;

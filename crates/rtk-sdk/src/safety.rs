@@ -19,7 +19,9 @@ const RETIRED: &str = "cancellation-request-retired";
 const CHILD: &str = "cancellation-child";
 type Node = (Option<RequestId>, Option<rtk_delivery::Cancellation>);
 fn migrate_tree(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
-    if tx.exists("cancellation-row-schema-v1", space.as_bytes())? { return Ok(()); }
+    if tx.exists("cancellation-row-schema-v1", space.as_bytes())? {
+        return Ok(());
+    }
     if let Some(tree) = tx.get::<CancellationTree>(TREE, space.as_bytes())? {
         for (id, parent, cancellation) in tree.rows() {
             tx.put(
@@ -39,14 +41,27 @@ fn migrate_tree(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
     }
     // Requests held before this projection existed still participate in cancellation
     // propagation. Backfill every parent edge once, before serving any boundary (§19).
-    for (_, held) in tx.scan::<crate::request::RequestRecord>(crate::store::kind::REQUEST, space.as_bytes())? {
+    for (_, held) in
+        tx.scan::<crate::request::RequestRecord>(crate::store::kind::REQUEST, space.as_bytes())?
+    {
         let id = held.request_id();
         let key = crate::request::key(space, id);
         if !tx.exists(NODE, &key)? && !tx.exists(RETIRED, &key)? {
-            tx.put(NODE, &key, &(held.header.statement.parent_request, Option::<rtk_delivery::Cancellation>::None))?;
+            tx.put(
+                NODE,
+                &key,
+                &(
+                    held.header.statement.parent_request,
+                    Option::<rtk_delivery::Cancellation>::None,
+                ),
+            )?;
         }
         if let Some(parent) = held.header.statement.parent_request {
-            tx.put(CHILD, &[crate::request::key(space, parent), id.as_bytes().to_vec()].concat(), &id)?;
+            tx.put(
+                CHILD,
+                &[crate::request::key(space, parent), id.as_bytes().to_vec()].concat(),
+                &id,
+            )?;
         }
     }
     tx.put("cancellation-row-schema-v1", space.as_bytes(), &())
