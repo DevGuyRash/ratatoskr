@@ -2,13 +2,14 @@
 use super::{Env, Start, TestBroker};
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 use rtk_store::*;
-use rtk_types::{Generation, Seq, SpaceId, Timestamp};
+use rtk_types::{Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
+    apply_failure: Arc<Mutex<Option<(Scope, tokio::sync::oneshot::Sender<()>)>>>,
 }
 
 impl<S> Counting<S> {
@@ -16,11 +17,18 @@ impl<S> Counting<S> {
         Self {
             inner,
             reads: Arc::default(),
+            apply_failure: Arc::default(),
         }
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
         std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
+    pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
+        let (sent, observed) = tokio::sync::oneshot::channel();
+        *self.apply_failure.lock().unwrap() = Some((scope, sent));
+        observed
     }
 }
 
@@ -107,13 +115,25 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
 impl<S: JournalApplier> JournalApplier for Counting<S> {
     type ApplyTxn = S::ApplyTxn;
 
-    fn begin_apply(
+    async fn begin_apply(
         &self,
         kind: JournalKind,
         scope: Scope,
         lease: Option<SequencerLease>,
-    ) -> impl Future<Output = StoreResult<Self::ApplyTxn>> + Send {
-        self.inner.begin_apply(kind, scope, lease)
+    ) -> StoreResult<Self::ApplyTxn> {
+        let failed = {
+            let mut failure = self.apply_failure.lock().unwrap();
+            if failure.as_ref().is_some_and(|(target, _)| *target == scope) {
+                failure.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, observed)) = failed {
+            let _ = observed.send(());
+            return Err(StoreError::Refused(Outcome::JournalUnavailable));
+        }
+        self.inner.begin_apply(kind, scope, lease).await
     }
 
     fn applied_head(

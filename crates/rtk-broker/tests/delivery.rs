@@ -2292,6 +2292,92 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
 }
 
 #[tokio::test]
+async fn retention_deadlines_survive_restart_and_a_transient_actor_load_failure() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, _, _) = counting::start(&env, options()).await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"restart deadline", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(900)),
+        }]);
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"restart deadline"))
+            .await,
+    )
+    .unwrap();
+    owner.close().await;
+    let scope = rtk_proto::Scope::Space(space);
+    let before = env.journal_head(Db::Authority, scope).await;
+    broker.stop().await;
+    // No member reconnects. Startup must recover the pending deadline from existing rows.
+    let (broker, primary, _) = counting::start(&env, options()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let params = [
+        SqlParam::Bytes(space.as_bytes().to_vec()),
+        SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap()),
+    ];
+    let erased = "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=1 AND length(ciphertext)=0";
+    rtk_testkit::with_paused_time(async {
+        for _ in 0..302 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while broker.running.tasks() > baseline {
+            assert!(
+                std::time::Instant::now() < wall_deadline,
+                "recovered space did not idle-stop"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(env.query_count(Db::Primary, erased, &params).await, 0);
+        let failed = primary.fail_next_apply(scope);
+        clock.advance(DurationMs::from_secs(598));
+        tokio::time::advance(std::time::Duration::from_secs(598)).await;
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        failed.await.expect("the deadline woke its dormant actor");
+        assert_eq!(
+            env.query_count(Db::Primary, erased, &params).await,
+            0,
+            "the injected store refusal precedes erasure"
+        );
+        for _ in 0..10 {
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_millis(1001)).await;
+        }
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while env.query_count(Db::Primary, erased, &params).await != 1 {
+            assert!(
+                std::time::Instant::now() < wall_deadline,
+                "a failed actor load lost its retention deadline"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(env.journal_head(Db::Authority, scope).await.position > before.position);
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn retention_ticks_do_not_extend_an_unwatched_actors_idle_deadline() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let broker = env.start(Start::default()).await;

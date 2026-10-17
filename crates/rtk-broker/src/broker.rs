@@ -414,7 +414,6 @@ where
         #[cfg(feature = "gateway-links")]
         gateway.attach(&shared)?;
         crate::witnessing::start(&shared);
-        crate::space::start_retention(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases
@@ -480,6 +479,7 @@ where
             }
             None => None,
         };
+        crate::space::start_retention(&shared).await;
         tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
         Ok(Broker {
             shared,

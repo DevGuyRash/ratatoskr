@@ -1,4 +1,4 @@
-//! Sequenced native time/ceiling burns and retained trigger proofs (PRD §8.3–§8.6).
+//! Broker deadline recovery, sequenced time/ceiling burns and retained trigger proofs (PRD §8.1, §8.3–§8.6).
 use super::*;
 use rtk_retention::{
     copy::RecipientCopy,
@@ -6,13 +6,20 @@ use rtk_retention::{
 };
 
 /// One broker-owned timer wakes dormant spaces at their earliest deadline (PRD §8.1).
-pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>)
+pub(crate) async fn start<P, J>(shared: &Arc<Shared<P, J>>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // Recover deadlines through the owning actor before serving. Waiting for each scan
+    // also keeps startup work bounded and out of subsequent audit collection cycles.
+    let initial = discover_spaces(shared).await;
+    let mut discovered = initial.is_some();
     let worker = shared.clone();
     shared.tracker.spawn(async move {
+        let period = std::time::Duration::from_secs(1);
+        let mut discovery = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        discovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let changed = worker.retention_changed.notified();
             let next = worker
@@ -36,6 +43,21 @@ where
             tokio::select! {
                 () = worker.cancel.cancelled() => break,
                 () = changed => continue,
+                _ = discovery.tick(), if !discovered => {
+                    let spaces = tokio::select! {
+                        () = worker.cancel.cancelled() => break,
+                        result = discover_spaces(&worker) => result,
+                    };
+                    if let Some(spaces) = spaces {
+                        let now = worker.now();
+                        let mut deadlines = worker.retention_deadlines.lock().unwrap_or_else(|e| e.into_inner());
+                        for space in spaces {
+                            deadlines.entry(space).or_insert(now);
+                        }
+                        discovered = true;
+                    }
+                    continue;
+                }
                 () = deadline => {}
             }
             let Some((space, at)) = next else { continue };
@@ -55,14 +77,80 @@ where
                 }
             };
             if removed {
-                let actor = handle(&worker, space);
-                tokio::select! {
-                    () = worker.cancel.cancelled() => break,
-                    () = actor.submit_wait(Command::RetentionTick) => {}
+                // The actor owns the scan; one large space cannot delay another's tick.
+                if let Err(error) = handle(&worker, space).submit(
+                    Command::RetentionTick { reply: None },
+                    DurationMs::from_millis(worker.limits.retry_after_ms),
+                ) {
+                    retry(&worker, space, &error);
                 }
             }
         }
     });
+    if let Some(spaces) = initial {
+        for space in spaces {
+            if let Err(error) = tick(shared, space).await {
+                retry(shared, space, &error);
+            }
+        }
+    }
+}
+
+async fn tick<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (reply, result) = oneshot::channel();
+    handle(shared, space).submit(
+        Command::RetentionTick { reply: Some(reply) },
+        DurationMs::from_millis(shared.limits.retry_after_ms),
+    )?;
+    result
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+}
+
+pub(super) fn retry<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId, error: &BrokerError)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let outcome = rtk_types::HasOutcome::outcome(error);
+    tracing::warn!(%outcome, "retention maintenance refused");
+    // A deposed sequencer leaves maintenance to its successor; transient load/store
+    // failures retain a deadline instead of losing the only dormant-space wakeup.
+    if outcome != Outcome::Fenced {
+        shared
+            .retention_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(space, shared.now().saturating_add(DurationMs::from_secs(1)));
+        shared.retention_changed.notify_one();
+    }
+}
+
+async fn discover_spaces<P, J>(shared: &Arc<Shared<P, J>>) -> Option<Vec<SpaceId>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let scopes = match shared.journals.authority.scopes().await {
+        Ok(scopes) => scopes,
+        Err(error) => {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "retention discovery unavailable");
+            return None;
+        }
+    };
+    Some(
+        scopes
+            .into_iter()
+            .filter_map(|scope| match scope {
+                Scope::Space(space) => Some(space),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 impl<P, J> Actor<P, J>
