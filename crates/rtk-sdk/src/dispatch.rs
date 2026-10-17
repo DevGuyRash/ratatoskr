@@ -276,16 +276,15 @@ pub(crate) fn enqueue(
 /// takes items in order, so now is the epoch the message was sealed in).
 fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Result<bool> {
     let device = ctx.inner.device;
+    // The group that just decrypted the message: a roster that cannot be read is a fault of this
+    // endpoint, and must not read as "no other device" (a per-principal view would then not be
+    // coordinated across this principal's devices).
     crate::endpoint::with_mls(ctx, |p, v| {
         Ok(rtk_mls::Group::from_space(space)
-            .info(p, v)
-            .map(|snapshot| {
-                snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.principal == me && member.device != device)
-            })
-            .unwrap_or(false))
+            .info(p, v)?
+            .members
+            .iter()
+            .any(|member| member.principal == me && member.device != device))
     })
 }
 

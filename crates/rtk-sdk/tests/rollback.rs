@@ -27,7 +27,7 @@ use rtk_sdk::{
     StartupState,
 };
 use rtk_types::{
-    DurationMs, Generation, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
+    DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1451,6 +1451,49 @@ async fn a_failed_mls_write_does_not_leave_a_space_contradicted_but_not_blocked(
     assert_eq!(
         bob.endpoint.space_info(space).await.unwrap().state,
         SpaceState::Contradicted
+    );
+    a.close().await;
+}
+
+/// A decision that depends on who is in a space reads the roster from its MLS group. A group this
+/// endpoint cannot read is a fault of the endpoint, not a space without members: the introduction
+/// is not refused as `not-visible`. The surface that shows the space still works, for an endpoint
+/// with damaged state can still be inspected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_that_cannot_be_read_is_not_an_empty_roster() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(143).await;
+    let corruption = CorruptMlsState::on(&alice);
+    let error = alice
+        .endpoint
+        .send_introduction(space, bob.principal, bob.principal, "hello".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::Failed);
+    assert!(
+        alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .is_empty()
+    );
+    corruption.restore();
+    assert!(
+        alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&bob.principal)
     );
     a.close().await;
 }

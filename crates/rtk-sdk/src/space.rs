@@ -878,7 +878,7 @@ impl Endpoint {
 
     /// A space as this endpoint sees it.
     pub async fn space_info(&self, space: SpaceId) -> Result<SpaceInfo> {
-        self.run(move |ctx| info(ctx, space)).await
+        self.run(move |ctx| view(ctx, space)).await
     }
 
     /// Every space this endpoint holds.
@@ -1586,12 +1586,30 @@ fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
     }
 }
 
+/// A space as this endpoint sees it. Its roster and epoch are those of its MLS group; a group
+/// that cannot be read is a fault of this endpoint's own storage and fails the call, so that no
+/// decision is taken on a roster that is empty because it could not be read.
 pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
+    describe(ctx, space, true)
+}
+
+/// A space as this endpoint shows it. A group that cannot be read shows no roster and epoch 0,
+/// so that an endpoint with damaged state can still be inspected.
+pub(crate) fn view(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
+    describe(ctx, space, false)
+}
+
+fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo> {
     let record = load(ctx.tx, space)?;
     let snapshot = if record.state == SpaceState::Rejoining {
         None
     } else {
-        crate::endpoint::with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v).ok()))?
+        crate::endpoint::with_mls_read(ctx, |p, v| match Group::from_space(space).info(p, v) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(error @ rtk_mls::Error::Storage(_)) if strict => Err(error.into()),
+            // A group this endpoint no longer holds has no roster to show.
+            Err(_) => Ok(None),
+        })?
     };
     let (epoch, roster) = match snapshot {
         Some(snapshot) => (snapshot.epoch, snapshot.members),
@@ -3102,12 +3120,13 @@ pub(crate) fn create_reinitialized(
         load(ctx.tx, recovery.source)?.policy.kind,
         SpaceKind::Direct { .. }
     ) {
+        let me = ctx.principal()?;
         SpaceKind::Direct {
             peer: recovery
                 .participants
                 .iter()
                 .copied()
-                .find(|p| Some(*p) != ctx.principal().ok())
+                .find(|p| *p != me)
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
         }
     } else {
