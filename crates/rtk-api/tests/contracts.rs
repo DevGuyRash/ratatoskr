@@ -392,3 +392,14 @@ fn schema_ids_have_revisions_and_collections_accept_pages() {
         );
     }
 }
+
+/// PRD §4.2/§22.8: a canonical artifact retains its typed unsupported-version refusal.
+#[test]
+fn canonical_artifacts_preserve_record_version_refusals() {
+    use rtk_types::{HasOutcome, Outcome};
+    let unsupported = rtk_codec::to_vec(&(0u32, 0u8)).unwrap();
+    let error =
+        rtk_api::dto::Rce::<rtk_labels::inventory::OrgEgressAttestation>::from_bytes(unsupported)
+            .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+}
