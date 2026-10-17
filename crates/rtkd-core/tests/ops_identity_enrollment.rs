@@ -1272,6 +1272,21 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
         Outcome::CeremonyRequired,
     ))
     .await;
+    // The authority installs the second binding too, before either revocation reaches it.
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let before = client
+        .request::<_, KtCurrent>(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    assert!(before.attributes.iter().any(|attribute| matches!(
+        attribute,
+        rtk_kt::KtAttribute::ExternalKeyRole(binding)
+            if binding.key_fingerprint == second_id.as_bytes().to_vec()
+                && binding.revoked_at.is_none()
+    )));
     let installed = d_runtime.endpoint().external_bindings().await.unwrap();
     let binding_of = |material: &KeyMaterial| {
         installed
