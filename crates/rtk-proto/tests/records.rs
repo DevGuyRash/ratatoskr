@@ -238,13 +238,25 @@ fn journal_dedup_keys_recognize_retries() {
 }
 
 #[test]
-fn the_authority_journal_has_exactly_the_twelve_categories() {
+fn the_authority_journal_covers_section_19_and_operator_force_close() {
     let keys = keys();
-    let categories: BTreeSet<_> = authority_events(&keys)
+    let mut categories: BTreeSet<_> = authority_events(&keys)
         .iter()
         .map(|(_, e)| e.category())
         .collect();
     assert_eq!(categories.len(), 12);
+    // §14.4 adds the operator escape hatch to the twelve §19 categories.
+    let force_close = AuthorityEvent::RequestForceClose {
+        space: space(),
+        request: rtk_types::RequestId::from_bytes([3; 16]),
+        operator: principal(),
+        device: device(),
+        report: vec![1, 2, 3],
+    };
+    assert_eq!(force_close.category(), AuthorityCategory::RequestForceClose);
+    assert!(categories.insert(force_close.category()));
+    assert_eq!(categories.len(), 13);
+    assert_eq!(force_close.scope(), Scope::Space(space()));
     for (name, event) in authority_events(&keys) {
         let expected = match name {
             "controller-set-change"
