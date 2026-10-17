@@ -23,13 +23,13 @@ pub async fn dispatch(
     }
     match request {
         Request::SpaceInventory(input) => {
-            if let Err(e) = runtime.refresh_operator_labels(input.space).await {
-                if !matches!(
+            if let Err(e) = runtime.refresh_operator_labels(input.space).await
+                && !matches!(
                     e.outcome(),
                     Outcome::TargetUnavailable | Outcome::JournalUnavailable | Outcome::TimedOut
-                ) {
-                    return Err(e);
-                }
+                )
+            {
+                return Err(e);
             }
             let inventory = endpoint
                 .space_inventories(input.space)
