@@ -838,6 +838,7 @@ fn attestation_controller_signature(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_attestation_controller(
     attestation: &IdentityAttestation,
     set: &rtk_proto::ControllerSet,
