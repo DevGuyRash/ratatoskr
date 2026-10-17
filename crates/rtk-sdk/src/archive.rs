@@ -290,7 +290,7 @@ impl Endpoint {
             if package.entries.len() > 64 || package.shares.len() > 64 {
                 return Err(Outcome::Overloaded.into());
             }
-            let issuer = crate::facts::principal_of(ctx.tx, package.issuer)
+            let issuer = crate::facts::principal_of(ctx.tx, package.issuer)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if !crate::space::load(ctx.tx, package.plan.space)?
                 .policy
@@ -407,7 +407,7 @@ impl Endpoint {
                     &entry.ciphertext,
                 )?;
                 let sender =
-                    crate::facts::principal_of(ctx.tx, entry.header.statement.sender_device)
+                    crate::facts::principal_of(ctx.tx, entry.header.statement.sender_device)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let sender_key = crate::facts::device_key(
                     ctx.tx,

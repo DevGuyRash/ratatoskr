@@ -161,7 +161,7 @@ impl Endpoint {
             let mut peer_generation = None;
             for peer in peers {
                 let p = &peer.statement;
-                let principal = crate::facts::principal_of(ctx.tx, p.observer)
+                let principal = crate::facts::principal_of(ctx.tx, p.observer)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let space = crate::space::load(ctx.tx, p.space)?;
                 if p.device != ctx.inner.device

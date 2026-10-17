@@ -965,7 +965,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     ctx.tx
                         .raw()
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
-                    let sender = facts::principal_of(ctx.tx, header.statement.sender_device)
+                    let sender = facts::principal_of(ctx.tx, header.statement.sender_device)?
                         .unwrap_or(PrincipalId::from_bytes([0; 16]));
                     deny(
                         ctx,
@@ -1017,7 +1017,7 @@ fn follow_chain(
         // The Welcome that readmits this device carries every chain head.
         return Ok(());
     }
-    let Some(principal) = facts::principal_of(ctx.tx, sender) else {
+    let Some(principal) = facts::principal_of(ctx.tx, sender)? else {
         return Ok(());
     };
     let Ok(key) = facts::device_key(ctx.tx, ctx.now, principal, sender) else {
@@ -1102,7 +1102,7 @@ fn header_only(
     }
     let device = header.statement.sender_device;
     let sender =
-        facts::principal_of(ctx.tx, device).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     header.verify(&facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
     let me = ctx.principal()?;
     let status = if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
@@ -1415,7 +1415,7 @@ fn foreign_delivery(
             }
             // The header's device is unauthenticated until MLS verifies it; the denial row
             // names whoever the roster says holds it.
-            let sender = facts::principal_of(ctx.tx, header.statement.sender_device)
+            let sender = facts::principal_of(ctx.tx, header.statement.sender_device)?
                 .unwrap_or(PrincipalId::from_bytes([0; 16]));
             let step = if commit { 2 } else { 1 };
             return Ok(Processed::Done(deny(

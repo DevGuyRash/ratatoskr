@@ -210,8 +210,8 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome
     let key = if exporter == ctx.inner.device {
         ctx.inner.keys.verifying_key()
     } else {
-        let principal =
-            facts::principal_of(ctx.tx, exporter).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        let principal = facts::principal_of(ctx.tx, exporter)?
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         facts::device_key(ctx.tx, ctx.now, principal, exporter)?
     };
     let bundle = unverified.verify(&key)?;
@@ -455,7 +455,7 @@ impl Endpoint {
     ) -> Result<Vec<u8>> {
         self.run(move |ctx| {
             let space = welcome.invitation.statement.space;
-            let principal = crate::facts::principal_of(ctx.tx, invitee_device)
+            let principal = crate::facts::principal_of(ctx.tx, invitee_device)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if principal != welcome.invitation.statement.invitee {
                 return Err(Outcome::NotAdmitted.into());

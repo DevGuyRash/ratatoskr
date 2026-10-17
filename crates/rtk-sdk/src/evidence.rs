@@ -145,7 +145,7 @@ pub(crate) fn historical_key(
     ctx: &Ctx<'_>,
     device: rtk_types::DeviceId,
 ) -> Result<rtk_crypto::VerifyingKey> {
-    let principal = crate::facts::principal_of(ctx.tx, device)
+    let principal = crate::facts::principal_of(ctx.tx, device)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;

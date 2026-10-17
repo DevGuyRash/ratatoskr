@@ -1439,7 +1439,7 @@ impl EffectRunner {
 pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) -> Result<()> {
     let record: Signed<ReconciliationRecord> = rtk_codec::from_slice(body)?;
     let reconciler = record.statement.reconciler;
-    let principal = crate::facts::principal_of(ctx.tx, reconciler)
+    let principal = crate::facts::principal_of(ctx.tx, reconciler)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let key = crate::facts::device_key(ctx.tx, ctx.now, principal, reconciler)?;
     record.verify(&key)?;
@@ -1485,7 +1485,7 @@ pub(crate) fn receive_attempt_copy(
     {
         return Ok(());
     }
-    let principal = crate::facts::principal_of(ctx.tx, sender)
+    let principal = crate::facts::principal_of(ctx.tx, sender)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     attempt.verify(&crate::facts::device_key(
         ctx.tx, ctx.now, principal, sender,

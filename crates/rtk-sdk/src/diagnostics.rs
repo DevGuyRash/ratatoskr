@@ -25,7 +25,7 @@ impl Endpoint {
             let mut trace = Trace::default();
             let item = match target {
                 Target::Device(device) => {
-                    let principal = crate::facts::principal_of(ctx.tx, device)
+                    let principal = crate::facts::principal_of(ctx.tx, device)?
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let facts = crate::facts::load(ctx.tx, principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;

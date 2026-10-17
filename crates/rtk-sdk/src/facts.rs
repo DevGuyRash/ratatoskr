@@ -502,14 +502,16 @@ pub(crate) fn device_key(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
 }
 
-/// The principal a device belongs to, from the recorded chains.
-pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Option<PrincipalId> {
-    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[]).ok()?;
-    records.into_iter().find_map(|(_, facts)| {
+/// The principal a device belongs to, from the recorded chains: `Ok(None)` for a device no
+/// recorded chain certifies. An `Err` is this endpoint's own storage failing to be read, which
+/// says nothing about the device, and is never "not certified".
+pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<PrincipalId>> {
+    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[])?;
+    Ok(records.into_iter().find_map(|(_, facts)| {
         facts
             .entry(device)
             .map(|entry| entry.certificate.statement.principal)
-    })
+    }))
 }
 
 fn admission_key(
@@ -676,7 +678,7 @@ pub(crate) fn verify_tombstone_with(
     };
     let author = match &held {
         Some(held) => Some(held.sender),
-        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
+        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device)?,
     };
     let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
     let envelope = record.policy.envelope()?;

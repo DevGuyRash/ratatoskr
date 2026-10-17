@@ -74,9 +74,9 @@ pub(crate) fn check_readmission(
 ) -> Result<ReadmissionConsent> {
     let value: ReadmissionConsent = rtk_codec::from_slice(bytes)?;
     let principal =
-        facts::principal_of(ctx.tx, sender).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let target =
-        facts::principal_of(ctx.tx, value.target).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        facts::principal_of(ctx.tx, sender)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let target = facts::principal_of(ctx.tx, value.target)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     value
         .consent
         .verify(&facts::device_key(ctx.tx, ctx.now, target, value.target)?)?;

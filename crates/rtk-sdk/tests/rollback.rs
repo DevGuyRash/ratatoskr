@@ -1128,6 +1128,121 @@ async fn a_control_that_meets_unreadable_state_is_not_void() {
     a.close().await;
 }
 
+/// A header the endpoint cannot trace to a device of the sender's recorded chain is not followed;
+/// a failure to read those facts is not that. While Bob cannot read them, the delivery that needs
+/// them fails whole, so a refused ciphertext is not left out of its sender's chain, which would
+/// make the sender's next message look like a suppressed one and contradict the space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_facts_about_the_sender_do_not_leave_its_header_out_of_its_chain() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(133).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut sent = Vec::new();
+    for text in ["first", "second"] {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        sent.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    let mut items = items_after(&broker, space, cursor).await;
+    // A hostile broker corrupts the first ciphertext; header and annotation are genuine.
+    let middle = items[0].mls.len() / 2;
+    items[0].mls[middle] ^= 0x01;
+
+    let damage = Damage::undecodable(&bob, "peer");
+    assert!(
+        bob.endpoint
+            .process_delivery(items[0].clone())
+            .await
+            .is_err(),
+        "the delivery reports the endpoint's fault"
+    );
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert_eq!(bob.endpoint.refusal(sent[0]).await.unwrap(), None);
+    assert_eq!(denials_queued(&bob), 0);
+    damage.lift();
+
+    // It comes again and is refused for what it is, with its header followed: the next message
+    // of the sender continues an intact chain.
+    let refused = bob
+        .endpoint
+        .process_delivery(items[0].clone())
+        .await
+        .unwrap();
+    assert!(refused[0].denial.is_some());
+    let reports = bob
+        .endpoint
+        .process_delivery(items[1].clone())
+        .await
+        .unwrap();
+    assert!(reports[0].denial.is_none());
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    assert_eq!(text_of(&bob, sent[1]).await, "second");
+    a.close().await;
+}
+
+/// An item the broker withheld the content of is taken for its authentic header. Facts about its
+/// sender that cannot be read do not make it `not-admitted`: it is not refused, the cursor stays
+/// before it, and it is taken when the facts read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_facts_about_the_sender_do_not_deny_a_header_only_item() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(135).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "withheld".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let mut delivery = items_after(&broker, space, cursor).await.remove(0);
+    delivery.mls = Vec::new();
+
+    let damage = Damage::undecodable(&bob, "peer");
+    assert!(
+        bob.endpoint
+            .process_delivery(delivery.clone())
+            .await
+            .is_err(),
+        "the delivery reports the endpoint's fault"
+    );
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert_eq!(bob.endpoint.refusal(message).await.unwrap(), None);
+    assert_eq!(denials_queued(&bob), 0);
+    damage.lift();
+
+    let reports = bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert!(reports[0].denial.is_none());
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        message.seq
+    );
+    a.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tampered_ciphertext_is_refused_without_disturbing_the_ratchet() {
     let _serial = FAILPOINTS.lock().await;

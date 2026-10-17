@@ -768,7 +768,7 @@ pub(crate) fn apply(
     if change.policy.creator != record.policy.creator
         || change.policy.kind != record.policy.kind
         || change.group.membership != record.group.membership
-        || crate::facts::principal_of(ctx.tx, change.statement.statement.creator_device)
+        || crate::facts::principal_of(ctx.tx, change.statement.statement.creator_device)?
             != Some(sender)
     {
         return Err(Outcome::PolicyDenied.into());

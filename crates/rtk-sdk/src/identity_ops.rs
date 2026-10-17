@@ -162,7 +162,7 @@ impl Endpoint {
                 return Ok(removal);
             }
             if device == ctx.inner.device
-                || crate::facts::principal_of(ctx.tx, device) != Some(principal)
+                || crate::facts::principal_of(ctx.tx, device)? != Some(principal)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -363,7 +363,7 @@ impl Endpoint {
         device: DeviceId,
     ) -> Result<Signed<DeviceCertificate>> {
         self.run(move |ctx| {
-            let principal = crate::facts::principal_of(ctx.tx, device)
+            let principal = crate::facts::principal_of(ctx.tx, device)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -421,13 +421,14 @@ impl Endpoint {
                     if lost_devices.len() > 64 {
                         return Err(Outcome::Malformed.into());
                     }
-                    *target == principal
-                        && lost_devices.iter().all(|device| {
-                            crate::facts::principal_of(ctx.tx, *device) == Some(principal)
-                        })
+                    let mut all = *target == principal;
+                    for device in lost_devices {
+                        all &= crate::facts::principal_of(ctx.tx, *device)? == Some(principal);
+                    }
+                    all
                 }
                 IdentityDecision::RotateDevice { device } => {
-                    crate::facts::principal_of(ctx.tx, *device) == Some(principal)
+                    crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
                 }
                 IdentityDecision::BindKey { statement } => {
                     statement.statement.principal == principal

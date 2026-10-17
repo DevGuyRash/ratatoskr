@@ -81,7 +81,7 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         return Err(Outcome::PolicyDenied.into());
     }
     let signer = plan.checkpoint.statement.signer;
-    let principal = crate::facts::principal_of(ctx.tx, signer)
+    let principal = crate::facts::principal_of(ctx.tx, signer)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     plan.checkpoint.verify(&crate::facts::device_key(
         ctx.tx, ctx.now, principal, signer,

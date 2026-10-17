@@ -418,7 +418,7 @@ pub(crate) fn verify_policy(
     policy: &SpacePolicy,
     statement: &Signed<PolicyStatement>,
 ) -> Result<()> {
-    let issuer = facts::principal_of(ctx.tx, statement.statement.creator_device)
+    let issuer = facts::principal_of(ctx.tx, statement.statement.creator_device)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     if issuer != policy.creator && !policy.holds(issuer, "space:admin") {
         return Err(Outcome::PolicyDenied.into());
@@ -1245,11 +1245,10 @@ fn growth_proposal(
     added: &[DeviceCertificate],
     removed: &[DeviceId],
 ) -> Result<rtk_proto::Proposal> {
-    let known: BTreeSet<PrincipalId> = record
-        .acknowledged_devices
-        .iter()
-        .filter_map(|device| facts::principal_of(ctx.tx, *device))
-        .collect();
+    let mut known = BTreeSet::new();
+    for device in &record.acknowledged_devices {
+        known.extend(facts::principal_of(ctx.tx, *device)?);
+    }
     let decision =
         crate::ceremony::TypedDecision::DestinationGrowth(crate::ceremony::GrowthDecision {
             space: record.space,
@@ -2769,7 +2768,7 @@ pub(crate) fn commit_accepted(
         CommitPurpose::Remove { device } => {
             crate::rejoin::consume_readmission(ctx.tx, space, me.device, *device)?;
             let leaving_direct = if matches!(record.group.membership, MembershipLock::Pair(..)) {
-                match facts::principal_of(ctx.tx, *device) {
+                match facts::principal_of(ctx.tx, *device)? {
                     Some(principal) => crate::space_management::self_remove_requested(
                         ctx.tx, space, principal, *device,
                     )?,
@@ -2916,7 +2915,7 @@ pub(crate) fn record_commit(
     let mut leaving_direct = false;
     if matches!(record.group.membership, MembershipLock::Pair(..)) {
         for removed in &summary.removes {
-            if let Some(principal) = facts::principal_of(ctx.tx, removed.device) {
+            if let Some(principal) = facts::principal_of(ctx.tx, removed.device)? {
                 leaving_direct |= crate::space_management::self_remove_requested(
                     ctx.tx,
                     space,
