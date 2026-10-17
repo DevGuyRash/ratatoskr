@@ -11,7 +11,12 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    // Recover deadlines through the owning actor before serving. Waiting for each scan
+    // Recovery/read-only modes cannot append burn authority; their cursor reads remain
+    // available without starting a maintenance retry loop (PRD §19).
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return;
+    }
+    // Recover deadlines through the owning actor before startup completes. Waiting for each scan
     // also keeps startup work bounded and out of subsequent audit collection cycles.
     let initial = discover_spaces(shared).await;
     let mut discovered = initial.is_some();

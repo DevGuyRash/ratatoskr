@@ -725,6 +725,7 @@ where
     async fn stop(&mut self) {
         if self.exists()
             && !self.deposed
+            && self.shared.journals.mode() == crate::ServingMode::Serving
             && let Some(at) = self.retention_next
         {
             self.shared
