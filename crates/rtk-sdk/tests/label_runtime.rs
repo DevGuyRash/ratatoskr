@@ -733,9 +733,7 @@ async fn external_key_observations_require_a_live_role_at_a_fresh_witnessed_head
 /// PRD §3.9/§17.3: a backwards wall-clock correction cannot hold a sequenced item in AHEAD.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clock_step_back_does_not_stall_sequenced_content() {
-    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
-        1_800_000_000_000,
-    )));
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock)));
     let pki = Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 10901, PrincipalKind::Human).await;
@@ -772,9 +770,7 @@ async fn a_clock_step_back_does_not_stall_sequenced_content() {
 /// PRD §3.9/§17.3: an invitee behind the inviter within permitted skew can apply the Welcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lagging_joiner_can_accept_the_inviters_label_history() {
-    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
-        1_800_000_000_000,
-    )));
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock)));
     let pki = Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 10902, PrincipalKind::Human).await;
@@ -1073,9 +1069,7 @@ async fn org_managed_admission_conservatively_records_the_enrollment_path() {
 /// PRD §7.5: a member's own SC-1 claim cannot replace an expired org-signed posture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unsigned_custodian_class_cannot_suppress_the_sc3_reduction() {
-    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
-        1_800_000_000_000,
-    )));
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock)));
     let pki = Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 10923, PrincipalKind::Human).await;
@@ -1123,9 +1117,7 @@ async fn an_unsigned_custodian_class_cannot_suppress_the_sc3_reduction() {
 /// PRD §3.5/§15.3: ordinary content advances the cursor without copying immutable ranges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_messages_do_not_append_full_label_history_snapshots() {
-    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
-        1_800_000_000_000,
-    )));
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock)));
     let pki = Pki::new(clock);
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 10931, PrincipalKind::Human).await;

@@ -427,9 +427,9 @@ async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
 /// PRD §4.6 and §3.5: peers retain different observation times for a shared policy change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn safe_rejoin_preserves_observed_label_changes() {
-    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
-        rtk_types::Timestamp::from_millis(1_800_000_000_000),
-    ));
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
     let pki = common::Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
     restored_rejoin_case(&pki, &broker, false, Some(&clock)).await;
