@@ -740,7 +740,7 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
     let alice = Member::enroll(&pki, 888, PrincipalKind::Agent).await;
     let bob = Member::enroll(&pki, 889, PrincipalKind::Agent).await;
     common::introduce(&alice, &bob).await;
-    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let mut a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
@@ -898,7 +898,63 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
         })
         .await;
     }
+    // The report is sequenced on time while its observer is offline. Reading an expired
+    // local view must not make that already accepted report inapplicable during catch-up.
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Interrupt(rtk_proto::InterruptPayload {
+            request: None,
+            reason: "timely report observed late".into(),
+            deadline: pki.now().saturating_add(DurationMs::from_secs(30)),
+        }),
+    );
+    compose.audience = Audience::Principals([bob.principal].into());
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let delayed = alice.endpoint.sent_ref(id).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.cooperative_interrupt(delayed).await.is_ok()
+    })
+    .await;
+    a.close().await;
+    let id = bob
+        .endpoint
+        .safety_control(space, SafetyCommand::SafePoint { interrupt: delayed })
+        .await
+        .unwrap();
+    let report_seq = b.wait_accepted(id, WAIT).await.unwrap();
     clock.advance(DurationMs::from_secs(30));
+    assert!(
+        alice
+            .endpoint
+            .interrupt_reports(delayed)
+            .await
+            .unwrap()
+            .iter()
+            .any(|report| {
+                report.recipient == bob.principal
+                    && report.interrupt.state() == InterruptState::DeadlineMissed
+            })
+    );
+    a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= report_seq
+    })
+    .await;
+    assert!(
+        alice
+            .endpoint
+            .interrupt_reports(delayed)
+            .await
+            .unwrap()
+            .iter()
+            .any(|report| {
+                report.recipient == bob.principal
+                    && report.interrupt.state() == InterruptState::SafePointReached
+            })
+    );
     let SafetyView::Interrupt(state) = bob.endpoint.cooperative_interrupt(interrupt).await.unwrap()
     else {
         panic!("interrupt")
@@ -910,7 +966,7 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::PolicyDenied
+        Outcome::TimedOut
     );
     a.close().await;
     b.close().await;
@@ -969,6 +1025,99 @@ async fn commit_reveal_persists_visible_withholding_at_the_exact_deadline() {
         panic!("round")
     };
     assert_eq!(withheld, [member.principal].into());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_local_round_view_accepts_an_opening_sequenced_before_its_deadline() {
+    use rtk_delivery::{CoordinationCommand as C, CoordinationView, RevealPhase};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let author = Member::enroll(&pki, 897, PrincipalKind::Human).await;
+    let observer = Member::enroll(&pki, 1897, PrincipalKind::Human).await;
+    common::introduce(&author, &observer).await;
+    let a = BrokerClient::start(author.endpoint.clone(), broker.connector());
+    let mut b = BrokerClient::start(observer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &author, &a, &observer).await;
+    let round = rtk_types::RequestId::from_bytes([97; 16]);
+    let answer = b"timely opening".to_vec();
+    let nonce = [7; 32];
+    for command in [
+        C::CreateRound {
+            round,
+            participants: [author.principal].into(),
+            commit_deadline: pki.now().saturating_add(DurationMs::from_secs(10)),
+            reveal_deadline: pki.now().saturating_add(DurationMs::from_secs(20)),
+        },
+        C::Commit {
+            round,
+            digest: rtk_delivery::commit(&answer, &nonce),
+        },
+    ] {
+        apply_coordination(&author, &a, space, command).await;
+    }
+    common::eventually(&observer.endpoint, || async {
+        let Ok(CoordinationView::Round { round: state, .. }) =
+            observer.endpoint.coordination(space, round).await
+        else {
+            return false;
+        };
+        state.commitments().contains_key(&author.principal)
+    })
+    .await;
+    b.close().await;
+    let id = author
+        .endpoint
+        .coordinate(
+            space,
+            C::Reveal {
+                round,
+                answer,
+                nonce,
+            },
+        )
+        .await
+        .unwrap();
+    let opening_seq = a.wait_accepted(id, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(20));
+    let CoordinationView::Round {
+        withheld,
+        round: state,
+    } = observer.endpoint.coordination(space, round).await.unwrap()
+    else {
+        panic!("round")
+    };
+    assert_eq!(state.phase(), RevealPhase::Closed);
+    assert_eq!(withheld, [author.principal].into());
+    b = BrokerClient::start(observer.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    common::eventually(&observer.endpoint, || async {
+        observer.endpoint.space_info(space).await.unwrap().cursor >= opening_seq
+    })
+    .await;
+    let CoordinationView::Round {
+        withheld,
+        round: state,
+    } = observer.endpoint.coordination(space, round).await.unwrap()
+    else {
+        panic!("round")
+    };
+    assert_eq!(state.phase(), RevealPhase::Closed);
+    assert!(withheld.is_empty());
+    assert!(
+        state
+            .commitments()
+            .get(&author.principal)
+            .unwrap()
+            .opening
+            .is_some()
+    );
+    a.close().await;
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

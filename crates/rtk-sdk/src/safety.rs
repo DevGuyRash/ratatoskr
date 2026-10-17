@@ -448,16 +448,15 @@ impl Endpoint {
         })
         .await
     }
-    /// Reading the interrupt evaluates its deadline, retaining a missed deadline even if no agent reports (§14.6).
+    /// Evaluate the interrupt deadline from its durable notification and recipient reports (§14.6).
     pub async fn cooperative_interrupt(&self, message: MessageRef) -> Result<SafetyView> {
-        self.run_changed(move |ctx| {
+        self.run(move |ctx| {
             let key = interrupt_key(message, ctx.principal()?);
             let mut interrupt: CooperativeInterrupt = ctx
                 .tx
                 .get(INTERRUPT, &key)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             interrupt.tick(ctx.now);
-            ctx.tx.put(INTERRUPT, &key, &interrupt)?;
             Ok(SafetyView::Interrupt(interrupt))
         })
         .await
@@ -650,7 +649,7 @@ impl Endpoint {
         &self,
         message: MessageRef,
     ) -> Result<Vec<rtk_delivery::InterruptReport>> {
-        self.run_changed(move |ctx| {
+        self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, message.space)?;
             if !record.policy.holds(ctx.principal()?, "read") {
                 return Err(Outcome::NotVisible.into());
@@ -670,7 +669,6 @@ impl Endpoint {
                     .and_then(|bytes| bytes.try_into().ok())
                     .ok_or(SdkError::Invalid("interrupt recipient key"))?;
                 interrupt.tick(ctx.now);
-                ctx.tx.put(INTERRUPT, &key, &interrupt)?;
                 reports.push(rtk_delivery::InterruptReport {
                     recipient: PrincipalId::from_bytes(bytes),
                     interrupt,

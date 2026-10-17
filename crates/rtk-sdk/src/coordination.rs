@@ -387,9 +387,9 @@ impl Endpoint {
         })
         .await
     }
-    /// Poll a round or workflow. Deadline closure persists withheld participants even across restart.
+    /// Read a round or workflow at the current time from its durable messages and deadlines.
     pub async fn coordination(&self, space: SpaceId, id: RequestId) -> Result<CoordinationView> {
-        self.run_changed(move |ctx| {
+        self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds(ctx.principal()?, "read") {
                 return Err(Outcome::NotVisible.into());
@@ -402,11 +402,9 @@ impl Endpoint {
                         .unwrap_or_default()
                 } else {
                     match round.close(ctx.now) {
-                        Ok(withheld) => {
-                            save_round(ctx, space, id, &round)?;
-                            ctx.tx.put("round-withheld", &key(space, id), &withheld)?;
-                            withheld
-                        }
+                        // Local expiry is a view: an opening sequenced before the deadline
+                        // may still arrive after this read and must remain applicable.
+                        Ok(withheld) => withheld,
                         Err(_) => BTreeSet::new(),
                     }
                 };
