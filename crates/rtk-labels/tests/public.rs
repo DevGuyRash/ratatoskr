@@ -117,6 +117,27 @@ fn base_input() -> LabelInputs {
 }
 
 #[test]
+fn a_single_current_sealed_range_has_a_visible_history_line() {
+    let mut input = base_input();
+    input.release_trust_independent = false;
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(0),
+                seq: Seq(0),
+            },
+            Generation(1),
+            &input,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    let rendered = history.render();
+    assert!(rendered.contains("sealed"));
+    assert!(rendered.contains("epoch 0"));
+}
+
+#[test]
 fn label_order_and_embedded_wording_are_exact() {
     let now = Timestamp::from_millis(1_000);
     let mut input = base_input();

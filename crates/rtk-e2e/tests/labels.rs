@@ -64,6 +64,14 @@ async fn daemon_labels_keep_history_and_enforce_signed_destination_policy_after_
         )
         .await;
     let initial = inventory(&daemon, space).await;
+    assert!(
+        initial
+            .history
+            .decode()
+            .unwrap()
+            .render()
+            .contains("sealed since epoch 0")
+    );
     let roster = initial.roster.decode().unwrap();
     assert_eq!(roster.members.len(), 1);
     assert_eq!(roster.members[0].certificate.device, up.device);

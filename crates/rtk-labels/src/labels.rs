@@ -641,7 +641,6 @@ impl LabelHistory {
         let Some(last) = self.current() else {
             return "No sequenced label history.".into();
         };
-        let mut out = String::new();
         let current_start = self
             .ranges
             .iter()
@@ -654,16 +653,21 @@ impl LabelHistory {
             .iter()
             .any(|r| r.decision.label != ConfidentialityLabel::HostConfidential)
             || !self.exposures.is_empty();
-        if last.decision.label == ConfidentialityLabel::HostConfidential {
-            out = if qualified {
+        let mut out = if last.decision.label == ConfidentialityLabel::HostConfidential {
+            if qualified {
                 format!(
                     "Host-confidential since epoch {}.",
                     current_start.from.epoch.0
                 )
             } else {
                 "Host-confidential.".into()
-            };
-        }
+            }
+        } else {
+            format!(
+                "{} since epoch {}.",
+                last.decision.label, current_start.from.epoch.0
+            )
+        };
         for pair in self.ranges.windows(2) {
             if let [a, b] = pair {
                 if a.from.epoch == b.from.epoch {
