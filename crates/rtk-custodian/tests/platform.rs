@@ -1747,6 +1747,149 @@ async fn a_tier_l_download_checks_the_metadata_it_discards() {
     );
 }
 
+/// R7-B1 and R8-B3 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): a mailbox read
+/// keeps every line as it arrived, one a timeout cut off included. Two Tier L passwords, each
+/// for its own IMAP session. For the first, the value is in a fetched message's literal. For the
+/// second, the mailbox is empty, and during IDLE the server sends a notification holding the
+/// value but never ends its line, so the IDLE wait and then the wait for its completion both
+/// time out and the read fails. Each read returns the handle as a whole and records the echo,
+/// and the next read is refused `bound-violated: N_try` without another command reaching the
+/// server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_mailbox_read_keeps_a_line_a_timeout_cut_off() {
+    for (value, partial) in [("2347", false), ("8352", true)] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let cert = ca.issue_localhost();
+        let pin = rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
+            .unwrap()
+            .0;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("imap://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: "email".into(),
+            account: "bridge@example.test".into(),
+            gateway: origin.clone(),
+            gateway_pin: pin,
+        };
+        let request = Request::Mailbox {
+            mailbox: "INBOX".into(),
+            after_uid: 0,
+            uid_validity: None,
+            idle: true,
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            Destination::Origin {
+                origin,
+                identity_pin: pin,
+            },
+            &request,
+            value.as_bytes(),
+        )
+        .await;
+        let server = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            tcp.write_all(b"* OK fixture\r\n").await.unwrap();
+            assert_eq!(line(&mut tcp).await, b"rtk0 STARTTLS\r\n");
+            tcp.write_all(b"rtk0 OK upgraded\r\n").await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()))
+                .accept(tcp)
+                .await
+                .unwrap();
+            assert_eq!(line(&mut tls).await, b"cap CAPABILITY\r\n");
+            tls.write_all(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE\r\ncap OK ready\r\n")
+                .await
+                .unwrap();
+            assert_eq!(line(&mut tls).await, b"auth AUTHENTICATE PLAIN\r\n");
+            tls.write_all(b"+\r\n").await.unwrap();
+            line(&mut tls).await;
+            tls.write_all(b"auth OK authenticated\r\n").await.unwrap();
+            assert_eq!(line(&mut tls).await, b"select SELECT \"INBOX\"\r\n");
+            tls.write_all(b"* OK [UIDVALIDITY 123] stable\r\nselect OK selected\r\n")
+                .await
+                .unwrap();
+            assert_eq!(line(&mut tls).await, b"search UID SEARCH UID 1:*\r\n");
+            if partial {
+                tls.write_all(b"* SEARCH\r\nsearch OK empty\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(line(&mut tls).await, b"idle IDLE\r\n");
+                tls.write_all(format!("+ waiting\r\n* 1 EXISTS {value}").as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(line(&mut tls).await, b"DONE\r\n");
+            } else {
+                tls.write_all(b"* SEARCH 7\r\nsearch OK found\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    line(&mut tls).await,
+                    b"fetch UID FETCH 7 (UID BODY.PEEK[])\r\n"
+                );
+                let mail = format!("Subject: note\r\n\r\ncode {value}");
+                tls.write_all(
+                    format!(
+                        "* 1 FETCH (UID 7 BODY[] {{{}}}\r\n{mail})\r\nfetch OK done\r\n",
+                        mail.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+            // The connection ends without another command: the failed read drops it, and the
+            // handle's burn retires a session kept for reuse.
+            let mut byte = [0];
+            assert!(
+                matches!(tls.read(&mut byte).await, Ok(0) | Err(_)),
+                "no command reaches the server after the read"
+            );
+        };
+        let client = async {
+            let read = || {
+                custodian.use_secret(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+            };
+            let echoed = read().await;
+            assert_eq!(done(&echoed), policy.handle.to_string().into_bytes());
+            assert!(matches!(
+                echoed.result,
+                UseResult::Done {
+                    echo_detected: true,
+                    ..
+                }
+            ));
+            assert_eq!(
+                refusal(&read().await),
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::NTry
+                }
+            );
+            custodian.burn(policy.handle).await.unwrap();
+        };
+        // A hang guard only: the partial line's two timeouts take six seconds.
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("the mailbox reads finish");
+    }
+}
+
 /// R7-B1, a failure: toward a Tier L release a reply that fails the use is kept before the
 /// adapter judges it. A Slack post answered `{"ok": false}` fails `failed`; when that error body
 /// also carries the value, the use returns the handle instead, records the echo and ends the

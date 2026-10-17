@@ -27,21 +27,38 @@ async fn line(c: &mut Connection, received: &Received) -> Result<Vec<u8>> {
     read_line(c, &mut bytes, received).await?;
     Ok(bytes)
 }
-/// Read one line onto `bytes`. The whole line is kept as it arrived, once it ends or fails,
-/// before anything judges it (§7.11 Tier L); a read cancelled midway keeps nothing yet.
+/// What a line read holds is kept as it arrived when the read ends, fails, or is abandoned
+/// midway by a timeout that cancels it (§7.11 Tier L).
+struct Kept<'a> {
+    bytes: &'a mut Vec<u8>,
+    received: &'a Received,
+}
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        self.received.keep(self.bytes);
+    }
+}
+/// Read one line onto `bytes`, which may already hold the start of a line a timed-out read left
+/// there. The line is kept as it arrived, before anything judges it (§7.11 Tier L): once it
+/// ends or fails, or, if a timeout cancels the read, as far as it got; a later read that
+/// completes it keeps it whole.
 async fn read_line(c: &mut Connection, bytes: &mut Vec<u8>, received: &Received) -> Result<()> {
     let mut ended = false;
-    for _ in bytes.len()..8192 {
+    let line = Kept {
+        bytes: &mut *bytes,
+        received,
+    };
+    for _ in line.bytes.len()..8192 {
         let Ok(b) = c.read_u8().await else {
             break;
         };
-        bytes.push(b);
+        line.bytes.push(b);
         if b == b'\n' {
             ended = true;
             break;
         }
     }
-    received.keep(bytes);
+    drop(line);
     if !ended || !bytes.ends_with(b"\r\n") {
         return Err(fixed_error());
     }
