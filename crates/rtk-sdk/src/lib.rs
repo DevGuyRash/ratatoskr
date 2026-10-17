@@ -113,6 +113,7 @@ mod keys;
 pub mod local_broker;
 mod mention;
 mod native_broker;
+mod operational;
 mod ops;
 mod outbound;
 mod outbox;

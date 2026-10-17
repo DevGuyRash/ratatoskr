@@ -142,7 +142,7 @@ impl Endpoint {
                         space,
                         requester: ctx.principal()?,
                         device: ctx.inner.device,
-                        expires: ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+                        expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
                     },
                     ctx.inner.keys.signing(),
                 )?;

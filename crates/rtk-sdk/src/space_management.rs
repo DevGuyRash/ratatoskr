@@ -245,7 +245,7 @@ impl Endpoint {
                     invitation: Box::new(invitation),
                 },
                 ctx.now,
-                ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+                ctx.now.saturating_add(ctx.operational()?.airlock_window),
             )?;
             crate::ceremony::keep(ctx.tx, &proposal)?;
             Ok(proposal)
@@ -444,6 +444,14 @@ impl Endpoint {
                 next.rights.insert(principal, rights);
             }
             policy_shape(&next, &group)?;
+            if next.retention_ceiling.is_none()
+                && next
+                    .retention_options
+                    .as_ref()
+                    .is_some_and(|options| !options.allowed_triggers.is_empty())
+            {
+                next.retention_ceiling = Some(ctx.operational()?.burn_ceiling);
+            }
             next.envelope()?
                 .validate_default(&next.default_burn, ctx.now)?;
             if next.retention_options.as_ref().is_some_and(|options| {

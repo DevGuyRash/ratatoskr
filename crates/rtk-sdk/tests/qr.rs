@@ -33,8 +33,29 @@ where
     let sequences = alice.endpoint.export_qr(space, Seq(0)).await.unwrap();
     assert!(sequences[0].len() > 1);
     let mut receiver = QrReceiver::new(bob.endpoint.clone());
+    bob.endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            bundle_max_qr_parts: 1,
+            bundle_reassembly_timeout: DurationMs::from_secs(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        receiver.scan(&sequences[0][0]).await.unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::BundleMaxQrParts
+        }
+    );
+    bob.endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            bundle_reassembly_timeout: DurationMs::from_secs(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert!(receiver.scan(&sequences[0][0]).await.unwrap().is_none());
-    clock.advance(DurationMs::from_mins(11));
+    clock.advance(DurationMs::from_secs(2));
     assert_eq!(
         receiver.scan(&sequences[0][1]).await.unwrap_err().outcome(),
         Outcome::BoundViolated {

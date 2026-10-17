@@ -163,10 +163,15 @@ fn export(
             }));
         }
     }
+    let settings = ctx.operational()?;
     let groups = split_export(
         items,
-        max_len.min(MAX_BUNDLE_LEN),
-        max_items.min(MAX_BUNDLE_ITEMS),
+        max_len
+            .min(MAX_BUNDLE_LEN)
+            .min(usize::try_from(settings.bundle_max_size).unwrap_or(usize::MAX)),
+        max_items
+            .min(MAX_BUNDLE_ITEMS)
+            .min(usize::try_from(settings.bundle_max_items).unwrap_or(usize::MAX)),
     )?;
     let count =
         u32::try_from(groups.len().max(1)).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
@@ -363,7 +368,20 @@ impl Endpoint {
         }
         let (items, id, freshness, bundle_space) = self
             .run(move |ctx| {
+                let settings = ctx.operational()?;
+                if bytes.len() as u64 > settings.bundle_max_size {
+                    return Err(Outcome::BoundViolated {
+                        parameter: rtk_types::Param::BundleMaxSize,
+                    }
+                    .into());
+                }
                 let (bundle, id, freshness) = open(ctx, &bytes)?;
+                if bundle.items().len() as u64 > settings.bundle_max_items {
+                    return Err(Outcome::BoundViolated {
+                        parameter: rtk_types::Param::BundleMaxItems,
+                    }
+                    .into());
+                }
                 Ok((
                     bundle.items().to_vec(),
                     id,

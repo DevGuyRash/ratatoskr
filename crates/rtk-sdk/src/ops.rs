@@ -959,7 +959,7 @@ impl Endpoint {
                 rtk_wake::check_auto_reply_depth(
                     claimed,
                     derived.map(|d| d.saturating_sub(1)),
-                    rtk_types::defaults::MAX_AUTO_REPLY_DEPTH,
+                    ctx.operational()?.max_auto_reply_depth,
                 )?;
                 if derived.is_none() {
                     let mut key = target.space.as_bytes().to_vec();
@@ -967,9 +967,10 @@ impl Endpoint {
                     key.extend_from_slice(thread.as_bytes());
                     let mut times: Vec<Timestamp> =
                         ctx.tx.get(kind::AUTO_REPLY, &key)?.unwrap_or_default();
-                    let window = rtk_types::defaults::UNVERIFIED_DEPTH_AUTO_REPLY_WINDOW;
+                    let window = ctx.operational()?.unverified_depth_auto_replies.per;
                     times.retain(|at| ctx.now.saturating_since(*at) < window);
-                    if times.len() as u64 >= rtk_types::defaults::UNVERIFIED_DEPTH_AUTO_REPLIES {
+                    if times.len() as u64 >= ctx.operational()?.unverified_depth_auto_replies.count
+                    {
                         return Err(SdkError::Wake(rtk_wake::WakeError::ReplyDepthLimit));
                     }
                     times.push(ctx.now);

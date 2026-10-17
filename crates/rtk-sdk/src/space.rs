@@ -1271,7 +1271,7 @@ fn growth_proposal(
         ctx.principal()?,
         &decision,
         created_at,
-        created_at.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+        created_at.saturating_add(ctx.operational()?.airlock_window),
     )
 }
 
@@ -1807,7 +1807,7 @@ fn invite_with_intent(
         policy,
         group: record.group.clone(),
         main_thread: record.main_thread,
-        expires: ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+        expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
         note: None,
         policy_statement: record.policy_statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
@@ -1835,7 +1835,7 @@ fn propose_direct(
         policy: planned.policy.clone(),
         group: planned.group.clone(),
         main_thread: planned.main_thread,
-        expires: ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+        expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
         note,
         policy_statement: planned.statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
@@ -2012,7 +2012,7 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
         ctx.tx
             .delete(kind::AIRLOCK, invitation.statement.space.as_bytes())?;
     }
-    match rtk_identity::JoinState::invited(decision, ctx.now, rtk_types::defaults::AIRLOCK_WINDOW) {
+    match rtk_identity::JoinState::invited(decision, ctx.now, ctx.operational()?.airlock_window) {
         rtk_identity::JoinState::Ended => Ok(JoinDecision::Declined),
         rtk_identity::JoinState::AirlockHeld { until } => {
             // Endpoint backpressure (§15.2): at most 128 pending introductions/asks.

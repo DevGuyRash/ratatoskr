@@ -2,25 +2,43 @@
 //! to the frontend; this receiver owns one reassembly and applies only a complete signed file.
 use crate::{BundleImport, Endpoint, Result};
 use rtk_proto::{QrPart, QrReassembly};
-use rtk_types::{Seq, SpaceId};
+use rtk_types::{Outcome, Param, Seq, SpaceId, Timestamp};
 
 pub struct QrReceiver {
     endpoint: Endpoint,
     pending: Option<QrReassembly>,
+    started: Option<Timestamp>,
 }
 impl QrReceiver {
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
             pending: None,
+            started: None,
         }
     }
     pub fn reset(&mut self) {
         self.pending = None;
+        self.started = None;
     }
     pub async fn scan(&mut self, bytes: &[u8]) -> Result<Option<BundleImport>> {
         let part = QrPart::decode(bytes)?;
         let now = self.endpoint.now();
+        let settings = self.endpoint.operational_defaults().await?;
+        if u64::from(part.total()) > settings.bundle_max_qr_parts {
+            return Err(Outcome::BoundViolated {
+                parameter: Param::BundleMaxQrParts,
+            }
+            .into());
+        }
+        let started = self.started.get_or_insert(now);
+        if now.saturating_since(*started) > settings.bundle_reassembly_timeout {
+            self.reset();
+            return Err(Outcome::BoundViolated {
+                parameter: Param::BundleReassemblyTimeout,
+            }
+            .into());
+        }
         let assembly = self
             .pending
             .get_or_insert_with(|| QrReassembly::start(&part, now));
@@ -28,13 +46,13 @@ impl QrReceiver {
             Ok(value) => value,
             Err(error) => {
                 if assembly.expired(now) {
-                    self.pending = None;
+                    self.reset();
                 }
                 return Err(error.into());
             }
         };
         if let Some(bundle) = complete {
-            self.pending = None;
+            self.reset();
             return self.endpoint.import_bundle(bundle).await.map(Some);
         }
         Ok(None)
@@ -42,7 +60,7 @@ impl QrReceiver {
 }
 impl Endpoint {
     /// Numbered QR sequences, one for each signed split bundle. Parts obey the protocol's
-    /// size and count bounds, and reassembly uses its fixed timeout.
+    /// size and count bounds and the deployment's configured lower limits.
     pub async fn export_qr(&self, space: SpaceId, after: Seq) -> Result<Vec<Vec<Vec<u8>>>> {
         self.export_qr_with_options(space, after, true).await
     }
@@ -55,11 +73,15 @@ impl Endpoint {
         include_outbox: bool,
     ) -> Result<Vec<Vec<Vec<u8>>>> {
         let data_len = rtk_proto::MAX_QR_PART_LEN.saturating_sub(128);
+        let settings = self.operational_defaults().await?;
+        let max_parts = usize::try_from(settings.bundle_max_qr_parts)
+            .unwrap_or(usize::MAX)
+            .min(rtk_proto::MAX_QR_PARTS);
         let files = self
             .export_bundle_with_options(
                 space,
                 after,
-                data_len * rtk_proto::MAX_QR_PARTS,
+                data_len * max_parts,
                 rtk_proto::MAX_BUNDLE_ITEMS,
                 include_outbox,
             )

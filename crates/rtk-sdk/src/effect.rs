@@ -728,12 +728,13 @@ impl EffectRunner {
             .await
     }
 
-    fn classification(
+    async fn classification(
         &self,
         op: &str,
         declaration: ExternalDeclaration,
     ) -> Result<rtk_delivery::EffectClassification> {
         let descriptor = self.endpoint.inner.registry.resolve(op);
+        let settings = self.endpoint.operational_defaults().await?;
         Ok(classify_operation(Some(EffectDeclaration {
             class: Some(descriptor.effect_class),
             stance: descriptor.e3_stance,
@@ -743,9 +744,9 @@ impl EffectRunner {
             durable_external_keys: declaration.durable_external_keys,
             external_lookup: declaration.external_lookup,
             external_retention: declaration.external_retention,
-            retry_horizon: rtk_types::defaults::RETRY_HORIZON,
-            redrive_horizon: rtk_types::defaults::REDRIVE_WINDOW,
-            clock_skew: DurationMs::from_mins(5),
+            retry_horizon: settings.retry_horizon,
+            redrive_horizon: settings.redrive_window,
+            clock_skew: settings.signature_freshness,
         }))?)
     }
 
@@ -929,7 +930,7 @@ impl EffectRunner {
             }
         }
         self.adopt_resolutions(&mut log).await?;
-        let classification = self.classification(&held.op, system.declaration())?;
+        let classification = self.classification(&held.op, system.declaration()).await?;
         if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
@@ -1375,6 +1376,7 @@ impl EffectRunner {
         )?;
         // The machine checks the record against the effect it resolves.
         let descriptor = self.endpoint.inner.registry.resolve(&held.op);
+        let settings = self.endpoint.operational_defaults().await?;
         let classification = classify_operation(Some(EffectDeclaration {
             class: Some(descriptor.effect_class),
             stance: descriptor.e3_stance,
@@ -1384,9 +1386,9 @@ impl EffectRunner {
             durable_external_keys: false,
             external_lookup: false,
             external_retention: DurationMs::ZERO,
-            retry_horizon: rtk_types::defaults::RETRY_HORIZON,
-            redrive_horizon: rtk_types::defaults::REDRIVE_WINDOW,
-            clock_skew: DurationMs::from_mins(5),
+            retry_horizon: settings.retry_horizon,
+            redrive_horizon: settings.redrive_window,
+            clock_skew: settings.signature_freshness,
         }))?;
         let mut machine = EffectMachine::new(effect, request, classification)?;
         let mut epochs = Vec::new();
@@ -1560,7 +1562,8 @@ impl<S: ExternalSystem> Run<'_, S> {
                         .machine(
                             &log,
                             self.runner
-                                .classification(&self.held.op, self.system.declaration())?,
+                                .classification(&self.held.op, self.system.declaration())
+                                .await?,
                         )
                         .await?;
                     step = self.attempt(*log, machine).await?;
@@ -2116,7 +2119,8 @@ impl<S: ExternalSystem> Run<'_, S> {
                 .machine(
                     &log,
                     self.runner
-                        .classification(&self.held.op, self.system.declaration())?,
+                        .classification(&self.held.op, self.system.declaration())
+                        .await?,
                 )
                 .await?;
             let permit = self.permit(&log, machine.external_key(&self.effect_key))?;

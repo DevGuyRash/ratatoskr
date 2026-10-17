@@ -1973,6 +1973,7 @@ struct CustodianUseContract {
     broker: common::SqliteBroker,
     executor_key: rtk_crypto::VerifyingKey,
     class: rtk_types::EffectClass,
+    retention: DurationMs,
     uses: std::sync::Mutex<Vec<rtk_proto::UseRequest>>,
 }
 impl rtk_sdk::ExternalSystem for CustodianUseContract {
@@ -1980,7 +1981,7 @@ impl rtk_sdk::ExternalSystem for CustodianUseContract {
         ExternalDeclaration {
             durable_external_keys: self.class == rtk_types::EffectClass::E2,
             external_lookup: self.class == rtk_types::EffectClass::E2,
-            external_retention: DurationMs::from_days(30),
+            external_retention: self.retention,
             duplicate_tolerant: false,
         }
     }
@@ -2073,6 +2074,7 @@ async fn custodian_use_requests_carry_the_durable_attempt_and_external_key_for_e
             broker: p.broker.clone(),
             executor_key: p.bob.endpoint.device_key(),
             class,
+            retention: DurationMs::from_days(30),
             uses: Default::default(),
         };
         let runner = EffectRunner::new(p.bob.endpoint.clone());
@@ -2084,6 +2086,39 @@ async fn custodian_use_requests_carry_the_durable_attempt_and_external_key_for_e
         p.a.close().await;
         p.b.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn effect_retention_classification_consumes_the_configured_retry_and_redrive_windows() {
+    let _serial = FAILPOINTS.lock().await;
+    let p = pair(CHARGE_E2, 7593).await;
+    p.bob
+        .endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            retry_horizon: DurationMs::from_secs(1),
+            redrive_window: DurationMs::from_secs(1),
+            signature_freshness: DurationMs::from_millis(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Seven days meets §3.9's dedup floor and the configured 2.1-second required window,
+    // while falling short of C1's default 24-hour retry plus seven-day redrive window.
+    let system = CustodianUseContract {
+        broker: p.broker.clone(),
+        executor_key: p.bob.endpoint.device_key(),
+        class: rtk_types::EffectClass::E2,
+        retention: DurationMs::from_days(7),
+        uses: Default::default(),
+    };
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    assert!(matches!(
+        runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(system.uses.lock().unwrap().len(), 1);
+    p.a.close().await;
+    p.b.close().await;
 }
 
 // A retired reconciler's authentic records must not block replay, but forged ones must.
