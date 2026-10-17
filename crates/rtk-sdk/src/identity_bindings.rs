@@ -26,7 +26,7 @@ use crate::endpoint::Ctx;
 use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct RevocationRecord {
     /// The verified authorization, kept as evidence.
     proof: BindingRevocationProof,
@@ -34,6 +34,36 @@ struct RevocationRecord {
     statement: BindingRevocation,
     /// When the sequencer journaled the revocation.
     at: Timestamp,
+    /// Where in the principal's journal: statements it holds before the revocation, also in the
+    /// same instant, keep their binding. A record stored without one keeps the shape stored
+    /// before positions were kept (`rtk_broker::wire::compat`) and holds from the first point
+    /// of its time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for RevocationRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            proof: BindingRevocationProof,
+            statement: BindingRevocation,
+            at: Timestamp,
+            #[serde(default)]
+            position: compat::Newer<Option<u64>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(RevocationRecord {
+            proof: fields.proof,
+            statement: fields.statement,
+            at: fields.at,
+            position: fields.position.0,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,10 +249,14 @@ fn rebuild(
         )?;
     }
     for revocation in &record.revocations {
-        built.record_journaled_revocation(
-            &revocation.statement,
+        let at = revocation.position.map_or(
             rtk_identity::JournalPoint::first_at(revocation.at),
-        )?;
+            |position| rtk_identity::JournalPoint {
+                at: revocation.at,
+                position,
+            },
+        );
+        built.record_journaled_revocation(&revocation.statement, at)?;
     }
     Ok(built)
 }
@@ -628,6 +662,7 @@ pub(crate) fn apply_journaled_revocations(
             proof: record.proof.clone(),
             statement: revocation.clone(),
             at: record.sequenced_at,
+            position: Some(record.position),
         });
         let earlier: Vec<_> = live(ctx, principal)?
             .into_iter()
@@ -836,5 +871,113 @@ impl Endpoint {
     /// This principal's installed external-key role bindings, rebuilt from their evidence.
     pub async fn external_bindings(&self) -> Result<Vec<ExternalRoleBinding>> {
         self.run(|ctx| live(ctx, ctx.principal()?)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+
+    #[test]
+    fn a_stored_revocation_holds_from_its_journal_position_or_from_the_first_point_of_its_time() {
+        let principal = PrincipalId::from_bytes([7; 16]);
+        let working = SigningKey::generate(&mut SeededRng::from_u64(1), KeyClass::Controller);
+        let external = SigningKey::generate(&mut SeededRng::from_u64(2), KeyClass::Controller);
+        let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+        let at = |ms: u64| Timestamp::from_millis(1_000_000 + ms);
+        let set = ControllerSet::new(1, vec![KeyMaterial::Ed25519(working.verifying_key())], 1, 1)
+            .unwrap();
+        let authorization = SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal,
+                signed_at: at(1),
+                body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                    role: rtk_proto::BindingRole::Controller,
+                    key: key.clone(),
+                    validity_start: at(1),
+                    expiry: at(1_000),
+                    status_sources: vec![],
+                }),
+            },
+            &[&working],
+        )
+        .unwrap();
+        let evidence = IdentityAttestation::sign_ed25519(
+            principal,
+            key,
+            at(1),
+            at(1_000),
+            &working,
+            &external,
+            None,
+        )
+        .unwrap()
+        .evidence(None, None);
+        let installed = rebuild(
+            principal,
+            &BindingRecord {
+                authorization: authorization.clone(),
+                evidence: evidence.clone(),
+                set: set.clone(),
+                installed_at: at(2),
+                kt_head_at: at(2),
+                renewals: Vec::new(),
+                revocations: Vec::new(),
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+        let statement = installed.revocation_statement(None).unwrap();
+        let record = |position: Option<u64>| BindingRecord {
+            authorization: authorization.clone(),
+            evidence: evidence.clone(),
+            set: set.clone(),
+            installed_at: at(2),
+            kt_head_at: at(2),
+            renewals: Vec::new(),
+            revocations: vec![RevocationRecord {
+                proof: BindingRevocationProof::Controllers {
+                    statement: statement.clone(),
+                    signatures: Vec::new(),
+                },
+                statement: statement.clone(),
+                at: at(10),
+                position,
+            }],
+        };
+        // Whether the binding still held for a statement journaled at `position`, in the instant
+        // the revocation was journaled.
+        let holds = |record: &BindingRecord, position: u64| {
+            let binding = rebuild(principal, record, &[], None).unwrap();
+            binding
+                .state(
+                    at(20),
+                    rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
+                    rtk_identity::JournalPoint {
+                        at: at(10),
+                        position,
+                    },
+                    at(20),
+                    rtk_types::defaults::KT_MAX_STALENESS,
+                )
+                .unwrap()
+                != rtk_identity::BindingState::Revoked
+        };
+        let journaled = record(Some(5));
+        assert!(holds(&journaled, 4));
+        assert!(!holds(&journaled, 6));
+        // A record stored before positions were kept reads back unchanged and holds from the
+        // first point of its time.
+        let mut older = record(None);
+        let stored = crate::store::encode(&older).unwrap();
+        assert_eq!(
+            crate::store::decode::<BindingRecord>(&stored).unwrap(),
+            older
+        );
+        assert!(!holds(&older, 4));
+        older.revocations[0].position = Some(5);
+        assert_ne!(crate::store::encode(&older).unwrap(), stored);
     }
 }
