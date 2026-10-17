@@ -30,6 +30,7 @@ on_both! {
     apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
+    operator_force_close_is_journaled_idempotent_and_fences_new_attempts => force_close_requests;
     a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
     an_interrupt_needs_its_own_right => interrupts;
@@ -1259,5 +1260,80 @@ async fn expired_consent(env: Env) {
     );
     owner.close().await;
     member.close().await;
+    broker.stop().await;
+}
+
+async fn force_close_requests(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let worker_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut worker = Client::connect(broker.addr, &env.ca, &worker_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut worker]).await;
+    let request = request_and_claim(&mut worker, space, EffectClass::E3).await;
+    let before = worker
+        .call(&attempt(
+            &worker_id,
+            space,
+            request,
+            Generation(1),
+            EffectClass::E3,
+        ))
+        .await;
+    open_or_refusal::<rtk_proto::AttemptAck>(&before).unwrap();
+    let report = rtk_delivery::ForceCloseRecord {
+        request,
+        outstanding_cleanup: vec![],
+        completed_late: Default::default(),
+        unknown_attempts: Default::default(),
+        at: now(),
+    };
+    let command = rtk_broker::request_control::ForceClose {
+        space,
+        record: report,
+    };
+    assert_eq!(refused(&worker.call(&command).await), Outcome::PolicyDenied);
+    let first =
+        open_or_refusal::<rtk_broker::request_control::ForceClosed>(&owner.call(&command).await)
+            .unwrap();
+    assert!(!first.acknowledgement.deduplicated);
+    let second =
+        open_or_refusal::<rtk_broker::request_control::ForceClosed>(&owner.call(&command).await)
+            .unwrap();
+    assert!(second.acknowledgement.deduplicated);
+    assert_eq!(second.record, first.record);
+    assert_eq!(
+        second.acknowledgement.position,
+        first.acknowledgement.position
+    );
+    assert_eq!(
+        refused(
+            &worker
+                .call(&attempt(
+                    &worker_id,
+                    space,
+                    request,
+                    Generation(1),
+                    EffectClass::E3
+                ))
+                .await
+        ),
+        Outcome::Fenced
+    );
+    let reclaim = Spec::claim(request, StateChange::Claim, Generation(2));
+    assert_eq!(
+        refused(
+            &send(
+                &mut worker,
+                space,
+                &reclaim,
+                b"reclaim after operator close"
+            )
+            .await
+        ),
+        Outcome::Fenced
+    );
+    owner.close().await;
+    worker.close().await;
     broker.stop().await;
 }

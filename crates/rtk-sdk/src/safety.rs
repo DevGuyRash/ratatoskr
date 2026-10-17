@@ -588,7 +588,11 @@ impl Endpoint {
         let report = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
-                if !record.policy.holds(ctx.principal()?, "space:admin") {
+                let principal = ctx.principal()?;
+                if !record.policy.holds(principal, "space:admin")
+                    && !(record.policy.kind == crate::SpaceKind::Solo
+                        && record.policy.creator == principal)
+                {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 if let Some(prior) = ctx
