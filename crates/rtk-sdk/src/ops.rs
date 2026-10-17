@@ -1567,6 +1567,7 @@ impl Endpoint {
             };
             let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
             lifecycle.tick(ctx.now)?;
+            crate::safety::retire(ctx, space, &lifecycle)?;
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 request: record.request_id(),

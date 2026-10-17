@@ -170,6 +170,50 @@ pub struct CancellationTree {
     cancellations: BTreeMap<RequestId, Cancellation>,
 }
 impl CancellationTree {
+    /// Restore an active, independently stored request subtree (§14.4, §15.3).
+    pub fn from_rows(
+        rows: Vec<(RequestId, Option<RequestId>, Option<Cancellation>)>,
+    ) -> Result<Self> {
+        if rows.len() > 65_536 {
+            return Err(Outcome::Overloaded.into());
+        }
+        let mut tree = Self::default();
+        for (id, parent, cancellation) in rows {
+            if tree.parents.insert(id, parent).is_some() || parent == Some(id) {
+                return Err(Outcome::CasConflict.into());
+            }
+            if let Some(parent) = parent {
+                tree.children.entry(parent).or_default().insert(id);
+            }
+            if let Some(cancellation) = cancellation {
+                if cancellation.request != id {
+                    return Err(Outcome::Malformed.into());
+                }
+                tree.cancellations.insert(id, cancellation);
+            }
+        }
+        for id in tree.parents.keys() {
+            let mut current = Some(*id);
+            for depth in 0..=tree.parents.len() {
+                let Some(id) = current else {
+                    break;
+                };
+                if depth == tree.parents.len() {
+                    return Err(Outcome::Malformed.into());
+                }
+                current = *tree.parents.get(&id).ok_or(Outcome::DependencyMissing)?;
+            }
+        }
+        Ok(tree)
+    }
+    /// Storage projection: one row per request, with its own cancellation evidence (§14.4).
+    pub fn rows(
+        &self,
+    ) -> impl Iterator<Item = (RequestId, Option<RequestId>, Option<&Cancellation>)> {
+        self.parents
+            .iter()
+            .map(|(id, parent)| (*id, *parent, self.cancellations.get(id)))
+    }
     /// Add a newly admitted request to the active projection. The driver must first reject reused
     /// request IDs through its durable request admission/deduplication state, including IDs removed
     /// by `retire`. `RequestBook::insert` supplies this check for the in-memory request projection.

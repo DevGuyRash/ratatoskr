@@ -2,7 +2,7 @@
 mod common;
 
 use common::{Member, Pki, SqliteBroker, WAIT, eventually, introduce, join};
-use rtk_delivery::{AcceptanceEvidence, RequestState, BudgetCommand as Budget, BudgetId, BudgetMode, CredentialControl};
+use rtk_delivery::{AcceptanceEvidence, RequestState, BudgetCommand as Budget, BudgetId, BudgetMode, CredentialControl, CoordinationCommand as Coordinate, SafetyCommand};
 use rtk_proto::{Audience, PrincipalKind, ResultStatus};
 use rtk_sdk::{BrokerClient, EffectRunner, RequestSpec, SpaceKind};
 use rtk_types::{
@@ -334,5 +334,328 @@ async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_wor
     drop(db);
     team.a = BrokerClient::start(team.alice.endpoint.clone(), team.broker.connector());
     team.a.connected(WAIT).await.unwrap();
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bystanders_cannot_force_request_workflow_or_monetary_transitions() {
+    let team = Team::new(7710).await;
+    let space = team.space;
+    let request = team.submit().await;
+    let runner = EffectRunner::new(team.bob.endpoint.clone());
+    runner
+        .claim(&team.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = team
+        .bob
+        .endpoint
+        .send_result(space, thread, request, ResultStatus::Completed, Vec::new())
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let evidence = vec![AcceptanceEvidence::ArtifactHash([71; 32])];
+    assert_eq!(
+        team.carol
+            .endpoint
+            .accept_request(space, request, evidence.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        team.bob
+            .endpoint
+            .accept_request(space, request, evidence.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = team
+        .alice
+        .endpoint
+        .coordinate(
+            space,
+            Coordinate::AcceptanceAuthority {
+                request,
+                authority: team.bob.principal,
+            },
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let id = team
+        .bob
+        .endpoint
+        .accept_request(space, request, evidence.clone())
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        team.carol
+            .endpoint
+            .dispute_request(space, request, "bystander".into(), false)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = team
+        .alice
+        .endpoint
+        .dispute_request_with_evidence(
+            space,
+            request,
+            "incorrect output".into(),
+            evidence.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        team.carol
+            .endpoint
+            .dispute_request(space, request, "bystander".into(), true)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = team
+        .bob
+        .endpoint
+        .dispute_request_with_evidence(
+            space,
+            request,
+            "corrected output".into(),
+            evidence.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert_eq!(
+            member
+                .endpoint
+                .request_dispute_evidence(space, request, false)
+                .await
+                .unwrap(),
+            evidence
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .request_dispute_evidence(space, request, true)
+                .await
+                .unwrap(),
+            evidence
+        );
+    }
+    let open = team.submit().await;
+    assert_eq!(
+        team.carol
+            .endpoint
+            .safety_control(
+                space,
+                SafetyCommand::Cancel {
+                    request: open,
+                    cleanup: Vec::new(),
+                    reason: "bystander".into()
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let workflow = RequestId::from_bytes([73; 16]);
+    let id = team
+        .alice
+        .endpoint
+        .coordinate(
+            space,
+            Coordinate::CreateWorkflow {
+                workflow,
+                steps: vec![rtk_delivery::WorkflowStep {
+                    request: open,
+                    effect_class: rtk_types::EffectClass::E1,
+                    compensation: None,
+                    dependencies: Default::default(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        team.carol
+            .endpoint
+            .coordinate(
+                space,
+                Coordinate::CancelWorkflow {
+                    workflow,
+                    request: open
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let ledger = BudgetId([74; 16]);
+    for member in [&team.alice, &team.carol] {
+        member
+            .endpoint
+            .monetary_budget(Budget::Create {
+                ledger,
+                mode: BudgetMode::Strict,
+                control: CredentialControl::Controlled,
+                ceiling: 10,
+                concurrency: 2,
+            })
+            .await
+            .unwrap();
+        member
+            .endpoint
+            .monetary_budget(Budget::Prices {
+                ledger,
+                prices: rtk_delivery::PriceTable {
+                    version: Generation(1),
+                    input_price: 1,
+                    output_price: 1,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    let cost = rtk_delivery::CostInput {
+        max_input: Some(10),
+        max_output: Some(1),
+        provider_output_cap: true,
+        tool_cost: Some(0),
+    };
+    assert_eq!(
+        team.carol
+            .endpoint
+            .monetary_budget(Budget::Reserve {
+                ledger,
+                space,
+                request: open,
+                input: cost
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        team.alice
+            .endpoint
+            .monetary_budget(Budget::Reserve {
+                ledger,
+                space,
+                request: open,
+                input: cost
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    let missing = BudgetId([75; 16]);
+    team.alice
+        .endpoint
+        .monetary_budget(Budget::Create {
+            ledger: missing,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 100,
+            concurrency: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        team.alice
+            .endpoint
+            .monetary_budget(Budget::Reserve {
+                ledger: missing,
+                space,
+                request: open,
+                input: cost
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetUnboundable
+    );
+    let capability = team.alice.endpoint.request_capability(space, "send".into(), DurationMs::from_hours(2)).await.unwrap();
+    let (id, child) = team.alice.endpoint.request(RequestSpec {
+        space, thread, op: "send".into(), args: Vec::new(), capability,
+        deadline: team.pki.now().saturating_add(DurationMs::from_hours(2)), parent: Some(open),
+        audience: Audience::ThreadSubscribers, wake: WakeLevel::None, wake_targets: Default::default(),
+    }).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap()).await;
+    // The original request records predate cancellation indexes. Upgrade must discover
+    // existing child edges before applying a parent cancellation (§14.4, §19).
+    let db = rusqlite::Connection::open(&team.alice.db).unwrap();
+    db.execute("DELETE FROM sdk_records WHERE kind IN ('cancellation-request','cancellation-child','cancellation-row-schema-v1')", []).unwrap();
+    drop(db);
+    let id = team
+        .alice
+        .endpoint
+        .safety_control(
+            space,
+            SafetyCommand::Cancel {
+                request: open,
+                cleanup: Vec::new(),
+                reason: "no executor started".into(),
+            },
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert_eq!(
+            member
+                .endpoint
+                .request_snapshot(space, open)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RequestState::OperationallyClosed
+        );
+    }
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert_eq!(member.endpoint.request_snapshot(space, child).await.unwrap().unwrap().state, RequestState::OperationallyClosed);
+    }
+    team.clock.advance(rtk_delivery::ACCEPTANCE_DEADLINE);
+    team.clock.advance(rtk_delivery::DISPUTE_WINDOW);
+    team.alice.endpoint.request_snapshot(space, child).await.unwrap();
+    let closed = team.alice.endpoint.request_snapshot(space, open).await.unwrap().unwrap();
+    assert_eq!((closed.state, closed.accepted), (RequestState::DisputeClosed, false));
+    let key = [space.as_bytes().as_slice(), open.as_bytes().as_slice()].concat();
+    let db = rusqlite::Connection::open(&team.alice.db).unwrap();
+    assert_eq!(db.query_row::<u32,_,_>("SELECT count(*) FROM sdk_records WHERE kind='cancellation-request' AND key=?1", [&key], |row| row.get(0)).unwrap(), 0);
+    assert_eq!(db.query_row::<u32,_,_>("SELECT count(*) FROM sdk_records WHERE kind='cancellation-request-retired' AND key=?1", [&key], |row| row.get(0)).unwrap(), 1);
+    drop(db);
     team.close().await;
 }

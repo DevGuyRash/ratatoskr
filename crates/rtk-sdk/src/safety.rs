@@ -1,5 +1,5 @@
 //! Persistent cancellation trees, cooperative interrupt reports and inherited constraints (PRD §14.4–14.9).
-//! Each transition is a sender-authenticated sealed control in the ordinary space order. A cancellation immediately closes the execution gate; operational closure waits for stopped/cleanup reports.
+//! Each transition is a sender-authenticated sealed control in the ordinary space order. A cancellation immediately closes the execution gate; operational closure follows a stopped report or proof that no handler started.
 use crate::endpoint::{Ctx, Endpoint};
 use crate::{Compose, OutboxId, Result, SdkError};
 use rtk_delivery::{CancellationTree, CooperativeInterrupt, SafetyCommand as Command, SafetyView};
@@ -14,8 +14,148 @@ pub(crate) const CONTROL: &str = "rtk-sdk.safety";
 const TREE: &str = "cancellation-tree";
 const CONSTRAINTS: &str = "request-constraints";
 const INTERRUPT: &str = "cooperative-interrupt";
-fn tree(ctx: &Ctx<'_>, space: SpaceId) -> Result<CancellationTree> {
-    Ok(ctx.tx.get(TREE, space.as_bytes())?.unwrap_or_default())
+const NODE: &str = "cancellation-request";
+const RETIRED: &str = "cancellation-request-retired";
+const CHILD: &str = "cancellation-child";
+type Node = (Option<RequestId>, Option<rtk_delivery::Cancellation>);
+fn migrate_tree(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    if tx.exists("cancellation-row-schema-v1", space.as_bytes())? { return Ok(()); }
+    if let Some(tree) = tx.get::<CancellationTree>(TREE, space.as_bytes())? {
+        for (id, parent, cancellation) in tree.rows() {
+            tx.put(
+                NODE,
+                &crate::request::key(space, id),
+                &(parent, cancellation.cloned()),
+            )?;
+            if let Some(parent) = parent {
+                tx.put(
+                    CHILD,
+                    &[crate::request::key(space, parent), id.as_bytes().to_vec()].concat(),
+                    &id,
+                )?;
+            }
+        }
+        tx.delete(TREE, space.as_bytes())?;
+    }
+    // Requests held before this projection existed still participate in cancellation
+    // propagation. Backfill every parent edge once, before serving any boundary (§19).
+    for (_, held) in tx.scan::<crate::request::RequestRecord>(crate::store::kind::REQUEST, space.as_bytes())? {
+        let id = held.request_id();
+        let key = crate::request::key(space, id);
+        if !tx.exists(NODE, &key)? && !tx.exists(RETIRED, &key)? {
+            tx.put(NODE, &key, &(held.header.statement.parent_request, Option::<rtk_delivery::Cancellation>::None))?;
+        }
+        if let Some(parent) = held.header.statement.parent_request {
+            tx.put(CHILD, &[crate::request::key(space, parent), id.as_bytes().to_vec()].concat(), &id)?;
+        }
+    }
+    tx.put("cancellation-row-schema-v1", space.as_bytes(), &())
+}
+fn node(tx: &crate::store::Tx<'_>, space: SpaceId, request: RequestId) -> Result<Node> {
+    migrate_tree(tx, space)?;
+    let key = crate::request::key(space, request);
+    if let Some(node) = tx.get(NODE, &key)?.or(tx.get(RETIRED, &key)?) {
+        return Ok(node);
+    }
+    let parent = if let Some(held) = crate::request::load(tx, space, request)? {
+        held.header.statement.parent_request
+    } else if let Some(reference) = tx.get::<MessageRef>(HEADER_INDEX, &key)? {
+        crate::receive::message(tx, space, reference.seq)?
+            .ok_or(Outcome::NotFound)?
+            .header
+            .statement
+            .parent_request
+    } else {
+        return Err(Outcome::NotFound.into());
+    };
+    tx.put(
+        NODE,
+        &key,
+        &(parent, Option::<rtk_delivery::Cancellation>::None),
+    )?;
+    if let Some(parent) = parent {
+        tx.put(
+            CHILD,
+            &[
+                crate::request::key(space, parent),
+                request.as_bytes().to_vec(),
+            ]
+            .concat(),
+            &request,
+        )?;
+    }
+    Ok((parent, None))
+}
+fn tree(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    descendants: bool,
+) -> Result<CancellationTree> {
+    let mut pending = vec![request];
+    let mut rows = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if rows.len() >= 65_536 || !seen.insert(id) {
+            return Err(Outcome::Malformed.into());
+        }
+        let (parent, cancellation) = node(ctx.tx, space, id)?;
+        rows.push((id, if id == request { None } else { parent }, cancellation));
+        if descendants {
+            pending.extend(
+                ctx.tx
+                    .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
+                    .into_iter()
+                    .map(|(_, child)| child),
+            );
+        }
+    }
+    Ok(CancellationTree::from_rows(rows)?)
+}
+fn store_tree(ctx: &Ctx<'_>, space: SpaceId, tree: &CancellationTree) -> Result<()> {
+    for (id, _, cancellation) in tree.rows() {
+        let old = node(ctx.tx, space, id)?;
+        let next = (old.0, cancellation.cloned());
+        if old != next {
+            ctx.tx.delete(RETIRED, &crate::request::key(space, id))?;
+            ctx.tx.put(NODE, &crate::request::key(space, id), &next)?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn retire(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    lifecycle: &rtk_delivery::RequestLifecycle,
+) -> Result<()> {
+    if !lifecycle.terminal() {
+        return Ok(());
+    }
+    migrate_tree(ctx.tx, space)?;
+    let id = lifecycle.id();
+    let key = crate::request::key(space, id);
+    if !ctx.tx.exists(NODE, &key)?
+        || !ctx
+            .tx
+            .scan_after::<RequestId>(CHILD, &key, None, 1)?
+            .is_empty()
+    {
+        return Ok(());
+    }
+    let mut tree = tree(ctx, space, id, false)?;
+    if tree.retire(lifecycle).is_err() {
+        return Ok(());
+    }
+    let old = node(ctx.tx, space, id)?;
+    ctx.tx.put(RETIRED, &key, &old)?;
+    ctx.tx.delete(NODE, &key)?;
+    if let Some(parent) = old.0 {
+        ctx.tx.delete(
+            CHILD,
+            &[crate::request::key(space, parent), id.as_bytes().to_vec()].concat(),
+        )?;
+    }
+    Ok(())
 }
 
 const HEADER_INDEX: &str = "request-header-index";
@@ -32,6 +172,7 @@ pub(crate) fn record_header(
     requester: PrincipalId,
 ) -> Result<()> {
     let h = &header.statement;
+    migrate_tree(ctx.tx, h.space)?;
     let key = crate::request::key(h.space, h.request_id);
     let reference = annotation.statement.message_ref();
     if let Some(previous) = ctx.tx.get::<MessageRef>(HEADER_INDEX, &key)? {
@@ -49,9 +190,28 @@ pub(crate) fn record_header(
     if ctx.tx.exists(CONSTRAINTS, &key)? {
         return Ok(());
     }
-    let mut tree = tree(ctx, h.space)?;
-    tree.add(h.request_id, h.parent_request)?;
-    ctx.tx.put(TREE, h.space.as_bytes(), &tree)?;
+    if let Some(parent) = h.parent_request {
+        tree(ctx, h.space, parent, false)?.check_boundary(parent)?;
+    }
+    if h.parent_request == Some(h.request_id) {
+        return Err(Outcome::CasConflict.into());
+    }
+    ctx.tx.put(
+        NODE,
+        &key,
+        &(h.parent_request, Option::<rtk_delivery::Cancellation>::None),
+    )?;
+    if let Some(parent) = h.parent_request {
+        ctx.tx.put(
+            CHILD,
+            &[
+                crate::request::key(h.space, parent),
+                h.request_id.as_bytes().to_vec(),
+            ]
+            .concat(),
+            &h.request_id,
+        )?;
+    }
     let record = crate::space::load(ctx.tx, h.space)?;
     let own = record
         .policy
@@ -145,13 +305,12 @@ pub(crate) fn constraints(
     Err(Outcome::PolicyDenied.into())
 }
 pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
-    let tree = tree(ctx, space)?;
     if crate::request::load(ctx.tx, space, request)?.is_some()
         || ctx
             .tx
             .exists(HEADER_INDEX, &crate::request::key(space, request))?
     {
-        tree.check_boundary(request)?;
+        tree(ctx, space, request, false)?.check_boundary(request)?;
     }
     Ok(())
 }
@@ -160,7 +319,8 @@ pub(crate) fn boundary_for_result(
     space: SpaceId,
     request: RequestId,
 ) -> Result<()> {
-    let tree: CancellationTree = tx.get(TREE, space.as_bytes())?.unwrap_or_default();
+    let (_, cancellation) = node(tx, space, request)?;
+    let tree = CancellationTree::from_rows(vec![(request, None, cancellation)])?;
     tree.check_boundary(request)?;
     Ok(())
 }
@@ -185,11 +345,15 @@ fn holder(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
+    sender: PrincipalId,
     device: DeviceId,
     generation: Generation,
     at: Timestamp,
 ) -> Result<()> {
     let held = crate::request::require(ctx.tx, space, request)?;
+    if held.claim.is_none() && generation == Generation(0) {
+        return requester(ctx, space, request, sender);
+    }
     if held.claim.is_none_or(|claim| {
         claim.device != device
             || claim.generation != generation
@@ -207,7 +371,23 @@ pub(crate) fn apply(
     command: Command,
     at: Timestamp,
 ) -> Result<()> {
-    let mut tree = tree(ctx, space)?;
+    let request = match &command {
+        Command::Cancel { request, .. }
+        | Command::AcknowledgeCancellation { request, .. }
+        | Command::Stopped { request, .. }
+        | Command::Cleanup { request, .. }
+        | Command::CleanedUp { request, .. } => Some(*request),
+        _ => None,
+    };
+    let mut tree = match request {
+        Some(request) => tree(
+            ctx,
+            space,
+            request,
+            matches!(&command, Command::Cancel { .. }),
+        )?,
+        None => CancellationTree::default(),
+    };
     match command {
         Command::Cancel {
             request,
@@ -227,16 +407,53 @@ pub(crate) fn apply(
             if tree.cancellation(request).is_some() {
                 return Ok(());
             }
-            let _ = tree.cancel(request, Ok(()))?;
+            let affected = tree.cancel(request, Ok(()))?;
             for step in cleanup {
                 tree.add_cleanup(request, step)?;
+            }
+            for id in affected {
+                let Some(held) = crate::request::load(ctx.tx, space, id)? else {
+                    continue;
+                };
+                if held.claim.is_some()
+                    || !crate::effect::unresolved_attempts(ctx, space, id)?.is_empty()
+                {
+                    continue;
+                }
+                let cancellation = tree.cancellation_mut(id).ok_or(Outcome::NotFound)?;
+                if cancellation.state() == rtk_delivery::CancellationState::Requested {
+                    cancellation.acknowledge()?;
+                    cancellation.stop()?;
+                    // With no executor and no cleanup, the four states can complete in
+                    // this same sequenced transaction. Real cleanup remains reportable.
+                    match cancellation.cleanup(at) {
+                        Ok(()) => {}
+                        Err(error)
+                            if matches!(
+                                error.outcome(),
+                                Outcome::PolicyDenied | Outcome::TimedOut
+                            ) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
+                if lifecycle.state() == rtk_delivery::RequestState::Submitted {
+                    lifecycle.apply(
+                        rtk_delivery::LifecycleEvent::OperationalClose {
+                            reason: rtk_delivery::CloseReason::Cancelled,
+                            at,
+                        },
+                        Ok(()),
+                    )?;
+                    crate::request_lifecycle::store(ctx, space, &lifecycle)?;
+                }
             }
         }
         Command::AcknowledgeCancellation {
             request,
             generation,
         } => {
-            holder(ctx, space, request, device, generation, at)?;
+            holder(ctx, space, request, sender, device, generation, at)?;
             tree.cancellation_mut(request)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?
                 .acknowledge()?;
@@ -245,7 +462,7 @@ pub(crate) fn apply(
             request,
             generation,
         } => {
-            holder(ctx, space, request, device, generation, at)?;
+            holder(ctx, space, request, sender, device, generation, at)?;
             let unknown = crate::effect::unresolved_attempts(ctx, space, request)?;
             let cancellation = tree
                 .cancellation_mut(request)
@@ -275,12 +492,12 @@ pub(crate) fn apply(
             step,
             generation,
         } => {
-            holder(ctx, space, request, device, generation, at)?;
+            holder(ctx, space, request, sender, device, generation, at)?;
             let completion = tree
                 .cancellation_mut(request)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?
                 .complete_cleanup(step, at);
-            ctx.tx.put(TREE, space.as_bytes(), &tree)?;
+            store_tree(ctx, space, &tree)?;
             // A late report is retained as evidence; the final cleanup operation returns timed-out.
             if let Err(error) = completion
                 && error.outcome() != Outcome::TimedOut
@@ -292,7 +509,7 @@ pub(crate) fn apply(
             request,
             generation,
         } => {
-            holder(ctx, space, request, device, generation, at)?;
+            holder(ctx, space, request, sender, device, generation, at)?;
             tree.cancellation_mut(request)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?
                 .cleanup(at)?;
@@ -316,7 +533,7 @@ pub(crate) fn apply(
             ctx.tx.put(INTERRUPT, &key, &held)?;
         }
     }
-    ctx.tx.put(TREE, space.as_bytes(), &tree)
+    store_tree(ctx, space, &tree)
 }
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
@@ -441,7 +658,7 @@ impl Endpoint {
         request: RequestId,
     ) -> Result<Option<SafetyView>> {
         self.run(move |ctx| {
-            Ok(tree(ctx, space)?
+            Ok(tree(ctx, space, request, false)?
                 .cancellation(request)
                 .cloned()
                 .map(SafetyView::Cancellation))
@@ -540,7 +757,7 @@ pub(crate) fn apply_force_close(
     {
         return Ok(());
     }
-    let mut tree = tree(ctx, space)?;
+    let mut tree = tree(ctx, space, report.request, true)?;
     if tree.cancellation(report.request).is_none() {
         tree.cancel(report.request, Ok(()))?;
     }
@@ -550,7 +767,7 @@ pub(crate) fn apply_force_close(
     if cancellation.force_close_record().is_none() {
         cancellation.force_close(Ok(()), report.at)?;
     }
-    ctx.tx.put(TREE, space.as_bytes(), &tree)?;
+    store_tree(ctx, space, &tree)?;
     ctx.tx.put(
         "force-close-report",
         &crate::request::key(space, report.request),
@@ -600,7 +817,7 @@ impl Endpoint {
                 {
                     return Ok(prior);
                 }
-                let mut cancellation = tree(ctx, space)?
+                let mut cancellation = tree(ctx, space, request, false)?
                     .cancellation(request)
                     .cloned()
                     .unwrap_or_else(|| rtk_delivery::Cancellation::new(request, Vec::new()));
