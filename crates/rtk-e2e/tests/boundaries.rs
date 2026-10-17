@@ -777,6 +777,57 @@ async fn transformed_echo(backend: common::Backend) {
         "only the echo request reached the API"
     );
     secret::scan_endpoint(&scanner, endpoint_pid);
+    // R5: the API returns the credential as a response header's name. Custody drops that header
+    // before the response reaches the endpoint's gate or the tool, which prints every header.
+    let tool = "curl --fail --silent --show-error --dump-header - -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource/named\"; printf '\\nNAMED\\n'; sleep 3";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (finished, stopped) = tokio::sync::oneshot::channel();
+    let request = async {
+        let response = fixture.daemon.cli(&arguments, None).await;
+        let _ = finished.send(());
+        response
+    };
+    let observer = async {
+        tokio::select! {
+            _ = stopped => false,
+            observed = tokio::time::timeout(support::WAIT, async {
+                while fixture.api.authorized() < 3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                // The response has crossed to the tool by now; the tool still runs.
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                secret::scan_endpoint(&scanner, endpoint_pid);
+            }) => observed.is_ok(),
+        }
+    };
+    let ((status, response), observed) = tokio::join!(request, observer);
+    assert!(status.success(), "header-name run: {response}");
+    assert!(observed, "the endpoint was scanned while the tool ran");
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    assert!(
+        run.output.contains("named") && run.output.contains("NAMED"),
+        "tool output: {}",
+        run.output
+    );
+    assert!(
+        !run.output.contains(&handle.to_string()),
+        "the header never reached the tool: {}",
+        run.output
+    );
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    assert_eq!(fixture.api.authorized(), 3);
+    secret::scan_endpoint(&scanner, endpoint_pid);
     fixture.stop().await;
     let mut files = 0;
     scan_files(&scanner, fixture.daemon.state.path(), &mut files);

@@ -2067,6 +2067,58 @@ async fn reflected_candidates_leave_a_tier_l_response_only_as_a_whole() {
     }
 }
 
+/// R5 (§17.5: the endpoint never receives a secret value; §7.11: responses are scanned for the
+/// value and its common encodings): a destination returns the credential as a response header
+/// name. The header is dropped before the response leaves custody and the echo is recorded; the
+/// gate and the tool receive the rest of the response, and nothing carrying the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_response_header_named_by_the_value_never_leaves_custody() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    let fake = Fake::start(&ca, {
+        let name: &'static str = Box::leak(value.clone().into_boxed_str());
+        move |_| {
+            Reply::Raw(
+                200,
+                vec![(name, "1".to_owned()), ("x-kept", "yes".to_owned())],
+                b"ok".to_vec(),
+            )
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut session =
+        LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
+    let (status, headers, body) = session.respond(&fake.origin, "/resource").await;
+    assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
+    assert!(headers.contains(&("x-kept".to_owned(), "yes".to_owned())));
+    assert!(!headers.iter().any(|(name, _)| name.contains(&value)));
+    let (released, echo) = session.released();
+    assert!(echo, "recorded as an echo");
+    assert!(
+        released
+            .headers
+            .contains(&("x-kept".to_owned(), "yes".to_owned()))
+    );
+    assert!(
+        !released
+            .headers
+            .iter()
+            .any(|(name, _)| name.contains(&value))
+    );
+    for answer in session.answers.lock().unwrap().iter() {
+        no_value(answer, value.as_bytes());
+    }
+    session.tasks.shutdown().await;
+}
+
 /// §7.11 scrubbing for a structured credential: an AWS re-signing session's tool output is
 /// scanned for the secret-access key and the session token on their own (and their encodings),
 /// as the adapter scrubs its own responses, not only for the stored triple.

@@ -32,6 +32,7 @@ impl CredentialApi {
         let router = Router::new()
             .route("/resource", get(resource))
             .route("/resource/echo", get(echo))
+            .route("/resource/named", get(named))
             .route("/resource/reflect", get(reflect))
             .route("/examplebucket/{key}", get(s3_object))
             .route("/v1/orders", post(create_order))
@@ -233,6 +234,22 @@ fn presented(state: &ApiState, headers: &HeaderMap) -> bool {
     };
     counter.fetch_add(1, Ordering::SeqCst);
     presented
+}
+
+/// A destination that returns the credential as the name of a response header, when it is a
+/// valid header name.
+async fn named(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap, &'static str) {
+    let mut named = HeaderMap::new();
+    if !presented(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, named, "credential-refused");
+    }
+    if let Ok(name) = axum::http::HeaderName::from_bytes(&state.expected) {
+        named.insert(name, axum::http::HeaderValue::from_static("1"));
+    }
+    (StatusCode::OK, named, "named")
 }
 
 /// A destination that reflects the request's `c` query verbatim and never reads the

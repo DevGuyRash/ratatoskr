@@ -264,11 +264,11 @@ fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<V
 }
 
 /// The response a contained use releases toward the agent (§7.11 step 7, scrubbing), with
-/// whether it held the value: its header values and body are checked. Against a Tier L value
-/// (`whole`) the check is one comparison whose result shows only as a whole: a response holding
-/// the value or an encoding of it anywhere is replaced by the handle as a whole, keeping only its
-/// status, so where it matched, and which candidate, never shows (§7.11 Tier L). Otherwise every
-/// match is replaced by the handle.
+/// whether it held the value: its header names, header values and body are all checked. Against
+/// a Tier L value (`whole`) the check is one comparison whose result shows only as a whole: a
+/// response holding the value or an encoding of it anywhere is replaced by the handle as a whole,
+/// keeping only its status, so where it matched, and which candidate, never shows (§7.11 Tier
+/// L). Otherwise a header named by it is dropped and every other match is replaced by the handle.
 fn released(
     scrubber: &crate::scrub::Scrubber,
     whole: bool,
@@ -293,9 +293,9 @@ fn released(
         .collect();
     if whole {
         let found = scrubber.found(&response.body)
-            || headers
-                .iter()
-                .any(|(_, value)| scrubber.found(value.as_bytes()));
+            || headers.iter().any(|(name, value)| {
+                scrubber.found(name.as_str().as_bytes()) || scrubber.found(value.as_bytes())
+            });
         if found {
             return Ok((
                 HttpOutput {
@@ -331,6 +331,10 @@ fn released(
         body: Vec::new(),
     };
     for (name, value) in headers {
+        if scrubber.found(name.as_str().as_bytes()) {
+            echo = true;
+            continue;
+        }
         let (clean, found) = scrubber.scrub(value.as_bytes(), handle.as_bytes());
         echo |= found;
         output.headers.push((
