@@ -140,11 +140,6 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let record = crate::space::load(ctx.tx, space)?;
-            if !host_parties.is_empty()
-                && record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
             let mut host = record.policy.labels.host_parties.clone();
             host.extend(host_parties.iter().cloned());
             if destinations.iter().any(|d|d.placement.host_operated(&host)) { crate::space::host_export_gate(ctx,&record)?; }

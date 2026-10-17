@@ -307,6 +307,39 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
+    let known_host: OperatingParty = "known broker operator".parse().unwrap();
+    let host_parties = BTreeSet::from([known_host.clone()]);
+    let mut gateway = rtk_labels::inventory::Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "independent gateway".into(),
+        kind: rtk_labels::inventory::DestinationKind::Gateway,
+        placement: rtk_labels::inventory::Placement::Service {
+            operator: Some("independent gateway operator".parse().unwrap()),
+            infrastructure: Some("independent gateway account".parse().unwrap()),
+        },
+    };
+    gateway.id = gateway.expected_id().unwrap();
+    let declaration = alice
+        .endpoint
+        .publish_gateway_inventory(team, vec![gateway.clone()], host_parties.clone())
+        .await
+        .unwrap();
+    client.wait_accepted(declaration, WAIT).await.unwrap();
+    gateway.placement = rtk_labels::inventory::Placement::Service {
+        operator: Some(known_host),
+        infrastructure: None,
+    };
+    gateway.id = gateway.expected_id().unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .publish_gateway_inventory(team, vec![gateway], host_parties)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "known host identities do not block an independent service, while actual host placement remains forbidden"
+    );
     assert_eq!(
         alice
             .endpoint
