@@ -657,7 +657,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
         .uri(format!("/v1/imports/{}", plan.request))
         .header("host", "localhost")
         .header("authorization", token.as_str())
-        .body(Full::new(bytes::Bytes::copy_from_slice(&*value)))
+        .body(Full::new(bytes::Bytes::copy_from_slice(&value)))
         .unwrap();
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
