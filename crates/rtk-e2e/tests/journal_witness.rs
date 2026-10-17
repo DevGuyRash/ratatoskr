@@ -501,7 +501,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         "a log behind its retained anchor must refuse startup"
     );
     let db = rusqlite::Connection::open(&log_path).unwrap();
-    for (origin, position, leaf) in rows {
+    for (origin, position, leaf) in &rows {
         db.execute(
             "INSERT OR IGNORE INTO kt_leaf(origin,position,leaf) VALUES(?1,?2,?3)",
             rusqlite::params![origin, position, leaf],
@@ -516,7 +516,21 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     migrated.running.checkpoint_journals().await.unwrap();
     migrated.stop().await;
     assert!(log_path.exists());
-    assert_eq!(leaves(), before);
+    // Startup can publish new fence generations. Migration must preserve every prior
+    // indexed leaf exactly, while allowing those legitimate extensions (PRD §19, C3).
+    assert!(leaves() >= i64::try_from(rows.len()).unwrap());
+    let migrated_log = rusqlite::Connection::open(&log_path).unwrap();
+    for (origin, position, leaf) in &rows {
+        let actual: Vec<u8> = migrated_log
+            .query_row(
+                "SELECT leaf FROM kt_leaf WHERE origin=?1 AND position=?2",
+                rusqlite::params![origin, position],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(&actual, leaf, "migration preserves the prior log prefix");
+    }
+    drop(migrated_log);
     let retained = std::fs::read(&configuration.retained_heads).unwrap();
     let audit_anchor =
         std::fs::read(configuration.retained_heads.with_extension("audit.rce")).unwrap();
