@@ -203,6 +203,48 @@ async fn authenticated_log_forks_stop_the_common_effect_and_secret_gate() {
     );
 }
 #[tokio::test]
+async fn a_conflicting_direct_observation_contradicts_even_without_a_witness_quorum() {
+    let pki = system_pki();
+    let mut alice = Member::enroll(&pki, 19007, PrincipalKind::Human).await;
+    let old = alice.facts.kt[0].checkpoint.clone();
+    let current = pki.kt(alice
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement);
+    let conflict = CheckpointNote::sign(
+        rtk_kt::LogHead {
+            root: [99; 32],
+            ..current.checkpoint.head().clone()
+        },
+        &TransparencySigningKey::from_seed("sdk-kt-log", NoteRole::Log, &[101; 32]).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(conflict.head().root, current.checkpoint.head().root);
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency_with_prefixes(
+                current.checkpoint,
+                pki.kt_consistency(old.head()),
+                current.lookup,
+                vec![("w1".into(), conflict, vec![])],
+            )
+            .await
+            .unwrap()
+            .state,
+        MonitorState::Contradicted
+    );
+    alice.reopen(&pki).await;
+    assert_eq!(
+        alice.endpoint.transparency_status().await.unwrap().state,
+        MonitorState::Contradicted
+    );
+}
+
+#[tokio::test]
 async fn a_larger_head_requires_consistency_with_the_retained_admission_head() {
     let pki = system_pki();
     let alice = Member::enroll(&pki, 19004, PrincipalKind::Human).await;
