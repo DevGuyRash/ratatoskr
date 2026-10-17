@@ -1,7 +1,7 @@
 //! Sealed coordination commands and public projections for PRD §6.6, §6.13 and §10.1.
 //! Services authenticate the sender, sequence commands and persist the existing decision machines in the same transaction as the message.
-use crate::{CommitRevealRound, DeliveryEntry, RegisterHistory, Workflow, WorkflowStep};
-use rtk_types::{Generation, MessageRef, Outcome, PrincipalId, RequestId, Timestamp};
+use crate::{CommitRevealRound, RegisterHistory, Workflow, WorkflowStep};
+use rtk_types::{Generation, Outcome, PrincipalId, RequestId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -63,9 +63,4 @@ pub enum CoordinationView {
         withheld: BTreeSet<PrincipalId>,
     },
     Workflow(Workflow),
-    Handling(DeliveryEntry),
-    Waiting {
-        message: MessageRef,
-        ready: bool,
-    },
 }

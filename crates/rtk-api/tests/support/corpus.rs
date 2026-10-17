@@ -22,9 +22,14 @@ pub fn responses() -> BTreeMap<String, Value> {
         (
             "coordination.get",
             json!(
-                Rce::new(&rtk_delivery::CoordinationView::Waiting {
-                    message: example_message(),
-                    ready: true
+                Rce::new(&rtk_delivery::CoordinationView::Round {
+                    round: rtk_delivery::CommitRevealRound::new(
+                        [rtk_types::PrincipalId::from_bytes([0; 16])].into(),
+                        rtk_types::Timestamp::from_millis(1000),
+                        rtk_types::Timestamp::from_millis(2000),
+                    )
+                    .unwrap(),
+                    withheld: Default::default(),
                 })
                 .unwrap()
             ),
