@@ -589,11 +589,12 @@
         "running": [
           "endpoint",
           "custodian"
-        ]
+        ],
+        "retirement_overdue": false
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.status/2"
+    "schema": "cli.json.daemon.status/3"
   },
   "daemon.stop": {
     "operation": "daemon.stop",
@@ -719,7 +720,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/2"
+    "schema": "cli.json.dm/3"
   },
   "enroll": {
     "operation": "enroll",
@@ -6771,7 +6772,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.evidence/3"
+    "schema": "cli.json.evidence/4"
   },
   "explain": {
     "operation": "explain",
@@ -6946,7 +6947,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.explain/4"
+    "schema": "cli.json.explain/5"
   },
   "gateway.start": {
     "operation": "gateway.start",
@@ -8393,7 +8394,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.create/3"
+    "schema": "cli.json.space.create/4"
   },
   "space.fork": {
     "operation": "space.fork",
@@ -8412,7 +8413,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.fork/3"
+    "schema": "cli.json.space.fork/4"
   },
   "space.get": {
     "operation": "space.get",
@@ -8431,7 +8432,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.get/2"
+    "schema": "cli.json.space.get/3"
   },
   "space.invite": {
     "operation": "space.invite",
@@ -8487,7 +8488,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.list/2"
+    "schema": "cli.json.space.list/3"
   },
   "space.policy.set_envelope": {
     "operation": "space.policy.set_envelope",
@@ -8528,7 +8529,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.update/3"
+    "schema": "cli.json.space.update/4"
   },
   "state.history": {
     "operation": "state.history",
@@ -8625,7 +8626,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.template.apply/3"
+    "schema": "cli.json.template.apply/4"
   },
   "template.get": {
     "operation": "template.get",
@@ -8738,7 +8739,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.up/2"
+    "schema": "cli.json.up/3"
   },
   "webhook.get": {
     "operation": "webhook.get",
