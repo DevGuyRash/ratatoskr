@@ -233,16 +233,52 @@ fn store_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<(&'static str, Vec<
     })
 }
 
-fn records(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<BindingRecord>> {
+/// The bindings of `principal` stored here that still verify, with their IDs and records, in
+/// the order they were installed. Each is verified against all the others that verify,
+/// whichever was stored first: a binding authorized through a controller key's own binding
+/// needs that binding, and two installed in one settle share their installation time.
+fn verified(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+) -> Result<Vec<([u8; 32], BindingRecord, ExternalRoleBinding)>> {
     let (store, prefix) = store_of(ctx, principal)?;
-    let mut records: Vec<BindingRecord> = ctx
-        .tx
-        .scan::<BindingRecord>(store, &prefix)?
-        .into_iter()
-        .map(|(_, record)| record)
-        .collect();
-    records.sort_by_key(|record| record.installed_at);
-    Ok(records)
+    let mut waiting = Vec::new();
+    for (key, record) in ctx.tx.scan::<BindingRecord>(store, &prefix)? {
+        let id: [u8; 32] = key
+            .get(prefix.len()..)
+            .and_then(|id| id.try_into().ok())
+            .ok_or(SdkError::Invalid("binding id"))?;
+        waiting.push((id, record));
+    }
+    waiting.sort_by_key(|(id, record)| (record.installed_at, *id));
+    let mut verified = Vec::new();
+    let mut bindings = Vec::new();
+    // Until a pass verifies nothing more.
+    loop {
+        let before = verified.len();
+        let mut refused = Vec::new();
+        for (id, record) in std::mem::take(&mut waiting) {
+            match rebuild(principal, &record, &bindings, ctx.inner.webauthn()) {
+                Ok(binding) => {
+                    bindings.push(binding.clone());
+                    verified.push((id, record, binding));
+                }
+                Err(error) => refused.push((id, record, error)),
+            }
+        }
+        if verified.len() == before || refused.is_empty() {
+            for (_, _, error) in &refused {
+                tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(error), "a stored role binding no longer verifies");
+            }
+            break;
+        }
+        waiting = refused
+            .into_iter()
+            .map(|(id, record, _)| (id, record))
+            .collect();
+    }
+    verified.sort_by_key(|(id, record, _)| (record.installed_at, *id));
+    Ok(verified)
 }
 
 /// The role bindings of `principal` this endpoint can verify: its own principal's installed
@@ -250,16 +286,10 @@ fn records(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<BindingRecord>> 
 /// principal's journal. Any other principal's external controller keys verify only through
 /// bindings this endpoint holds, so without them its statements by external keys fail closed.
 pub(crate) fn live(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<ExternalRoleBinding>> {
-    let mut built = Vec::new();
-    for record in records(ctx, principal)? {
-        match rebuild(principal, &record, &built, ctx.inner.webauthn()) {
-            Ok(binding) => built.push(binding),
-            Err(error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding no longer verifies");
-            }
-        }
-    }
-    Ok(built)
+    Ok(verified(ctx, principal)?
+        .into_iter()
+        .map(|(_, _, binding)| binding)
+        .collect())
 }
 
 /// The journal positions of `principal`'s binding revocations recorded here: each was decided
@@ -613,24 +643,17 @@ pub(crate) fn is_bound(ctx: &Ctx<'_>, key: ControllerKeyId) -> Result<bool> {
     Ok(find(ctx, ctx.principal()?, key)?.is_some())
 }
 
-/// The installed binding of `principal`'s `key`, with its stored record.
+/// The latest installed binding of `principal`'s `key` that still verifies, with its stored
+/// record.
 fn find(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     key: ControllerKeyId,
 ) -> Result<Option<([u8; 32], BindingRecord, ExternalRoleBinding)>> {
-    let (store, prefix) = store_of(ctx, principal)?;
-    let mut earlier = Vec::new();
-    for (id, record) in ctx.tx.scan::<BindingRecord>(store, &prefix)? {
-        let binding = rebuild(principal, &record, &earlier, ctx.inner.webauthn())?;
+    for (id, record, binding) in verified(ctx, principal)?.into_iter().rev() {
         if binding.key().id()? == key {
-            let id: [u8; 32] = id
-                .get(prefix.len()..)
-                .and_then(|id| id.try_into().ok())
-                .ok_or(SdkError::Invalid("binding id"))?;
             return Ok(Some((id, record, binding)));
         }
-        earlier.push(binding);
     }
     Ok(None)
 }
