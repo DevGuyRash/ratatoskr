@@ -1135,7 +1135,7 @@ async fn ordinary_messages_do_not_append_full_label_history_snapshots() {
             .query_row(
                 "SELECT COUNT(*) FROM label_history WHERE space_id=?1",
                 [space.as_bytes()],
-                |r| r.get::<_, u64>(0),
+                |r| r.get::<_, i64>(0),
             )
             .unwrap()
     };
