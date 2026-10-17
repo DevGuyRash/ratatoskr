@@ -136,19 +136,32 @@ impl Scrubber {
             .dedup_by(|a, b| a.hex == b.hex && a.bytes.as_slice() == b.bytes.as_slice());
     }
 
-    /// The first byte of each encoding as it is matched written out (hexadecimal in lower
-    /// case): no encoding can start in a string without these bytes, `%` and `+`.
+    /// Whether `data` holds the value outside the exact occurrences of `opaque`, a session's
+    /// placeholder: random and public, it is never part of a match.
     #[cfg(feature = "egress-proxy")]
-    pub(crate) fn leading_bytes(&self) -> impl Iterator<Item = u8> + '_ {
-        self.patterns.iter().filter_map(|pattern| {
-            pattern.bytes.first().map(|b| {
-                if pattern.hex {
-                    b.to_ascii_lowercase()
-                } else {
-                    *b
-                }
-            })
-        })
+    pub(crate) fn found_outside(&self, data: &[u8], opaque: &[u8]) -> bool {
+        outside(data, opaque).any(|part| self.found(part))
+    }
+
+    /// [`Self::scrub`] outside the exact occurrences of `opaque`, which stay as they are.
+    #[cfg(feature = "egress-proxy")]
+    pub(crate) fn scrub_outside(
+        &self,
+        data: &[u8],
+        replacement: &[u8],
+        opaque: &[u8],
+    ) -> (Vec<u8>, bool) {
+        let mut out = Vec::with_capacity(data.len());
+        let mut found = false;
+        for (i, part) in outside(data, opaque).enumerate() {
+            if i > 0 {
+                out.extend_from_slice(opaque);
+            }
+            let (clean, matched) = self.scrub(part, replacement);
+            out.extend_from_slice(&clean);
+            found |= matched;
+        }
+        (out, found)
     }
 
     /// Whether `data` holds the value, or a component, in any encoding.
@@ -184,6 +197,29 @@ impl Scrubber {
         }
         (out, found)
     }
+}
+
+/// The parts of `data` between the exact, non-overlapping occurrences of `opaque`; all of
+/// `data` when `opaque` is empty.
+#[cfg(feature = "egress-proxy")]
+fn outside<'a>(data: &'a [u8], opaque: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+    let mut rest = Some(data);
+    std::iter::from_fn(move || {
+        let current = rest?;
+        let at = (!opaque.is_empty())
+            .then(|| current.windows(opaque.len()).position(|w| w == opaque))
+            .flatten();
+        match at {
+            Some(at) => {
+                rest = Some(&current[at + opaque.len()..]);
+                Some(&current[..at])
+            }
+            None => {
+                rest = None;
+                Some(current)
+            }
+        }
+    })
 }
 
 /// Whether `haystack` holds `value` in any scrubbed encoding.

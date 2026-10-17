@@ -1653,13 +1653,12 @@ async fn a_tier_l_typed_use_returns_its_projection_and_output() {
     assert_eq!(fake.seen().len(), 2);
 }
 
-/// A short value that is also the pinned origin's port, or that a random placeholder could
-/// contain, never makes the session refuse a request without it. Such a value is Tier L, so its
+/// A short value that is also the pinned origin's port, or that a placeholder could contain,
+/// never makes the session refuse a request without it. Such a value is Tier L, so its
 /// credential requests are not compared with it at all (§7.11 Tier L: every comparison would
 /// count against N_try): one carrying it reaches the pinned origin, which holds the credential,
-/// and the gate only as a digest. No session mints a placeholder that carries the value, and
-/// R3: a value spelled inside a fixed placeholder prefix (`rt`, `placeholder`) still mounts and
-/// completes a request.
+/// and the gate only as a digest. R3: a value spelled inside a fixed placeholder prefix (`rt`,
+/// `placeholder`) still mounts and completes a request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_short_value_refuses_only_requests_that_carry_it() {
     let env = Env::new();
@@ -1679,19 +1678,6 @@ async fn a_short_value_refuses_only_requests_that_carry_it() {
     let leaked = format!("/resource?pin={port}");
     assert_eq!(session.request(&fake.origin, &leaked).await, 200);
     assert_eq!(fake.seen().len(), 2);
-    // A two-character value a 32-digit hexadecimal placeholder would often contain.
-    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
-    import(&custodian, &creator, &p, b"7f", env.now()).await;
-    let key = Cell::register(&custodian, env.now())
-        .await
-        .key
-        .verifying_key();
-    for _ in 0..60 {
-        let proxy = output_session(&custodian, p.handle, &clause.name, key, p.expires)
-            .await
-            .unwrap();
-        assert!(!proxy.info().placeholder.contains("7f"));
-    }
     for value in [&b"rt"[..], b"placeholder"] {
         let (p, clause) =
             pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
@@ -1699,8 +1685,6 @@ async fn a_short_value_refuses_only_requests_that_carry_it() {
         let facts = grant(&creator, &p, &clause, env.now());
         let mut session =
             LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
-        let spelled = std::str::from_utf8(value).unwrap();
-        assert!(!session.info.placeholder.contains(spelled));
         assert_eq!(session.request(&fake.origin, "/resource").await, 200);
         session.tasks.shutdown().await;
     }
@@ -2119,10 +2103,14 @@ async fn a_response_header_named_by_the_value_never_leaves_custody() {
     session.tasks.shutdown().await;
 }
 
-/// R3 (§7.11: Tier L mediated injection names no minimum length): a one-byte value opens its
-/// session every time. The placeholder is spelled without the first character of any encoding of
-/// the value, so none of them can occur in it: for `r`, worked out by hand, neither `r`, its
-/// hexadecimal `72`, nor the base64 characters `c` (`cg==`) and `y` (`AABy`) its bits fix.
+/// R3 and B3 (§7.11: Tier L mediated injection names no minimum length; H is conditional on
+/// everything public): every printable one-byte value opens its sessions, and its placeholders
+/// tell nothing of it. They are drawn independently of the value: over 64 sessions each, those
+/// of `r` and of `p`, whose encodings begin with different characters (worked out by hand: `r`,
+/// `7`, `c`, `y` and `p`, `7`, `c`, `w`), both use every one of the 36 letters and digits. A
+/// placeholder that by chance contains an encoding of a short Tier L value (`zq`: `zq`, `7a71`,
+/// `en`, `px`, `6c`) is never part of a match: the tool's output carrying it comes back
+/// unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_one_byte_value_opens_every_session() {
     let env = Env::new();
@@ -2140,20 +2128,54 @@ async fn a_one_byte_value_opens_every_session() {
         let (p, clause) =
             pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
         import(&custodian, &creator, &p, &[value], env.now()).await;
-        let sessions = if value == b'r' { 128 } else { 2 };
+        let sessions = if matches!(value, b'r' | b'p') { 64 } else { 2 };
+        let mut spelled = BTreeSet::new();
         for _ in 0..sessions {
             let proxy = output_session(&custodian, p.handle, &clause.name, key, p.expires)
                 .await
                 .unwrap_or_else(|error| panic!("value {:?}: {error:?}", char::from(value)));
-            if value == b'r' {
-                let placeholder = &proxy.info().placeholder;
-                assert!(
-                    !placeholder.contains(['r', 'c', 'y']) && !placeholder.contains("72"),
-                    "{placeholder}"
-                );
-            }
+            spelled.extend(proxy.info().placeholder.chars());
+        }
+        if sessions == 64 {
+            assert_eq!(
+                spelled,
+                ('a'..='z').chain('0'..='9').collect(),
+                "value {:?}",
+                char::from(value)
+            );
         }
     }
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    import(&custodian, &creator, &p, b"zq", env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let encodings = ["zq", "7a71", "en", "px", "6c"];
+    let mut session = None;
+    for _ in 0..256 {
+        let opened = LiveSession::start(
+            &env,
+            &custodian,
+            1,
+            &p,
+            &clause,
+            Some(facts.clone()),
+            params(&[]),
+        )
+        .await;
+        if encodings
+            .iter()
+            .any(|encoding| opened.info.placeholder.contains(encoding))
+        {
+            session = Some(opened);
+            break;
+        }
+    }
+    let mut session = session.expect("a placeholder containing an encoding of `zq`");
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    let output = format!("CREDENTIAL={}\n", session.info.placeholder);
+    let collected = session.collector.collect(output.as_bytes()).await.unwrap();
+    assert_eq!(collected.output, output.into_bytes());
+    assert!(collected.echo.is_none());
+    session.tasks.shutdown().await;
 }
 
 /// §7.11 scrubbing for a structured credential: an AWS re-signing session's tool output is

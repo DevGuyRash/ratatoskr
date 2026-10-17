@@ -264,7 +264,8 @@ fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<V
 }
 
 /// The response a contained use releases toward the agent (§7.11 step 7, scrubbing), with
-/// whether it held the value: its header names, header values and body are all checked. Against
+/// whether it held the value: its header names, header values and body are all checked, never
+/// the session's placeholder in them. Against
 /// a Tier L value (`whole`) the check is one comparison whose result shows only as a whole: a
 /// response holding the value or an encoding of it anywhere is replaced by the handle as a whole,
 /// keeping only its status, so where it matched, and which candidate, never shows (§7.11 Tier
@@ -273,9 +274,11 @@ fn released(
     scrubber: &crate::scrub::Scrubber,
     whole: bool,
     handle: rtk_types::SecretHandleId,
+    placeholder: &str,
     response: &rtk_net::HttpResponse,
 ) -> Result<(HttpOutput, bool)> {
     let handle = handle.to_string();
+    let opaque = placeholder.as_bytes();
     let status = response.status.as_u16();
     let headers: Vec<_> = response
         .headers
@@ -292,9 +295,10 @@ fn released(
         })
         .collect();
     if whole {
-        let found = scrubber.found(&response.body)
+        let found = scrubber.found_outside(&response.body, opaque)
             || headers.iter().any(|(name, value)| {
-                scrubber.found(name.as_str().as_bytes()) || scrubber.found(value.as_bytes())
+                scrubber.found_outside(name.as_str().as_bytes(), opaque)
+                    || scrubber.found_outside(value.as_bytes(), opaque)
             });
         if found {
             return Ok((
@@ -331,18 +335,18 @@ fn released(
         body: Vec::new(),
     };
     for (name, value) in headers {
-        if scrubber.found(name.as_str().as_bytes()) {
+        if scrubber.found_outside(name.as_str().as_bytes(), opaque) {
             echo = true;
             continue;
         }
-        let (clean, found) = scrubber.scrub(value.as_bytes(), handle.as_bytes());
+        let (clean, found) = scrubber.scrub_outside(value.as_bytes(), handle.as_bytes(), opaque);
         echo |= found;
         output.headers.push((
             name.to_string(),
             String::from_utf8(clean).map_err(|_| outside())?,
         ));
     }
-    let (body, found) = scrubber.scrub(&response.body, handle.as_bytes());
+    let (body, found) = scrubber.scrub_outside(&response.body, handle.as_bytes(), opaque);
     output.body = body;
     Ok((output, echo || found))
 }
@@ -453,7 +457,13 @@ impl Custodian {
                     }
                 }
                 // Only the response the use releases is checked against the value.
-                let (output, echo) = released(&scrubber, whole, handle, &response)?;
+                let (output, echo) = released(
+                    &scrubber,
+                    whole,
+                    handle,
+                    &plan.request.placeholder,
+                    &response,
+                )?;
                 return Ok((rtk_codec::to_vec(&output)?, echo));
             }
             Err(Error::unknown("redirect limit"))

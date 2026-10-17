@@ -205,7 +205,10 @@ impl OutputCollector {
                 .custodian
                 .admit_comparison(session.handle, &session.use_name)
                 .await?;
-            if session.output_scrubber.found(&captured) {
+            if session
+                .output_scrubber
+                .found_outside(&captured, session.placeholder.as_bytes())
+            {
                 session
                     .withheld
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -227,9 +230,11 @@ impl OutputCollector {
             .custodian
             .admit_comparison(session.handle, &session.use_name)
             .await?;
-        let (output, echo) = session
-            .output_scrubber
-            .scrub(&captured, session.handle.to_string().as_bytes());
+        let (output, echo) = session.output_scrubber.scrub_outside(
+            &captured,
+            session.handle.to_string().as_bytes(),
+            session.placeholder.as_bytes(),
+        );
         if output.len() > 2 * limit {
             return Err(Error::new(Outcome::Overloaded, "scrubbed output bounds"));
         }
@@ -334,36 +339,28 @@ impl Custodian {
 
 /// Characters a placeholder is spelled with: lowercase letters and digits.
 const PLACEHOLDER_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-/// A placeholder's length: with at least ten usable characters, over 128 random bits.
+/// A placeholder's length: over 200 random bits.
 const PLACEHOLDER_LEN: usize = 40;
 
-/// A session's placeholder: random, and spelled without the first character of any encoding of
-/// the value or of a component of it, so that none of them can occur in it, however short the
-/// value. A request carrying the value is refused, and the placeholder rides in each of the
-/// tool's credential requests. Only a value whose encodings begin with all but nine of the
-/// letters and digits leaves too few characters, and opens no session.
-fn placeholder(custodian: &Custodian, scrubber: &crate::scrub::Scrubber) -> Result<String> {
-    let excluded: std::collections::BTreeSet<u8> = scrubber.leading_bytes().collect();
-    let alphabet: Vec<u8> = PLACEHOLDER_ALPHABET
-        .iter()
-        .copied()
-        .filter(|b| !excluded.contains(b))
-        .collect();
-    if alphabet.len() < 10 {
-        return Err(Error::denied("no placeholder distinct from the value"));
-    }
+/// A session's placeholder: random, and independent of the value, so it tells nothing of it
+/// however many sessions are opened. It may by chance contain an encoding of a short value:
+/// custody checks what the tool sends and releases around its exact occurrences, which are never
+/// part of a match.
+fn placeholder(custodian: &Custodian) -> String {
     // Rejection sampling keeps every character uniform over the alphabet.
-    let limit = 256 - 256 % alphabet.len();
+    let limit = 256 - 256 % PLACEHOLDER_ALPHABET.len();
     let mut placeholder = String::with_capacity(PLACEHOLDER_LEN);
     while placeholder.len() < PLACEHOLDER_LEN {
         for byte in custodian.random::<32>() {
             let byte = usize::from(byte);
             if byte < limit && placeholder.len() < PLACEHOLDER_LEN {
-                placeholder.push(char::from(alphabet[byte % alphabet.len()]));
+                placeholder.push(char::from(
+                    PLACEHOLDER_ALPHABET[byte % PLACEHOLDER_ALPHABET.len()],
+                ));
             }
         }
     }
-    Ok(placeholder)
+    placeholder
 }
 
 /// A custodian-owned proxy session. Dropping `serve` cancels its JoinSet and closes all client
@@ -536,7 +533,7 @@ impl EgressProxy {
             .await?;
         let kind = record.bundle.policy.evidence.kind;
         let output_scrubber = credential_scrubber(&value, kind, route)?;
-        let placeholder = placeholder(&custodian, &output_scrubber)?;
+        let placeholder = placeholder(&custodian);
         let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {
             address: listener
@@ -897,7 +894,7 @@ fn admitted(session: &Session, answer: &UseAnswer) {
 }
 
 /// Refuse what the tool sent if any of `fields` carries the value, a component of it or an
-/// encoding of either, recording the echo. The check is admitted before it is made (§7.11 Tier
+/// encoding of either, outside the session's placeholder, recording the echo. The check is admitted before it is made (§7.11 Tier
 /// L: one attempt against N_try and the rate for all of `fields`), so its result shows only
 /// within N_try and the rate, and only as a whole: a Tier L match ends the lineage's comparisons
 /// before the refusal shows.
@@ -906,9 +903,10 @@ async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> 
         .custodian
         .admit_comparison(session.handle, use_name)
         .await?;
+    let placeholder = session.placeholder.as_bytes();
     if fields
         .iter()
-        .any(|field| session.output_scrubber.found(field))
+        .any(|field| session.output_scrubber.found_outside(field, placeholder))
     {
         session
             .echoed
