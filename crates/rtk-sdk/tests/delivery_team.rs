@@ -2,12 +2,13 @@
 mod common;
 
 use common::{Member, Pki, SqliteBroker, WAIT, eventually, introduce, join};
-use rtk_delivery::{AcceptanceEvidence, RequestState, BudgetCommand as Budget, BudgetId, BudgetMode, CredentialControl, CoordinationCommand as Coordinate, SafetyCommand};
+use rtk_delivery::{
+    AcceptanceEvidence, BudgetCommand as Budget, BudgetId, BudgetMode,
+    CoordinationCommand as Coordinate, CredentialControl, RequestState, SafetyCommand,
+};
 use rtk_proto::{Audience, PrincipalKind, ResultStatus};
 use rtk_sdk::{BrokerClient, EffectRunner, RequestSpec, SpaceKind};
-use rtk_types::{
-    DurationMs, Generation, HasOutcome, Outcome, RequestId, Seq, SpaceId, WakeLevel,
-};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, Seq, SpaceId, WakeLevel};
 use std::sync::Arc;
 
 struct Team {
@@ -50,18 +51,32 @@ impl Team {
         join(&pki, &alice, &a, &bob, space).await;
         join(&pki, &alice, &a, &carol, space).await;
         let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
-        eventually(&bob.endpoint, || async { bob.endpoint.space_info(space).await.unwrap().epoch == epoch }).await;
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
         let changes = bob.endpoint.membership_changes(space).await.unwrap();
         if let Some(proposal) = changes.proposal {
-            let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY).unwrap().unwrap();
-            let confirmation = rtk_proto::Signed::sign(rtk_proto::CeremonyConfirmation {
-                proposal: proposal.id, class: rtk_proto::CeremonyClass::DestinationGrowth,
-                decision: rtk_proto::CeremonyDecision::Confirm,
-                rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
-                channel: rtk_proto::CeremonyChannel::SeparateDevice, device: bob.device,
-                confirmed_at: bob.endpoint.now(),
-            }, &key).unwrap();
-            bob.endpoint.acknowledge_membership(space, Some(confirmation)).await.unwrap();
+            let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap();
+            let confirmation = rtk_proto::Signed::sign(
+                rtk_proto::CeremonyConfirmation {
+                    proposal: proposal.id,
+                    class: rtk_proto::CeremonyClass::DestinationGrowth,
+                    decision: rtk_proto::CeremonyDecision::Confirm,
+                    rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
+                    channel: rtk_proto::CeremonyChannel::SeparateDevice,
+                    device: bob.device,
+                    confirmed_at: bob.endpoint.now(),
+                },
+                &key,
+            )
+            .unwrap();
+            bob.endpoint
+                .acknowledge_membership(space, Some(confirmation))
+                .await
+                .unwrap();
         }
 
         let id = alice
@@ -102,7 +117,9 @@ impl Team {
             through(member, self.space, seq).await;
         }
     }
-    async fn submit(&self) -> RequestId { self.submit_as(&self.alice, &self.a).await }
+    async fn submit(&self) -> RequestId {
+        self.submit_as(&self.alice, &self.a).await
+    }
     async fn submit_as(&self, author: &Member, client: &BrokerClient) -> RequestId {
         let thread = author
             .endpoint
@@ -110,8 +127,17 @@ impl Team {
             .await
             .unwrap()
             .main_thread;
-        let capability = self.alice.endpoint.grant_capability(self.space, author.endpoint.device_key(),
-            [rtk_policy::Right::new("send").unwrap()].into(), DurationMs::from_hours(2)).await.unwrap();
+        let capability = self
+            .alice
+            .endpoint
+            .grant_capability(
+                self.space,
+                author.endpoint.device_key(),
+                [rtk_policy::Right::new("send").unwrap()].into(),
+                DurationMs::from_hours(2),
+            )
+            .await
+            .unwrap();
         let (outbox, request) = author
             .endpoint
             .request(RequestSpec {
@@ -149,14 +175,49 @@ async fn through(member: &Member, space: SpaceId, seq: Seq) {
 async fn an_admin_executor_cannot_accept_work_without_the_requesters_nomination() {
     let team = Team::new(7770).await;
     let request = team.submit_as(&team.bob, &team.b).await;
-    EffectRunner::new(team.alice.endpoint.clone()).claim(&team.a, team.space, request, Generation(1)).await.unwrap();
-    let thread = team.alice.endpoint.space_info(team.space).await.unwrap().main_thread;
-    let id = team.alice.endpoint.send_result(team.space, thread, request, ResultStatus::Completed, Vec::new()).await.unwrap();
-    team.through(team.a.wait_accepted(id, WAIT).await.unwrap()).await;
-    let evidence = vec![AcceptanceEvidence::ArtifactHash([78;32])];
-    assert_eq!(team.alice.endpoint.accept_request(team.space, request, evidence.clone()).await.unwrap_err().outcome(), Outcome::PolicyDenied);
-    let id = team.bob.endpoint.accept_request(team.space, request, evidence).await.unwrap();
-    team.through(team.b.wait_accepted(id, WAIT).await.unwrap()).await;
+    EffectRunner::new(team.alice.endpoint.clone())
+        .claim(&team.a, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = team
+        .alice
+        .endpoint
+        .send_result(
+            team.space,
+            thread,
+            request,
+            ResultStatus::Completed,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let evidence = vec![AcceptanceEvidence::ArtifactHash([78; 32])];
+    assert_eq!(
+        team.alice
+            .endpoint
+            .accept_request(team.space, request, evidence.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = team
+        .bob
+        .endpoint
+        .accept_request(team.space, request, evidence)
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
     team.close().await;
 }
 
@@ -605,13 +666,31 @@ async fn bystanders_cannot_force_request_workflow_or_monetary_transitions() {
             .outcome(),
         Outcome::BudgetUnboundable
     );
-    let capability = team.alice.endpoint.request_capability(space, "send".into(), DurationMs::from_hours(2)).await.unwrap();
-    let (id, child) = team.alice.endpoint.request(RequestSpec {
-        space, thread, op: "send".into(), args: Vec::new(), capability,
-        deadline: team.pki.now().saturating_add(DurationMs::from_hours(2)), parent: Some(open),
-        audience: Audience::ThreadSubscribers, wake: WakeLevel::None, wake_targets: Default::default(),
-    }).await.unwrap();
-    team.through(team.a.wait_accepted(id, WAIT).await.unwrap()).await;
+    let capability = team
+        .alice
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_hours(2))
+        .await
+        .unwrap();
+    let (id, child) = team
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: team.pki.now().saturating_add(DurationMs::from_hours(2)),
+            parent: Some(open),
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
     // The original request records predate cancellation indexes. Upgrade must discover
     // existing child edges before applying a parent cancellation (§14.4, §19).
     let db = rusqlite::Connection::open(&team.alice.db).unwrap();
@@ -645,17 +724,55 @@ async fn bystanders_cannot_force_request_workflow_or_monetary_transitions() {
         );
     }
     for member in [&team.alice, &team.bob, &team.carol] {
-        assert_eq!(member.endpoint.request_snapshot(space, child).await.unwrap().unwrap().state, RequestState::OperationallyClosed);
+        assert_eq!(
+            member
+                .endpoint
+                .request_snapshot(space, child)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RequestState::OperationallyClosed
+        );
     }
     team.clock.advance(rtk_delivery::ACCEPTANCE_DEADLINE);
     team.clock.advance(rtk_delivery::DISPUTE_WINDOW);
-    team.alice.endpoint.request_snapshot(space, child).await.unwrap();
-    let closed = team.alice.endpoint.request_snapshot(space, open).await.unwrap().unwrap();
-    assert_eq!((closed.state, closed.accepted), (RequestState::DisputeClosed, false));
+    team.alice
+        .endpoint
+        .request_snapshot(space, child)
+        .await
+        .unwrap();
+    let closed = team
+        .alice
+        .endpoint
+        .request_snapshot(space, open)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (closed.state, closed.accepted),
+        (RequestState::DisputeClosed, false)
+    );
     let key = [space.as_bytes().as_slice(), open.as_bytes().as_slice()].concat();
     let db = rusqlite::Connection::open(&team.alice.db).unwrap();
-    assert_eq!(db.query_row::<u32,_,_>("SELECT count(*) FROM sdk_records WHERE kind='cancellation-request' AND key=?1", [&key], |row| row.get(0)).unwrap(), 0);
-    assert_eq!(db.query_row::<u32,_,_>("SELECT count(*) FROM sdk_records WHERE kind='cancellation-request-retired' AND key=?1", [&key], |row| row.get(0)).unwrap(), 1);
+    assert_eq!(
+        db.query_row::<u32, _, _>(
+            "SELECT count(*) FROM sdk_records WHERE kind='cancellation-request' AND key=?1",
+            [&key],
+            |row| row.get(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row::<u32, _, _>(
+            "SELECT count(*) FROM sdk_records WHERE kind='cancellation-request-retired' AND key=?1",
+            [&key],
+            |row| row.get(0)
+        )
+        .unwrap(),
+        1
+    );
     drop(db);
     team.close().await;
 }
