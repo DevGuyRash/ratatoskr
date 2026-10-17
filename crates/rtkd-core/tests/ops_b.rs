@@ -129,7 +129,29 @@ async fn pair_refusal_and_evidence_manifest_cross_the_local_api() {
     let Reply::Completed { result } = evidence.reply else {
         panic!("evidence must return the build manifest");
     };
-    assert!(result.manifest.configuration.contains("install = \"user\""));
+    let config = client
+        .call::<ops::ConfigGet>(&Empty {}, Duration::from_secs(15))
+        .await
+        .expect("configuration response");
+    let Reply::Completed { result: config } = config.reply else {
+        panic!("configuration must complete")
+    };
+    let digest = rtk_crypto::sha256(config.toml.as_bytes());
+    assert_eq!(
+        result.manifest.configuration,
+        format!(
+            "daemon-config-sha256:{}",
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        result.manifest.build_hash,
+        rtk_crypto::sha256(&std::fs::read("/proc/self/exe").unwrap())
+    );
     assert!(!result.manifest.capabilities.is_empty());
     assert!(result.manifest.signature.is_none());
 
