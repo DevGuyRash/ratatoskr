@@ -265,13 +265,23 @@ impl Custodian {
                 sender.eof().await.map_err(|_| Error::unknown("SSH EOF"))
             };
             let receive = async {
+                // Toward a Tier L release stderr is kept too, under the same bound.
+                let mut stderr = 0usize;
                 while let Some(message) = receiver.wait().await {
                     match message {
                         russh::ChannelMsg::Data { data } => {
+                            received.keep(&data);
                             if data.len() > 524288usize.saturating_sub(output.len()) {
                                 return Err(Error::unknown("SSH output bound"));
                             }
                             output.extend_from_slice(&data);
+                        }
+                        russh::ChannelMsg::ExtendedData { data, .. } if received.keeps() => {
+                            received.keep(&data);
+                            if data.len() > 524288usize.saturating_sub(stderr) {
+                                return Err(Error::unknown("SSH output bound"));
+                            }
+                            stderr += data.len();
                         }
                         russh::ChannelMsg::ExtendedData { .. } => {}
                         russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),

@@ -60,12 +60,14 @@ impl Custodian {
 
     /// Send one adapter-built request to the policy's pinned origin, placing the credential.
     /// A failure before the first byte is a definite failure; after it, `outcome-unknown`.
+    /// The reply, headers and all, is kept in `received` as it arrives (§7.11 Tier L).
     pub(crate) async fn send_http(
         &self,
         manifest: &AdapterManifest,
         destination: &Destination,
         plan: &HttpPlan,
         value: &SecretValue,
+        received: &crate::usepath::Received,
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
         let Destination::Origin {
             origin,
@@ -104,7 +106,10 @@ impl Custodian {
         };
         let progress = SendProgress::default();
         match network.send(request, limits, progress.clone()).await {
-            Ok(response) => Ok((response.status.as_u16(), response.body)),
+            Ok(response) => {
+                received.keep_reply(&response.headers, &response.body);
+                Ok((response.status.as_u16(), response.body))
+            }
             Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
                 Err(Error::new(e.outcome(), NOT_SENT))
             }

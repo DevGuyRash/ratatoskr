@@ -462,7 +462,7 @@ impl crate::Custodian {
         let owned = SecretValue::new(Zeroizing::new(value.expose().to_vec()));
         let http = self.compute(move || sign(plan, &owned)).await??;
         let (status, body) = self
-            .send_http(&aws_sigv4::MANIFEST, destination, &http, value)
+            .send_http(&aws_sigv4::MANIFEST, destination, &http, value, received)
             .await?;
         let (id, key, token) = credentials(value)?;
         let mut scrubber = crate::scrub::Scrubber::new(key);

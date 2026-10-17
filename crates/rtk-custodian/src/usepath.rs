@@ -1458,9 +1458,9 @@ impl Custodian {
                             &prepared.clause.destination,
                             http,
                             value,
+                            received,
                         )
                         .await?;
-                    received.keep(&body);
                     adapter.finish(
                         &input,
                         StepResult::Http {
@@ -1934,8 +1934,10 @@ pub(crate) enum Check {
 
 /// What a use's adapter receives from its destination (§7.11 step 7). Ordinarily it is
 /// scrubbed as it arrives, and any match noted. Toward a Tier L release ([`Check::Whole`])
-/// nothing is scrubbed: it is kept as received for the release's one check, so nothing shows
-/// of the value before that check, neither in a release nor in a failure.
+/// nothing is scrubbed: every reply is kept as it is received, before it is validated, parsed,
+/// reduced to the fields an adapter reads or followed by another request, for the release's
+/// one check, so nothing shows of the value before that check, neither in a release nor in a
+/// failure.
 pub(crate) struct Received {
     check: Check,
     kept: std::sync::Mutex<Vec<Zeroizing<Vec<u8>>>>,
@@ -1952,11 +1954,15 @@ impl Received {
         }
     }
 
-    /// `data` with every match of `scrubber` replaced by `replacement`, any match noted; toward
-    /// a Tier L release, `data` as received, kept for its check if it has one.
+    /// Whether what is received is kept for a Tier L release's whole check.
+    pub(crate) fn keeps(&self) -> bool {
+        self.check == Check::Whole
+    }
+
+    /// `data` with every match of `scrubber` replaced by `replacement`, any match noted. Toward
+    /// a Tier L release `data` as it is: what it came from was kept when it was received.
     pub(crate) fn scrub(&self, scrubber: &Scrubber, data: &[u8], replacement: &[u8]) -> Vec<u8> {
         if self.check != Check::Scrub {
-            self.keep(data);
             return data.to_vec();
         }
         let (clean, found) = scrubber.scrub(data, replacement);
@@ -1965,14 +1971,30 @@ impl Received {
         clean
     }
 
-    /// Keep `data` as received for a Tier L release's whole check; otherwise nothing.
+    /// Keep `data`, as received, for a Tier L release's whole check; otherwise nothing.
     pub(crate) fn keep(&self, data: &[u8]) {
-        if self.check == Check::Whole {
+        if self.keeps() {
             self.kept
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Zeroizing::new(data.to_vec()));
         }
+    }
+
+    /// Keep a reply's every header name and value and its body, as [`Self::keep`] does.
+    pub(crate) fn keep_reply(&self, headers: &::http::HeaderMap, body: &[u8]) {
+        for (name, value) in headers {
+            self.keep(name.as_str().as_bytes());
+            self.keep(value.as_bytes());
+        }
+        self.keep(body);
+    }
+
+    /// Everything kept.
+    pub(crate) fn into_kept(self) -> Vec<Zeroizing<Vec<u8>>> {
+        self.kept
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -2022,10 +2044,7 @@ fn released_projection(
         Check::Unchecked => return Ok(Release::Ready(output?, false)),
         Check::Whole => {}
     }
-    let mut checked = received
-        .kept
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut checked = received.into_kept();
     if let Ok(output) = &output {
         checked.push(Zeroizing::new(output.clone()));
     }

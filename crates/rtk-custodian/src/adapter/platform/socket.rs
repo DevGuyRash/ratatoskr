@@ -2,11 +2,17 @@ use super::*;
 use rtk_net::{Limits, SendProgress, WebSocket, WebSocketMessage};
 use serde_json::{Value, json};
 
+/// One queued event: the frame as it was received, then the event a use returns, or why the
+/// session ended.
+type Queued = (Vec<u8>, Result<Vec<u8>>);
+
 pub(super) struct Session {
-    events: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    events: tokio::sync::mpsc::Receiver<Queued>,
     acknowledgments: tokio::sync::mpsc::Sender<String>,
-    pending: Option<(String, Vec<u8>)>,
-    delivered: Option<(Cursor, Vec<u8>)>,
+    /// A Slack event awaiting acknowledgment: its envelope, event and frame.
+    pending: Option<(String, Vec<u8>, Vec<u8>)>,
+    /// The last Discord event delivered: its cursor, event and frame.
+    delivered: Option<(Cursor, Vec<u8>, Vec<u8>)>,
     tasks: tokio::task::JoinSet<()>,
 }
 impl Session {
@@ -32,23 +38,23 @@ async fn send(socket: &mut WebSocket, value: &Value) -> Result<()> {
         .await?;
     Ok(())
 }
-async fn receive(socket: &mut WebSocket) -> Result<Value> {
+/// The next data frame as it was received, and what it says.
+async fn receive(socket: &mut WebSocket) -> Result<(Vec<u8>, Result<Value>)> {
     for _ in 0..16 {
-        match socket.receive().await? {
-            Some(WebSocketMessage::Text(s)) => {
-                return serde_json::from_str(&s).map_err(|_| fixed_error());
-            }
-            Some(WebSocketMessage::Binary(s)) => {
-                return serde_json::from_slice(&s).map_err(|_| fixed_error());
-            }
+        let frame = match socket.receive().await? {
+            Some(WebSocketMessage::Text(s)) => s.as_bytes().to_vec(),
+            Some(WebSocketMessage::Binary(s)) => s.to_vec(),
             Some(WebSocketMessage::Ping(bytes)) => {
                 socket
                     .send(WebSocketMessage::Pong(bytes), SendProgress::default())
-                    .await?
+                    .await?;
+                continue;
             }
-            Some(WebSocketMessage::Pong(_)) => {}
+            Some(WebSocketMessage::Pong(_)) => continue,
             _ => return Err(fixed_error()),
-        }
+        };
+        let parsed = serde_json::from_slice(&frame).map_err(|_| fixed_error());
+        return Ok((frame, parsed));
     }
     Err(fixed_error())
 }
@@ -59,6 +65,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
         session: Option<super::Session>,
     ) -> Result<(super::Session, Vec<u8>)> {
         let Request::Socket {
@@ -71,7 +78,7 @@ impl Custodian {
         let session = match session {
             Some(super::Session::Socket(s))
                 if plan.platform == "discord"
-                    && s.delivered.as_ref().is_some_and(|(last, _)| {
+                    && s.delivered.as_ref().is_some_and(|(last, _, _)| {
                         resume.as_ref().is_some_and(|cursor| {
                             cursor.session != last.session || cursor.sequence < last.sequence
                         })
@@ -84,17 +91,22 @@ impl Custodian {
         };
         let mut session = match session {
             Some(super::Session::Socket(s)) => s,
-            _ => self.socket_open(plan, dest, value, resume.as_ref()).await?,
+            _ => {
+                self.socket_open(plan, dest, value, received, resume.as_ref())
+                    .await?
+            }
         };
         if plan.platform == "discord"
             && resume.is_none()
-            && let Some((_, body)) = &session.delivered
+            && let Some((_, body, frame)) = &session.delivered
         {
+            received.keep(frame);
             let body = body.clone();
             return Ok((super::Session::Socket(session), body));
         }
-        if let Some((id, body)) = &session.pending {
+        if let Some((id, body, frame)) = &session.pending {
             if acknowledge.as_ref() != Some(id) {
+                received.keep(frame);
                 let body = body.clone();
                 return Ok((super::Session::Socket(session), body));
             }
@@ -104,13 +116,17 @@ impl Custodian {
                 .map_err(|_| fixed_error())?;
             session.pending = None;
         }
-        let body =
+        let (frame, body) =
             match tokio::time::timeout(std::time::Duration::from_secs(15), session.events.recv())
                 .await
             {
-                Ok(Some(body)) => body?,
+                Ok(Some((frame, body))) => {
+                    // The frame is kept as it arrived, before the event is read (§7.11 Tier L).
+                    received.keep(&frame);
+                    (frame, body?)
+                }
                 Ok(None) => return Err(fixed_error()),
-                Err(_) => NO_EVENT.to_vec(),
+                Err(_) => (Vec::new(), NO_EVENT.to_vec()),
             };
         if body.as_slice() == NO_EVENT {
             return Ok((super::Session::Socket(session), body));
@@ -121,13 +137,13 @@ impl Custodian {
                 .get("acknowledge")
                 .and_then(Value::as_str)
                 .ok_or_else(fixed_error)?;
-            session.pending = Some((id.into(), body.clone()));
+            session.pending = Some((id.into(), body.clone(), frame));
         } else {
             let json: Value = serde_json::from_slice(&body).map_err(|_| fixed_error())?;
             let cursor =
                 serde_json::from_value(json.get("cursor").cloned().ok_or_else(fixed_error)?)
                     .map_err(|_| fixed_error())?;
-            session.delivered = Some((cursor, body.clone()));
+            session.delivered = Some((cursor, body.clone(), frame));
         }
         Ok((super::Session::Socket(session), body))
     }
@@ -136,6 +152,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
         resume: Option<&Cursor>,
     ) -> Result<Session> {
         let gateway = rtk_net::Destination::parse(&plan.gateway)?;
@@ -148,6 +165,7 @@ impl Custodian {
                     plan,
                     dest,
                     value,
+                    received,
                     "POST",
                     "/api/apps.connections.open",
                     "application/x-www-form-urlencoded",
@@ -190,7 +208,9 @@ impl Custodian {
             .await?;
         let mut heartbeat = None;
         if plan.platform == "discord" {
-            let hello = receive(&mut socket).await?;
+            let (frame, hello) = receive(&mut socket).await?;
+            received.keep(&frame);
+            let hello = hello?;
             if hello.get("op").and_then(Value::as_u64) != Some(10) {
                 return Err(fixed_error());
             }
@@ -246,8 +266,12 @@ impl Custodian {
                 heartbeat,
                 awaiting_heartbeat: false,
             };
-            if let Err(error) = drive(connected, slack, &events_tx, acknowledgments_rx).await {
-                let _ = events_tx.try_send(Err(error));
+            // The frame being read when the session failed goes with the failure.
+            let mut frame = Vec::new();
+            if let Err(error) =
+                drive(connected, slack, &events_tx, acknowledgments_rx, &mut frame).await
+            {
+                let _ = events_tx.try_send((frame, Err(error)));
             }
         });
         Ok(Session {
@@ -266,8 +290,9 @@ impl Custodian {
 async fn drive(
     mut state: Connected,
     slack: bool,
-    events: &tokio::sync::mpsc::Sender<Result<Vec<u8>>>,
+    events: &tokio::sync::mpsc::Sender<Queued>,
     mut acks: tokio::sync::mpsc::Receiver<String>,
+    frame: &mut Vec<u8>,
 ) -> Result<()> {
     let mut outstanding = std::collections::BTreeSet::new();
     loop {
@@ -278,7 +303,11 @@ async fn drive(
                 send(&mut state.socket,&json!({"envelope_id":id})).await?;
                 continue;
             }
-            event=receive(&mut state.socket) => event?,
+            event=receive(&mut state.socket) => {
+                let (received, parsed) = event?;
+                *frame = received;
+                parsed?
+            }
             _=async {match &mut state.heartbeat {Some(tick)=>{tick.tick().await;},None=>std::future::pending::<()>().await}} => {
                 if state.awaiting_heartbeat {return Err(fixed_error());}
                 send(&mut state.socket,&json!({"op":1,"d":state.cursor.as_ref().map(|c|c.sequence)})).await?;
@@ -355,7 +384,7 @@ async fn drive(
             }
         };
         events
-            .try_send(Ok(body))
+            .try_send((std::mem::take(frame), Ok(body)))
             .map_err(|_| Error::from(Outcome::Overloaded))?;
     }
 }

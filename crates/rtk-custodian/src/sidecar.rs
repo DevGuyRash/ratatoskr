@@ -270,8 +270,8 @@ fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<V
 /// holding the value or an encoding of it anywhere is replaced as a whole by the handle, keeping
 /// only its status, so where it matched, and which candidate, never shows (§7.11 Tier L); a
 /// header that cannot be released fails the use only there, and a match replaces that failure
-/// too. Otherwise a header named by it is dropped and every other match is replaced by the
-/// handle.
+/// too. What that check reads, every reply of the use as it was received, the caller supplies.
+/// Otherwise a header named by it is dropped and every other match is replaced by the handle.
 fn released(
     scrubber: crate::scrub::Scrubber,
     whole: bool,
@@ -297,13 +297,6 @@ fn released(
         })
         .collect();
     if whole {
-        let mut checked = vec![Zeroizing::new(response.body.to_vec())];
-        for (name, value) in &headers {
-            checked.extend([
-                Zeroizing::new(name.as_str().as_bytes().to_vec()),
-                Zeroizing::new(value.as_bytes().to_vec()),
-            ]);
-        }
         let kept: std::result::Result<Vec<_>, _> = headers
             .iter()
             .map(|(name, value)| {
@@ -329,7 +322,7 @@ fn released(
             crate::usepath::WholeRelease {
                 scrubber,
                 opaque: opaque.to_vec(),
-                checked,
+                checked: Vec::new(),
                 released,
                 withheld: rtk_codec::to_vec(&withheld)?,
             },
@@ -395,6 +388,13 @@ impl Custodian {
         if whole && scrubber.as_ref().is_some_and(|s| !s.comparable()) {
             return Err(crate::scrub::incomparable());
         }
+        // Toward a Tier L release every reply, redirects included, is kept as it arrives.
+        let received = crate::usepath::Received::new(if whole {
+            crate::usepath::Check::Whole
+        } else {
+            crate::usepath::Check::Scrub
+        });
+        let mut status = None;
         let mut sent = false;
         let result = async {
             for hop in 0..=MAX_REDIRECTS {
@@ -423,6 +423,8 @@ impl Custodian {
                         .await
                         .map_err(|_| Error::unknown("egress deadline"))??;
                 sent = true;
+                received.keep_reply(&response.headers, &response.body);
+                status = Some(response.status.as_u16());
                 let status = response.status.as_u16();
                 if (300..400).contains(&status)
                     && let Some(location) = response
@@ -482,13 +484,37 @@ impl Custodian {
             Err(Error::unknown("redirect limit"))
         }
         .await;
-        result.map_err(|error| {
+        let result = result.map_err(|error| {
             if sent {
                 Error::unknown(error.reason)
             } else {
                 error
             }
-        })
+        });
+        match (result, status, scrubber.take()) {
+            (Ok(crate::usepath::Release::Whole(mut release)), _, _) => {
+                release.checked = received.into_kept();
+                Ok(crate::usepath::Release::Whole(release))
+            }
+            // A Tier L use that failed after a reply came back is decided with the check too.
+            (Err(error), Some(status), Some(scrubber)) if whole => {
+                let withheld = HttpOutput {
+                    status,
+                    headers: Vec::new(),
+                    body: handle.to_string().into_bytes(),
+                };
+                Ok(crate::usepath::Release::Whole(
+                    crate::usepath::WholeRelease {
+                        scrubber,
+                        opaque: plan.request.placeholder.as_bytes().to_vec(),
+                        checked: received.into_kept(),
+                        released: Err(error),
+                        withheld: rtk_codec::to_vec(&withheld)?,
+                    },
+                ))
+            }
+            (result, _, _) => result,
+        }
     }
 }
 

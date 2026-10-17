@@ -2804,8 +2804,8 @@ async fn a_response_header_named_by_the_value_never_leaves_custody() {
 /// tell nothing of it. They are drawn independently of the value: over 64 sessions each, those
 /// of `r` and of `p`, whose encodings begin with different characters (worked out by hand: `r`,
 /// `7`, `c`, `y` and `p`, `7`, `c`, `w`), both use every one of the 36 letters and digits. A
-/// placeholder that by chance contains an encoding of a short Tier L value (`zq`: `zq`, `7a71`,
-/// `en`, `px`, `6c`) is never part of a match: the tool's output carrying it comes back
+/// placeholder that by chance contains an encoding of a short Tier L value (`jh`: `jh`, `6a68`,
+/// `am`, `po`, `qa`) is never part of a match: the tool's output carrying it comes back
 /// unchanged. B1: only a match lying wholly inside the placeholder is exempt; one crossing
 /// either of its edges, raw or URL-encoded, is found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2843,9 +2843,9 @@ async fn a_one_byte_value_opens_every_session() {
         }
     }
     let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
-    import(&custodian, &creator, &p, b"zq", env.now()).await;
+    import(&custodian, &creator, &p, b"jh", env.now()).await;
     let facts = grant(&creator, &p, &clause, env.now());
-    let encodings = ["zq", "7a71", "en", "px", "6c"];
+    let encodings = ["jh", "6a68", "am", "po", "qa"];
     let mut session = None;
     for _ in 0..256 {
         let opened = LiveSession::start(
@@ -2866,22 +2866,23 @@ async fn a_one_byte_value_opens_every_session() {
             break;
         }
     }
-    let mut session = session.expect("a placeholder containing an encoding of `zq`");
+    let mut session = session.expect("a placeholder containing an encoding of `jh`");
     assert_eq!(session.request(&fake.origin, "/resource").await, 200);
     let output = format!("CREDENTIAL={}\n", session.info.placeholder);
     let collected = session.collector.collect(output.as_bytes()).await.unwrap();
     assert_eq!(collected.output, output.into_bytes());
     assert!(collected.echoes.is_empty());
     session.tasks.shutdown().await;
-    // B1: a match crossing either edge of the placeholder is a match like any other, raw (`zu`
-    // ending at its first character, `zr` starting at its last) or URL-encoded (`%7as` for `zs`,
-    // `z%74` for `zt`). Each is its lineage's first match: the tool's output comes back as the
-    // handle, with its echo record.
+    // B1: a match crossing either edge of the placeholder is a match like any other, raw (`ji`
+    // ending at its first character, `jm` starting at its last) or URL-encoded (`%6an` for `jn`,
+    // `j%6f` for `jo`). Each is its lineage's first match: the tool's output comes back as the
+    // handle, with its echo record. (The values' encodings occur in no standard reply header,
+    // all of which a Tier L check reads.)
     for (value, before, after) in [
-        (b"zu", "z", ""),
-        (b"zr", "", "r"),
-        (b"zs", "%7a", ""),
-        (b"zt", "", "%74"),
+        (b"ji", "j", ""),
+        (b"jm", "", "m"),
+        (b"jn", "%6a", ""),
+        (b"jo", "", "%6f"),
     ] {
         // The placeholder supplies the rest of the value: its second character first, after
         // the beginning written before it, or its first character last, before the rest.

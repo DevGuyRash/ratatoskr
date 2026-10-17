@@ -462,9 +462,14 @@ impl crate::Custodian {
             canonical_objects(&plan.request.body[end..], plan.want.as_deref()).await?;
         }
         let (status, body) = self
-            .send_http(&git_http::MANIFEST, destination, &plan.request, value)
+            .send_http(
+                &git_http::MANIFEST,
+                destination,
+                &plan.request,
+                value,
+                received,
+            )
             .await?;
-        received.keep(&body);
         if !(200..300).contains(&status) {
             return Err(fixed_error());
         }
@@ -476,6 +481,8 @@ impl crate::Custodian {
                 let scrubber =
                     crate::scrub::Scrubber::for_kind(value.expose(), rtk_types::SecretKind::Login);
                 for object in &mut objects {
+                    // Decompressed, an object shows what its pack hid.
+                    received.keep(&object.data);
                     let clean = received.scrub(&scrubber, &object.data, b"[sealed credential]");
                     zeroize::Zeroize::zeroize(&mut object.data);
                     object.data = clean;
