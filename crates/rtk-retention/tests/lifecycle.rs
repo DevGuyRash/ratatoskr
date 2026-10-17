@@ -297,6 +297,60 @@ fn member_burn_projection_authenticates_links_and_never_turns_a_notice_into_dele
             .is_err()
     );
     assert_eq!(feed.journal_head().position, 0);
+    let mut skipped = record.statement.clone();
+    skipped.head.position = 2;
+    assert!(
+        feed.apply_record(
+            &Signed::sign(skipped, &f.broker).unwrap(),
+            &f.broker_public,
+            Some(&verified),
+            true,
+        )
+        .is_err(),
+        "a valid signature cannot authorize skipping a feed position"
+    );
+    let mut other_scope = record.statement.clone();
+    other_scope.head.scope = Scope::Deployment;
+    assert!(
+        feed.apply_record(
+            &Signed::sign(other_scope, &f.broker).unwrap(),
+            &f.broker_public,
+            Some(&verified),
+            true,
+        )
+        .is_err(),
+        "a valid signature cannot move a record into another feed"
+    );
+    let mut other_notice = record.statement.clone();
+    other_notice.notice.as_mut().unwrap().space = rtk_types::SpaceId::from_bytes([92; 16]);
+    other_notice.proof = None;
+    assert!(
+        feed.apply_record(
+            &Signed::sign(other_notice, &f.broker).unwrap(),
+            &f.broker_public,
+            None,
+            true,
+        )
+        .is_err(),
+        "even a notice without deletion authority must belong to this space"
+    );
+    let later = verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: time(11),
+            },
+            time(11),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    assert!(
+        feed.apply_record(&record, &f.broker_public, Some(&later), true)
+            .is_err(),
+        "an independently verified tombstone must match this record's notice"
+    );
+    assert_eq!(feed.journal_head().position, 0);
     let mut metadata_only = feed.clone();
     assert!(
         metadata_only
