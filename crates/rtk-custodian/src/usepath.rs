@@ -808,6 +808,7 @@ impl Custodian {
                 gate_minted_lifetime: gate_minted,
             };
             let charged_restored = txn.meta().restored_at.is_some();
+            let comparisons_closed = comparisons_ended(txn, record.lineage);
             let mut ledger = txn
                 .registry()
                 .ledgers()
@@ -970,6 +971,15 @@ impl Custodian {
                             parameter: rtk_types::Param::QL,
                         },
                         "restored custodian: leakage ledger unverifiable",
+                    ))
+                } else if comparisons_closed && admitted.candidate_comparisons() > 0 {
+                    // A lineage received again after a detected restore holds a fresh count,
+                    // but its comparisons ended with the restore.
+                    Err(rtk_secrets::Error::new(
+                        Outcome::BoundViolated {
+                            parameter: rtk_types::Param::NTry,
+                        },
+                        "comparisons ended",
                     ))
                 } else {
                     Ok(admitted)
@@ -1985,16 +1995,23 @@ fn released_projection(
     }))
 }
 
-/// Whether a Tier L lineage's comparisons ended.
+/// Whether a Tier L lineage's comparisons ended: a release matched, or this custodian detected
+/// a restore, after which what N_try spent is unknown for every lineage, including one received
+/// again since (§7.11 Tier L; the bounds table's N_try per lineage lifetime; §7.11 register
+/// rollback). The restore's mark is durable and never cleared.
 pub(crate) fn comparisons_ended(txn: &Txn<'_>, lineage: rtk_types::LineageId) -> bool {
+    let restored = txn.meta().restored_at.is_some();
     txn.registry()
         .ledgers()
         .get(&lineage)
-        .is_some_and(|ledger| ledger.candidate_comparisons_ended())
+        .is_some_and(|ledger| {
+            ledger.candidate_comparisons_ended()
+                || restored && ledger.tier() == rtk_secrets::ledger::Tier::L
+        })
 }
 
-/// End a Tier L lineage's comparisons in the transaction that shows why (§7.11 Tier L, N_try):
-/// a release that matched, or a detected restore.
+/// End a Tier L lineage's comparisons in the transaction that shows why: a release that
+/// matched (§7.11 Tier L, N_try).
 pub(crate) fn end_comparisons(txn: &mut Txn<'_>, lineage: rtk_types::LineageId) {
     if let Some(mut ledger) = txn.registry().ledgers().get(&lineage).cloned()
         && ledger.tier() == rtk_secrets::ledger::Tier::L

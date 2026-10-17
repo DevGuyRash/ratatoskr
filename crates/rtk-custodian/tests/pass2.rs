@@ -2428,6 +2428,63 @@ async fn a_detected_restore_ends_tier_l_comparisons() {
     assert_eq!(fake.seen().len(), 2);
 }
 
+/// B2 (§7.11 Tier L; bounds table: N_try per lineage lifetime; §7.11: a register rolled back
+/// below its anchored head is detected): a detected restore ends the comparisons of every Tier L
+/// lineage, including one the restored state predates. The snapshot is taken before the
+/// lineage is registered, and a match then ends its comparisons. After the restore its original
+/// sealed message, accepted again without a new ceremony, registers the lineage afresh, but its
+/// next use is refused `bound-violated: N_try` before the destination sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lineage_received_again_after_a_restore_compares_nothing() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = reflecting(&ca).await;
+    let open = || async {
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    drop(open().await);
+    let before_registration = env.snapshot().await;
+    let custodian = open().await;
+    let creator = Creator::new(1);
+    let (mut p, clause) =
+        pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    p.budget = rtk_secrets::budget::BudgetPolicy {
+        carry: None,
+        mode: rtk_secrets::budget::BudgetMode::None,
+        count: None,
+        slices: Vec::new(),
+    };
+    let payload = import_payload(&custodian, &creator, &p, b"4271", env.now()).await;
+    let accept = |custodian: Custodian| {
+        let (payload, facts) = (
+            payload.clone(),
+            creator.facts(rtk_proto::IngestOrigin::Import),
+        );
+        async move { custodian.accept(payload, facts).await.map(|_| custodian) }
+    };
+    let custodian = accept(custodian).await.unwrap();
+    let facts = grant(&creator, &p, &clause, env.now());
+    let request = |custodian: Custodian, path: &'static str| {
+        let (env, p, clause, facts, origin) = (&env, &p, &clause, &facts, fake.origin.clone());
+        async move { one_request(env, &custodian, p, clause, facts, &origin, path).await }
+    };
+    assert_eq!(
+        request(custodian, "/resource?c=4271").await,
+        (200, p.handle.to_string().into_bytes())
+    );
+    env.restore(&before_registration).await;
+    let custodian = accept(open().await)
+        .await
+        .expect("the original message registers the lineage again");
+    assert_eq!(
+        request(custodian, "/resource?c=1000").await,
+        (403, n_try_refusal().into_bytes())
+    );
+    assert_eq!(fake.seen().len(), 1);
+}
+
 /// B4 (§7.11 scrubbing: every match is recorded as `secret-echo-detected`): a typed use whose
 /// parameter names a Tier L value is refused, and its echo record, the handle's echo state and
 /// the end of the lineage's comparisons are committed together before the refusal shows. With

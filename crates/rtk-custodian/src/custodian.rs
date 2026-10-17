@@ -229,10 +229,11 @@ impl Custodian {
             // authoritative evidence that it was not, it is `outcome-unknown`, never resumed
             // (§7.11, §10.3). Finished results still answer their retries, and an E2 effect
             // keeps its idempotency key's conditional retry. Every Tier L lineage's comparisons
-            // end: what N_try spent since, and whether a comparison found the value, is unknown,
-            // and the bound holds for the lineage's lifetime (§7.11 Tier L, bounds table). A
-            // later restore of any earlier state is detected again. An ordinary restart changes
-            // none of this.
+            // end, with the durable mark this sets, including a lineage received again since
+            // from a message the restored state predates: what N_try spent, and whether a
+            // comparison found the value, is unknown, and the bound holds for the lineage's
+            // lifetime (§7.11 Tier L, bounds table, register rollback). A later restore of any
+            // earlier state is detected again. An ordinary restart changes none of this.
             tracing::warn!("custodian restored from an earlier state: discarding its slices");
             let now = custodian.now();
             let me = custodian.inner.keys.custodian_id();
@@ -264,10 +265,6 @@ impl Custodian {
                         {
                             binding.stage = crate::state::AttemptStage::OutcomeUnknown;
                         }
-                    }
-                    let lineages: Vec<_> = txn.registry().ledgers().keys().copied().collect();
-                    for lineage in lineages {
-                        crate::usepath::end_comparisons(txn, lineage);
                     }
                     let meta = txn.meta_mut();
                     meta.restored_at = Some(now);

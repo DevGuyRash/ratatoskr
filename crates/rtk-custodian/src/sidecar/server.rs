@@ -182,23 +182,17 @@ impl OutputCollector {
         let placeholder = session.placeholder.as_bytes();
         let checked = session
             .custodian
-            .check_value(
-                session.handle,
-                &session.use_name,
-                "tool output",
-                session.tier_l,
-                || {
-                    if session.tier_l {
-                        session
-                            .output_scrubber
-                            .found_whole(&[&captured], placeholder)
-                    } else {
-                        session
-                            .output_scrubber
-                            .found_outside(&captured, placeholder)
-                    }
-                },
-            )
+            .check_value(session.handle, &session.use_name, "tool output", || {
+                if session.tier_l {
+                    session
+                        .output_scrubber
+                        .found_whole(&[&captured], placeholder)
+                } else {
+                    session
+                        .output_scrubber
+                        .found_outside(&captured, placeholder)
+                }
+            })
             .await?;
         let handle = session.handle.to_string();
         let mut echoes = reported();
@@ -243,14 +237,13 @@ impl Custodian {
     /// M; at Tier L one attempt against N_try and the rate, refused once they are spent), then
     /// made with `found`. A match is recorded as `secret-echo-detected`, with the handle's echo
     /// state, and ends a Tier L lineage's comparisons, all before anything of it can show. Once
-    /// a Tier L lineage's comparisons ended, a release (`releasing`) is withheld uncompared and
-    /// any other check is refused.
+    /// a Tier L lineage's comparisons ended, including by a detected restore, nothing is
+    /// compared: the caller withholds a release and refuses anything else.
     async fn check_value(
         &self,
         handle: SecretHandleId,
         use_name: &str,
         destination: &str,
-        releasing: bool,
         found: impl Fn() -> bool,
     ) -> Result<Checked> {
         let now = self.now();
@@ -262,7 +255,7 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
             let lineage = record.lineage;
-            if releasing && crate::usepath::comparisons_ended(txn, lineage) {
+            if crate::usepath::comparisons_ended(txn, lineage) {
                 return Ok(Checked::Ended);
             }
             let mut ledger = txn
@@ -868,7 +861,7 @@ async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> 
     let placeholder = session.placeholder.as_bytes();
     let checked = session
         .custodian
-        .check_value(session.handle, use_name, "tool request", false, || {
+        .check_value(session.handle, use_name, "tool request", || {
             if session.tier_l {
                 session.output_scrubber.found_whole(fields, placeholder)
             } else {
