@@ -51,6 +51,14 @@ pub(crate) fn facts(
         infinite_retention_ceiling: policy.retention_ceiling.is_none(),
         ..Default::default()
     };
+    for member in &input.roster {
+        facts.s2_recipient_unsupported |= member.custodian_class == rtk_types::CustodianClass::Sc3;
+        if let Some(posture) = crate::posture::current(ctx.tx, member.certificate.device, ctx.now)?
+        {
+            facts.s2_recipient_unsupported |=
+                posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3;
+        }
+    }
     for destination in &input.plaintext_services {
         match &destination.kind {
             DestinationKind::Gateway | DestinationKind::Delegate { .. } => {

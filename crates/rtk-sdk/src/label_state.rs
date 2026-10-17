@@ -139,6 +139,11 @@ pub(crate) fn host_parties(
             .unwrap_or_default(),
     );
     parties.extend(
+        ctx.tx
+            .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", b"broker")?
+            .unwrap_or_default(),
+    );
+    parties.extend(
         crate::gateway_inventory::records(ctx, space)?
             .iter()
             .flat_map(|i| i.statement.host_parties.iter().cloned()),
@@ -224,10 +229,23 @@ pub(crate) fn inputs(
         .flat_map(|i| i.declaration().destinations.iter().cloned())
         .collect();
     let host_parties = host_parties(ctx, space, policy)?;
-    let operator: rtk_labels::labels::OperatorStatementEffects = ctx
+    let mut operator: rtk_labels::labels::OperatorStatementEffects = ctx
         .tx
         .get("label-operator-effects", space.as_bytes())?
         .unwrap_or_default();
+    if let Some(broker) = ctx
+        .tx
+        .get::<rtk_labels::labels::OperatorStatementEffects>("label-operator-effects", b"broker")?
+    {
+        operator.statements.extend(broker.statements);
+        operator.declares_release_signer |= broker.declares_release_signer;
+        operator.declares_enrollment_service |= broker.declares_enrollment_service;
+        operator
+            .declares_plaintext_services
+            .extend(broker.declares_plaintext_services);
+        operator.declares_plaintext_services.sort();
+        operator.declares_plaintext_services.dedup();
+    }
     let (join_links, standing_host_readable_paths) =
         crate::egress::standing(ctx, space, &host_parties)?;
     Ok(LabelInputs {

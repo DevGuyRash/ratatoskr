@@ -450,3 +450,98 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
     );
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_after_restart() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 7613, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.close().await;
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(1, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .apply_kt_checkpoint(alice.facts.kt[0].checkpoint.clone(), vec![])
+        .await
+        .unwrap();
+    let before = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(before).await.unwrap().label,
+        ConfidentialityLabel::HostConfidential
+    );
+    let mut statement = rtk_kt::OperatorStatement {
+        operator: "monitored broker operator".into(),
+        jurisdiction: "test jurisdiction".into(),
+        independence: Default::default(),
+        client_ip_retention: "none".into(),
+        session_log_retention: "none".into(),
+        audit_log_retention: "30 days".into(),
+        delivery_record_retention: "30 days".into(),
+        link_webhook_log_retention: "30 days".into(),
+        join_request_retention: "30 days".into(),
+        call_metadata_retention: "none".into(),
+        roles: BTreeSet::from([rtk_kt::OperatorRole::Proxy]),
+        at_rest_encryption: "encrypted disk".into(),
+        backup_retention_ms: None,
+        legal_demand_policy: "published".into(),
+        transparency_report_cadence: "annual".into(),
+        gateway_configs: vec![],
+    };
+    for clear in [false, true] {
+        if clear {
+            statement.roles.clear();
+        }
+        alice
+            .endpoint
+            .record_broker_operator_statement(
+                rtk_kt::sign_operator_statement(statement.clone(), &pki.broker).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let after = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    for restart in [false, true] {
+        if restart {
+            alice.reopen(&pki).await;
+        }
+        for space in [before, after] {
+            let info = alice.endpoint.space_info(space).await.unwrap();
+            assert_eq!(info.label, ConfidentialityLabel::Sealed);
+            assert!(info.label_text.contains("host operates credential proxy"));
+            let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+            assert!(
+                inventory
+                    .operator_statements
+                    .iter()
+                    .any(|s| s.contains("unlogged"))
+            );
+            assert!(
+                inventory
+                    .combinations
+                    .reductions
+                    .iter()
+                    .any(|r| r.id.as_str() == "LR-19"),
+                "actual SC-3 custody must retain its residual label"
+            );
+        }
+    }
+}
