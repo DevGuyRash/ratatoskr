@@ -915,6 +915,34 @@ async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executo
             .message,
         message
     );
+    // A recovery closure queued after redrive would incorrectly close this fresh attempt.
+    let thread = team
+        .bob
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let barrier = team
+        .bob
+        .endpoint
+        .send_text(space, thread, "redrive sequencing barrier".into())
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(barrier, WAIT).await.unwrap())
+        .await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert_eq!(
+            member
+                .endpoint
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RequestState::Submitted
+        );
+    }
     assert_eq!(
         team.bob
             .endpoint

@@ -229,13 +229,12 @@ pub(crate) fn enqueue(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Re
     Ok(())
 }
 pub(crate) fn begin(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    if !ready(ctx, message)? {
+        return Ok(false);
+    }
     let mut queue = queue(ctx, message)?;
     if queue.entry(message).is_none() {
         return Ok(true);
-    }
-    if queue.next_ready(ctx.now) != Some(message) {
-        save(ctx, &queue, message)?;
-        return Ok(false);
     }
     let request = queue
         .entry(message)
@@ -444,6 +443,10 @@ impl Endpoint {
                 queue.dead_letter(message, Outcome::Failed, ctx.now)?;
             }
             queue.redrive(message, RedriveMode::Manual, &checks(ctx, &held)?, ctx.now)?;
+            ctx.tx.delete(
+                "handling-close-pending",
+                &crate::store::seq_key(space, message.seq),
+            )?;
             let claim = held.claim.ok_or(Outcome::Fenced)?;
             let outbox = crate::request_lifecycle::queue(
                 ctx,
