@@ -285,3 +285,35 @@ fn channel_rotation_requires_remaining_threshold_and_persists_across_reopen() {
         Some(release.artifact)
     );
 }
+
+#[test]
+fn unique_publications_survive_reopen_and_corrupt_record_positions_return_storage_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unique-records.db");
+    let origin = "records.example/journals";
+    let mut log = RecordLog::open(origin.into(), SqliteStore::open(&path).unwrap()).unwrap();
+    assert_eq!(log.append_once(b"unchanged head".to_vec()).unwrap(), 0);
+    assert_eq!(log.append_once(b"unchanged head".to_vec()).unwrap(), 0);
+    assert_eq!(log.head().size, 1);
+    drop(log);
+    let mut log = RecordLog::open(origin.into(), SqliteStore::open(&path).unwrap()).unwrap();
+    assert_eq!(log.append_once(b"unchanged head".to_vec()).unwrap(), 0);
+    assert_eq!(log.append_once(b"changed head".to_vec()).unwrap(), 1);
+    assert_eq!(log.head().size, 2);
+
+    // Journal positions start at one. Storage changed after open must be refused without
+    // arithmetic panic or a fabricated in-memory append (PRD §19; ARCHITECTURE §3.1.8).
+    let corrupt = directory.path().join("corrupt-records.db");
+    let mut log = RecordLog::open(origin.into(), SqliteStore::open(&corrupt).unwrap()).unwrap();
+    let db = rusqlite::Connection::open(corrupt).unwrap();
+    db.execute(
+        "INSERT INTO kt_leaf(origin,position,leaf) VALUES(?1,?2,?3)",
+        rusqlite::params![origin, i64::MIN, b"damaged metadata".as_slice()],
+    )
+    .unwrap();
+    assert_eq!(
+        log.append_once(b"damaged metadata".to_vec()),
+        Err(KtError::Storage)
+    );
+    assert_eq!(log.head().size, 0);
+}
