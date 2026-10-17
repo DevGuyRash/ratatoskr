@@ -16,6 +16,9 @@ struct Fixture {
     binding: ExternalRoleBinding,
     controllers: ControllerSet,
     controller: SigningKey,
+    /// The set's second key: with `controller`, the two keys that put a binding in force at
+    /// once (F1); one key alone puts it in force only after the objection window.
+    cosigner: SigningKey,
     principal: Principal,
     device: SigningKey,
     recovery: SigningKey,
@@ -32,6 +35,7 @@ fn fixture() -> Fixture {
     let recovery = SigningKey::generate(&mut rng, KeyClass::RecoverySigner);
     let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
     let issuer = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let cosigner = SigningKey::generate(&mut rng, KeyClass::Controller);
     let org = OrgId::from_bytes([2; 16]);
     let root = OrgRoot::new(org, root_key.verifying_key());
     let authority = IdentityAuthorityKeyCertificate::sign(
@@ -63,7 +67,10 @@ fn fixture() -> Fixture {
     .unwrap();
     let controllers = ControllerSet::new(
         1,
-        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        vec![
+            KeyMaterial::Ed25519(controller.verifying_key()),
+            KeyMaterial::Ed25519(cosigner.verifying_key()),
+        ],
         1,
         1,
     )
@@ -111,7 +118,7 @@ fn fixture() -> Fixture {
                 status_sources: vec!["https://keys.example/status".into()],
             }),
         },
-        &[&controller],
+        &[&controller, &cosigner],
     )
     .unwrap();
     let binding = ExternalRoleBinding::new_verified_ed25519(
@@ -134,6 +141,7 @@ fn fixture() -> Fixture {
         binding,
         controllers,
         controller,
+        cosigner,
         principal,
         device,
         recovery,
@@ -181,7 +189,7 @@ fn renewal(
                 status_sources: f.binding.status_sources().to_vec(),
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     (attestation, authorization)
@@ -590,7 +598,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
                 status_sources: vec![],
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     assert!(
@@ -719,7 +727,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
                 status_sources: vec![],
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     let mut renewed = binding.clone();
@@ -789,7 +797,7 @@ fn every_external_issuance_path_requires_an_external_ed25519_declaration() {
                     status_sources: vec![],
                 }),
             },
-            &[&f.controller],
+            &[&f.controller, &f.cosigner],
         )
         .unwrap();
         let by_controllers = ExternalRoleBinding::new_verified_external(
@@ -856,11 +864,13 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
         1,
     )
     .unwrap();
+    // One key of the set authorizes the binding, so it comes into force only after the
+    // objection window, which it outlives (F1).
     let attestation = IdentityAttestation::sign_ed25519(
         principal_id(),
         material.clone(),
         at(10),
-        at(1000),
+        at(300_000_000),
         &f.external,
         &new_external,
         None,
@@ -874,7 +884,7 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
                 key: material,
                 role: BindingRole::Controller,
                 validity_start: at(10),
-                expiry: at(1000),
+                expiry: at(300_000_000),
                 status_sources: vec![],
             }),
         },
@@ -1250,7 +1260,7 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
                 status_sources: vec![],
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     let mut binding = ExternalRoleBinding::new_verified_external(
@@ -1614,7 +1624,7 @@ fn openpgp_certificate_metadata_cannot_roll_back() {
                 status_sources: vec![],
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     let mut binding = ExternalRoleBinding::new_verified_external(
@@ -1718,7 +1728,7 @@ fn openpgp_subkey_renewal_preserves_revocations_and_rejects_metadata_rollback() 
                     status_sources: vec![],
                 }),
             },
-            &[&f.controller],
+            &[&f.controller, &f.cosigner],
         )
         .unwrap();
         (attestation, authorization)

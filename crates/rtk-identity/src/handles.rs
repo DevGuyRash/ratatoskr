@@ -776,8 +776,33 @@ fn validate_role_binding(
     Ok(binding.role)
 }
 
-/// The authorization's controllers count at its change threshold, each through a binding live
-/// at `at`, where the journal holds the authorization, or the time alone (§4.11).
+/// How a role binding's authorization puts it in force (§4.11, F1). A binding is a high-risk
+/// statement: the controller set at its change threshold, with two keys at least, puts it in
+/// force where the journal holds its authorization; one key puts it in force only once the set's
+/// objection window has passed, the principal's journal deciding that no veto stopped it, and it
+/// has no effect during the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grant {
+    AtOnce,
+    /// From the first point at the end of the window.
+    AfterWindow(crate::JournalPoint),
+}
+
+impl Grant {
+    /// Where the binding comes into force, given where the journal holds its authorization:
+    /// nowhere earlier than that, and `None` for a binding decided by time alone at once.
+    fn point(self, authorized: Option<crate::JournalPoint>) -> Option<crate::JournalPoint> {
+        match self {
+            Grant::AtOnce => authorized,
+            Grant::AfterWindow(point) => Some(point),
+        }
+    }
+}
+
+/// The authorization's valid controller signatures, each counting through a binding live at
+/// `at`, where the journal holds the authorization, or the time alone (§4.11), and how they put
+/// the binding in force ([`Grant`]); fewer than the change threshold but more than one key
+/// authorizes nothing.
 #[allow(clippy::too_many_arguments)]
 fn authorize_role_binding(
     principal: PrincipalId,
@@ -791,7 +816,7 @@ fn authorize_role_binding(
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
-) -> Result<(), IdentityError> {
+) -> Result<Grant, IdentityError> {
     if principal != attestation.principal
         || role
             != validate_role_binding(
@@ -804,7 +829,7 @@ fn authorize_role_binding(
     {
         return Err(IdentityError::PolicyDenied);
     }
-    if crate::controller::valid_controller_signature_count(
+    let count = crate::controller::valid_controller_signature_count(
         controller_set,
         authorization,
         controller_bindings,
@@ -813,11 +838,28 @@ fn authorize_role_binding(
         kt_head_at,
         kt_max_staleness,
         verifier,
-    )? < usize::from(controller_set.change_threshold())
+    )?;
+    if count >= usize::from(controller_set.change_threshold())
+        && crate::controller::effective_without_window(
+            controller_set,
+            &authorization.statement.body,
+            count,
+        )
     {
-        return Err(IdentityError::PolicyDenied);
+        return Ok(Grant::AtOnce);
     }
-    Ok(())
+    if count == 1 {
+        let ends = crate::controller::objection_window_end(
+            at.at,
+            rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        )?;
+        // A binding that would expire before it comes into force authorizes nothing.
+        if ends >= attestation.expiry {
+            return Err(IdentityError::PolicyDenied);
+        }
+        return Ok(Grant::AfterWindow(crate::JournalPoint::first_at(ends)));
+    }
+    Err(IdentityError::PolicyDenied)
 }
 
 /// Converts attestation proof into the shared controller verifier's signature envelope.
@@ -1050,9 +1092,9 @@ impl ExternalRoleBinding {
         self.compromised_since
     }
 
-    /// Passkey enrollment has the same two directions and controller-change threshold as every
-    /// other external role. Its external direction uses the adopted WebAuthn adapter.
-    /// `authorized` is as for [`Self::new_verified_ed25519`].
+    /// Passkey enrollment has the same two directions and authorization as every other external
+    /// role. Its external direction uses the adopted WebAuthn adapter. `authorized` is as for
+    /// [`Self::new_verified_ed25519`].
     #[allow(clippy::too_many_arguments)]
     pub fn new_verified_passkey(
         attestation: IdentityAttestation,
@@ -1073,7 +1115,7 @@ impl ExternalRoleBinding {
             kt_head_at,
             kt_max_staleness,
         )?;
-        authorize_role_binding(
+        let grant = authorize_role_binding(
             attestation.principal,
             role,
             &attestation,
@@ -1121,14 +1163,16 @@ impl ExternalRoleBinding {
             attestation,
             None,
             &authorization.statement,
-            authorized,
+            grant.point(authorized),
         )
     }
 
     /// Renews a passkey role using fresh assertions in both directions before expiry. The
     /// passkey, as this binding holds it until the renewal, counts among the controllers that
     /// authorize the renewal and sign its attestation's controller direction, as any live
-    /// controller of the set does (§4.11); `authorized` is where the journal holds the renewal.
+    /// controller of the set does (§4.11); `authorized` is where the journal holds the renewal. A
+    /// renewal one key signs comes into force only after the set's objection window, so the
+    /// binding must still be live then (F1).
     ///
     /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
     #[allow(clippy::too_many_arguments)]
@@ -1167,7 +1211,13 @@ impl ExternalRoleBinding {
             kt_head_at,
             kt_max_staleness,
         )?;
-        if renewed.role != self.role {
+        // A renewal one key signs comes into force only after its objection window (F1): the
+        // binding it renews must still be live then.
+        if renewed.role != self.role
+            || renewed
+                .granted
+                .is_some_and(|granted| granted.at >= self.expiry)
+        {
             return Err(IdentityError::PolicyDenied);
         }
         if renewed.validity_start == self.validity_start
@@ -1194,7 +1244,9 @@ impl ExternalRoleBinding {
     /// sign it count only through bindings live at that point, which a later grant does not
     /// reach back to and a later revocation does not undo, and the binding counts only for
     /// what the journal holds after it (§4.11). Without it, they count through bindings live at
-    /// `now`.
+    /// `now`. The controller set at its change threshold puts the binding in force there; one
+    /// key of the set puts it in force only after the set's objection window, when the journal
+    /// put it in force unvetoed (F1).
     #[allow(clippy::too_many_arguments)]
     pub fn new_verified_ed25519(
         principal: PrincipalId,
@@ -1215,7 +1267,7 @@ impl ExternalRoleBinding {
             return Err(IdentityError::PolicyDenied);
         }
         let at = authorized.unwrap_or(now.into());
-        authorize_role_binding(
+        let grant = authorize_role_binding(
             principal,
             role,
             &attestation,
@@ -1244,7 +1296,7 @@ impl ExternalRoleBinding {
             attestation,
             external_key_expiry,
             &authorization.statement,
-            authorized,
+            grant.point(authorized),
         )
     }
 
@@ -1268,7 +1320,7 @@ impl ExternalRoleBinding {
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<Self, IdentityError> {
         let at = authorized.unwrap_or(now.into());
-        authorize_role_binding(
+        let grant = authorize_role_binding(
             principal,
             role,
             &attestation,
@@ -1299,7 +1351,7 @@ impl ExternalRoleBinding {
             attestation,
             external_key_expiry,
             &authorization.statement,
-            authorized,
+            grant.point(authorized),
         )
     }
 
@@ -1489,7 +1541,8 @@ impl ExternalRoleBinding {
     /// holds it until the renewal, counts among the controllers that authorize the renewal and
     /// sign its attestation's controller direction, as any live controller of the set does
     /// (§4.11). `authorized` is where the journal holds the renewal's authorization, as for
-    /// [`Self::new_verified_ed25519`].
+    /// [`Self::new_verified_ed25519`]; a renewal one key signs comes into force only after the
+    /// set's objection window, so the binding must still be live then (F1).
     ///
     /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
     #[allow(clippy::too_many_arguments)]
@@ -1540,7 +1593,7 @@ impl ExternalRoleBinding {
         // other of the set: it counts toward its own renewal's threshold and may sign its
         // attestation's controller direction (§4.11).
         let authorizing = [controller_bindings, std::slice::from_ref(self)].concat();
-        authorize_role_binding(
+        let grant = authorize_role_binding(
             self.principal,
             self.role,
             &attestation,
@@ -1553,6 +1606,13 @@ impl ExternalRoleBinding {
             kt_max_staleness,
             verifier,
         )?;
+        // A renewal one key signs comes into force only after its objection window (F1): the
+        // binding it renews must still be live then.
+        if let Grant::AfterWindow(point) = grant
+            && point.at >= self.expiry
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
         verify_binding_attestation(
             &attestation,
             controller_set,

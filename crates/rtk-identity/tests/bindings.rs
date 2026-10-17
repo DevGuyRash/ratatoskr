@@ -13,7 +13,7 @@ fn authorize(
     key: KeyMaterial,
     start: u64,
     expiry: u64,
-    controller: &SigningKey,
+    controllers: &[&SigningKey],
 ) -> SignedControllerStatement {
     SignedControllerStatement::sign_ed25519(
         ControllerStatement {
@@ -27,7 +27,7 @@ fn authorize(
                 status_sources: vec![],
             }),
         },
-        &[controller],
+        controllers,
     )
     .unwrap()
 }
@@ -38,9 +38,17 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let external = SigningKey::generate(&mut rng, KeyClass::Controller);
     let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let other = SigningKey::generate(&mut rng, KeyClass::Controller);
+    // Two keys of the set authorize each binding and renewal, which puts it in force at once
+    // (F1).
+    let cosigner = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let both = [&controller, &cosigner];
     let set = ControllerSet::new(
         1,
-        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        vec![
+            KeyMaterial::Ed25519(controller.verifying_key()),
+            KeyMaterial::Ed25519(cosigner.verifying_key()),
+        ],
         1,
         1,
     )
@@ -63,7 +71,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
         attest(1, 1000),
         &set,
         &[],
-        &authorize(key.clone(), 1, 1000, &controller),
+        &authorize(key.clone(), 1, 1000, &both),
         &external.verifying_key(),
         at(2),
         None,
@@ -74,7 +82,6 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
     )
     .unwrap();
     // N24: each failed renewal preserves the entire binding, including its authority.
-    let other = SigningKey::generate(&mut rng, KeyClass::Controller);
     for (renew_start, signed_start, identity, material, signer) in [
         (
             500,
@@ -103,11 +110,10 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
             None,
         )
         .unwrap();
-        let mut authorization = authorize(material, signed_start, 2000, &controller);
+        let mut authorization = authorize(material, signed_start, 2000, &both);
         authorization.statement.principal = identity;
         authorization =
-            SignedControllerStatement::sign_ed25519(authorization.statement, &[&controller])
-                .unwrap();
+            SignedControllerStatement::sign_ed25519(authorization.statement, &both).unwrap();
         let mut unchanged = binding.clone();
         assert_eq!(
             unchanged.renew(
@@ -129,7 +135,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
         );
         assert_eq!(unchanged, binding);
     }
-    let authorization = authorize(key.clone(), 500, 2000, &controller);
+    let authorization = authorize(key.clone(), 500, 2000, &both);
     let mut extended = binding.clone();
     assert_eq!(
         extended.renew(
@@ -198,7 +204,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
                 attest(start, expiry),
                 &set,
                 &[],
-                &authorize(key.clone(), start, expiry, &controller),
+                &authorize(key.clone(), start, expiry, &both),
                 None,
                 at(600),
                 None,
@@ -219,7 +225,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
     if let ControllerStatementBody::RoleBinding(binding) = &mut competing.body {
         binding.status_sources = vec!["https://other.example/status".into()];
     }
-    let competing = SignedControllerStatement::sign_ed25519(competing, &[&controller]).unwrap();
+    let competing = SignedControllerStatement::sign_ed25519(competing, &both).unwrap();
     let before = extended.clone();
     assert_eq!(
         extended.renew(
@@ -334,7 +340,9 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
         None,
     )
     .unwrap();
-    let authorization = authorize(key, 1, 1000, &controller);
+    // One key of a set whose change threshold is two would put the binding in force only after
+    // the objection window, which it does not outlive (F1).
+    let authorization = authorize(key, 1, 1000, &[&controller]);
     assert_eq!(
         ExternalRoleBinding::new_verified_ed25519(
             principal(),
@@ -461,4 +469,136 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
         .unwrap_err(),
         IdentityError::PolicyInputStale
     );
+}
+
+/// F1, §4.11: a role binding is a high-risk statement. The controller set at its change
+/// threshold, with two keys at least, puts it in force where the journal holds its authorization;
+/// one key of the set puts it in force only after the set's objection window, which it must
+/// outlive, and has it count for nothing during the window. A renewal one key signs comes into
+/// force at its window's end too, so the binding must still be live then.
+#[test]
+fn one_key_puts_a_binding_in_force_only_after_the_objection_window() {
+    const HOUR: u64 = 3_600_000;
+    let mut rng = SeededRng::from_u64(708);
+    let working = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let offline = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let external = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(working.verifying_key()),
+            KeyMaterial::Ed25519(offline.verifying_key()),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    let attest = |expiry: u64| {
+        IdentityAttestation::sign_ed25519(
+            principal(),
+            key.clone(),
+            at(1),
+            at(expiry),
+            &working,
+            &external,
+            None,
+        )
+        .unwrap()
+    };
+    // The journal holds the authorization at hour 10, position 4.
+    let authorized = JournalPoint {
+        at: at(10 * HOUR),
+        position: 4,
+    };
+    let bind = |signers: &[&SigningKey], expiry: u64| {
+        ExternalRoleBinding::new_verified_ed25519(
+            principal(),
+            BindingRole::Controller,
+            attest(expiry),
+            &set,
+            &[],
+            &authorize(key.clone(), 1, expiry, signers),
+            &external.verifying_key(),
+            at(10 * HOUR),
+            Some(authorized),
+            at(10 * HOUR),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        )
+    };
+    let state = |binding: &ExternalRoleBinding, point: JournalPoint| {
+        binding.state(
+            point.at,
+            DurationMs::from_hours(1),
+            point,
+            point.at,
+            DurationMs::from_hours(1),
+        )
+    };
+    let next = JournalPoint {
+        at: at(10 * HOUR),
+        position: 5,
+    };
+    let at_once = bind(&[&working, &offline], 200 * HOUR).unwrap();
+    assert_eq!(state(&at_once, next), Ok(BindingState::ExternalStatusStale));
+    // One key: nothing before the first point after the window's end, at hour 82.
+    let windowed = bind(&[&working], 200 * HOUR).unwrap();
+    for point in [
+        next,
+        JournalPoint {
+            at: at(81 * HOUR),
+            position: 9,
+        },
+        JournalPoint::first_at(at(82 * HOUR)),
+    ] {
+        assert_eq!(state(&windowed, point), Ok(BindingState::Expired));
+    }
+    assert_eq!(
+        state(
+            &windowed,
+            JournalPoint {
+                at: at(82 * HOUR),
+                position: 1,
+            }
+        ),
+        Ok(BindingState::ExternalStatusStale)
+    );
+    // One key for a binding that expires before its window ends, or no key of the set at all.
+    assert_eq!(
+        bind(&[&working], 80 * HOUR).unwrap_err(),
+        IdentityError::PolicyDenied
+    );
+    assert_eq!(
+        bind(&[&external], 200 * HOUR).unwrap_err(),
+        IdentityError::PolicyDenied
+    );
+    // A renewal one key signs: refused at hour 150, whose window would end after the binding's
+    // expiry at hour 200; accepted at hour 100, whose window ends at hour 172.
+    let renew = |binding: &ExternalRoleBinding, hour: u64| {
+        let mut renewed = binding.clone();
+        renewed
+            .renew(
+                at(1),
+                at(300 * HOUR),
+                attest(300 * HOUR),
+                &set,
+                &[],
+                &authorize(key.clone(), 1, 300 * HOUR, &[&working]),
+                None,
+                at(hour * HOUR),
+                Some(JournalPoint {
+                    at: at(hour * HOUR),
+                    position: 7,
+                }),
+                at(hour * HOUR),
+                DurationMs::from_hours(1),
+                None,
+                None,
+            )
+            .map(|()| renewed.expiry())
+    };
+    assert_eq!(renew(&at_once, 150), Err(IdentityError::PolicyDenied));
+    assert_eq!(renew(&at_once, 100), Ok(at(300 * HOUR)));
 }

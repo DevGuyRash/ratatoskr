@@ -1201,7 +1201,7 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
                 status_sources: vec![],
             }),
         },
-        &[&p.controllers[0]],
+        &[&p.controllers[0], &p.controllers[1]],
     )
     .unwrap();
     let binding = ExternalRoleBinding::new_verified_ed25519(
@@ -1217,11 +1217,15 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
             None,
         )
         .unwrap(),
+        // The two native keys put the binding in force at once (F1).
         &ControllerSet::new(
             1,
-            vec![KeyMaterial::Ed25519(p.controllers[0].verifying_key())],
+            vec![
+                KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+                KeyMaterial::Ed25519(p.controllers[1].verifying_key()),
+            ],
             1,
-            1,
+            2,
         )
         .unwrap(),
         &[],

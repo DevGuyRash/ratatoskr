@@ -2267,6 +2267,8 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
     let principal = PrincipalId::from_bytes([130; 16]);
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let external = SigningKey::generate(&mut rng, KeyClass::Controller);
+    // With `controller`, the two keys of the set that put the binding in force at once (F1).
+    let cosigner = SigningKey::generate(&mut rng, KeyClass::Controller);
     let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let attestation = IdentityAttestation::sign_ed25519(
         principal,
@@ -2280,7 +2282,10 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
     .unwrap();
     let controller_set = ControllerSet::new(
         1,
-        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        vec![
+            KeyMaterial::Ed25519(controller.verifying_key()),
+            KeyMaterial::Ed25519(cosigner.verifying_key()),
+        ],
         1,
         1,
     )
@@ -2297,7 +2302,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
             }),
             signed_at: Timestamp::from_millis(1),
         },
-        &[&controller],
+        &[&controller, &cosigner],
     )
     .unwrap();
     let mut binding = ExternalRoleBinding::new_verified_ed25519(
