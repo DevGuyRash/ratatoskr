@@ -51,7 +51,6 @@ pub enum AdmissionPolicy {
 pub struct SpaceLabelPolicy {
     pub admission: AdmissionPolicy,
     pub host_parties: BTreeSet<OperatingParty>,
-    pub host_enrollment_orgs: BTreeSet<rtk_types::OrgId>,
     pub approved_destinations: Option<BTreeSet<crate::inventory::DestinationId>>,
     pub egress_expansion: crate::inventory::ExpansionPolicy,
 }
@@ -60,7 +59,6 @@ impl Default for SpaceLabelPolicy {
         Self {
             admission: AdmissionPolicy::HostIndependent,
             host_parties: BTreeSet::new(),
-            host_enrollment_orgs: BTreeSet::new(),
             approved_destinations: None,
             egress_expansion: crate::inventory::ExpansionPolicy::Notify,
         }
@@ -69,7 +67,6 @@ impl Default for SpaceLabelPolicy {
 impl SpaceLabelPolicy {
     pub fn validate(&self) -> Result<(), Error> {
         if self.host_parties.len() > 64
-            || self.host_enrollment_orgs.len() > 64
             || self
                 .approved_destinations
                 .as_ref()

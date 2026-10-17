@@ -903,3 +903,47 @@ async fn an_unauthorized_reconciliation_cannot_retract_possible_exposure() {
 async fn a_long_sink_url_does_not_strand_a_journaled_attempt() {
     host_sink_probe(format!("https://sink.example/{}", "x".repeat(1500)), false).await;
 }
+
+/// PRD §3.4 path 1/§3.8: undisclosed org enrollment cannot strengthen host confidentiality.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn org_managed_admission_conservatively_records_the_enrollment_path() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10921, PrincipalKind::Human).await;
+    let bob = Member::enroll_org_managed(&pki, 10922).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap(); b.connected(WAIT).await.unwrap();
+    let space = alice.endpoint.create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group).await.unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let view = alice.endpoint.space_inventories(space).await.unwrap();
+    let member = view.roster.members.iter().find(|m| m.certificate.device == bob.device).unwrap();
+    assert!(member.admission.enrollment_host_operated);
+    assert_ne!(alice.endpoint.space_info(space).await.unwrap().label, rtk_types::ConfidentialityLabel::HostConfidential);
+    assert!(view.history.ranges().last().unwrap().decision.open_paths.iter().any(|p| p.path == Some(rtk_labels::labels::DisclosurePath::FraudulentDevice)));
+    a.close().await; b.close().await;
+}
+
+/// PRD §7.5: a member's own SC-1 claim cannot replace an expired org-signed posture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsigned_custodian_class_cannot_suppress_the_sc3_reduction() {
+    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10923, PrincipalKind::Human).await;
+    let space = alice.endpoint.create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo).await.unwrap();
+    let mut posture = alice.endpoint.posture(alice.device).await.unwrap().unwrap().statement;
+    posture.generation = Generation(2); posture.expires = pki.now().saturating_add(DurationMs::from_secs(1));
+    alice.endpoint.record_posture(Signed::sign(posture, &pki.root).unwrap()).await.unwrap();
+    let mut custodian = destination("self-declared custodian");
+    custodian.kind = DestinationKind::SecretCustodian { class: rtk_types::CustodianClass::Sc1 };
+    custodian.id = custodian.expected_id().unwrap();
+    let id = alice.endpoint.publish_egress_declaration(declaration(&alice, space, vec![custodian]).await, None).await.unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap(); a.wait_accepted(id, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(2));
+    let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(inventory.roster.members[0].custodian_class, rtk_types::CustodianClass::Sc3);
+    a.close().await;
+}

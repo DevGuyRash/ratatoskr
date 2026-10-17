@@ -87,7 +87,7 @@ fn provenance(
     path: &str,
     admitted_at: rtk_types::Timestamp,
 ) -> Result<AdmissionProvenance> {
-    let enrollment_host = matches!(certificate.admitted_by, rtk_proto::Admitter::OrgEnrollment(org) if policy.labels.host_enrollment_orgs.contains(&org));
+    let enrollment_host = matches!(certificate.admitted_by, rtk_proto::Admitter::OrgEnrollment(_));
     let independent = admission_policy(policy) == AdmissionPolicy::HostIndependent
         && !ctx
             .tx
@@ -186,17 +186,7 @@ pub(crate) fn inputs(
             .find(|i| i.declaration().device == certificate.device);
         let class = crate::posture::current(ctx.tx, certificate.device, ctx.now)?
             .map(|p| p.declaration.custodian)
-            .or_else(|| {
-                declaration.and_then(|i| {
-                    i.declaration()
-                        .destinations
-                        .iter()
-                        .find_map(|d| match d.kind {
-                            DestinationKind::SecretCustodian { class } => Some(class),
-                            _ => None,
-                        })
-                })
-            });
+;
         let admission = match ctx
             .tx
             .get(ADMISSION, &admission_key(space, certificate.device))?
