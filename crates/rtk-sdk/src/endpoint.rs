@@ -112,6 +112,7 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    pub retirement_overdue: std::sync::atomic::AtomicBool,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
@@ -440,6 +441,7 @@ impl Endpoint {
                 trust: config.trust,
                 changes,
                 startup: Mutex::new(startup),
+                retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 regressed: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),

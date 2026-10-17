@@ -198,6 +198,8 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
+            retirement_overdue: context.endpoint.as_ref().is_some_and(|e| e.endpoint().disclosure_retirement_overdue())
+                || context.agents.disclosure_retirement_overdue().await,
             running,
             classes: context.classes.clone(),
         },

@@ -462,6 +462,7 @@ async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_struct
         rtk_sdk::EffectOutcome::Done { .. }
     ));
     assert!(bob.endpoint.maintain_disclosure_details().await.is_err());
+    assert!(bob.endpoint.disclosure_retirement_overdue());
     assert!(matches!(
         runner.run(&b, space, request, &system).await.unwrap(),
         rtk_sdk::EffectOutcome::Done { .. }
@@ -488,6 +489,8 @@ async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_struct
     );
     b.close().await;
     rtk_env::failpoints::remove("ledger.retention.after_rewrap");
+    bob.endpoint.maintain_disclosure_details().await.unwrap();
+    assert!(!bob.endpoint.disclosure_retirement_overdue());
     bob.reopen(&pki).await;
     assert!(matches!(
         bob.endpoint.disclosure_detail(space, id).await.unwrap(),

@@ -461,7 +461,6 @@ async fn run(
         )
         .await?;
         let mut signal_result = Ok(());
-        let mut retention_result = Ok(());
         let operator_runtime = context.endpoint()?.clone();
         let retention_endpoint = operator_runtime.endpoint().clone();
         let api_result = api
@@ -480,12 +479,10 @@ async fn run(
                     // Once admitted, the durable rewrap/removal pass finishes before shutdown
                     // releases its endpoint, key store or compute pool (PRD §7.10, §25 C1).
                     if let Err(error) = retention_endpoint.maintain_disclosure_details().await {
-                        retention_result = Err(service_error(error));
-                        break;
+                        tracing::error!(outcome = %error.outcome(), "disclosure retirement overdue; retrying at next tick");
                     }
                     if let Err(error) = context.agents.maintain_disclosure_details().await {
-                        retention_result = Err(error);
-                        break;
+                        tracing::error!(outcome = %error.outcome(), "managed disclosure retirement overdue; retrying at next tick");
                     }
                     let day = rtk_types::DurationMs::from_days(1).as_millis();
                     let now = retention_endpoint.now().as_millis();
@@ -519,7 +516,6 @@ async fn run(
         context.close_joins().await;
         context.gateway.shutdown().await;
         api_result?;
-        retention_result?;
         signal_result.map_err(Error::from)
     }
     .await;

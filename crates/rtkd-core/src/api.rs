@@ -185,14 +185,17 @@ impl AgentDirectory {
             .values()
             .map(|(_, endpoint, _)| endpoint.clone())
             .collect::<Vec<_>>();
+        let mut failure = None;
         for endpoint in endpoints {
-            endpoint
-                .endpoint()
-                .maintain_disclosure_details()
-                .await
-                .map_err(crate::ops::domain)?;
+            if let Err(error) = endpoint.endpoint().maintain_disclosure_details().await {
+                tracing::error!(outcome = %error.outcome(), "managed disclosure retirement overdue");
+                failure = Some(crate::ops::domain(error));
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
+    }
+    pub async fn disclosure_retirement_overdue(&self) -> bool {
+        self.0.lock().await.agents.values().any(|(_, endpoint, _)| endpoint.endpoint().disclosure_retirement_overdue())
     }
     /// PRD §3.8: every managed endpoint monitors its own authenticated broker connection.
     pub async fn refresh_operator_labels(&self) {
