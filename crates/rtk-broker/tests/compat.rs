@@ -1,15 +1,17 @@
 //! Records and frames written before a field was added keep decoding byte for byte
 //! (architecture §4.2, §19): a space roster stored before device-key rotations, a membership
 //! commit sent before them, identity-journal submissions and reads sent before an identity
-//! authority's access, and a KT publication signed before journal positions. The earlier shapes
+//! authority's access, an identity-journal page sent before pages were signed, and a KT
+//! publication signed before journal positions. The earlier shapes
 //! are spelled out here independently of the current types; `tests/golden/compat.txt` pins the
 //! bytes of both shapes (`RTK_BLESS_GOLDEN=1` rewrites it).
 
 use std::collections::BTreeMap;
 
 use rtk_broker::wire::{
-    AuthorityAccess, IdentityAuthorityAccess, IdentityLogRead, IdentitySubmit, KeyRotation,
-    KtPublication, MembershipCommit, Roster, RosterEntry,
+    AuthorityAccess, IdentityAuthorityAccess, IdentityLog, IdentityLogEntry, IdentityLogProgress,
+    IdentityLogRead, IdentitySequenced, IdentitySubmit, KeyRotation, KtPublication,
+    MembershipCommit, Roster, RosterEntry,
 };
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_identity::IdentityAuthorityKeyCertificate;
@@ -54,6 +56,12 @@ struct LegacyIdentitySubmit {
 struct LegacyIdentityLogRead {
     principal: PrincipalId,
     after: u64,
+}
+
+#[derive(Serialize)]
+struct LegacyIdentityLog {
+    entries: Vec<IdentityLogEntry>,
+    through: u64,
 }
 
 // The earlier frames travel under the same capability and operation as the current ones.
@@ -360,6 +368,58 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     .unwrap();
     assert_eq!(decode::<IdentityLogRead>(&bytes).unwrap().org, Some(org));
     vectors.push(("identity-log-read-org", bytes));
+    // A page sent before pages were signed reads back with no progress, and is written again
+    // exactly as it was; a signed page carries what it covers.
+    let broker = key(15, KeyClass::Broker);
+    let entries = vec![IdentityLogEntry {
+        receipt: Signed::sign(
+            IdentitySequenced {
+                principal: s.principal,
+                position: 7,
+                event: event(&s).dedup_key().unwrap().0,
+                sequenced_at: s.at,
+            },
+            &broker,
+        )
+        .unwrap(),
+        event: event(&s),
+    }];
+    let legacy = rtk_codec::to_vec(&LegacyIdentityLog {
+        entries: entries.clone(),
+        through: 9,
+    })
+    .unwrap();
+    let decoded: IdentityLog = decode(&legacy).unwrap();
+    assert_eq!(
+        decoded,
+        IdentityLog {
+            entries: entries.clone(),
+            through: 9,
+            progress: None,
+        }
+    );
+    assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), legacy);
+    vectors.push(("legacy-identity-log", legacy));
+    let progress = Signed::sign(
+        IdentityLogProgress {
+            principal: s.principal,
+            after: 5,
+            through: 9,
+            receipts: IdentityLogProgress::receipts(&entries).unwrap(),
+        },
+        &broker,
+    )
+    .unwrap();
+    let bytes = rtk_codec::to_vec(&IdentityLog {
+        progress: Some(progress.clone()),
+        ..decoded
+    })
+    .unwrap();
+    assert_eq!(
+        decode::<IdentityLog>(&bytes).unwrap().progress,
+        Some(progress)
+    );
+    vectors.push(("identity-log-progress", bytes));
 
     // A KT publication signed before journal positions reflects the empty journal, and its
     // signature still verifies over the shape it was signed in.

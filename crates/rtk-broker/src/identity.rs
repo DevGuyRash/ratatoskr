@@ -40,8 +40,8 @@ use rtk_types::Outcome;
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::{
-    AuthorityAccess, IdentityLog, IdentityLogEntry, IdentityLogRead, IdentityReceipt,
-    IdentitySequenced, IdentitySubmit, KtPublish, KtPublished, decode, encode,
+    AuthorityAccess, IdentityLog, IdentityLogEntry, IdentityLogProgress, IdentityLogRead,
+    IdentityReceipt, IdentitySequenced, IdentitySubmit, KtPublish, KtPublished, decode, encode,
 };
 
 /// The largest identity event the journal accepts. Statements, vetoes and announcements are a
@@ -443,7 +443,22 @@ where
             });
         }
     }
-    Ok(IdentityLog { entries, through })
+    // What the page covers, signed with this broker's key: a broker that forwards it can move
+    // no reader on through it, nor hold back an entry it covers.
+    let progress = Signed::sign(
+        IdentityLogProgress {
+            principal,
+            after,
+            through,
+            receipts: IdentityLogProgress::receipts(&entries)?,
+        },
+        shared.keys.signing(),
+    )?;
+    Ok(IdentityLog {
+        entries,
+        through,
+        progress: Some(progress),
+    })
 }
 
 /// Apply an identity-authority-signed KT publication.

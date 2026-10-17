@@ -884,12 +884,73 @@ pub struct IdentityLogEntry {
 }
 
 /// A page of the principal's identity journal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdentityLog {
     /// The identity events in the page, in journal order.
     pub entries: Vec<IdentityLogEntry>,
     /// The last journal position the page covered; read on from here.
     pub through: u64,
+    /// What the page covers, signed by the broker whose journal it is. A page written before
+    /// pages were signed has none (`compat`); a reader moves on through no such page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Signed<IdentityLogProgress>>,
+}
+
+impl<'de> Deserialize<'de> for IdentityLog {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            entries: Vec<IdentityLogEntry>,
+            through: u64,
+            #[serde(default)]
+            progress: compat::Newer<Option<Signed<IdentityLogProgress>>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(IdentityLog {
+            entries: fields.entries,
+            through: fields.through,
+            progress: fields.progress.0,
+        })
+    }
+}
+
+/// What one page of a principal's identity journal covers, signed by the broker whose journal
+/// it is (§4.6): the principal, the position the page reads after, the last position it covers
+/// and the receipts it holds. A reader moves its position on only through a page whose progress
+/// verifies with the key it expects for that principal's journal, so no broker that forwards a
+/// page can move a reader on, hold back an entry the page covers, or answer for a journal it
+/// does not hold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityLogProgress {
+    /// The principal whose journal it is.
+    pub principal: PrincipalId,
+    /// The position the page reads after.
+    pub after: u64,
+    /// The last position the page covers.
+    pub through: u64,
+    /// The digest of the page's receipts, in order ([`IdentityLogProgress::receipts`]).
+    pub receipts: [u8; 32],
+}
+
+impl rtk_proto::Statement for IdentityLogProgress {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.identity-log-progress",
+            rtk_crypto::KeyClass::Broker,
+        )
+    }
+}
+
+impl IdentityLogProgress {
+    /// The digest that binds a page's progress to its receipts, in order.
+    pub fn receipts(entries: &[IdentityLogEntry]) -> Result<[u8; 32], rtk_proto::ProtoError> {
+        let receipts: Vec<&IdentitySequenced> = entries
+            .iter()
+            .map(|entry| &entry.receipt.statement)
+            .collect();
+        rtk_proto::tagged_digest("ratatoskr.broker.identity-log-receipts", &receipts)
+    }
 }
 
 /// Read the brokers this broker federates with.
