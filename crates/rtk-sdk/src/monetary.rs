@@ -230,15 +230,19 @@ impl Endpoint {
             {
                 return Err(Outcome::BudgetDenied.into());
             }
-            let actual = input_tokens
-                .checked_mul(prices.input_price)
-                .and_then(|n| {
-                    output_tokens
-                        .checked_mul(prices.output_price)
-                        .and_then(|out| n.checked_add(out))
-                })
-                .and_then(|n| binding.input.tool_cost.and_then(|tool| n.checked_add(tool)))
-                .ok_or(SdkError::Outcome(Outcome::BudgetDenied))?;
+            // Price finite authenticated usage with the same cost model used for reservation.
+            let actual = rtk_delivery::defensible_maximum(
+                rtk_delivery::CostInput {
+                    max_input: Some(input_tokens),
+                    max_output: Some(output_tokens),
+                    provider_output_cap: true,
+                    tool_cost: binding.input.tool_cost,
+                },
+                Some(prices),
+                rtk_delivery::BudgetMode::Strict,
+            )?
+            .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?
+            .amount();
             let mut ledger_state = load(ctx, ledger)?;
             let attempt = AttemptId::from_bytes(*request.as_bytes());
             let reservation = ledger_state
