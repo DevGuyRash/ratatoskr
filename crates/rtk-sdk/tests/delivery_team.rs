@@ -1209,3 +1209,113 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
     drop(db);
     team.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_behind_the_sequencer_can_preview_and_accept_a_closed_request() {
+    let mut team = Team::new(7780).await;
+    let recorded = team.alice.endpoint.device_state().await.unwrap().statement;
+    team.a.close().await;
+    let local_clock = rtk_env::ManualClock::new(team.pki.now());
+    let mut config = team.pki.config(team.alice.keystore.clone(), 17780);
+    config.clock = Arc::new(local_clock.clone());
+    team.alice.endpoint = rtk_sdk::Endpoint::open(
+        rtk_store::EndpointStore::open(&team.alice.db).unwrap(),
+        config,
+    )
+    .await
+    .unwrap();
+    let challenge = team.alice.endpoint.startup_challenge().await.unwrap();
+    let evidence = rtk_proto::Signed::sign(
+        rtk_sdk::StartupEvidence {
+            device: recorded.device,
+            nonce: challenge.nonce,
+            generation: recorded.generation,
+            at: team.pki.now(),
+            epochs: recorded
+                .epochs
+                .into_iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space,
+                    epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        },
+        &team.pki.broker,
+    )
+    .unwrap();
+    team.alice
+        .endpoint
+        .synchronize_startup(evidence, Vec::new())
+        .await
+        .unwrap();
+    team.a = BrokerClient::start(team.alice.endpoint.clone(), team.broker.connector());
+    team.a.connected(WAIT).await.unwrap();
+    // Keep credentials valid on both clocks while the signer trails a known sequenced fact.
+    team.clock.advance(DurationMs::from_secs(1));
+    local_clock.advance(DurationMs::from_secs(1));
+    let request = team.submit().await;
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = team
+        .bob
+        .endpoint
+        .send_result(
+            team.space,
+            thread,
+            request,
+            ResultStatus::Completed,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    local_clock.set(rtk_types::Timestamp::from_millis(
+        team.pki.now().as_millis() - 500,
+    ));
+    assert_eq!(
+        team.alice
+            .endpoint
+            .request_snapshot(team.space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        RequestState::OperationallyClosed
+    );
+    let id = team
+        .alice
+        .endpoint
+        .accept_request(
+            team.space,
+            request,
+            vec![AcceptanceEvidence::ArtifactHash([79; 32])],
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        let snapshot = member
+            .endpoint
+            .request_snapshot(team.space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (snapshot.state, snapshot.accepted),
+            (RequestState::Accepted, true)
+        );
+    }
+    team.close().await;
+}

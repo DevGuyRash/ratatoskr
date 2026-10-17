@@ -342,10 +342,11 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
     let principal = ctx.principal()?;
     authorize(ctx, &held, principal, ctx.inner.device, &change, ctx.now)?;
     let mut lifecycle = load(ctx, &held)?;
+    let preview_at = ctx.now.max(lifecycle.observed_at());
     match &change {
         Change::Redrive { .. } => {
             if lifecycle.state() != rtk_delivery::RequestState::Submitted {
-                lifecycle.redrive(ctx.now)?;
+                lifecycle.redrive(preview_at)?;
             }
         }
         Change::Accept(a) => lifecycle.accept(
@@ -353,7 +354,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             &ctx.inner.keys.signing().verifying_key(),
             principal,
             &BTreeSet::from([principal]),
-            ctx.now,
+            preview_at,
         )?,
         Change::Dispute { reason, .. } | Change::Resolve { reason, .. }
             if reason.trim().is_empty() || reason.len() > 4096 =>
@@ -364,7 +365,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             lifecycle.apply(
                 LifecycleEvent::OperationalClose {
                     reason: rtk_delivery::CloseReason::DeadLettered,
-                    at: ctx.now,
+                    at: preview_at,
                 },
                 Ok(()),
             )?;
@@ -381,18 +382,18 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             }
             lifecycle.apply(
                 if *resolve {
-                    LifecycleEvent::ResolveDispute { at: ctx.now }
+                    LifecycleEvent::ResolveDispute { at: preview_at }
                 } else {
-                    LifecycleEvent::Dispute { at: ctx.now }
+                    LifecycleEvent::Dispute { at: preview_at }
                 },
                 Ok(()),
             )?;
         }
         Change::Dispute { .. } => {
-            lifecycle.apply(LifecycleEvent::Dispute { at: ctx.now }, Ok(()))?;
+            lifecycle.apply(LifecycleEvent::Dispute { at: preview_at }, Ok(()))?;
         }
         Change::Resolve { .. } => {
-            lifecycle.apply(LifecycleEvent::ResolveDispute { at: ctx.now }, Ok(()))?;
+            lifecycle.apply(LifecycleEvent::ResolveDispute { at: preview_at }, Ok(()))?;
         }
     }
     outbox::queue(

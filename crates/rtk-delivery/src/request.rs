@@ -126,6 +126,11 @@ impl RequestLifecycle {
     pub const fn id(&self) -> RequestId {
         self.request_id
     }
+    /// Latest applied event/tick. Drivers may clamp a local preview to this observed time;
+    /// sequenced transitions still use the sequencer's original timestamp (§6.5).
+    pub const fn observed_at(&self) -> Timestamp {
+        self.last_at
+    }
     pub const fn deadline(&self) -> Timestamp {
         self.deadline
     }
