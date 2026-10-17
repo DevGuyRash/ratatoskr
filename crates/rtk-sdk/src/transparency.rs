@@ -124,7 +124,7 @@ impl Endpoint {
         broker: &str,
         release: Option<(rtk_kt::ReleaseTrust, String)>,
     ) -> Result<TransparencyStatus> {
-        let result = async {
+        let result: Result<TransparencyStatus> = async {
             let (trust, expected, old) = self.monitoring_inputs().await?;
             let checkpoint = CheckpointNote::from_note(
                 fetch(network, &format!("{broker}/v1/kt/checkpoint"), Vec::new()).await?,
@@ -164,6 +164,7 @@ impl Endpoint {
                 .map(|witness| {
                     let network = network.clone();
                     let hash = hash.clone();
+                    let checkpoint = &checkpoint;
                     async move {
                         let bytes = fetch(
                             &network,
@@ -175,7 +176,23 @@ impl Endpoint {
                         )
                         .await
                         .ok()?;
-                        Some((witness.name, CheckpointNote::from_note(bytes).ok()?))
+                        let observed = CheckpointNote::from_note(bytes).ok()?;
+                        let proof = if observed.head() == checkpoint.head() {
+                            Vec::new()
+                        } else {
+                            fetch(
+                                &network,
+                                &format!(
+                                    "{broker}/v1/kt/consistency?size={}&root={}",
+                                    observed.head().size,
+                                    data_encoding::HEXLOWER.encode(&observed.head().root)
+                                ),
+                                Vec::new(),
+                            )
+                            .await
+                            .ok()?
+                        };
+                        Some((witness.name, observed, proof))
                     }
                 })
                 .buffer_unordered(8)
@@ -183,65 +200,66 @@ impl Endpoint {
                 .collect()
                 .await;
             let status = self
-                .monitor_transparency(checkpoint, consistency, lookup, direct)
+                .monitor_transparency_with_prefixes(checkpoint, consistency, lookup, direct)
                 .await?;
-            if let Some((trust, release_endpoint)) = release {
-                let statement = fetch(
-                    network,
-                    &format!("{broker}/v1/operator-statement"),
-                    Vec::new(),
-                )
-                .await?;
-                let inclusion = fetch(
-                    network,
-                    &format!("{broker}/v1/operator-statement/inclusion"),
-                    Vec::new(),
-                )
-                .await?;
-                let statement = rtk_codec::from_slice(&statement)?;
-                let inclusion: rtk_broker::OperatorInclusion = rtk_codec::from_slice(&inclusion)?;
-                let previous = self
-                    .run(move |ctx| {
-                        ctx.tx.get::<OperatorObservation>(
-                            OPERATORS,
-                            &ctx.inner.trust.broker.to_bytes(),
-                        )
-                    })
-                    .await?;
-                let consistency = match previous {
-                    Some(previous)
-                        if previous.inclusion.checkpoint.head() != inclusion.checkpoint.head() =>
-                    {
-                        fetch(
-                            network,
-                            &format!(
-                                "{release_endpoint}/consistency?size={}&root={}",
-                                previous.inclusion.checkpoint.head().size,
-                                data_encoding::HEXLOWER
-                                    .encode(&previous.inclusion.checkpoint.head().root)
-                            ),
-                            Vec::new(),
-                        )
-                        .await?
-                    }
-                    _ => Vec::new(),
-                };
-                self.monitor_operator(OperatorObservation {
-                    statement,
-                    inclusion,
-                    consistency,
-                    trust,
-                    reference: format!("{broker}/v1/operator-statement"),
-                })
-                .await?;
-            }
             Ok(status)
         }
         .await;
         if result.is_err() {
             self.monitoring_unavailable().await?;
         }
-        result
+        let status = result?;
+        // Operator inclusion has its own failure boundary. A release-log outage cannot
+        // erase a successful direct KT quorum (PRD §3.8 and §7.6).
+        if let Some((trust, release_endpoint)) = release {
+            let statement = fetch(
+                network,
+                &format!("{broker}/v1/operator-statement"),
+                Vec::new(),
+            )
+            .await?;
+            let inclusion = fetch(
+                network,
+                &format!("{broker}/v1/operator-statement/inclusion"),
+                Vec::new(),
+            )
+            .await?;
+            let statement = rtk_codec::from_slice(&statement)?;
+            let inclusion: rtk_broker::OperatorInclusion = rtk_codec::from_slice(&inclusion)?;
+            let previous = self
+                .run(move |ctx| {
+                    ctx.tx
+                        .get::<OperatorObservation>(OPERATORS, &ctx.inner.trust.broker.to_bytes())
+                })
+                .await?;
+            let consistency = match previous {
+                Some(previous)
+                    if previous.inclusion.checkpoint.head() != inclusion.checkpoint.head() =>
+                {
+                    fetch(
+                        network,
+                        &format!(
+                            "{release_endpoint}/consistency?size={}&root={}",
+                            previous.inclusion.checkpoint.head().size,
+                            data_encoding::HEXLOWER
+                                .encode(&previous.inclusion.checkpoint.head().root)
+                        ),
+                        Vec::new(),
+                    )
+                    .await?
+                }
+                _ => Vec::new(),
+            };
+            self.monitor_operator(OperatorObservation {
+                statement,
+                inclusion,
+                consistency,
+                trust,
+                reference: format!("{broker}/v1/operator-statement"),
+            })
+            .await?;
+        }
+        Ok(status)
     }
     /// The owner explicitly approves an expected self entry; remote observations never replace
     /// this baseline. A newly observed device or controller therefore remains an alert.
@@ -249,6 +267,37 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             if expected.principal != ctx.principal()? {
                 return Err(Outcome::PolicyDenied.into());
+            }
+            if let Some(mut status) = ctx.tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
+                status.alerts.retain(|alert| match alert {
+                    MonitorAlert::UnexpectedDevice(device) => !expected.devices.contains(device),
+                    MonitorAlert::UnexpectedCustodianKey(key) => {
+                        !expected.custodian_keys.contains(key)
+                    }
+                    MonitorAlert::UnexpectedControllerSet {
+                        principal,
+                        controller_set,
+                    } => {
+                        *principal != expected.principal
+                            || *controller_set != expected.controller_set
+                    }
+                    MonitorAlert::UnexpectedAttribute(attribute) => {
+                        !expected.attributes.contains(attribute)
+                    }
+                });
+                if status.state == MonitorState::Alert && status.alerts.is_empty() {
+                    let fresh = crate::facts::marks(ctx.tx)?.kt_at.is_some_and(|at| {
+                        ctx.now
+                            .checked_since(at)
+                            .is_some_and(|age| age <= rtk_types::defaults::KT_MAX_STALENESS)
+                    });
+                    status.state = if fresh {
+                        MonitorState::Fresh
+                    } else {
+                        MonitorState::Stale
+                    };
+                }
+                ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             }
             ctx.tx.put(kind::SINGLETON, EXPECTED, &expected)
         })
@@ -321,6 +370,27 @@ impl Endpoint {
         lookup: rtk_kt::LookupResponse,
         direct: Vec<(String, CheckpointNote)>,
     ) -> Result<TransparencyStatus> {
+        self.monitor_transparency_with_prefixes(
+            checkpoint,
+            consistency,
+            lookup,
+            direct
+                .into_iter()
+                .map(|(name, note)| (name, note, Vec::new()))
+                .collect(),
+        )
+        .await
+    }
+
+    /// Prefix observations include the consistency proof from that witness's head to the
+    /// broker's lookup head; the owning rtk-kt verifier checks every proof and signature.
+    pub async fn monitor_transparency_with_prefixes(
+        &self,
+        checkpoint: CheckpointNote,
+        consistency: Vec<u8>,
+        lookup: rtk_kt::LookupResponse,
+        direct: Vec<(String, CheckpointNote, Vec<u8>)>,
+    ) -> Result<TransparencyStatus> {
         self.run_changed(move |ctx| {
             let trust = &ctx.inner.trust.kt;
             if checkpoint.head().origin != trust.origin {
@@ -328,58 +398,25 @@ impl Endpoint {
             }
             checkpoint.verify_log_signature(&trust.log_key)?;
             let old = crate::verification::known_kt_head(ctx.tx)?;
-            let mut reached = trust.witnesses.clone();
-            reached.witnesses.clear();
-            let mut note = checkpoint.clone();
-            let mut conflict =
-                crate::verification::kt_conflict(ctx.tx, trust, &checkpoint, ctx.now)?;
-            for (name, observed) in direct {
-                let Some(witness) = trust.witnesses.witnesses.iter().find(|w| w.name == name)
-                else {
-                    continue;
-                };
-                if observed.head().origin != trust.origin
-                    || observed.verify_log_signature(&trust.log_key).is_err()
-                {
-                    continue;
-                }
-                if observed.head().size == checkpoint.head().size
-                    && observed.head().root != checkpoint.head().root
-                {
-                    conflict = Some((checkpoint.clone(), observed.clone()));
-                }
-                if observed.head() != checkpoint.head() {
-                    continue;
-                }
-                for signature in observed.signatures() {
-                    if let Ok(cosignature) = rtk_kt::Cosignature::from_note_signature(signature)
-                        && cosignature.verify(observed.text(), &witness.public_key)
-                        && cosignature.is_timely(ctx.now, rtk_types::defaults::KT_MAX_STALENESS)
-                    {
-                        note = note.with_signature(signature.clone())?;
-                        if !reached.witnesses.contains(witness) {
-                            reached.witnesses.push(witness.clone());
-                        }
-                    }
-                }
+            if let Some((left, right)) =
+                crate::verification::kt_conflict(ctx.tx, trust, &checkpoint, ctx.now)?
+            {
+                return Ok(Ok(record_conflict(ctx, left, right)?));
             }
-            if let Some((left, right)) = conflict {
-                let status = record_conflict(ctx, left, right)?;
-                return Ok(Ok(status));
-            }
-            if reached.witnesses.len() < usize::from(reached.k) {
-                return Ok(Err(Outcome::PolicyInputStale));
-            }
-            let freshness = rtk_kt::evaluate_freshness(
-                &note,
+            let freshness = rtk_kt::evaluate_observed_freshness(
+                &checkpoint,
                 old.as_ref(),
                 &consistency,
-                &reached,
+                &trust.witnesses,
+                Some(&direct),
                 ctx.now,
                 rtk_types::defaults::KT_MAX_STALENESS,
                 &trust.origin,
                 &trust.log_key,
             )?;
+            if let rtk_kt::KtFreshness::Contradicted { left, right } = &freshness {
+                return Ok(Ok(record_conflict(ctx, left.clone(), right.clone())?));
+            }
             let fresh = match freshness.require_fresh(ctx.now) {
                 Ok(fresh) => fresh,
                 Err(_) => return Ok(Err(Outcome::PolicyInputStale)),
@@ -423,9 +460,9 @@ impl Endpoint {
             marks.kt_witnesses = fresh.counted() as u64;
             crate::facts::put_marks(ctx.tx, &marks)?;
             ctx.tx
-                .put(kind::SINGLETON, b"verified-kt-checkpoint", &note)?;
+                .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
             ctx.tx
-                .put(kind::SINGLETON, crate::verification::KT_NOTE, &note)?;
+                .put(kind::SINGLETON, crate::verification::KT_NOTE, &checkpoint)?;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             Ok(Ok(status))
         })

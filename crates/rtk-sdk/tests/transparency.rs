@@ -109,13 +109,42 @@ async fn unexpected_self_keys_raise_a_persistent_alert_and_observation_never_app
             .monitor_transparency(
                 proof.checkpoint.clone(),
                 vec![],
-                proof.lookup,
+                proof.lookup.clone(),
                 direct(&proof.checkpoint)
             )
             .await
             .unwrap()
             .state,
         MonitorState::Alert
+    );
+    alice
+        .endpoint
+        .expect_kt_entry(proof.lookup.entry.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup,
+                direct(&proof.checkpoint)
+            )
+            .await
+            .unwrap()
+            .state,
+        MonitorState::Fresh
+    );
+    alice.reopen(&pki).await;
+    assert!(
+        alice
+            .endpoint
+            .transparency_status()
+            .await
+            .unwrap()
+            .alerts
+            .is_empty()
     );
 }
 #[tokio::test]
@@ -275,5 +304,87 @@ async fn conflicting_admission_facts_preserve_the_evidence_and_the_prior_device_
     assert_eq!(
         alice.endpoint.secret_identity_facts().await.unwrap().kt,
         alice.facts.kt
+    );
+}
+
+#[tokio::test]
+async fn directly_reached_witnesses_count_at_verified_prefixes_and_keep_their_original_expiry() {
+    use rtk_types::DurationMs;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let alice = Member::enroll(&pki, 19006, PrincipalKind::Human).await;
+    let old = alice.facts.kt[0].clone();
+    alice
+        .endpoint
+        .expect_kt_entry(old.lookup.entry)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(60));
+    let current = pki.kt(alice
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement);
+    let consistency = pki.kt_consistency(old.checkpoint.head());
+    let observations = || {
+        direct(&old.checkpoint)
+            .into_iter()
+            .map(|(name, note)| (name, note, consistency.clone()))
+            .collect()
+    };
+    let missing = direct(&old.checkpoint)
+        .into_iter()
+        .map(|(name, note)| (name, note, Vec::new()))
+        .collect();
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency_with_prefixes(
+                current.checkpoint.clone(),
+                consistency.clone(),
+                current.lookup.clone(),
+                missing
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency_with_prefixes(
+                current.checkpoint.clone(),
+                consistency.clone(),
+                current.lookup.clone(),
+                observations()
+            )
+            .await
+            .unwrap()
+            .state,
+        MonitorState::Fresh
+    );
+    // The newer broker checkpoint's co-signatures are not direct reachability evidence.
+    // Expiry remains at the old witnesses' timestamps, not at the extension's timestamp.
+    clock.advance(DurationMs::from_millis(
+        rtk_types::defaults::KT_MAX_STALENESS.as_millis() - 60_000 + 1000,
+    ));
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency_with_prefixes(
+                current.checkpoint,
+                vec![],
+                current.lookup,
+                observations()
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
     );
 }

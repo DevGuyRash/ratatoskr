@@ -59,7 +59,8 @@ pub use operator::{
 };
 pub use policy::{
     FreshHead, KT_EVIDENCE_STATUS, KtFreshness, StaleReason, WitnessList,
-    accept_witness_list_rotation, evaluate_freshness, sign_witness_list,
+    accept_witness_list_rotation, evaluate_freshness, evaluate_observed_freshness,
+    sign_witness_list,
 };
 pub use pool::{CuratedPoolMember, WitnessPool, sign_pool_curation};
 pub use relay::{

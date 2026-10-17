@@ -217,6 +217,15 @@ impl WitnessPolicy {
         now: Timestamp,
         max_staleness: DurationMs,
     ) -> usize {
+        self.count_observations(&[(note, None)], now, max_staleness)
+    }
+
+    pub(crate) fn count_observations(
+        &self,
+        observations: &[(&CheckpointNote, Option<&str>)],
+        now: Timestamp,
+        max_staleness: DurationMs,
+    ) -> usize {
         let mut parties = Vec::new();
         let mut counted_keys = BTreeSet::new();
         for record in &self.witnesses {
@@ -232,18 +241,21 @@ impl WitnessPolicy {
             }
             facts.insert(format!("entity:{}", record.declared_operator));
             facts.insert(format!("infrastructure:{}", record.declared_infrastructure));
-            let valid = note
-                .signatures
-                .iter()
-                .filter(|signature| {
-                    signature.name == record.name
-                        && signature.key_id == record.public_key.key_id_with_type(4)
-                })
-                .filter_map(|signature| Cosignature::from_note_signature(signature).ok())
-                .any(|cosig| {
-                    cosig.verify(note.text(), &record.public_key)
-                        && cosig.is_timely(now, max_staleness)
-                });
+            let valid = observations.iter().any(|(note, name)| {
+                name.is_none_or(|name| name == record.name)
+                    && note
+                        .signatures
+                        .iter()
+                        .filter(|signature| {
+                            signature.name == record.name
+                                && signature.key_id == record.public_key.key_id_with_type(4)
+                        })
+                        .filter_map(|signature| Cosignature::from_note_signature(signature).ok())
+                        .any(|cosig| {
+                            cosig.verify(note.text(), &record.public_key)
+                                && cosig.is_timely(now, max_staleness)
+                        })
+            });
             if valid && counted_keys.insert(record.public_key.to_bytes()) {
                 parties.push(facts);
             }

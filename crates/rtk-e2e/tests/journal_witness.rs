@@ -528,3 +528,261 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     receiver.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_through_the_binary() {
+    use rtk_crypto::KeyStore;
+    use rtkd_core::endpoint::{EndpointRuntime, PublicBootstrap, RemoteBrokerProvision};
+    use rtkd_core::monitoring::{MonitoringConfiguration, MonitoringDestination};
+    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let initial = EndpointRuntime::open(state.path()).await.unwrap();
+    let identity = initial.endpoint().identity().await.unwrap();
+    let bootstrap: PublicBootstrap =
+        rtk_codec::from_slice(&std::fs::read(state.path().join("endpoint-bootstrap.rce")).unwrap())
+            .unwrap();
+    let keys = state.path().join("endpoint");
+    let machine_key = rtk_crypto::MachineKey::load_or_create(&keys.join("machine.key")).unwrap();
+    let keystore = rtk_crypto::FileKeyStore::open(
+        &keys.join("keys.rce"),
+        rtk_crypto::Unlock::MachineKey(&machine_key),
+        &rtk_crypto::MachineId::detect().unwrap(),
+    )
+    .unwrap();
+    let owner_id = Identity {
+        principal: identity.credential.statement.principal_id,
+        device: identity.certificate.statement.device,
+        key: keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+        certificate: identity.certificate.clone(),
+        credential: identity.credential.clone(),
+    };
+    drop(keystore);
+    drop(initial);
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let retained = tempfile::tempdir().unwrap();
+    let broker_keys = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
+    let registration = WitnessLogRegistration {
+        origin: "monitor.example/journals".into(),
+        key: broker_keys.transparency_key(),
+    };
+    let (_one, s1, w1, a1) = witness(&binary, 81, registration.clone(), &env.ca).await;
+    let (_two, s2, w2, a2) = witness(&binary, 82, registration.clone(), &env.ca).await;
+    let excluded = IndependenceStatement {
+        controlling_entity: "monitor-broker".into(),
+        administrators: vec!["monitor-admin".into()],
+        hosting_account: "monitor-account".into(),
+        state_backend: "monitor-state".into(),
+        infrastructure: vec!["monitor-infra".into()],
+    };
+    let policy = WitnessPolicy::new(2, vec![w1, w2], excluded).unwrap();
+    let trust_anchor = rtk_broker::wire::TrustAnchor {
+        org: bootstrap.anchor.org,
+        root: bootstrap.anchor.root,
+        authorities: bootstrap.anchor.authorities.clone(),
+        namespace: bootstrap.anchor.namespace.clone(),
+        probationary: false,
+    };
+    let broker = env
+        .start(Start {
+            trust: Some(vec![trust_anchor]),
+            witnessing: Some(rtk_broker::witnessing::JournalWitnessing {
+                policy: policy.clone(),
+                origin: registration.origin,
+                retained_heads: retained.path().join("heads.rce"),
+                network: rtk_broker::witnessing::WitnessNetwork {
+                    ca: vec![env.ca.cert_der().as_ref().to_vec()],
+                    internal_destinations: vec![
+                        (format!("https://{a1}"), vec![a1.ip()]),
+                        (format!("https://{a2}"), vec![a2.ip()]),
+                    ],
+                },
+            }),
+            ..Start::default()
+        })
+        .await;
+    // Authenticate the real endpoint's first device so the real broker publishes its KT state.
+    let owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    owner.close().await;
+    broker.running.checkpoint_journals().await.unwrap();
+    let https = Https::new(broker.addr, &env.ca);
+    let checkpoint = https
+        .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+        .await;
+    let checkpoint = rtk_kt::CheckpointNote::from_note(checkpoint.body).unwrap();
+    let endpoint_url = format!("https://{}", broker.addr);
+    let release_signers = [83, 84].map(|seed| {
+        rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_seed([seed; 32]),
+            rtk_crypto::KeyClass::ReleaseSigner,
+        )
+        .verifying_key()
+    });
+    let release_trust = rtk_kt::ReleaseTrust {
+        signers: rtk_kt::ReleaseSignerSet::new(release_signers.into(), 2).unwrap(),
+        witnesses: policy.clone(),
+        origin: "monitor.example/releases".into(),
+        log_key: broker_keys.transparency_key(),
+        max_staleness: rtk_types::DurationMs::from_hours(1),
+    };
+    let configuration = MonitoringConfiguration {
+        kt: rtk_sdk::KtTrust {
+            origin: checkpoint.head().origin.clone(),
+            log_key: broker_keys.transparency_key(),
+            vrf: broker.kt_vrf,
+            witnesses: policy,
+        },
+        broker: endpoint_url.clone(),
+        // This broker deliberately serves no operator inclusion. Its failure must not erase KT.
+        release: Some((release_trust, format!("{endpoint_url}/release"))),
+        ca: vec![env.ca.cert_der().as_ref().to_vec()],
+        internal_destinations: [broker.addr, a1, a2]
+            .into_iter()
+            .map(|address| MonitoringDestination {
+                origin: format!("https://{address}"),
+                addresses: vec![address.ip()],
+            })
+            .collect(),
+    };
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&RemoteBrokerProvision {
+            endpoint: format!("wss://{}/v1/ws", broker.addr),
+            ca: env.ca.cert_der().as_ref().to_vec(),
+            broker: broker.key,
+            anchor: bootstrap.anchor,
+            addresses: vec![broker.addr.ip()],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.path().join("monitoring.rce"),
+        rtk_codec::to_vec(&configuration).unwrap(),
+    )
+    .unwrap();
+    let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+    async fn wait_state(
+        runtime: &EndpointRuntime,
+        expected: rtk_sdk::MonitorState,
+    ) -> rtk_sdk::TransparencyStatus {
+        tokio::time::timeout(Duration::from_secs(95), async {
+            loop {
+                let status = runtime.endpoint().transparency_status().await.unwrap();
+                if status.state == expected {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("scheduled monitoring cycle did not reach the expected state")
+    }
+    wait_state(&runtime, rtk_sdk::MonitorState::Fresh).await;
+    let internal = configuration
+        .internal_destinations
+        .iter()
+        .map(|destination| (destination.origin.clone(), destination.addresses.clone()))
+        .collect::<Vec<_>>();
+    let mut endpoints = vec![endpoint_url.clone()];
+    endpoints.extend(configuration.kt.witnesses.witnesses.iter().map(|witness| witness.cosigning_endpoint.clone()));
+    let network = rtk_net::Network::https(
+        &endpoints,
+        &configuration.ca,
+        &internal,
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    assert!(
+        runtime
+            .endpoint()
+            .refresh_transparency(&network, &endpoint_url, configuration.release.clone())
+            .await
+            .is_err(),
+        "missing operator inclusion must be reported"
+    );
+    assert_eq!(
+        runtime
+            .endpoint()
+            .transparency_status()
+            .await
+            .unwrap()
+            .state,
+        rtk_sdk::MonitorState::Fresh,
+        "an operator cycle failure must preserve the successful KT cycle"
+    );
+    // An independently authenticated second device is legitimate at the broker but remains
+    // unexpected to this endpoint until its owner explicitly changes the monitoring baseline.
+    let linked_key =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let mut certificate = identity.certificate.statement;
+    certificate.device = rtk_types::DeviceId::from_bytes(random16());
+    certificate.device_key = linked_key.verifying_key();
+    certificate.admitted_by = rtk_proto::Admitter::Device(owner_id.device);
+    certificate.issued_at = now();
+    let linked_id = Identity {
+        principal: owner_id.principal,
+        device: certificate.device,
+        key: linked_key,
+        certificate: runtime
+            .endpoint()
+            .certify_device(certificate)
+            .await
+            .unwrap(),
+        credential: identity.credential,
+    };
+    let linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
+    linked.close().await;
+    broker.running.checkpoint_journals().await.unwrap();
+    let alert = wait_state(&runtime, rtk_sdk::MonitorState::Alert).await;
+    assert!(alert.alerts.iter().any(|alert| matches!(alert, rtk_kt::MonitorAlert::UnexpectedDevice(device) if device.device == linked_id.device)));
+    let lookup = https
+        .request(
+            "POST",
+            "/v1/kt/lookup",
+            rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(owner_id.principal)).unwrap(),
+            &[],
+        )
+        .await;
+    let lookup: rtk_kt::LookupResponse = rtk_codec::from_slice(&lookup.body).unwrap();
+    runtime
+        .endpoint()
+        .expect_kt_entry(lookup.entry)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime
+            .endpoint()
+            .transparency_status()
+            .await
+            .unwrap()
+            .state,
+        rtk_sdk::MonitorState::Fresh
+    );
+    s1.shutdown().await.unwrap();
+    s2.shutdown().await.unwrap();
+    wait_state(&runtime, rtk_sdk::MonitorState::Stale).await;
+    tokio::time::timeout(Duration::from_secs(15), runtime.stop_monitoring())
+        .await
+        .unwrap();
+    drop(runtime);
+    let output = tokio::time::timeout(
+        Duration::from_secs(90),
+        tokio::process::Command::new(&binary)
+            .args(["transparency-status", "--state-dir"])
+            .arg(state.path())
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reported: rtk_sdk::TransparencyStatus = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reported.state, rtk_sdk::MonitorState::Stale);
+    assert!(reported.alerts.is_empty());
+    broker.stop().await;
+}

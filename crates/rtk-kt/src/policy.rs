@@ -87,6 +87,33 @@ pub fn evaluate_freshness(
     origin: &str,
     log_key: &TransparencyPublicKey,
 ) -> Result<KtFreshness, KtError> {
+    evaluate_observed_freshness(
+        note,
+        previous,
+        consistency_proof,
+        policy,
+        None,
+        now,
+        max_staleness,
+        origin,
+        log_key,
+    )
+}
+
+/// Count directly reached witnesses at the current head or a consistency-verified prefix
+/// (PRD §7.6). A prefix's actual cosignature time determines freshness of the extension.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_observed_freshness(
+    note: &CheckpointNote,
+    previous: Option<&CheckpointNote>,
+    consistency_proof: &[u8],
+    policy: &WitnessPolicy,
+    direct: Option<&[(String, CheckpointNote, Vec<u8>)]>,
+    now: Timestamp,
+    max_staleness: DurationMs,
+    origin: &str,
+    log_key: &TransparencyPublicKey,
+) -> Result<KtFreshness, KtError> {
     policy.validate()?;
     validate_staleness_bound(max_staleness)?;
     if note.head().origin != origin {
@@ -115,7 +142,31 @@ pub fn evaluate_freshness(
             });
         }
     }
-    let counted = policy.count_independent(note, now, max_staleness);
+    let mut observations = Vec::new();
+    match direct {
+        None => observations.push((note, None)),
+        Some(direct) => {
+            for (name, observed, proof) in direct {
+                if observed.head().origin != origin
+                    || observed.verify_log_signature(log_key).is_err()
+                {
+                    continue;
+                }
+                if observed.head().size == note.head().size
+                    && observed.head().root != note.head().root
+                {
+                    return Ok(KtFreshness::Contradicted {
+                        left: note.clone(),
+                        right: observed.clone(),
+                    });
+                }
+                if crate::verify_consistency(observed.head(), note.head(), proof).is_ok() {
+                    observations.push((observed, Some(name.as_str())));
+                }
+            }
+        }
+    }
+    let counted = policy.count_observations(&observations, now, max_staleness);
     if counted < usize::from(policy.k) {
         return Ok(KtFreshness::Stale {
             reason: if counted == 0 {
@@ -127,9 +178,9 @@ pub fn evaluate_freshness(
     }
     // Expire when the actual quorum expires, never now + max_staleness. A nonessential old
     // signature cannot shorten the lifetime of a still-complete independent quorum.
-    let mut expiries = note
-        .signatures()
+    let mut expiries = observations
         .iter()
+        .flat_map(|(note, _)| note.signatures().iter())
         .filter_map(|signature| crate::Cosignature::from_note_signature(signature).ok())
         .filter(|cosig| cosig.is_timely(now, max_staleness))
         .map(|cosig| {
@@ -142,7 +193,9 @@ pub fn evaluate_freshness(
     let expires_at = expiries
         .into_iter()
         .rev()
-        .find(|at| policy.count_independent(note, *at, max_staleness) >= usize::from(policy.k))
+        .find(|at| {
+            policy.count_observations(&observations, *at, max_staleness) >= usize::from(policy.k)
+        })
         .ok_or(KtError::NoQuorum)?;
     Ok(KtFreshness::Fresh(FreshHead {
         note: note.clone(),
