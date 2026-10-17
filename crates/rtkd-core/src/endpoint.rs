@@ -627,13 +627,20 @@ impl EndpointRuntime {
             if state != rtk_sdk::StartupState::Normal {
                 return Err(Error::refused(
                     Outcome::PolicyInputStale,
-                    "endpoint requires safe rejoin",
+                    if state == rtk_sdk::StartupState::Synchronizing {
+                        "broker endpoint record regressed"
+                    } else {
+                        "endpoint requires safe rejoin"
+                    },
                 ));
             }
         }
         self.ensure_solo().await?;
         self.publish_broker_spaces(client).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
+        // Finish startup replay before accepting new claims (§4.6). Resync may advance the
+        // local counter, so register its resulting state after it completes.
+        client.refresh_authority().await.map_err(domain)?;
         client.register_endpoint_state().await.map_err(domain)?;
         Ok(())
     }

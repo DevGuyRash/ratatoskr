@@ -7,7 +7,9 @@ use rtk_delivery::{
     DeliveryChecks, DeliveryEntry, DeliveryItem, DeliveryQueue, DeliveryState, EffectDeclaration,
     RedriveMode, RetryDecision, RetryPolicy, classify_operation,
 };
-use rtk_types::{DurationMs, EffectClass, HasOutcome, MessageRef, Outcome, RequestId, SpaceId};
+use rtk_types::{
+    DurationMs, EffectClass, Generation, HasOutcome, MessageRef, Outcome, RequestId, SpaceId,
+};
 
 const ROW: &str = "delivery-handling";
 const POLICY: &[u8] = b"handling-retry-policy";
@@ -152,17 +154,19 @@ impl Endpoint {
         })
         .await
     }
-    /// Record the handler result, with bounded jitter on failures. Ambiguous effects enter the DLQ and require reconciliation.
+    /// Record a handler result under its claim generation, with bounded jitter on failures (§10.1, §10.4 and §14.2).
     pub async fn report_handling(
         &self,
         space: SpaceId,
         request: RequestId,
+        generation: Generation,
         failure: Option<Outcome>,
     ) -> Result<DeliveryEntry> {
         self.run_changed(move |ctx| {
             let held = crate::request::require(ctx.tx, space, request)?;
             if held.claim.is_none_or(|claim| {
                 claim.device != ctx.inner.device
+                    || claim.generation != generation
                     || claim.at.saturating_add(crate::CLAIM_LEASE) <= ctx.now
             }) {
                 return Err(Outcome::Fenced.into());

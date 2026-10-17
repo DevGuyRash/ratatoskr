@@ -445,9 +445,9 @@
   },
   "handling.report": {
     "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
-    "request": "d658720b36848a80e42d52aebc98c8394a99ecbbe9ddfcefaa91f68437939ea9",
-    "response": "96820e073811e8dfa935046ab0672ae77443e0dd18ac6d269590f1d11e617d52",
-    "schema": "cli.json.handling.report/1"
+    "request": "9700e2a67d5cd41ed767fed8233329020ca39ebad3d8f69fedd276aa4863810e",
+    "response": "76c11dd436314a7a8e2ad923e526087edcfdbcc959b752601014d44d8cc390f7",
+    "schema": "cli.json.handling.report/2"
   },
   "inbox": {
     "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",

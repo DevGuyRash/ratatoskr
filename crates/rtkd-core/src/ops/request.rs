@@ -591,7 +591,7 @@ pub async fn dispatch(
         (OperationId::HandlingReport, Request::HandlingReport(input)) => {
             let row = endpoint
                 .endpoint()
-                .report_handling(input.space, input.request, input.failure)
+                .report_handling(input.space, input.request, input.generation, input.failure)
                 .await
                 .map_err(domain)?;
             crate::api::completed(

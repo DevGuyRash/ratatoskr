@@ -1,7 +1,7 @@
 //! Local API coordination operations (PRD §6.5–6.6, §6.13, §10.1 and §14).
 use super::*;
 use crate::schema::Via;
-use rtk_types::{MessageRef, Outcome, RequestId, SpaceId, Timestamp};
+use rtk_types::{Generation, MessageRef, Outcome, RequestId, SpaceId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,8 @@ pub struct HandlingReportRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub failure: Option<Outcome>,
 }

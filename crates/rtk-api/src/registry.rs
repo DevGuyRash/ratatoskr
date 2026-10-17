@@ -621,7 +621,7 @@ catalogue! {
     CoordinationGet: "coordination.get", 1, CoordinationGetRequest => Rce<rtk_delivery::CoordinationView>, Read, false, "Read a durable round or workflow with deadline outcomes.";
     WaitFor: "wait-for", 1, WaitForRequest => bool, Request, false, "Hold message dispatch until its dependencies arrive or its deadline.";
     HandlingBegin: "handling.begin", 1, RequestRef => Committed, Request, false, "Begin guarded local request handling.";
-    HandlingReport: "handling.report", 1, HandlingReportRequest => Rce<rtk_delivery::DeliveryEntry>, Request, false, "Report handling success or failure with bounded retry and poison quarantine.";
+    HandlingReport: "handling.report", 2, HandlingReportRequest => Rce<rtk_delivery::DeliveryEntry>, Request, false, "Report handling success or failure under its claim generation, with bounded retry and poison quarantine.";
     HandlingGet: "handling.get", 1, RequestRef => Rce<rtk_delivery::DeliveryEntry>, Read, false, "Read durable handling and dead-letter evidence.";
     RequestSubmit: "request.submit", 2, RequestSubmitRequest => RequestView, Request, false, "Submit a typed domain request with a required deadline.";
     RequestGet: "request.get", 2, RequestRef => RequestView, Read, false, "Read operational, acceptance and dispute state.";

@@ -3610,6 +3610,9 @@
               }
             ]
           },
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
           "request": {
             "$ref": "#/components/schemas/RequestId"
           },
@@ -3619,7 +3622,8 @@
         },
         "required": [
           "space",
-          "request"
+          "request",
+          "generation"
         ],
         "type": "object"
       },
@@ -26888,7 +26892,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handling.report/1"
+                          "const": "cli.json.handling.report/2"
                         }
                       }
                     }
@@ -26911,9 +26915,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Report handling success or failure with bounded retry and poison quarantine.",
+        "summary": "Report handling success or failure under its claim generation, with bounded retry and poison quarantine.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handling.report/1",
+        "x-rtk-json-capability": "cli.json.handling.report/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",

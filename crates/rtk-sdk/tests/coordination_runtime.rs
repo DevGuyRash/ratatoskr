@@ -580,7 +580,7 @@ async fn poison_handling_is_fenced_does_not_block_other_work_and_burn_prevents_r
     assert_eq!(
         member
             .endpoint
-            .report_handling(space, request, Some(Outcome::Failed))
+            .report_handling(space, request, Generation(1), Some(Outcome::Failed))
             .await
             .unwrap_err()
             .outcome(),
@@ -594,7 +594,7 @@ async fn poison_handling_is_fenced_does_not_block_other_work_and_burn_prevents_r
     assert_eq!(
         member
             .endpoint
-            .report_handling(space, request, Some(Outcome::Failed))
+            .report_handling(space, request, Generation(1), Some(Outcome::Failed))
             .await
             .unwrap()
             .state(),
@@ -609,7 +609,7 @@ async fn poison_handling_is_fenced_does_not_block_other_work_and_burn_prevents_r
     assert_eq!(
         member
             .endpoint
-            .report_handling(space, request, Some(Outcome::Failed))
+            .report_handling(space, request, Generation(1), Some(Outcome::Failed))
             .await
             .unwrap()
             .state(),
@@ -631,6 +631,78 @@ async fn poison_handling_is_fenced_does_not_block_other_work_and_burn_prevents_r
             .unwrap_err()
             .outcome(),
         Outcome::BurnedBeforeDelivery
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reclaimed_request_rejects_the_same_devices_old_handling_generation() {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 899, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let request = submit(&member, &client, space, None).await;
+    let runner = rtk_sdk::EffectRunner::new(member.endpoint.clone());
+    runner
+        .claim(&client, space, request, Generation(1))
+        .await
+        .unwrap();
+    member
+        .endpoint
+        .begin_handling(space, request)
+        .await
+        .unwrap();
+    clock.advance(rtk_sdk::CLAIM_LEASE);
+    member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    runner
+        .claim(&client, space, request, Generation(2))
+        .await
+        .unwrap();
+    let before = member
+        .endpoint
+        .request_delivery(space, request)
+        .await
+        .unwrap();
+    for failure in [None, Some(Outcome::Failed)] {
+        assert_eq!(
+            member
+                .endpoint
+                .report_handling(space, request, Generation(1), failure)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::Fenced
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .request_delivery(space, request)
+                .await
+                .unwrap(),
+            before,
+            "a stale result cannot complete or consume an attempt of the new claim"
+        );
+    }
+    assert_eq!(
+        member
+            .endpoint
+            .report_handling(space, request, Generation(2), None)
+            .await
+            .unwrap()
+            .state(),
+        rtk_delivery::DeliveryState::Handled
     );
     client.close().await;
 }

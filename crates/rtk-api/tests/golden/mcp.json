@@ -6676,9 +6676,15 @@
   },
   {
     "name": "handling_report",
-    "description": "Report handling success or failure with bounded retry and poison quarantine.",
+    "description": "Report handling success or failure under its claim generation, with bounded retry and poison quarantine.",
     "inputSchema": {
       "$defs": {
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "HandlingReportRequest": {
           "additionalProperties": false,
           "properties": {
@@ -6692,6 +6698,9 @@
                 }
               ]
             },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
             "request": {
               "$ref": "#/$defs/RequestId"
             },
@@ -6701,7 +6710,8 @@
           },
           "required": [
             "space",
-            "request"
+            "request",
+            "generation"
           ],
           "type": "object"
         },
@@ -6883,7 +6893,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handling.report/1:request",
+      "$id": "urn:ratatoskr:cli.json.handling.report/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -6897,6 +6907,9 @@
             }
           ]
         },
+        "generation": {
+          "$ref": "#/$defs/Generation"
+        },
         "request": {
           "$ref": "#/$defs/RequestId"
         },
@@ -6906,7 +6919,8 @@
       },
       "required": [
         "space",
-        "request"
+        "request",
+        "generation"
       ],
       "type": "object"
     },

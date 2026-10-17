@@ -6,6 +6,55 @@ use rtk_delivery::{CoordinationCommand, CoordinationView, FloorAction, RevealPha
 use rtk_types::{DurationMs, Generation, Outcome, RequestId, WakeLevel};
 use support::{Daemon, completed};
 
+/// Install the initial enrollment consent through the public endpoint before starting the
+/// real process. The ordinary default-agent refusal is tested separately below.
+async fn consenting_daemon() -> Daemon {
+    let state = tempfile::tempdir().unwrap();
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+        .await
+        .unwrap();
+    let now = runtime.endpoint().now();
+    let rules = [
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentAction::Derivatives,
+    ]
+    .into_iter()
+    .map(|action| {
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            action,
+            rtk_proto::ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            Some(now.saturating_add(DurationMs::from_days(1))),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    })
+    .collect();
+    runtime
+        .endpoint()
+        .configure_consent(
+            Some(rtk_proto::ConsentManifest {
+                principal: runtime.principal(),
+                version: 1,
+                base_version: None,
+                rules,
+                issued_at: now,
+            }),
+            Some(rtk_policy::AgentConsentPolicy {
+                operation_allow_list: ["send".into()].into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    drop(runtime);
+    Daemon::resume(state).await
+}
+
 async fn request(
     daemon: &Daemon,
     space: rtk_types::SpaceId,
@@ -452,6 +501,88 @@ async fn cancellation_reports_are_fenced_and_force_close_retains_undone_cleanup(
         completed(daemon.call::<ops::RequestGet>(&reference).await).state,
         RequestStateView::OperationallyClosed
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handling_reports_require_the_claim_generation_through_the_local_api() {
+    let mut daemon = consenting_daemon().await;
+    let space = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    )
+    .solo
+    .space;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                cursor: None,
+                limit: 10,
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    let submitted = request(&daemon, space, thread, 231).await;
+    let reference = RequestRef {
+        space,
+        request: submitted.request,
+    };
+    completed(
+        daemon
+            .call::<ops::Claim>(&ClaimRequest {
+                space,
+                request: submitted.request,
+                generation: Some(Generation(1)),
+                lease: rtk_sdk::CLAIM_LEASE,
+            })
+            .await,
+    );
+    outcome(
+        daemon.call::<ops::HandlingBegin>(&reference).await,
+        Outcome::DurablyQueued,
+    );
+    outcome(
+        daemon
+            .call::<ops::HandlingReport>(&HandlingReportRequest {
+                space,
+                request: submitted.request,
+                generation: Generation(2),
+                failure: None,
+            })
+            .await,
+        Outcome::Fenced,
+    );
+    let row: rtk_delivery::DeliveryEntry = completed(
+        daemon
+            .call::<ops::HandlingReport>(&HandlingReportRequest {
+                space,
+                request: submitted.request,
+                generation: Generation(1),
+                failure: None,
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    assert_eq!(row.state(), rtk_delivery::DeliveryState::Handled);
+    daemon.restart().await;
+    let reopened = daemon
+        .call::<ops::Up>(&UpRequest {
+            broker: None,
+            display_name: None,
+        })
+        .await;
+    completed(reopened);
+    let retained: rtk_delivery::DeliveryEntry =
+        completed(daemon.call::<ops::HandlingGet>(&reference).await)
+            .decode()
+            .unwrap();
+    assert_eq!(retained, row);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -156,7 +156,7 @@ pub fn requests() -> BTreeMap<String, Value> {
         ),
         (
             "handling.report",
-            json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16]),"failure":"failed"}),
+            json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16]),"generation":1,"failure":"failed"}),
         ),
         (
             "handling.get",
