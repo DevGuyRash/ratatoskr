@@ -46,6 +46,7 @@ pub struct MessageLineage {
 
 /// The sealed body.
 pub struct SealedBody {
+    legacy_encoding: bool,
     /// Source lineage, authenticated with all other sealed fields (§14.8).
     pub lineage: MessageLineage,
     /// Text content; the typed operation for a `request`; the register write for `state`; the
@@ -75,6 +76,7 @@ impl SealedBody {
     /// A body carrying `payload` and nothing else, with a fresh franking key the caller drew.
     pub fn new(payload: Payload, franking_key: FrankingKey) -> Self {
         SealedBody {
+            legacy_encoding: false,
             lineage: MessageLineage {
                 derived_from: Default::default(),
                 trust_floor: if matches!(payload, Payload::External(_)) {
@@ -660,8 +662,8 @@ struct WireAttachment {
     media_type: String,
 }
 
-#[derive(Serialize)]
 struct WireBodyRef<'a> {
+    legacy: bool,
     lineage: &'a MessageLineage,
     payload: &'a Payload,
     reply_to: &'a Option<MessageRef>,
@@ -675,9 +677,39 @@ struct WireBodyRef<'a> {
     effect_key: Option<KeyRef<'a>>,
 }
 
+impl Serialize for WireBodyRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields =
+            serializer.serialize_struct("SealedBody", if self.legacy { 10 } else { 11 })?;
+        if !self.legacy {
+            fields.serialize_field("lineage", self.lineage)?;
+        }
+        fields.serialize_field("payload", self.payload)?;
+        fields.serialize_field("reply_to", self.reply_to)?;
+        fields.serialize_field("quote", self.quote)?;
+        fields.serialize_field("reply_depth", &self.reply_depth)?;
+        fields.serialize_field("mentions", self.mentions)?;
+        fields.serialize_field("refs", self.refs)?;
+        fields.serialize_field("attachments", &self.attachments)?;
+        fields.serialize_field("franking_key", &self.franking_key)?;
+        fields.serialize_field("derivative_policy", self.derivative_policy)?;
+        fields.serialize_field("effect_key", &self.effect_key)?;
+        fields.end()
+    }
+}
+
 impl<'a> WireBodyRef<'a> {
     fn of(body: &'a SealedBody) -> Self {
         WireBodyRef {
+            legacy: body.legacy_encoding
+                && body.lineage.derived_from.is_empty()
+                && body.lineage.trust_floor
+                    == if matches!(body.payload, Payload::External(_)) {
+                        TrustFloor::External
+                    } else {
+                        TrustFloor::MemberVerified
+                    },
             lineage: &body.lineage,
             payload: &body.payload,
             reply_to: &body.reply_to,
@@ -741,7 +773,7 @@ impl WireBodyV1 {
         } else {
             TrustFloor::MemberVerified
         };
-        WireBody {
+        let mut body = WireBody {
             lineage: MessageLineage {
                 derived_from: Default::default(),
                 trust_floor,
@@ -757,13 +789,16 @@ impl WireBodyV1 {
             derivative_policy: self.derivative_policy,
             effect_key: self.effect_key,
         }
-        .into_body()
+        .into_body();
+        body.legacy_encoding = true;
+        body
     }
 }
 
 impl WireBody {
     fn into_body(self) -> SealedBody {
         SealedBody {
+            legacy_encoding: false,
             lineage: self.lineage,
             payload: self.payload,
             reply_to: self.reply_to,

@@ -595,10 +595,21 @@ fn original_sealed_bodies_remain_readable() {
             "{name}"
         );
         if name == "sealed-body-plaintext" {
-            assert_eq!(
-                body.encode().unwrap().as_slice(),
-                full_body().encode().unwrap().as_slice()
-            );
+            let hex = include_str!("golden/signed-text-v1.hex").trim();
+            let bytes: Vec<u8> = hex
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            let header: SignedHeader = rtk_codec::from_slice(&bytes).unwrap();
+            rtk_crypto::verify_opening(
+                &header.statement.content_commitment,
+                &body.franking_key,
+                &header.statement.commitment_input().unwrap(),
+                &body.encode().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body.payload, full_body().payload);
         }
     }
 }
