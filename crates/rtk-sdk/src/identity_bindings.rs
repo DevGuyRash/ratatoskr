@@ -219,7 +219,10 @@ fn rebuild(
         )?;
     }
     for revocation in &record.revocations {
-        built.record_journaled_revocation(&revocation.statement, revocation.at)?;
+        built.record_journaled_revocation(
+            &revocation.statement,
+            rtk_identity::JournalPoint::first_at(revocation.at),
+        )?;
     }
     Ok(built)
 }

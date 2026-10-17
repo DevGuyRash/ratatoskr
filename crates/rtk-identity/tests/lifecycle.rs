@@ -405,7 +405,7 @@ fn p6_earlier_sequenced_veto_survives_an_on_time_renewal() {
         Ok(ControllerEvaluation::Pending(_))
     ));
     let end = 100 + 24 * 3_600_000;
-    let vetoes = [(veto, at(300))];
+    let vetoes = [(veto, at(300).into())];
     assert_eq!(
         evaluate(&f.binding, end, &vetoes),
         Ok(ControllerEvaluation::Vetoed)

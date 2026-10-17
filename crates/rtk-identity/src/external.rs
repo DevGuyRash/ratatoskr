@@ -184,7 +184,7 @@ impl ExternalRoleBinding {
             return Err(IdentityError::PolicyDenied);
         }
         let compromised = verify_openpgp_revocation(self.key(), certificate, revocation, at)?;
-        self.record_revocation(at, compromised);
+        self.record_revocation(crate::JournalPoint::first_at(at), compromised);
         Ok(())
     }
     /// Constructs the exact payload that the revoking parties must sign.
@@ -216,21 +216,27 @@ impl ExternalRoleBinding {
         Ok(())
     }
 
-    /// Re-apply a revocation this principal's sequencer journaled after it was verified. It can
-    /// only end the binding and narrow what its key's statements count for, never extend it, so
-    /// a replay needs no signer that may since have left the device set.
+    /// Re-apply a revocation this principal's sequencer journaled at `at` after it was verified.
+    /// It can only end the binding and narrow what its key's statements count for, never extend
+    /// it, so a replay needs no signer that may since have left the device set. Statements the
+    /// journal holds before it, also in the same instant, keep their binding (§4.11); a
+    /// revocation known only by its time ([`crate::JournalPoint::first_at`]) holds for every
+    /// statement of that time.
     pub fn record_journaled_revocation(
         &mut self,
         statement: &BindingRevocation,
-        at: Timestamp,
+        at: crate::JournalPoint,
     ) -> Result<(), IdentityError> {
-        self.check_revocation(statement, at, at)?;
+        self.check_revocation(statement, at.at, at.at)?;
         self.record_revocation(at, statement.compromised_since);
         Ok(())
     }
 
-    /// Revocation needs the current controller set's change threshold. Signature IDs are
-    /// deduplicated; a duplicate key or signature can never manufacture a threshold.
+    /// Revocation needs the current controller set's change threshold, its signers' keys
+    /// holding their role at `at` (a journal point, or a time alone). Signature IDs are
+    /// deduplicated; a duplicate key or signature can never manufacture a threshold. The
+    /// revocation is recorded by its time: only the journal's replay records where it was
+    /// journaled ([`Self::record_journaled_revocation`]).
     #[allow(clippy::too_many_arguments)]
     pub fn revoke_by_controllers(
         &mut self,
@@ -238,13 +244,14 @@ impl ExternalRoleBinding {
         signatures: &[(ControllerKeyId, ControllerSignature)],
         set: &ControllerSet,
         bindings: &[ExternalRoleBinding],
-        at: Timestamp,
+        at: impl Into<crate::JournalPoint>,
         now: Timestamp,
         head: Timestamp,
         max_staleness: DurationMs,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<(), IdentityError> {
-        self.check_revocation(statement, at, now)?;
+        let at = at.into();
+        self.check_revocation(statement, at.at, now)?;
         let count = crate::controller::count_controller_proof(
             set,
             self.principal(),
@@ -261,7 +268,10 @@ impl ExternalRoleBinding {
         if count < usize::from(set.change_threshold()) {
             return Err(IdentityError::PolicyDenied);
         }
-        self.record_revocation(at, statement.compromised_since);
+        self.record_revocation(
+            crate::JournalPoint::first_at(at.at),
+            statement.compromised_since,
+        );
         Ok(())
     }
 
@@ -290,7 +300,10 @@ impl ExternalRoleBinding {
         }) {
             return Err(IdentityError::SignatureInvalid);
         }
-        self.record_revocation(at.at, statement.compromised_since);
+        self.record_revocation(
+            crate::JournalPoint::first_at(at.at),
+            statement.compromised_since,
+        );
         Ok(())
     }
 
@@ -328,7 +341,7 @@ impl ExternalRoleBinding {
                     signatures,
                     set,
                     bindings,
-                    at.at,
+                    at,
                     now,
                     head,
                     max_staleness,
@@ -385,7 +398,10 @@ impl ExternalRoleBinding {
             .map_err(|_| IdentityError::SignatureInvalid)?
             .0;
         self.check_revocation(statement, at, now)?;
-        self.record_revocation(at, statement.compromised_since);
+        self.record_revocation(
+            crate::JournalPoint::first_at(at),
+            statement.compromised_since,
+        );
         Ok(())
     }
 

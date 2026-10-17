@@ -236,7 +236,7 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
                 (200, 201, false),
             ] {
                 let controllers = if kind == 0 {
-                    vec![(controller.clone(), at(veto_at))]
+                    vec![(controller.clone(), at(veto_at).into())]
                 } else {
                     vec![]
                 };
@@ -651,7 +651,7 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                     at(200),
                     at(100),
                     WINDOW,
-                    &[(veto, at(150))],
+                    &[(veto, at(150).into())],
                     None,
                     &[],
                     &[],
@@ -703,7 +703,7 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                     at(200),
                     at(100),
                     WINDOW,
-                    &[(veto, at(150))],
+                    &[(veto, at(150).into())],
                     None,
                     &[],
                     &[],

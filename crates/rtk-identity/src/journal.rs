@@ -566,6 +566,16 @@ pub struct StatementRecord {
     pub state: StatementState,
 }
 
+impl StatementRecord {
+    /// Where the journal holds it.
+    fn point(&self) -> JournalPoint {
+        JournalPoint {
+            at: self.sequenced_at,
+            position: self.position,
+        }
+    }
+}
+
 /// Where a journaled recovery event stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryState {
@@ -690,9 +700,9 @@ impl IdentityState {
 
 #[derive(Default)]
 struct Vetoes {
-    controller: Vec<(SignedControllerStatement, Timestamp)>,
-    /// Device and recovery-signer vetoes with their journal points: who could sign them is
-    /// decided by journal position (§4.11).
+    /// Controller, device and recovery-signer vetoes with their journal points: which keys could
+    /// sign them is decided by journal position (§4.11).
+    controller: Vec<(SignedControllerStatement, JournalPoint)>,
     device: Vec<(Signed<DeviceControllerVeto>, JournalPoint)>,
     recovery: Vec<(Signed<RecoveryControllerVeto>, JournalPoint)>,
     authority: Vec<(
@@ -709,7 +719,7 @@ impl Vetoes {
             controller: self
                 .controller
                 .iter()
-                .filter(|(_, at)| *at < t)
+                .filter(|(_, at)| at.at < t)
                 .cloned()
                 .collect(),
             device: self
@@ -749,7 +759,7 @@ fn evaluate(
     bindings: &[ExternalRoleBinding],
     set: &ControllerSet,
     statement: &SignedControllerStatement,
-    sequenced_at: Timestamp,
+    sequenced: JournalPoint,
     vetoes: &Vetoes,
     pending: &[PendingChange],
     now: Timestamp,
@@ -779,7 +789,7 @@ fn evaluate(
                 statement,
                 cx.owner,
                 now,
-                sequenced_at,
+                sequenced,
                 cx.window,
                 &vetoes.controller,
                 authority,
@@ -803,7 +813,7 @@ fn evaluate(
                 statement,
                 cx.owner,
                 now,
-                sequenced_at,
+                sequenced,
                 cx.window,
                 &vetoes.controller,
                 authority,
@@ -898,7 +908,7 @@ impl Replay<'_, '_> {
                 &self.bindings,
                 &self.set,
                 &record.statement,
-                record.sequenced_at,
+                record.point(),
                 &earlier,
                 &item.snapshot,
                 self.now,
@@ -916,7 +926,7 @@ impl Replay<'_, '_> {
                         &record.statement,
                         &self.bindings,
                         self.now,
-                        record.sequenced_at,
+                        record.point(),
                         self.cx.kt_head_at,
                         self.cx.kt_max_staleness,
                         self.cx.verifier,
@@ -966,7 +976,7 @@ impl Replay<'_, '_> {
                 &self.bindings,
                 &self.set,
                 &record.statement,
-                record.sequenced_at,
+                record.point(),
                 &self.vetoes,
                 &item.snapshot,
                 self.now,
@@ -1000,7 +1010,7 @@ impl Replay<'_, '_> {
                             &record.statement,
                             &self.bindings,
                             self.now,
-                            record.sequenced_at,
+                            record.point(),
                             self.cx.kt_head_at,
                             self.cx.kt_max_staleness,
                             self.cx.verifier,
@@ -1040,7 +1050,7 @@ impl Replay<'_, '_> {
                 &self.bindings,
                 &self.set,
                 &record.statement,
-                record.sequenced_at,
+                record.point(),
                 &self.vetoes,
                 std::slice::from_ref(change),
                 self.now,
@@ -1108,12 +1118,16 @@ impl Replay<'_, '_> {
             self.statements[index].state = StatementState::Suspect;
             return Ok(());
         }
+        let point = JournalPoint {
+            at: sequenced_at,
+            position,
+        };
         let signers = match valid_controller_signers(
             &self.set,
             statement,
             &self.bindings,
             self.now,
-            sequenced_at,
+            point,
             self.cx.kt_head_at,
             self.cx.kt_max_staleness,
             self.cx.verifier,
@@ -1141,7 +1155,7 @@ impl Replay<'_, '_> {
             &self.bindings,
             &self.set,
             statement,
-            sequenced_at,
+            point,
             &self.vetoes,
             &snapshot,
             self.now,
@@ -1197,6 +1211,10 @@ impl Replay<'_, '_> {
         position: u64,
         sequenced_at: Timestamp,
     ) {
+        let point = JournalPoint {
+            at: sequenced_at,
+            position,
+        };
         let index = self.bindings.iter().position(|binding| {
             binding.principal() == revocation.principal
                 && binding.binding_id().ok() == Some(revocation.binding)
@@ -1207,7 +1225,7 @@ impl Replay<'_, '_> {
             }
             None => RevocationState::Unbound,
             Some(index) if self.cx.recorded.contains(&position) => {
-                match self.bindings[index].record_journaled_revocation(revocation, sequenced_at) {
+                match self.bindings[index].record_journaled_revocation(revocation, point) {
                     Ok(()) => RevocationState::Authorized,
                     Err(error) => RevocationState::Refused(error),
                 }
@@ -1218,17 +1236,13 @@ impl Replay<'_, '_> {
                 &self.set,
                 &self.bindings,
                 self.cx.device_set,
-                JournalPoint {
-                    at: sequenced_at,
-                    position,
-                },
+                point,
                 self.now,
                 self.cx.kt_head_at,
                 self.cx.kt_max_staleness,
                 self.cx.verifier,
             ) {
-                Ok(()) => match self.bindings[index]
-                    .record_journaled_revocation(revocation, sequenced_at)
+                Ok(()) => match self.bindings[index].record_journaled_revocation(revocation, point)
                 {
                     Ok(()) => RevocationState::Authorized,
                     Err(error) => RevocationState::Refused(error),
@@ -1391,7 +1405,7 @@ fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
         }
         match &entry.event {
             IdentityEvent::ControllerVeto(veto) => {
-                vetoes.controller.push((veto.clone(), entry.sequenced_at));
+                vetoes.controller.push((veto.clone(), entry.point()));
             }
             IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)) => {
                 vetoes.device.push((veto.clone(), entry.point()));

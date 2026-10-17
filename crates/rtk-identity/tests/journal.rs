@@ -1278,7 +1278,10 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
     assert_eq!(expired.controller_set.as_ref().unwrap().version(), 2);
     let mut revoked = binding.clone();
     revoked
-        .record_journaled_revocation(&binding.revocation_statement(None).unwrap(), at(95 * HOUR))
+        .record_journaled_revocation(
+            &binding.revocation_statement(None).unwrap(),
+            JournalPoint::first_at(at(95 * HOUR)),
+        )
         .unwrap();
     let after_revocation = replay(&[revoked], 200 * HOUR);
     assert!(matches!(
@@ -1293,7 +1296,10 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
     let late = p.change(12, &[&external], 96);
     let mut revoked = binding.clone();
     revoked
-        .record_journaled_revocation(&binding.revocation_statement(None).unwrap(), at(95 * HOUR))
+        .record_journaled_revocation(
+            &binding.revocation_statement(None).unwrap(),
+            JournalPoint::first_at(at(95 * HOUR)),
+        )
         .unwrap();
     let entries = [(96 * HOUR, IdentityEvent::Statement(late.clone()))];
     let replayed = replay_identity(
@@ -1700,5 +1706,130 @@ fn a_revocation_takes_effect_before_the_next_entry_of_the_journal_is_decided() {
             RevocationState::Authorized,
             RevocationState::Authorized
         ]
+    );
+}
+
+#[test]
+fn a_binding_revocation_is_in_force_from_its_journal_position_also_in_the_same_instant() {
+    let p = Principal::new();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(4192), KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let binding = bound(&p, &external);
+    // The working key and the bound external key: one opens an objection window, two change
+    // the set at once.
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+            key.clone(),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    let revocation = binding.revocation_statement(None).unwrap();
+    let signed = |signer: &SigningKey, material: KeyMaterial| {
+        (
+            material.id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                signer.sign(BINDING_REVOCATION, &revocation).unwrap(),
+            ),
+        )
+    };
+    let revoked = IdentityEvent::Record(IdentityRecord::BindingRevocation {
+        proof: BindingRevocationProof::Controllers {
+            statement: revocation.clone(),
+            signatures: vec![
+                signed(
+                    &p.controllers[0],
+                    KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+                ),
+                signed(&external, key.clone()),
+            ],
+        },
+        revocation: revocation.clone(),
+    });
+    // The external key alone proposes a change; unvetoed, it takes effect when its window ends.
+    let change = p.change(11, &[&external], 10);
+    let proposed = IdentityEvent::Statement(change.clone());
+    // Every entry is sequenced in the same instant, hour 10; the replay runs at hour 90.
+    let replay = |events: &[IdentityEvent], bindings: &[ExternalRoleBinding], recorded: &[u64]| {
+        let entries: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(10 * HOUR),
+                event: event.clone(),
+            })
+            .collect();
+        replay_identity(
+            &entries,
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &set,
+                device_set: &p.devices,
+                root: Some(&p.root),
+                bindings,
+                kt_head_at: at(90 * HOUR),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                recorded,
+                verifier: None,
+            },
+            at(90 * HOUR),
+        )
+        .unwrap()
+    };
+    // Proposed, then the binding revoked: the change was signed while the binding held, and
+    // takes effect, also where the revocation is already recorded at its position.
+    let mut recorded = binding.clone();
+    recorded
+        .record_journaled_revocation(
+            &revocation,
+            JournalPoint {
+                at: at(10 * HOUR),
+                position: 2,
+            },
+        )
+        .unwrap();
+    for (bindings, held) in [
+        (std::slice::from_ref(&binding), &[][..]),
+        (std::slice::from_ref(&recorded), &[2][..]),
+    ] {
+        let replayed = replay(&[proposed.clone(), revoked.clone()], bindings, held);
+        assert_eq!(replayed.revocations[0].state, RevocationState::Authorized);
+        assert!(matches!(
+            state(&replayed, &change),
+            StatementState::Applied { .. }
+        ));
+        assert_eq!(replayed.controller_set.unwrap().version(), 2);
+    }
+    // Revoked, then proposed: the external key's signature counts for nothing.
+    let replayed = replay(
+        &[revoked.clone(), proposed.clone()],
+        std::slice::from_ref(&binding),
+        &[],
+    );
+    assert_eq!(replayed.revocations[0].state, RevocationState::Authorized);
+    assert_eq!(
+        state(&replayed, &change),
+        StatementState::Refused(IdentityError::PolicyDenied)
+    );
+    assert_eq!(replayed.controller_set.unwrap().version(), 1);
+    // A revocation known only by its time holds for every statement of that time.
+    let mut by_time = binding.clone();
+    by_time
+        .record_journaled_revocation(&revocation, JournalPoint::first_at(at(10 * HOUR)))
+        .unwrap();
+    let replayed = replay(
+        &[proposed.clone(), revoked.clone()],
+        std::slice::from_ref(&by_time),
+        &[2],
+    );
+    assert_eq!(
+        state(&replayed, &change),
+        StatementState::Refused(IdentityError::PolicyDenied)
     );
 }

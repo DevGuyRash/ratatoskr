@@ -194,10 +194,11 @@ pub struct DeviceSet {
     sequenced: Option<BTreeMap<u64, u64>>,
 }
 
-/// A point of a principal's history the device set is read at: when something was sequenced
-/// and its position in the principal's identity journal. A set read against the journal decides
-/// by the position alone, a set read on its own by the time alone (§4.11).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A point of a principal's history: when something was sequenced and its position in the
+/// principal's identity journal. Points are in journal order: by time, and within one instant by
+/// position (§4.11). A device set read against the journal decides by the position alone, a set
+/// read on its own by the time alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JournalPoint {
     /// When it was sequenced.
     pub at: Timestamp,
@@ -205,8 +206,17 @@ pub struct JournalPoint {
     pub position: u64,
 }
 
+impl JournalPoint {
+    /// The first point at `at`, before everything the journal sequenced then: where a binding
+    /// revocation known only by its time takes effect, so it holds for all of them.
+    pub fn first_at(at: Timestamp) -> Self {
+        Self { at, position: 0 }
+    }
+}
+
 impl From<Timestamp> for JournalPoint {
-    /// A time outside the journal, for a set read on its own.
+    /// A time outside the journal, after everything the journal sequenced then: for a device set
+    /// read on its own, and for a statement checked by its time alone.
     fn from(at: Timestamp) -> Self {
         Self {
             at,

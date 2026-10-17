@@ -1016,8 +1016,8 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
         Timestamp::from_millis(1),
         DurationMs::from_hours(72),
         &[
-            (valid_veto.clone(), Timestamp::from_millis(3)),
-            (unsigned_competing, Timestamp::from_millis(3)),
+            (valid_veto.clone(), Timestamp::from_millis(3).into()),
+            (unsigned_competing, Timestamp::from_millis(3).into()),
         ],
         None,
         &[],
@@ -1058,8 +1058,8 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
             Timestamp::from_millis(2),
             DurationMs::from_hours(72),
             &[
-                (valid_veto.clone(), Timestamp::from_millis(3)),
-                (competing_veto.clone(), Timestamp::from_millis(3)),
+                (valid_veto.clone(), Timestamp::from_millis(3).into()),
+                (competing_veto.clone(), Timestamp::from_millis(3).into()),
             ],
             None,
             &[],

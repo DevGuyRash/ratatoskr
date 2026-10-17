@@ -861,7 +861,7 @@ fn verify_attestation_controller(
             &body,
             bindings,
             now,
-            now,
+            now.into(),
             head,
             max_staleness,
             verifier,
@@ -965,8 +965,9 @@ pub struct ExternalRoleBinding {
     attestation: IdentityAttestation,
     /// Last successful status poll.
     status_high_water: Option<Timestamp>,
-    /// Explicit revocation time, if any.
-    revoked_at: Option<Timestamp>,
+    /// Where an explicit revocation took effect, if any: its journal point, or the first point
+    /// of its time when only that is known.
+    revoked: Option<crate::JournalPoint>,
     /// Optional `compromised-since` range start.
     compromised_since: Option<Timestamp>,
     pub(crate) status_sources: Vec<String>,
@@ -1024,9 +1025,9 @@ impl ExternalRoleBinding {
     pub fn status_sources(&self) -> &[String] {
         &self.status_sources
     }
-    /// Recorded revocation position.
+    /// When the recorded revocation was sequenced.
     pub fn revoked_at(&self) -> Option<Timestamp> {
-        self.revoked_at
+        self.revoked.map(|revoked| revoked.at)
     }
     /// Start of the declared suspect range.
     pub fn compromised_since(&self) -> Option<Timestamp> {
@@ -1112,7 +1113,7 @@ impl ExternalRoleBinding {
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
     ) -> Result<(), IdentityError> {
-        if self.revoked_at.is_some()
+        if self.revoked.is_some()
             || now >= self.expiry
             || attestation.validity_start > now
             || attestation.validity_start >= self.expiry
@@ -1336,7 +1337,7 @@ impl ExternalRoleBinding {
             attestation,
             // Issuance has no monitor signature. Only update_status establishes freshness.
             status_high_water: None,
-            revoked_at: None,
+            revoked: None,
             compromised_since: None,
             status_sources: binding.status_sources.clone(),
             openpgp_certificate: None,
@@ -1344,15 +1345,19 @@ impl ExternalRoleBinding {
         })
     }
 
-    /// Current lifecycle state with the monitor polling bound and sequencing time.
+    /// Current lifecycle state with the monitor polling bound, for a statement sequenced at
+    /// `sequenced`: a journal point, or a time alone. A revocation is in force for what the
+    /// journal sequenced after it, also in the same instant (§4.11).
     pub fn state(
         &self,
         now: Timestamp,
         polling_bound: DurationMs,
-        sequenced_at: Timestamp,
+        sequenced: impl Into<crate::JournalPoint>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
     ) -> Result<BindingState, IdentityError> {
+        let sequenced = sequenced.into();
+        let sequenced_at = sequenced.at;
         rtk_types::defaults::Param::ExternalKeyStatusPolling
             .check(rtk_types::defaults::Value::Duration(polling_bound))
             .map_err(|_| {
@@ -1367,13 +1372,17 @@ impl ExternalRoleBinding {
         if self.status_high_water.is_some_and(|at| at > now) {
             return Err(IdentityError::PolicyInputStale);
         }
+        let revoked_at = self
+            .revoked
+            .filter(|revoked| sequenced >= *revoked)
+            .map(|revoked| revoked.at);
         let state = match crate::rotation::classify_statement(
             sequenced_at,
             self.expiry,
-            self.revoked_at,
+            revoked_at,
             self.compromised_since,
         ) {
-            crate::rotation::StatementStatus::Rejected if self.revoked_at.is_some() => {
+            crate::rotation::StatementStatus::Rejected if revoked_at.is_some() => {
                 BindingState::Revoked
             }
             crate::rotation::StatementStatus::Rejected => BindingState::Expired,
@@ -1396,13 +1405,14 @@ impl ExternalRoleBinding {
         Ok(state)
     }
 
-    /// Revokes the binding at a KT sequence and optionally marks a suspect range.
+    /// Revokes the binding at a journal point and optionally marks a suspect range; the earliest
+    /// revocation stands.
     pub(crate) fn record_revocation(
         &mut self,
-        at: Timestamp,
+        at: crate::JournalPoint,
         compromised_since: Option<Timestamp>,
     ) {
-        self.revoked_at = Some(self.revoked_at.map_or(at, |old| old.min(at)));
+        self.revoked = Some(self.revoked.map_or(at, |old| old.min(at)));
         self.compromised_since = match (self.compromised_since, compromised_since) {
             (Some(old), Some(new)) => Some(old.min(new)),
             (old, new) => old.or(new),
@@ -1442,7 +1452,7 @@ impl ExternalRoleBinding {
             || validity_start < self.validity_start
             || expiry < self.expiry
             || now >= self.expiry
-            || self.revoked_at.is_some()
+            || self.revoked.is_some()
             || validity_start != attestation.validity_start
             || expiry != attestation.expiry
         {
@@ -1492,7 +1502,7 @@ impl ExternalRoleBinding {
             crate::rotation::classify_statement(
                 at,
                 self.expiry,
-                self.revoked_at,
+                self.revoked_at(),
                 self.compromised_since,
             ),
             crate::rotation::StatementStatus::Suspect
