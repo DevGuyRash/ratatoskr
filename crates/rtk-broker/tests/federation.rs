@@ -15,11 +15,15 @@ use std::time::Duration;
 use common::peers::{FakePeer, PeerCa, Site, peer_tls, upgrades, wait_peered};
 use common::*;
 use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
-use rtk_broker::wire::{Accepted, AuthorityAck, ChildSend, ParentProof, RevokeSubmit};
+use rtk_broker::wire::{
+    Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
+    IdentitySubmit, KtPublication, KtPublish, KtPublished, ParentProof, RevokeSubmit,
+};
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_proto::{
-    AuthorityEvent, BrokerId, Cursor, Frame, RevocationId, RevocationTarget, Scope, SendAccepted,
-    SessionId, SessionResume, Signed,
+    AuthorityEvent, BrokerId, ControllerStatement, ControllerStatementBody, Cursor, Frame,
+    RevocationId, RevocationTarget, Scope, SendAccepted, SessionId, SessionResume, Signed,
+    SignedControllerStatement,
 };
 use rtk_types::{EffectClass, Outcome, Seq, SpaceId};
 
@@ -39,6 +43,7 @@ on_both! {
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
+    a_member_homed_at_a_peer_reads_a_principals_journal_at_the_spaces_sequencer => member_journal_reads;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
@@ -1220,6 +1225,103 @@ async fn cross_org_space(env: Env) {
         "a hello signed by an unpinned key ends the link"
     );
 
+    alice.close().await;
+    bob.close().await;
+    pair.stop().await;
+}
+
+/// A member homed at a peer reads another principal's identity journal through a space they
+/// share (§4.6, §12.9, §18.1): the read goes to the space's sequencer over the federation link,
+/// as every request for the space does, and the sequencer authorizes it against the space's
+/// roster and serves the journal of a principal it homes, receipts signed by it. A sequencer
+/// that does not hold the principal's journal (a peer homes the principal) refuses the read as
+/// unavailable rather than answering with an empty page.
+async fn member_journal_reads(env: Env) {
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    // Alice is in KT at her home broker A, and journals an identity event there.
+    let _: KtPublished = open_or_refusal(
+        &alice
+            .call(&KtPublish {
+                publication: env.org.sign_kt(KtPublication {
+                    org: env.org.id,
+                    entry: kt_entry_of(
+                        alice_id.principal,
+                        &alice_id.credential,
+                        &[&alice_id.certificate],
+                    ),
+                    previous: None,
+                    journal: 0,
+                    issued_at: now(),
+                }),
+            })
+            .await,
+    )
+    .unwrap();
+    let event = AuthorityEvent::ControllerVeto(SignedControllerStatement {
+        statement: ControllerStatement {
+            principal: alice_id.principal,
+            body: ControllerStatementBody::Veto { change: [9; 32] },
+            signed_at: now(),
+        },
+        signatures: Vec::new(),
+    });
+    let _: IdentityReceipt = open_or_refusal(
+        &alice
+            .call(&IdentitySubmit {
+                event,
+                authority: None,
+            })
+            .await,
+    )
+    .unwrap();
+    let own: IdentityLog = open_or_refusal(
+        &alice
+            .call(&IdentityLogRead {
+                principal: alice_id.principal,
+                after: 0,
+                authority: None,
+                space: None,
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(own.entries.len(), 1);
+    let through = |space| IdentityLogRead {
+        principal: alice_id.principal,
+        after: 0,
+        authority: None,
+        space: Some(space),
+    };
+
+    // A space A sequences, Bob admitted: his read goes from B to A and gets her journal.
+    let (at_a, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let read: IdentityLog = open_or_refusal(&bob.call(&through(at_a)).await).unwrap();
+    assert_eq!(read, own);
+    read.entries[0].receipt.verify(&pair.a.key).unwrap();
+    // A principal homed at B outside the space reads nothing through it.
+    let carol_id = pair.b_org.identity();
+    let mut carol = Client::connect(pair.b.addr, &env.ca, &carol_id).await;
+    assert_eq!(
+        refused(&carol.call(&through(at_a)).await),
+        Outcome::NotFound
+    );
+    carol.close().await;
+    alice.close().await;
+    bob.close().await;
+
+    // A space B sequences, Alice admitted: B holds its roster but not Alice's journal, which is
+    // at A, and says so.
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let (at_b, _) = space_with(&mut bob, &mut [&mut alice]).await;
+    assert_eq!(
+        refused(&bob.call(&through(at_b)).await),
+        Outcome::TargetUnavailable
+    );
     alice.close().await;
     bob.close().await;
     pair.stop().await;

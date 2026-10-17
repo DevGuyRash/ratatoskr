@@ -15,8 +15,10 @@
 //!
 //! The principal's identity events are broadcast to every space it belongs to (§4.6, §12.9),
 //! also when it has no device left to broadcast them: a member of one of its spaces reads its
-//! journal through that space, whose roster here must record both: the reader with its own
-//! principal and admitted key, and a device of the principal.
+//! journal through that space, at the space's sequencer, whose roster must record both: the
+//! reader with its own principal and admitted key, and a device of the principal. A member homed
+//! at a peer reaches the sequencer through the federation link like any request for the space
+//! (§18.1). The sequencer serves only a journal it holds: one a peer homes is refused.
 //!
 //! KT publications come from the principal's org identity authority: a KT entry signed by an
 //! identity-authority key the pinned org root certifies, replacing exactly the entry it names
@@ -287,6 +289,38 @@ where
     Ok(())
 }
 
+/// Refuse a member's read of `principal`'s journal here when a peer homes it (§18.1): its
+/// journal is at its home broker, which this broker cannot read for the member, so the page here
+/// would be empty rather than its journal. A broker without peers homes every principal it
+/// serves; with peers, one homes the principals its KT holds of the orgs no peer homes.
+async fn journal_homed_here<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(federation) = shared.federation.clone() else {
+        return Ok(());
+    };
+    let kt = shared.kt.clone();
+    let homed = crate::space::run_compute(shared, move || {
+        Ok(kt.entry(principal).is_some_and(|entry| {
+            !entry.credentials.is_empty()
+                && entry
+                    .credentials
+                    .iter()
+                    .all(|credential| federation.home_of(credential.org).is_none())
+        }))
+    })
+    .await?;
+    if !homed {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
+    Ok(())
+}
+
 /// Read a principal's identity journal, with a receipt for every identity event: the caller's
 /// own principal's, another principal's under its org identity authority's access, or that of
 /// a principal of a space the caller is a member of, through that space.
@@ -302,7 +336,10 @@ where
     if read.principal != caller.principal {
         match (&read.authority, read.space) {
             (Some(access), _) => authority_access(shared, access, read.principal).await?,
-            (None, Some(space)) => co_member(shared, caller, space, read.principal).await?,
+            (None, Some(space)) => {
+                co_member(shared, caller, space, read.principal).await?;
+                journal_homed_here(shared, read.principal).await?;
+            }
             (None, None) => return Err(BrokerError::not_found()),
         }
     }

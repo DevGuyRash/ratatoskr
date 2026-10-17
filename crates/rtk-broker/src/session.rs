@@ -2297,6 +2297,11 @@ where
         (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
             frame.open::<wire::LinkDiagnosticRead>().ok()?.space
         }
+        // A member's read of another principal's identity journal through a space goes to the
+        // space's sequencer, which holds the roster that authorizes it (§4.6, §18.1).
+        (AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
+            frame.open::<wire::IdentityLogRead>().ok()?.space?
+        }
         (AUTHORITY_CAP, wire::ops::BURN) => {
             frame
                 .open::<wire::BurnSubmit>()
