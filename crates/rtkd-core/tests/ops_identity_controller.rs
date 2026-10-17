@@ -266,6 +266,12 @@ struct Clocked {
     authority: SigningKey,
     working: SigningKey,
     recovery: SigningKey,
+    /// The daemon's device key, which confirms its ceremonies.
+    device: SigningKey,
+    /// The org root key, which signs the org's declarations.
+    root: SigningKey,
+    /// The broker's signing key, which signs the authority heads it serves.
+    broker_signer: SigningKey,
     /// What another endpoint of the same deployment is configured with.
     registry: Signed<rtk_mls::ProfileRegistry>,
     release: rtk_crypto::VerifyingKey,
@@ -282,11 +288,13 @@ impl Clocked {
         drop(first);
         let keys = support::keys(dir.path());
         let key = |name: &str| keys.signing_key(name).unwrap().unwrap();
-        let (release, authority, working, recovery) = (
+        let (release, authority, working, recovery, device, root) = (
             key("daemon-release-signer"),
             key("daemon-identity-authority"),
             key("daemon-working-controller"),
             key("daemon-recovery-controller"),
+            key(rtk_sdk::DEVICE_KEY),
+            key("daemon-org-root"),
         );
         let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
         let directory = dir.path().join("broker");
@@ -294,6 +302,19 @@ impl Clocked {
         let port = listener.local_addr().unwrap().port();
         rtk_sdk::local_broker::prepare(&directory, anchor.clone(), port).unwrap();
         drop(listener);
+        let broker_signer = {
+            let seed =
+                zeroize::Zeroizing::new(std::fs::read(directory.join("broker.seed")).unwrap());
+            let mut signing = zeroize::Zeroizing::new([0; 32]);
+            rtk_crypto::hkdf_sha256(
+                b"ratatoskr.broker.keys/1",
+                &seed,
+                b"ratatoskr.broker.signing",
+                &mut *signing,
+            )
+            .unwrap();
+            SigningKey::generate(&mut SeededRng::from_seed(*signing), KeyClass::Broker)
+        };
         rtk_sdk::local_broker::provision_identity(&directory, &identity)
             .await
             .unwrap();
@@ -348,10 +369,81 @@ impl Clocked {
             authority,
             working,
             recovery,
+            device,
+            root,
+            broker_signer,
             registry,
             release: release_key,
             trust,
         }
+    }
+
+    /// Endorse fresh authority heads at the clock's time, as the broker serves them: a binding
+    /// is installed only at a fresh KT head (§4.11).
+    async fn endorse_feeds(&self) {
+        let endpoint = self.runtime.endpoint();
+        endpoint
+            .apply_feeds(
+                Signed::sign(
+                    rtk_sdk::AuthorityFeeds {
+                        kt_head: Some(rtk_proto::KtTreeHead {
+                            tree_size: 1,
+                            root_hash: [0; 32],
+                        }),
+                        kt_at: Some(endpoint.now()),
+                        ..Default::default()
+                    },
+                    &self.broker_signer,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Record the daemon's device as its org declares it: separated from any agent's host, so
+    /// it confirms ceremonies as a separate device (§20.1).
+    async fn declare_separated(&self) {
+        let endpoint = self.runtime.endpoint();
+        let now = endpoint.now();
+        let set = endpoint
+            .identity()
+            .await
+            .unwrap()
+            .credential
+            .statement
+            .controller_set
+            .unwrap();
+        endpoint
+            .record_posture(
+                Signed::sign(
+                    rtk_sdk::MemberPosture {
+                        principal: self.runtime.principal(),
+                        device: self.runtime.device(),
+                        generation: rtk_types::Generation(1),
+                        at: now,
+                        expires: now.saturating_add(DurationMs::from_days(30)),
+                        declaration: rtk_policy::MemberDeclaration {
+                            controller_separation: rtk_types::ControllerSeparation::Cc1,
+                            ..Default::default()
+                        },
+                        controllers: set
+                            .keys()
+                            .iter()
+                            .cloned()
+                            .map(|key| rtk_sdk::ControllerLocation {
+                                key,
+                                separation: rtk_types::ControllerSeparation::Cc1,
+                                on_agent_host: false,
+                            })
+                            .collect(),
+                    },
+                    &self.root,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
     }
 
     /// The daemon's endpoint opened from what `dir` stores, with its session to `broker`.
@@ -408,7 +500,13 @@ impl Clocked {
     }
 
     /// Stop the daemon and start it again from what it stored, on the same clock and broker.
-    async fn restart(mut self) -> Self {
+    async fn restart(self) -> Self {
+        self.restart_with(|_| {}).await
+    }
+
+    /// Stop the daemon, let `edit` change what it stored in its state directory, and start it
+    /// again from that, on the same clock and broker.
+    async fn restart_with(mut self, edit: impl FnOnce(&std::path::Path)) -> Self {
         drop((self.runtime, self.client));
         // The stopped daemon's broker session lets go of the key store as its task winds down.
         let keys = tokio::time::timeout(WAIT, async {
@@ -424,6 +522,7 @@ impl Clocked {
         })
         .await
         .unwrap();
+        edit(self.dir.path());
         let profiles = rtk_mls::ApprovedProfiles::verify(
             std::slice::from_ref(&self.registry),
             &[self.release],
@@ -1492,8 +1591,9 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
     assert_eq!(expiry_of(&second_material).await, Some(until));
 
     // An assertion made without user verification counts for nothing: the working key alone
-    // does not authorize a binding, and an attestation whose controller direction no key of the
-    // set verifiably signed is invalid. Neither binding is installed.
+    // does not put a binding in force at once, and would put this one in force only after an
+    // objection window it does not outlive (F1); an attestation whose controller direction no
+    // key of the set verifiably signed is invalid. Neither binding is installed.
     let unverified = SigningKey::generate(&mut SeededRng::from_u64(85), KeyClass::Controller);
     let unverified_material = KeyMaterial::ExternalEd25519(unverified.verifying_key());
     let unverified_signs = |direction: &Attestation| {
@@ -1597,7 +1697,8 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
 /// millisecond. The working key and a bound external controller authorize another key's binding,
 /// and the external controller's binding is revoked right after it, both sequenced in one
 /// instant: the binding they authorized stays installed and is published unrevoked. Revoked
-/// first in such an instant, the controller signs nothing more: its next binding is refused.
+/// first in such an instant, the controller signs nothing more: its next binding, which the
+/// working key alone would put in force only after a window it does not outlive, is refused.
 /// While live, the external controller also co-authorizes the renewal of its own binding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorized_before() {
@@ -1811,7 +1912,8 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
     assert_eq!(revoked_at(&target).await, Some(None));
 
     // Revoked first in an instant, a controller's signature counts for nothing there: the
-    // binding it would authorize next is refused.
+    // binding it would authorize next with the working key is refused, as the working key's
+    // alone would come into force only after an objection window it does not outlive (F1).
     let second = key(93);
     bind(binding(&second, &both, &[], endpoint.now())).await;
     add(&second, 2).await;
@@ -3862,4 +3964,671 @@ async fn kt_lists_a_rotated_key_only_once_the_rotation_is_journaled() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].device_key, f.devices[0].verifying_key());
     f.close().await;
+}
+
+/// The key of an external controller, by seed.
+fn external_controller(seed: u64) -> SigningKey {
+    SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Controller)
+}
+
+fn external_material(key: &SigningKey) -> KeyMaterial {
+    KeyMaterial::ExternalEd25519(key.verifying_key())
+}
+
+/// The request that binds `external` to `principal`'s controller role from `from` to `until`:
+/// its statement signed by the native keys `natives` and the bound external keys `bound`, the
+/// controller direction of its attestation by `attester`.
+fn binding_request(
+    principal: PrincipalId,
+    external: &SigningKey,
+    attester: &SigningKey,
+    natives: &[&SigningKey],
+    bound: &[&SigningKey],
+    from: rtk_types::Timestamp,
+    until: rtk_types::Timestamp,
+) -> KeyBindRequest {
+    let statement = rtk_proto::ControllerStatement {
+        principal,
+        body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+            role: rtk_proto::BindingRole::Controller,
+            key: external_material(external),
+            validity_start: from,
+            expiry: until,
+            status_sources: vec![],
+        }),
+        signed_at: from,
+    };
+    let mut signed =
+        rtk_proto::SignedControllerStatement::sign_ed25519(statement.clone(), natives).unwrap();
+    for signer in bound {
+        signed.signatures.push((
+            external_material(signer).id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                signer
+                    .sign(
+                        rtk_proto::Statement::statement_class(&statement),
+                        &statement,
+                    )
+                    .unwrap(),
+            ),
+        ));
+    }
+    let evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        external_material(external),
+        from,
+        until,
+        attester,
+        external,
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    KeyBindRequest {
+        statement: Rce::new(&signed).unwrap(),
+        evidence: Rce::new(&evidence).unwrap(),
+    }
+}
+
+/// Propose the binding `request` asks for and confirm it with `daemon`'s device: what the
+/// confirmation reports.
+async fn confirm_binding(
+    a: &api::Api,
+    daemon: &Clocked,
+    request: &KeyBindRequest,
+) -> Response<<ops::Confirm as rtk_api::Operation>::Result> {
+    let proposal = proposed(
+        a.call::<ops::KeyBind>(request).await,
+        Outcome::CeremonyRequired,
+    );
+    a.call::<ops::Confirm>(&ConfirmRequest {
+        secret_grants: vec![],
+        confirmation: Some(
+            confirmation(a, daemon.runtime.endpoint(), &daemon.device, proposal).await,
+        ),
+        proposal,
+    })
+    .await
+}
+
+/// A confirmation that put its binding in force at once: durably queued, with no window open.
+fn in_force<T: std::fmt::Debug>(response: Response<T>) {
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                proposal_id: None,
+                ..
+            }
+        ),
+        "{response:?}"
+    );
+}
+
+/// Add `external` to `daemon`'s controller set, based on `base_version`, signed by both
+/// native keys.
+async fn add_controller(a: &api::Api, daemon: &Clocked, external: &SigningKey, base_version: u64) {
+    let now = daemon.runtime.endpoint().now();
+    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal: daemon.runtime.principal(),
+            body: ControllerStatementBody::ControllerChange {
+                base_version,
+                change: ControllerSetChange::AddKey(external_material(external)),
+                proposed_at: now,
+            },
+            signed_at: now,
+        },
+        &[&daemon.working, &daemon.recovery],
+    )
+    .unwrap();
+    reported(
+        a.call::<ops::ControllerChange>(&ControllerStatementRequest {
+            statement: Rce::new(&statement).unwrap(),
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+}
+
+/// Revoke `external`'s binding with both native keys' signatures, confirmed by `daemon`'s
+/// device.
+async fn revoke_binding(a: &api::Api, daemon: &Clocked, external: &SigningKey) {
+    let endpoint = daemon.runtime.endpoint();
+    let revocation = endpoint
+        .external_bindings()
+        .await
+        .unwrap()
+        .iter()
+        .find(|binding| binding.key() == &external_material(external))
+        .unwrap()
+        .revocation_statement(None)
+        .unwrap();
+    let sign = |key: &SigningKey| {
+        (
+            KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                key.sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                    .unwrap(),
+            ),
+        )
+    };
+    let proof = rtk_identity::BindingRevocationProof::Controllers {
+        statement: revocation.clone(),
+        signatures: vec![sign(&daemon.working), sign(&daemon.recovery)],
+    };
+    let proposal = proposed(
+        a.call::<ops::KeyRevoke>(&KeyRequest {
+            principal: daemon.runtime.principal(),
+            key: external_material(external).id().unwrap().into(),
+            proof: Rce::new(&proof).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(a, endpoint, &daemon.device, proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+}
+
+/// Run `daemon`'s maintenance until a round completes: the session a clock advance outlived is
+/// re-established first.
+async fn maintain_clocked(daemon: &Clocked) {
+    tokio::time::timeout(WAIT, async {
+        while rtkd_core::identity::maintain_with(
+            daemon.runtime.endpoint(),
+            &daemon.client,
+            Some(&daemon.authority),
+        )
+        .await
+        .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// What KT publishes for `daemon`'s binding of `external`: whether it is revoked, and its
+/// expiry.
+async fn published(
+    daemon: &Clocked,
+    external: &SigningKey,
+) -> Option<(bool, Option<rtk_types::Timestamp>)> {
+    let kt: KtCurrent = daemon
+        .client
+        .request(
+            &KtRead {
+                principal: daemon.runtime.principal(),
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    let fingerprint = external_material(external)
+        .id()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    kt.entry?
+        .attributes
+        .into_iter()
+        .find_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                if binding.key_fingerprint == fingerprint =>
+            {
+                Some((binding.revoked_at.is_some(), binding.expires_at))
+            }
+            _ => None,
+        })
+}
+
+/// `daemon`'s installed bindings: each key, whether it is revoked, and its expiry, in key order.
+async fn bindings_of(daemon: &Clocked) -> Vec<(KeyMaterial, bool, rtk_types::Timestamp)> {
+    let mut held: Vec<_> = daemon
+        .runtime
+        .endpoint()
+        .external_bindings()
+        .await
+        .unwrap()
+        .iter()
+        .map(|binding| {
+            (
+                binding.key().clone(),
+                binding.revoked_at().is_some(),
+                binding.expiry(),
+            )
+        })
+        .collect();
+    held.sort_by_key(|(key, ..)| key.id().unwrap());
+    held
+}
+
+/// Appendix F1, §4.11: an external-key binding is a high-risk statement. Signed by one key of
+/// the controller set, it opens the set's objection window: it is pending, neither installed nor
+/// published, until the window passes unvetoed; then it is installed and published in KT. One
+/// another key of the set vetoes within its window never takes effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binding_one_key_signs_takes_effect_only_after_an_unvetoed_window() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let window = async || {
+        daemon.clock.advance(DurationMs::from_hours(72));
+        daemon.clock.advance(DurationMs::from_mins(1));
+        daemon.endorse_feeds().await;
+        maintain_clocked(&daemon).await;
+    };
+
+    let kept = external_controller(311);
+    let from = daemon.runtime.endpoint().now();
+    let until = from.saturating_add(DurationMs::from_days(30));
+    let pending = proposed(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &kept,
+                &daemon.working,
+                &[&daemon.working],
+                &[],
+                from,
+                until,
+            ),
+        )
+        .await,
+        Outcome::DurablyQueued,
+    );
+    maintain_clocked(&daemon).await;
+    let view = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
+    assert_eq!(view.pending, vec![pending]);
+    assert!(bindings_of(&daemon).await.is_empty());
+    assert_eq!(published(&daemon, &kept).await, None);
+    // The window passes unvetoed: the binding is installed and published.
+    window().await;
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&kept), false, until)]
+    );
+    assert_eq!(published(&daemon, &kept).await, Some((false, Some(until))));
+
+    // The working key alone binds another key; the recovery controller vetoes it in its window.
+    let vetoed = external_controller(312);
+    let from = daemon.runtime.endpoint().now();
+    let request = binding_request(
+        principal,
+        &vetoed,
+        &daemon.working,
+        &[&daemon.working],
+        &[],
+        from,
+        from.saturating_add(DurationMs::from_days(30)),
+    );
+    proposed(
+        confirm_binding(&a, &daemon, &request).await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::ControllerVeto>(&signed_statement(
+            principal,
+            ControllerStatementBody::Veto {
+                change: request.statement.decode().unwrap().digest().unwrap(),
+            },
+            &[&daemon.recovery],
+            from,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    window().await;
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&kept), false, until)]
+    );
+    assert_eq!(published(&daemon, &vetoed).await, None);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §4.5, §4.11: each step of the stored bindings is decided where the principal's journal holds
+/// it, against the bindings as the steps before it left them. The native keys bind E, which
+/// joins the set; the working key and E bind F, which joins the set; the working key and F renew
+/// E. Both bindings stand, E to its renewed expiry, also after the daemon reopens, and KT
+/// publishes both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_a_later_binding_co_signs_keeps_the_binding_that_authorized_it() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (first, second) = (external_controller(321), external_controller(322));
+    let natives = [&daemon.working, &daemon.recovery];
+    let from = daemon.runtime.endpoint().now();
+    let (day, two_days) = (
+        from.saturating_add(DurationMs::from_days(1)),
+        from.saturating_add(DurationMs::from_days(2)),
+    );
+    let bind = async |external, natives: &[&SigningKey], bound: &[&SigningKey], until| {
+        in_force(
+            confirm_binding(
+                &a,
+                &daemon,
+                &binding_request(
+                    principal,
+                    external,
+                    &daemon.working,
+                    natives,
+                    bound,
+                    from,
+                    until,
+                ),
+            )
+            .await,
+        );
+    };
+    bind(&first, &natives, &[], day).await;
+    add_controller(&a, &daemon, &first, 1).await;
+    bind(&second, &[&daemon.working], &[&first], day).await;
+    add_controller(&a, &daemon, &second, 2).await;
+    // The working key and the second renew the first.
+    bind(&first, &[&daemon.working], &[&second], two_days).await;
+    let expected = {
+        let mut expected = vec![
+            (external_material(&first), false, two_days),
+            (external_material(&second), false, day),
+        ];
+        expected.sort_by_key(|(key, ..)| key.id().unwrap());
+        expected
+    };
+    assert_eq!(bindings_of(&daemon).await, expected);
+    a.close().await;
+    let daemon = daemon.restart().await;
+    assert_eq!(bindings_of(&daemon).await, expected);
+    maintain_clocked(&daemon).await;
+    assert_eq!(
+        published(&daemon, &first).await,
+        Some((false, Some(two_days)))
+    );
+    assert_eq!(published(&daemon, &second).await, Some((false, Some(day))));
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// A stored role-binding record of the SDK, read in its current shape and written in the shape
+/// stored before journal points were kept (§19): without where the journal holds its
+/// authorization, its grant, its renewals or its revocations. Spelled out here independently of
+/// the SDK's types.
+mod before_journal_points {
+    use rtk_broker::wire::compat;
+    use rtk_identity::JournalPoint;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize)]
+    pub struct Binding {
+        authorization: rtk_proto::SignedControllerStatement,
+        evidence: rtk_identity::BindingEvidence,
+        set: rtk_proto::ControllerSet,
+        installed_at: rtk_types::Timestamp,
+        kt_head_at: rtk_types::Timestamp,
+        renewals: Vec<Renewal>,
+        revocations: Vec<Revocation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authorized: Option<JournalPoint>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        granted: Option<JournalPoint>,
+    }
+
+    impl<'de> Deserialize<'de> for Binding {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Fields {
+                authorization: rtk_proto::SignedControllerStatement,
+                evidence: rtk_identity::BindingEvidence,
+                set: rtk_proto::ControllerSet,
+                installed_at: rtk_types::Timestamp,
+                kt_head_at: rtk_types::Timestamp,
+                renewals: Vec<Renewal>,
+                revocations: Vec<Revocation>,
+                #[serde(default)]
+                authorized: compat::Newer<Option<JournalPoint>>,
+                #[serde(default)]
+                granted: compat::Newer<Option<JournalPoint>>,
+            }
+            let fields: Fields = compat::fields(deserializer)?;
+            Ok(Binding {
+                authorization: fields.authorization,
+                evidence: fields.evidence,
+                set: fields.set,
+                installed_at: fields.installed_at,
+                kt_head_at: fields.kt_head_at,
+                renewals: fields.renewals,
+                revocations: fields.revocations,
+                authorized: fields.authorized.0,
+                granted: fields.granted.0,
+            })
+        }
+    }
+
+    #[derive(Serialize)]
+    pub struct Renewal {
+        authorization: rtk_proto::SignedControllerStatement,
+        evidence: rtk_identity::BindingEvidence,
+        set: rtk_proto::ControllerSet,
+        at: rtk_types::Timestamp,
+        kt_head_at: rtk_types::Timestamp,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authorized: Option<JournalPoint>,
+    }
+
+    impl<'de> Deserialize<'de> for Renewal {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Fields {
+                authorization: rtk_proto::SignedControllerStatement,
+                evidence: rtk_identity::BindingEvidence,
+                set: rtk_proto::ControllerSet,
+                at: rtk_types::Timestamp,
+                kt_head_at: rtk_types::Timestamp,
+                #[serde(default)]
+                authorized: compat::Newer<Option<JournalPoint>>,
+            }
+            let fields: Fields = compat::fields(deserializer)?;
+            Ok(Renewal {
+                authorization: fields.authorization,
+                evidence: fields.evidence,
+                set: fields.set,
+                at: fields.at,
+                kt_head_at: fields.kt_head_at,
+                authorized: fields.authorized.0,
+            })
+        }
+    }
+
+    #[derive(Serialize)]
+    pub struct Revocation {
+        proof: rtk_identity::BindingRevocationProof,
+        statement: rtk_identity::BindingRevocation,
+        at: rtk_types::Timestamp,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        position: Option<u64>,
+    }
+
+    impl<'de> Deserialize<'de> for Revocation {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Fields {
+                proof: rtk_identity::BindingRevocationProof,
+                statement: rtk_identity::BindingRevocation,
+                at: rtk_types::Timestamp,
+                #[serde(default)]
+                position: compat::Newer<Option<u64>>,
+            }
+            let fields: Fields = compat::fields(deserializer)?;
+            Ok(Revocation {
+                proof: fields.proof,
+                statement: fields.statement,
+                at: fields.at,
+                position: fields.position.0,
+            })
+        }
+    }
+
+    impl Binding {
+        /// The record as stored before journal points were kept; `None` when it holds none.
+        fn earlier(self) -> Option<Self> {
+            let held = self.authorized.is_some()
+                || self.granted.is_some()
+                || self
+                    .renewals
+                    .iter()
+                    .any(|renewal| renewal.authorized.is_some())
+                || (self.revocations.iter()).any(|revocation| revocation.position.is_some());
+            held.then(|| Binding {
+                authorized: None,
+                granted: None,
+                renewals: (self.renewals.into_iter())
+                    .map(|renewal| Renewal {
+                        authorized: None,
+                        ..renewal
+                    })
+                    .collect(),
+                revocations: (self.revocations.into_iter())
+                    .map(|revocation| Revocation {
+                        position: None,
+                        ..revocation
+                    })
+                    .collect(),
+                ..self
+            })
+        }
+    }
+
+    /// Store every role-binding record in the endpoint database of the state directory `dir`
+    /// again, in the shape stored before journal points were kept; how many held them.
+    pub fn store(dir: &std::path::Path) -> usize {
+        let backend =
+            |error: &dyn std::fmt::Display| rtk_store::StoreError::Backend(error.to_string());
+        rtk_store::EndpointStore::open(dir.join("endpoint.db"))
+            .unwrap()
+            .with_txn(|tx| {
+                let rows: Vec<(String, Vec<u8>, Vec<u8>)> = tx
+                    .prepare(
+                        "SELECT kind, key, value FROM sdk_records \
+                         WHERE kind IN ('binding', 'peer-binding')",
+                    )
+                    .map_err(|error| backend(&error))?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(|error| backend(&error))?
+                    .collect::<Result<_, _>>()
+                    .map_err(|error| backend(&error))?;
+                let mut stored = 0;
+                for (kind, key, value) in &rows {
+                    let record: Binding = rtk_codec::from_slice(value).unwrap();
+                    let Some(earlier) = record.earlier() else {
+                        continue;
+                    };
+                    tx.execute(
+                        "UPDATE sdk_records SET value = ?1 WHERE kind = ?2 AND key = ?3",
+                        (&rtk_codec::to_vec(&earlier).unwrap(), kind, key),
+                    )
+                    .map_err(|error| backend(&error))?;
+                    stored += 1;
+                }
+                Ok(stored)
+            })
+            .unwrap()
+    }
+}
+
+/// §4.11, §19: role-binding records stored before journal points were kept are decided, when
+/// the daemon reopens, where the journal it holds puts each of their steps. In one instant: the
+/// working key and E bind T, then the native keys revoke E; E2 is revoked first, so the working
+/// key and E2 bind nothing (one key alone would put the binding in force only after a window it
+/// does not outlive). Reopened from records stored as before journal points were kept, the
+/// daemon still holds T unrevoked and E and E2 revoked, and KT publishes them so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bindings_stored_before_journal_points_were_kept_reopen_in_journal_order() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (external, target) = (external_controller(331), external_controller(332));
+    let (revoked_first, refused) = (external_controller(333), external_controller(334));
+    let natives = [&daemon.working, &daemon.recovery];
+    let from = daemon.runtime.endpoint().now();
+    let until = from.saturating_add(DurationMs::from_days(1));
+    let request = |key, natives: &[&SigningKey], bound: &[&SigningKey]| {
+        binding_request(principal, key, &daemon.working, natives, bound, from, until)
+    };
+    in_force(confirm_binding(&a, &daemon, &request(&external, &natives, &[])).await);
+    add_controller(&a, &daemon, &external, 1).await;
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &request(&target, &[&daemon.working], &[&external]),
+        )
+        .await,
+    );
+    revoke_binding(&a, &daemon, &external).await;
+    in_force(confirm_binding(&a, &daemon, &request(&revoked_first, &natives, &[])).await);
+    add_controller(&a, &daemon, &revoked_first, 2).await;
+    revoke_binding(&a, &daemon, &revoked_first).await;
+    reported(
+        confirm_binding(
+            &a,
+            &daemon,
+            &request(&refused, &[&daemon.working], &[&revoked_first]),
+        )
+        .await,
+        Outcome::PolicyDenied,
+    );
+    let expected = {
+        let mut expected = vec![
+            (external_material(&external), true, until),
+            (external_material(&target), false, until),
+            (external_material(&revoked_first), true, until),
+        ];
+        expected.sort_by_key(|(key, ..)| key.id().unwrap());
+        expected
+    };
+    assert_eq!(bindings_of(&daemon).await, expected);
+    a.close().await;
+    let mut stored = 0;
+    let daemon = daemon
+        .restart_with(|dir| stored = before_journal_points::store(dir))
+        .await;
+    assert_eq!(stored, 3);
+    assert_eq!(bindings_of(&daemon).await, expected);
+    maintain_clocked(&daemon).await;
+    assert_eq!(
+        published(&daemon, &target).await,
+        Some((false, Some(until)))
+    );
+    for revoked in [&external, &revoked_first] {
+        assert_eq!(published(&daemon, revoked).await, Some((true, Some(until))));
+    }
+    assert_eq!(published(&daemon, &refused).await, None);
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
 }
