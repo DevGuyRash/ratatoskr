@@ -31,6 +31,8 @@ pub struct LabelStateSnapshot {
     pub host_parties: BTreeMap<DeviceId, BTreeSet<rtk_types::OperatingParty>>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
     pub paths: Vec<crate::StandingPath>,
+    /// Independently authenticated broker statements, separate from member assertions.
+    pub operator_statements: Vec<rtk_kt::SignedOperatorStatement>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SpaceInventories {
@@ -337,6 +339,7 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
         history: ledger(ctx.tx, space)?.1,
         admissions,
         host_parties: member_host_parties(ctx, space)?,
+        operator_statements: crate::operator_labels::observations(ctx, space)?,
         paths: ctx
             .tx
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
@@ -361,6 +364,7 @@ pub(crate) fn accept_snapshot(
         || snapshot.history.ranges().len() > 100_000
         || snapshot.declarations.len() > 4096
         || snapshot.paths.len() > 4096
+        || snapshot.operator_statements.len() > 4096
         || snapshot
             .host_parties
             .values()
@@ -405,6 +409,11 @@ pub(crate) fn accept_snapshot(
             &[space.as_bytes().as_slice(), d.statement.device.as_bytes()].concat(),
             &(*seq, d),
         )?;
+    }
+    for statement in &snapshot.operator_statements {
+        // No log proof is claimed by the inviter. The existing owner verifies the pinned
+        // broker signature and conservatively records the statement as unlogged.
+        crate::operator_labels::record(ctx, Some(space), statement.clone(), None, None)?;
     }
     let mut known_parties = member_host_parties(ctx, space)?;
     for (device, observed) in &snapshot.host_parties {

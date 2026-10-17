@@ -9,6 +9,16 @@ use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn known_host_identities_survive_declaration_refresh_admission_and_restart() {
+    known_host_identity_case(false).await;
+}
+
+/// PRD §3.5 input 3 / §3.8: member replacement cannot drop the broker's authenticated identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_operator_identities_reach_joiners_and_survive_restart() {
+    known_host_identity_case(true).await;
+}
+
+async fn known_host_identity_case(operator: bool) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
@@ -24,9 +34,51 @@ async fn known_host_identities_survive_declaration_refresh_admission_and_restart
         .await
         .unwrap();
     let host: OperatingParty = "known broker operator".parse().unwrap();
+    if operator {
+        alice
+            .endpoint
+            .record_operator_statement(
+                space,
+                rtk_kt::sign_operator_statement(
+                    rtk_kt::OperatorStatement {
+                        operator: "known broker operator".into(),
+                        jurisdiction: "test jurisdiction".into(),
+                        independence: Default::default(),
+                        client_ip_retention: "none".into(),
+                        session_log_retention: "none".into(),
+                        audit_log_retention: "30 days".into(),
+                        delivery_record_retention: "30 days".into(),
+                        link_webhook_log_retention: "30 days".into(),
+                        join_request_retention: "30 days".into(),
+                        call_metadata_retention: "none".into(),
+                        roles: BTreeSet::new(),
+                        at_rest_encryption: "encrypted disk".into(),
+                        backup_retention_ms: None,
+                        legal_demand_policy: "published".into(),
+                        transparency_report_cadence: "annual".into(),
+                        gateway_configs: vec![],
+                    },
+                    &pki.broker,
+                )
+                .unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
     let recorded = alice
         .endpoint
-        .publish_gateway_inventory(space, Vec::new(), BTreeSet::from([host.clone()]))
+        .publish_gateway_inventory(
+            space,
+            Vec::new(),
+            if operator {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from([host.clone()])
+            },
+        )
         .await
         .unwrap();
     a.wait_accepted(recorded, WAIT).await.unwrap();

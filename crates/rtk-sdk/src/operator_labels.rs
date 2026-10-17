@@ -32,7 +32,23 @@ impl Endpoint {
             .await
     }
 }
-fn record(
+/// PRD §3.5/§3.8: preserve broker-authenticated operator observations across admission.
+pub(crate) fn observations(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+) -> Result<Vec<rtk_kt::SignedOperatorStatement>> {
+    let mut statements = std::collections::BTreeMap::new();
+    for storage in [space.as_bytes().as_slice(), b"broker".as_slice()] {
+        for (_, signed) in ctx
+            .tx
+            .scan::<rtk_kt::SignedOperatorStatement>("label-operator-statement", storage)?
+        {
+            statements.insert(signed.statement.digest()?, signed);
+        }
+    }
+    Ok(statements.into_values().collect())
+}
+pub(crate) fn record(
     ctx: &crate::endpoint::Ctx<'_>,
     space: Option<SpaceId>,
     signed: rtk_kt::SignedOperatorStatement,
