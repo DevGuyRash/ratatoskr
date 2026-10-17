@@ -2255,3 +2255,65 @@ fn attenuation_scope_and_constraint_are_checked_at_the_boundary() {
         .is_err()
     );
 }
+
+#[test]
+fn passive_request_constraints_remain_signature_verified_without_granting_fresh_authority() {
+    let now = Timestamp::from_millis(1_000_000);
+    let registry = OperationRegistry::core();
+    let issuer = CapabilityIssuer::from_bytes(&[71; 32]);
+    let mut claims = CapabilityClaims::new(
+        "authority",
+        "endpoint",
+        public([72; 32]),
+        [right("send")],
+        now,
+        now.saturating_add(rtk_types::DurationMs::from_mins(30)),
+    );
+    claims.constraints.insert(Constraint::NoExternalEffects);
+    let token = issuer
+        .mint(&registry, now, &claims, &mut SeededRng::from_u64(73))
+        .unwrap();
+    assert_eq!(
+        capability_constraints(&token, issuer.root().unwrap()).unwrap(),
+        [Constraint::NoExternalEffects].into()
+    );
+    let other = CapabilityIssuer::from_bytes(&[74; 32]);
+    assert!(capability_constraints(&token, other.root().unwrap()).is_err());
+    assert_eq!(
+        verify_capability(
+            &registry,
+            &token,
+            issuer.root().unwrap(),
+            now.saturating_add(rtk_types::DurationMs::from_mins(6)),
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            public([72; 32]),
+            &[],
+            now
+        )
+        .unwrap_err()
+        .outcome(),
+        rtk_types::Outcome::PolicyInputStale
+    );
+}
+
+#[test]
+fn within_space_derivatives_accept_the_default_and_preserve_author_denial() {
+    use rtk_proto::DerivativeValue::{Allow, Deny, WithinSpace};
+    assert_eq!(
+        evaluate_within_space_derivative(WithinSpace, WithinSpace),
+        DerivativeExportDecision::Allowed
+    );
+    assert_eq!(
+        evaluate_within_space_derivative(Allow, WithinSpace),
+        DerivativeExportDecision::Allowed
+    );
+    assert_eq!(
+        evaluate_within_space_derivative(Deny, Allow),
+        DerivativeExportDecision::Denied
+    );
+    assert_eq!(
+        evaluate_within_space_derivative(Allow, Deny),
+        DerivativeExportDecision::Denied
+    );
+}
