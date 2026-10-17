@@ -153,6 +153,47 @@ impl AgentDirectory {
         drop(state);
         Ok(directory)
     }
+    /// PRD C1: all persisted endpoint identities, including revoked clients, keep the same
+    /// active deployment settings and participate in detail-key retirement.
+    pub async fn configure_operational_defaults(
+        &self,
+        settings: &rtk_types::OperationalDefaults,
+    ) -> Result<()> {
+        let endpoints = self
+            .0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, _)| endpoint.clone())
+            .collect::<Vec<_>>();
+        for endpoint in endpoints {
+            endpoint
+                .endpoint()
+                .configure_operational_defaults(settings.clone())
+                .await
+                .map_err(crate::ops::domain)?;
+        }
+        Ok(())
+    }
+    pub async fn maintain_disclosure_details(&self) -> Result<()> {
+        let endpoints = self
+            .0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, _)| endpoint.clone())
+            .collect::<Vec<_>>();
+        for endpoint in endpoints {
+            endpoint
+                .endpoint()
+                .maintain_disclosure_details()
+                .await
+                .map_err(crate::ops::domain)?;
+        }
+        Ok(())
+    }
     pub async fn is_managed(&self) -> bool {
         self.0.lock().await.owner.is_some()
     }
@@ -191,6 +232,11 @@ impl AgentDirectory {
             .join("agents")
             .join(rtk_types::PrincipalId::from_bytes(random).to_string());
         let endpoint = Arc::new(crate::endpoint::EndpointRuntime::open(&directory).await?);
+        endpoint
+            .endpoint()
+            .configure_operational_defaults(context.config.active_operational().clone())
+            .await
+            .map_err(crate::ops::domain)?;
         let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
         if let Err(error) = endpoint
             .endpoint()

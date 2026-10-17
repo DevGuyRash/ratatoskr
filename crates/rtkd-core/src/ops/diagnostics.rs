@@ -21,12 +21,7 @@ pub async fn dispatch(
             Some("no-vetting-record:cpace"),
         ),
         (OperationId::Evidence, Request::Evidence(_)) => {
-            let configuration = context.config.get()?.toml;
-            let mut identity = b"rtkd.evidence-manifest/1".to_vec();
-            identity.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
-            identity.extend_from_slice(configuration.as_bytes());
-            let manifest =
-                rtk_labels::EvidenceManifest::new(rtk_crypto::sha256(&identity), configuration);
+            let manifest = context.config.evidence(&context.state_dir).await?;
             crate::api::completed(operation, rtk_api::dto::EvidenceResult { manifest })
         }
         (OperationId::Explain, Request::Explain(input)) => {
@@ -259,6 +254,13 @@ async fn explain(
         None
     };
     let mut value = match &target {
+        rtk_api::dto::ExplainTarget::Key(id) => {
+            match external_key_metadata(operation, *id, input.diagram, context).await? {
+                Some(value) => value,
+                None => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
+            }
+        }
+
         rtk_api::dto::ExplainTarget::Bridge(_) => {
             return crate::api::reported(
                 operation,
@@ -556,7 +558,21 @@ async fn explain(
                 target: rtk_proto::RevocationTarget::ExternalBinding { principal, key: held }, ..
             }) if *principal == runtime.principal() && *held == key.into())
             });
+            let revoked = revoked
+                || value["reply"]["result"]["key"]["revoked"]
+                    .as_bool()
+                    .unwrap_or(false);
             value["reply"]["result"]["key"]["revoked"] = Value::Bool(revoked);
+            if revoked
+                && let Some(properties) =
+                    value["reply"]["result"]["detail"]["properties"].as_array_mut()
+            {
+                for property in properties {
+                    if property["name"] == "role binding live at a fresh KT head" {
+                        property["holds"] = Value::Bool(false);
+                    }
+                }
+            }
         }
     }
     let space = match target {
@@ -1032,6 +1048,149 @@ async fn explain_endpoint(
             mermaid,
         },
     )
+}
+
+/// Key observations come from the existing authority owner; acceptance and current status
+/// are separate properties, and no hardware provenance is inferred (PRD §4.11).
+async fn external_key_metadata(
+    operation: OperationId,
+    id: rtk_api::dto::ControllerKeyId,
+    diagram: bool,
+    context: &Arc<DispatchContext>,
+) -> Result<Option<Value>> {
+    let runtime = context.endpoint()?;
+    let response = super::key::dispatch(
+        OperationId::KeyList,
+        Request::KeyList(rtk_api::dto::PrincipalPageRequest {
+            principal: runtime.principal(),
+            cursor: None,
+            limit: rtk_api::dto::MAX_PAGE_ITEMS,
+        }),
+        context.clone(),
+    )
+    .await?;
+    let response: rtk_api::dto::Response<rtk_api::dto::Page<rtk_api::dto::KeyView>> =
+        serde_json::from_value(response).map_err(|_| Error::malformed("key owner response"))?;
+    let rtk_api::dto::Reply::Completed { result: page } = response.reply else {
+        return Err(Error::refused(
+            Outcome::TargetUnavailable,
+            "key observations",
+        ));
+    };
+    let mut key = page
+        .items
+        .into_iter()
+        .find(|key| key.key == id)
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "key"))?;
+    let material = key.material.decode().map_err(domain)?;
+    if matches!(material, rtk_proto::KeyMaterial::Ed25519(_)) && key.bindings.is_empty() {
+        return Ok(None);
+    }
+    let accepted = !key.bindings.is_empty();
+    if !accepted {
+        match runtime.endpoint().controller_key_bindings(id.into()).await {
+            Ok(bindings) => {
+                key.bindings = bindings
+                    .iter()
+                    .map(|binding| rtk_api::dto::Rce::new(binding).map_err(domain))
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            Err(error) if error.outcome() == Outcome::NotFound => {}
+            Err(error) => return Err(domain(error)),
+        }
+    }
+    let kt_live = !key.revoked
+        && runtime
+            .endpoint()
+            .key_binding_kt_is_live(id.into())
+            .await
+            .map_err(domain)?;
+    let status = if context
+        .state_dir
+        .join("identity-authority/configuration.rce")
+        .try_exists()?
+    {
+        let (authority, _) = crate::identity_authority::open(&runtime, &context.state_dir).await?;
+        match authority
+            .external_status(runtime.principal(), id.into())
+            .await
+        {
+            Ok(status) => Some(status),
+            Err(error) if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) => {
+                None
+            }
+            Err(error) => return Err(domain(error)),
+        }
+    } else {
+        None
+    };
+    let status_current = status.as_ref().is_some_and(|s| {
+        !s.stale
+            && s.high_water
+                .as_ref()
+                .is_some_and(|w| !w.statement.advisory_only)
+    });
+    let assurance = rtk_labels::ExternalKeyAssurance {
+        signature_valid: accepted,
+        algorithm_allowed: accepted,
+        openpgp_binding_signature_valid: accepted
+            && matches!(material, rtk_proto::KeyMaterial::OpenPgp { .. }),
+        openpgp_back_signature_valid: accepted
+            && matches!(material, rtk_proto::KeyMaterial::OpenPgp { .. }),
+        webauthn_user_presence_or_verification: accepted
+            && matches!(material, rtk_proto::KeyMaterial::Passkey { .. }),
+        role_binding_live_at_fresh_kt_head: kt_live,
+        hardware_provenance_claimed: false,
+        external_revocation_verified: status_current,
+        people_statements_advisory: true,
+    };
+    let mut properties = assurance.properties();
+    for property in &mut properties {
+        if (property.name.starts_with("OpenPGP")
+            && !matches!(material, rtk_proto::KeyMaterial::OpenPgp { .. }))
+            || (property.name.starts_with("WebAuthn")
+                && !matches!(material, rtk_proto::KeyMaterial::Passkey { .. }))
+        {
+            property.assurance = rtk_labels::AssuranceLevel::NotProvided;
+        } else if (!accepted
+            && matches!(
+                property.name.as_str(),
+                "signature valid"
+                    | "algorithm allowed"
+                    | "OpenPGP binding and back-signatures valid"
+                    | "WebAuthn user presence or verification"
+            ))
+            || (property.name == "external revocation verified" && status.is_none())
+        {
+            property.assurance = rtk_labels::AssuranceLevel::Unavailable;
+        }
+    }
+    let mut result = metadata_result(rtk_api::dto::ExplainTarget::Key(id));
+    result.detail = Some(
+        serde_json::json!({"properties":properties,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale)}),
+    );
+    if diagram {
+        let roles = key
+            .bindings
+            .iter()
+            .map(|b| b.decode().map(|b| b.role).map_err(domain))
+            .collect::<Result<Vec<_>>>()?;
+        let item = rtk_explain::explain::Item::Key(rtk_explain::explain::KeyReport::native(
+            id.into(),
+            roles,
+            None,
+        ));
+        result.mermaid = Some(
+            rtk_explain::diagram::mermaid(&assemble_metadata(runtime.endpoint(), &item)?)
+                .map_err(domain)?,
+        );
+    }
+    let revoked = key.revoked;
+    result.key = Some(key);
+    if !kt_live && !revoked {
+        return serde_json::to_value(rtk_api::dto::Response{operation,schema:operation.spec().schema_id(),reply:rtk_api::dto::Reply::Reported{outcome:Outcome::PolicyInputStale,result:Some(result),proposal_id:None,retry_after:None,reason:Some("Fresh witnessed KT role evidence is unavailable; binding acceptance and monitor observations are shown separately (PRD §4.11).".into())}}).map(Some).map_err(|_|Error::malformed("key evidence response"));
+    }
+    crate::api::completed(operation, result).map(Some)
 }
 
 fn metadata_result(target: rtk_api::dto::ExplainTarget) -> rtk_api::dto::ExplainResult {

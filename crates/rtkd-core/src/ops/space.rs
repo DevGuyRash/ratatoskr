@@ -439,7 +439,7 @@ fn history_for(
         },
     })
 }
-async fn commit_policy(
+pub(super) async fn commit_policy(
     operation: OperationId,
     space: rtk_types::SpaceId,
     base: rtk_types::Generation,

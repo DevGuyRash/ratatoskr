@@ -35,6 +35,11 @@ pub async fn dispatch(
         }
         true
     };
+    endpoint
+        .endpoint()
+        .record_member_embedded_sequencer(embedded_broker)
+        .await
+        .map_err(domain)?;
     let (_space, info) = endpoint.ensure_solo().await?;
     let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
         Ok(proposal) => proposal,

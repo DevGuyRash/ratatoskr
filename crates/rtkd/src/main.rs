@@ -412,6 +412,11 @@ async fn run(
             ),
         )?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+        endpoint
+            .endpoint()
+            .configure_operational_defaults(config.operational().clone())
+            .await
+            .map_err(service_error)?;
         let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
@@ -430,10 +435,15 @@ async fn run(
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::open(bootstrap.id(), &tokens, &state_dir).await?,
+            agents: rtkd_core::api::AgentDirectory::open(bootstrap.id(), &tokens, &state_dir)
+                .await?,
             caller: None,
             lifecycle: Default::default(),
         });
+        context
+            .agents
+            .configure_operational_defaults(config.operational())
+            .await?;
         context.resume_joins().await;
         let executor = Arc::new(Control {
             context: context.clone(),
@@ -451,14 +461,39 @@ async fn run(
         )
         .await?;
         let mut signal_result = Ok(());
+        let mut retention_result = Ok(());
+        let retention_endpoint = context.endpoint()?.endpoint().clone();
         let api_result = api
             .run(async {
-                tokio::select! { result = shutdown_signal() => signal_result = result, _ = context.lifecycle.shutdown.cancelled() => {} }
+                let signal = shutdown_signal();
+                tokio::pin!(signal);
+                loop {
+                    let day = rtk_types::DurationMs::from_days(1).as_millis();
+                    let now = retention_endpoint.now().as_millis();
+                    let delay = (day - now % day).min(60_000);
+                    tokio::select! {
+                        biased;
+                        result = &mut signal => { signal_result = result; break; },
+                        _ = context.lifecycle.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {},
+                    }
+                    // Once admitted, the durable rewrap/removal pass finishes before shutdown
+                    // releases its endpoint, key store or compute pool (PRD §7.10, §25 C1).
+                    if let Err(error) = retention_endpoint.maintain_disclosure_details().await {
+                        retention_result = Err(service_error(error));
+                        break;
+                    }
+                    if let Err(error) = context.agents.maintain_disclosure_details().await {
+                        retention_result = Err(error);
+                        break;
+                    }
+                }
             })
             .await;
         context.close_joins().await;
         context.gateway.shutdown().await;
         api_result?;
+        retention_result?;
         signal_result.map_err(Error::from)
     }
     .await;

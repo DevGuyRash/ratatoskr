@@ -42,3 +42,5 @@ pub use error::{Error, Result};
 
 #[cfg(unix)]
 pub mod ingest_http;
+
+mod label_runtime;

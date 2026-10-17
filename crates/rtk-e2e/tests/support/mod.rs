@@ -302,3 +302,108 @@ impl Drop for Daemon {
         drop(self.process.take());
     }
 }
+
+/// Actual process/configuration evidence for PRD §21.4/§23.2. A passing API case is ordinary
+/// implementation evidence; it grants neither runtime-fault/trace status nor independent review.
+pub struct EvidenceCase {
+    records: Vec<(PathBuf, rtk_labels::evidence::EvidenceRun)>,
+    finished: bool,
+}
+impl EvidenceCase {
+    fn write(&self, outcome: rtk_labels::evidence::RunOutcome) -> std::io::Result<()> {
+        use rtk_env::Clock;
+        for (path, run) in &self.records {
+            let mut run = run.clone();
+            run.outcome = outcome;
+            run.completed_at = rtk_env::SystemClock.now();
+            let bytes = rtk_codec::to_vec(&run)
+                .map_err(|_| std::io::Error::other("evidence result encoding"))?;
+            let temporary = path.with_extension("partial");
+            std::fs::write(&temporary, bytes)?;
+            std::fs::rename(temporary, path)?;
+        }
+        Ok(())
+    }
+    pub fn passed(mut self) {
+        self.write(rtk_labels::evidence::RunOutcome::Passed)
+            .expect("record actual process result");
+        self.finished = true;
+    }
+}
+impl Drop for EvidenceCase {
+    fn drop(&mut self) {
+        if !self.finished {
+            let outcome = if std::thread::panicking() {
+                rtk_labels::evidence::RunOutcome::Failed
+            } else {
+                rtk_labels::evidence::RunOutcome::Skipped
+            };
+            if let Err(error) = self.write(outcome) {
+                eprintln!("process evidence collection: {error}");
+            }
+        }
+    }
+}
+impl Daemon {
+    /// Capture the running inode independently of the daemon's own evidence response. Artifact
+    /// identity is fixed before restart; the response's configuration is the active deployment.
+    pub async fn evidence_case(&self, case: &str, capabilities: &[&str]) -> EvidenceCase {
+        use rtk_env::Clock;
+        let manifest = completed(
+            self.call::<rtk_api::ops::Evidence>(&rtk_api::dto::Empty {})
+                .await,
+        )
+        .manifest;
+        #[cfg(target_os = "linux")]
+        let executable = PathBuf::from(format!(
+            "/proc/{}/exe",
+            self.process.as_ref().unwrap().child.id()
+        ));
+        #[cfg(not(target_os = "linux"))]
+        let executable = self.executable.clone();
+        let hash = rtk_crypto::sha256(&std::fs::read(executable).unwrap());
+        assert_eq!(
+            manifest.build_hash, hash,
+            "the evidence API identifies the bytes actually running"
+        );
+        let mut records = Vec::new();
+        if let Some(directory) = std::env::var_os("RTK_RESULTS_DIR") {
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let scope = PathBuf::from(directory)
+                .join("capability-runs")
+                .join(format!(
+                    "{}-{}",
+                    hex(&hash),
+                    hex(&rtk_crypto::sha256(manifest.configuration.as_bytes()))
+                ));
+            std::fs::create_dir_all(&scope).unwrap();
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for capability in capabilities {
+                let target =
+                    rtk_labels::evidence::ResultTarget::Capability(capability.parse().unwrap());
+                let run = rtk_labels::evidence::EvidenceRun {
+                    build_hash: hash,
+                    configuration: manifest.configuration.clone(),
+                    case: case.into(),
+                    completed_at: rtk_env::SystemClock.now(),
+                    target,
+                    kind: rtk_labels::evidence::EvidenceKind::Implementation,
+                    outcome: rtk_labels::evidence::RunOutcome::Skipped,
+                };
+                let identity = rtk_crypto::sha256(
+                    &rtk_codec::to_vec(&(case, capability, std::process::id(), sequence)).unwrap(),
+                );
+                records.push((scope.join(format!("runtime-{}.rce", hex(&identity))), run));
+            }
+        }
+        let evidence = EvidenceCase {
+            records,
+            finished: false,
+        };
+        evidence
+            .write(rtk_labels::evidence::RunOutcome::Skipped)
+            .expect("record incomplete process case");
+        evidence
+    }
+}

@@ -449,6 +449,11 @@ async fn import(
     context: &DispatchContext,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
+    let settings = endpoint
+        .endpoint()
+        .operational_defaults()
+        .await
+        .map_err(domain)?;
     let mut qr = None;
     let mut qr_failed = false;
     let mut qr_started = None;
@@ -493,6 +498,20 @@ async fn import(
                     continue;
                 }
                 let started = qr_started.get_or_insert(meta.created_at);
+                let violation = if u64::from(part.total()) > settings.bundle_max_qr_parts {
+                    Some(rtk_types::Param::BundleMaxQrParts)
+                } else if now.saturating_since(*started) > settings.bundle_reassembly_timeout {
+                    Some(rtk_types::Param::BundleReassemblyTimeout)
+                } else {
+                    None
+                };
+                if let Some(parameter) = violation {
+                    qr = None;
+                    qr_failed = true;
+                    result.rejected += 1;
+                    result.outcomes.push(Outcome::BoundViolated { parameter });
+                    continue;
+                }
                 let assembly =
                     qr.get_or_insert_with(|| rtk_proto::QrReassembly::start(&part, *started));
                 match assembly.add(&part, now) {
@@ -521,9 +540,8 @@ async fn import(
             }
         }
     }
-    let qr_timed_out = qr_started.is_some_and(|started| {
-        now.saturating_since(started) > rtk_types::defaults::BUNDLE_REASSEMBLY_TIMEOUT
-    });
+    let qr_timed_out = qr_started
+        .is_some_and(|started| now.saturating_since(started) > settings.bundle_reassembly_timeout);
     if qr.is_some() {
         result.rejected += 1;
         result.outcomes.push(if qr_timed_out {
