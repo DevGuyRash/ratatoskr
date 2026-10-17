@@ -908,6 +908,19 @@ pub(crate) fn item_error(error: &SdkError) -> bool {
     )
 }
 
+/// A check's result as a verdict on what it checked: `Ok(Ok(_))` when it holds, `Ok(Err(_))` with
+/// its outcome when it refuses, and `Err(_)` when the check itself failed because of this
+/// endpoint's own storage or runtime ([`item_error`] tells which). That says nothing about the
+/// subject, so it comes back as the error, for the transaction to roll back, instead of being
+/// recorded as a refusal.
+pub(crate) fn verdict<T>(check: Result<T>) -> Result<std::result::Result<T, Outcome>> {
+    match check {
+        Ok(value) => Ok(Ok(value)),
+        Err(error) if item_error(&error) => Ok(Err(error.outcome())),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether a fault of this endpoint's own storage recurs on every attempt: a stored record that
 /// does not decode, or MLS state that is corrupt, reads the same bytes again.
 pub(crate) fn permanent_fault(error: &SdkError) -> bool {

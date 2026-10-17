@@ -19,13 +19,14 @@ mod common;
 
 use common::{Member, Pki, WAIT, introduce, join};
 use rtk_env::failpoints::{self, Action};
-use rtk_policy::SpaceTemplate;
+use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
-    Andon, AndonScope, BrokerClient, ClientStatus, Connector, HistoryStatus, InboxState,
-    MAX_APPLY_ATTEMPTS, SpaceKind, SpaceState,
+    Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, HistoryStatus,
+    InboxState, MAX_APPLY_ATTEMPTS, OutboxStatus, SpaceKind, SpaceState,
 };
-use rtk_types::{MessageRef, Outcome, Seq, SpaceId};
+use rtk_types::{DurationMs, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -977,6 +978,71 @@ async fn a_stored_body_that_no_longer_opens_does_not_deny_the_message() {
     damage.lift();
 
     assert_eq!(text_of(&bob, message).await, text);
+    assert_eq!(denials_queued(&bob), 0);
+    a.close().await;
+}
+
+/// A queued message fails for a verdict on it, never for a fault of the endpoint that holds it.
+/// The gateway's standing record for a delegate that cannot be read is such a fault: the message
+/// is not failed `policy-denied`, nobody is told anything, the client keeps trying, and once the
+/// record reads again the message is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_delegate_record_does_not_fail_the_queued_message() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(131).await;
+    // Nothing is sent while the gateway's message is queued.
+    a.close().await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let token = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([Right::new("send").unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let principal = PrincipalId::from_bytes([73; 16]);
+    alice
+        .endpoint
+        .set_delegate_revoked(principal, false)
+        .await
+        .unwrap();
+    let delegate = alice.endpoint.delegate(DelegateContext::new(
+        principal,
+        CapabilityToken::from_bytes(token.0.clone()).unwrap(),
+        alice.endpoint.device_key(),
+        true,
+        RequestId::from_bytes([74; 16]),
+    ));
+    let id = delegate
+        .send_text(space, thread, "sent for a delegate".into())
+        .await
+        .unwrap();
+
+    // The record stops reading, and a client takes up the outbox: it meets the fault when it
+    // gates the message, after the attribution it sends ahead of it.
+    let damage = Damage::undecodable(&alice, "delegate-revoked");
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    session_ended(&a).await;
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    // The record reads again and the message goes out.
+    damage.lift();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(denials_queued(&alice), 0);
     assert_eq!(denials_queued(&bob), 0);
     a.close().await;
 }

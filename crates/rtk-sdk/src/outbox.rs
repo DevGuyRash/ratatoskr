@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::endpoint::{Ctx, Endpoint, with_mls};
 use crate::error::{Result, SdkError};
+use crate::receive::verdict;
 use crate::space::{self, SpaceRecord};
 use crate::store::{Tx, kind};
 
@@ -600,19 +601,34 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
 }
 
-fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> bool {
-    if matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == crate::space_management::LEAVE_CONTROL)
-    {
-        return true;
-    }
-    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
-        && name == crate::rejoin::READMISSION_CONTROL
-    {
-        return crate::rejoin::check_readmission(ctx, space, ctx.inner.device, body).is_ok();
-    }
-    matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-        if name == space::ADMISSION_CONTROL
-            && space::check_admission_data(ctx, space, ctx.inner.device, body).is_ok())
+/// Whether `payload` is an authenticated admission protocol fact. A carrier that fails its check
+/// is an ordinary message; a check that could not be made (this endpoint's own storage failing)
+/// is no such verdict and comes back as the error.
+fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
+    let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload else {
+        return Ok(false);
+    };
+    Ok(if name == crate::space_management::LEAVE_CONTROL {
+        true
+    } else if name == crate::rejoin::READMISSION_CONTROL {
+        verdict(crate::rejoin::check_readmission(
+            ctx,
+            space,
+            ctx.inner.device,
+            body,
+        ))?
+        .is_ok()
+    } else if name == space::ADMISSION_CONTROL {
+        verdict(space::check_admission_data(
+            ctx,
+            space,
+            ctx.inner.device,
+            body,
+        ))?
+        .is_ok()
+    } else {
+        false
+    })
 }
 
 /// Sealed controls carry content too. Only authenticated admission protocol facts and
@@ -628,12 +644,17 @@ fn held_by_pre_send(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
         ctx,
         entry.space,
         &SealedBody::from_plaintext(&bytes)?.payload,
-    ))
+    )?)
 }
 
+/// Whether a queued entry may be sealed and sent now. `Refused` is a verdict on the entry (its
+/// delegate's authority, its right to post, its derivation's policy, the agent's policy on a
+/// membership growth), and fails it for good. A check that could not be made, because this
+/// endpoint's own storage or runtime failed, says nothing about the entry: it comes back as the
+/// error, the entry stays queued, and it is gated again when the fault is gone.
 fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     let record = space::load(ctx.tx, entry.space)?;
-    if crate::delegate::recheck_queued(ctx, &record, entry).is_err() {
+    if verdict(crate::delegate::recheck_queued(ctx, &record, entry))?.is_err() {
         return Ok(SendGate::Refused);
     }
     if let Some(right) = space::post_right(&entry.meta.kind)
@@ -643,7 +664,7 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     }
     if let Some(bytes) = body(ctx.tx, entry)? {
         let body = SealedBody::from_plaintext(&bytes)?;
-        if crate::derivation::send_check(ctx, &body.payload).is_err() {
+        if verdict(crate::derivation::send_check(ctx, &body.payload))?.is_err() {
             return Ok(SendGate::Refused);
         }
     }
