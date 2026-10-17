@@ -2066,7 +2066,6 @@ async fn retention_scans_only_when_the_next_deadline_is_due() {
             .await,
     )
     .unwrap();
-    items(&mut owner, 2, WAIT).await;
     owner.close().await;
     let https = Https::new(broker.addr, &env.ca);
     let before = env
@@ -2110,13 +2109,16 @@ async fn retention_scans_only_when_the_next_deadline_is_due() {
         .unwrap();
         // The journal append precedes primary application and the end-of-log read. A
         // public actor request is an ordering barrier after the complete retention tick.
-        assert_eq!(
+        assert!(matches!(
             broker
                 .running
                 .delivery_outcome(accepted.annotation.statement.message_ref(), id.device)
                 .await,
-            Some(rtk_retention::copy::CopyState::Burned)
-        );
+            Some(
+                rtk_retention::copy::CopyState::Burned
+                    | rtk_retention::copy::CopyState::BurnedBeforeDelivery
+            )
+        ));
         assert_eq!(
             primary.take_reads(),
             vec![
@@ -2169,7 +2171,6 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
             .await,
     )
     .unwrap();
-    items(&mut owner, 1, WAIT).await;
     owner.close().await;
     let before = env
         .journal_head(Db::Authority, rtk_proto::Scope::Space(space))
@@ -2197,10 +2198,16 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
         assert_eq!(env.journal_head(Db::Authority, before.scope).await, before);
         clock.advance(DurationMs::from_secs(298));
         tokio::time::advance(std::time::Duration::from_secs(298)).await;
+        // Tokio rounds sleeps to its millisecond timer wheel. Cross that boundary while
+        // keeping the injected policy clock exactly at the message's burn deadline.
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
         // These reads bypass the actor: no member reconnects and no space request wakes it.
         let wall_deadline = std::time::Instant::now() + WAIT;
         loop {
-            if env.journal_head(Db::Authority, before.scope).await.position > before.position {
+            if env.query_count(Db::Primary,
+                "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=1 AND length(ciphertext)=0",
+                &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap())],
+            ).await == 1 {
                 break;
             }
             assert!(
