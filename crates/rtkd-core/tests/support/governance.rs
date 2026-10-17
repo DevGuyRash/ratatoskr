@@ -60,12 +60,41 @@ pub struct Fixture {
     /// The org keys every member's daemon holds: its root, identity authority and release signer.
     pub shared_keys: Vec<(&'static str, SigningKey)>,
 }
+/// The system clock, held at one instant while paused: a broker reading it sequences
+/// everything journaled meanwhile in that one millisecond.
+#[derive(Clone, Default)]
+pub struct PausableClock(Arc<std::sync::Mutex<Option<rtk_types::Timestamp>>>);
+
+impl PausableClock {
+    /// Hold the clock at the present instant, which it returns.
+    pub fn pause(&self) -> rtk_types::Timestamp {
+        let now = SystemClock.now();
+        *self.0.lock().unwrap() = Some(now);
+        now
+    }
+
+    /// Let the clock follow the system clock again.
+    pub fn resume(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+impl Clock for PausableClock {
+    fn now(&self) -> rtk_types::Timestamp {
+        self.0.lock().unwrap().unwrap_or_else(|| SystemClock.now())
+    }
+}
+
 impl Fixture {
     pub async fn new() -> Self {
         Self::with_members(3).await
     }
     /// The fixture with `count` member daemons (at least two), the first two in its space.
     pub async fn with_members(count: usize) -> Self {
+        Self::with_broker_clock(count, Arc::new(SystemClock)).await
+    }
+    /// The fixture with `count` member daemons whose broker reads `clock`.
+    pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -344,7 +373,7 @@ impl Fixture {
             &directory,
             &tls,
             None,
-            Arc::new(SystemClock),
+            clock,
             ([127, 0, 0, 1], 0).into(),
         )
         .await

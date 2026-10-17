@@ -1593,6 +1593,242 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
     f.close().await;
 }
 
+/// §4.11: a revocation takes nothing back that the journal holds before it, also in the same
+/// millisecond. The working key and a bound external controller authorize another key's binding,
+/// and the external controller's binding is revoked right after it, both sequenced in one
+/// instant: the binding they authorized stays installed and is published unrevoked. Revoked
+/// first in such an instant, the controller signs nothing more: its next binding is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorized_before() {
+    let clock = support::PausableClock::default();
+    let f = Fixture::with_broker_clock(3, Arc::new(clock.clone())).await;
+    let principal = f.members[0].principal();
+    let endpoint = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let confirm = async |proposal| {
+        reported(
+            a.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(confirmation(&a, endpoint, &f.devices[0], proposal).await),
+                proposal,
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+    };
+    let both = [&f.working, &f.recovery];
+    let key = |seed| SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Controller);
+    let material = |key: &SigningKey| KeyMaterial::ExternalEd25519(key.verifying_key());
+    // `external`'s controller binding from `from`, its statement signed by the native keys
+    // `natives` and the bound keys `bound`.
+    let binding = |external: &SigningKey,
+                   natives: &[&SigningKey],
+                   bound: &[&SigningKey],
+                   from: rtk_types::Timestamp| {
+        let statement = rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: material(external),
+                validity_start: from,
+                expiry: from.saturating_add(DurationMs::from_days(1)),
+                status_sources: vec![],
+            }),
+            signed_at: from,
+        };
+        let mut signed =
+            rtk_proto::SignedControllerStatement::sign_ed25519(statement.clone(), natives).unwrap();
+        for signer in bound {
+            signed.signatures.push((
+                material(signer).id().unwrap(),
+                rtk_proto::ControllerSignature::Ed25519(
+                    signer
+                        .sign(
+                            rtk_proto::Statement::statement_class(&statement),
+                            &statement,
+                        )
+                        .unwrap(),
+                ),
+            ));
+        }
+        let evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+            principal,
+            material(external),
+            from,
+            from.saturating_add(DurationMs::from_days(1)),
+            &f.working,
+            external,
+            None,
+        )
+        .unwrap()
+        .evidence(None, None);
+        KeyBindRequest {
+            statement: Rce::new(&signed).unwrap(),
+            evidence: Rce::new(&evidence).unwrap(),
+        }
+    };
+    let bind = async |request: KeyBindRequest| {
+        confirm(proposed(
+            a.call::<ops::KeyBind>(&request).await,
+            Outcome::CeremonyRequired,
+        ))
+        .await;
+    };
+    let add = async |external: &SigningKey, base_version| {
+        let now = endpoint.now();
+        let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal,
+                body: ControllerStatementBody::ControllerChange {
+                    base_version,
+                    change: ControllerSetChange::AddKey(material(external)),
+                    proposed_at: now,
+                },
+                signed_at: now,
+            },
+            &both,
+        )
+        .unwrap();
+        reported(
+            a.call::<ops::ControllerChange>(&ControllerStatementRequest {
+                statement: Rce::new(&statement).unwrap(),
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+    };
+    let revoke = async |external: &SigningKey| {
+        let installed = endpoint.external_bindings().await.unwrap();
+        let revocation = installed
+            .iter()
+            .find(|binding| binding.key() == &material(external))
+            .unwrap()
+            .revocation_statement(None)
+            .unwrap();
+        let sign = |key: &SigningKey| {
+            (
+                KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+                rtk_proto::ControllerSignature::Ed25519(
+                    key.sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                        .unwrap(),
+                ),
+            )
+        };
+        let proof = rtk_identity::BindingRevocationProof::Controllers {
+            statement: revocation.clone(),
+            signatures: vec![sign(&f.working), sign(&f.recovery)],
+        };
+        confirm(proposed(
+            a.call::<ops::KeyRevoke>(&KeyRequest {
+                principal,
+                key: material(external).id().unwrap().into(),
+                proof: Rce::new(&proof).unwrap(),
+            })
+            .await,
+            Outcome::CeremonyRequired,
+        ))
+        .await;
+    };
+    let revoked_at = async |external: &SigningKey| {
+        endpoint
+            .external_bindings()
+            .await
+            .unwrap()
+            .iter()
+            .find(|binding| binding.key() == &material(external))
+            .map(|binding| binding.revoked_at())
+    };
+
+    // The native keys bind an external controller and add it to the set.
+    let external = key(91);
+    bind(binding(&external, &both, &[], endpoint.now())).await;
+    add(&external, 1).await;
+
+    // In one instant: the working key and the external controller bind a target key, then the
+    // native keys revoke the external controller's binding.
+    let target = key(92);
+    let instant = clock.pause();
+    bind(binding(&target, &[&f.working], &[&external], instant)).await;
+    revoke(&external).await;
+    clock.resume();
+    let state = endpoint.identity_state().await.unwrap();
+    let authorized = state
+        .statements
+        .iter()
+        .find(|record| {
+            matches!(
+                &record.statement.statement.body,
+                ControllerStatementBody::RoleBinding(binding) if binding.key == material(&target)
+            )
+        })
+        .unwrap();
+    let revocation = state.revocations.last().unwrap();
+    assert_eq!(authorized.sequenced_at, instant);
+    assert_eq!(revocation.sequenced_at, instant);
+    assert!(authorized.position < revocation.position);
+    assert_eq!(revocation.state, rtk_identity::RevocationState::Authorized);
+    assert!(matches!(revoked_at(&external).await, Some(Some(_))));
+    assert_eq!(revoked_at(&target).await, Some(None));
+    // Published as it stands: the target bound, the external controller revoked.
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let client = f.members[0].sequencer().await.unwrap();
+    let kt: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    let published = |key: &SigningKey| {
+        kt.entry
+            .as_ref()
+            .unwrap()
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint
+                        == material(key).id().unwrap().as_bytes().to_vec() =>
+                {
+                    Some(binding.revoked_at.is_some())
+                }
+                _ => None,
+            })
+    };
+    assert_eq!(published(&external), Some(true));
+    assert_eq!(published(&target), Some(false));
+    assert_eq!(revoked_at(&target).await, Some(None));
+
+    // Revoked first in an instant, a controller's signature counts for nothing there: the
+    // binding it would authorize next is refused.
+    let second = key(93);
+    bind(binding(&second, &both, &[], endpoint.now())).await;
+    add(&second, 2).await;
+    let refused_target = key(94);
+    let instant = clock.pause();
+    revoke(&second).await;
+    let proposal = proposed(
+        a.call::<ops::KeyBind>(&binding(
+            &refused_target,
+            &[&f.working],
+            &[&second],
+            instant,
+        ))
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, endpoint, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::PolicyDenied,
+    );
+    clock.resume();
+    assert_eq!(revoked_at(&refused_target).await, None);
+    a.close().await;
+    f.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compromised_keys_loosening_is_reverted_and_explained() {
     let f = Fixture::new().await;
