@@ -534,6 +534,7 @@ struct Actor<P, J> {
     state: SpaceState,
     roster: Roster,
     policy: SpacePolicy,
+    floor: Option<rtk_delivery::FloorControl>,
     backlog: VecDeque<StoredAcceptance>,
     drained: Arc<AtomicUsize>,
     consumed: usize,
@@ -604,6 +605,13 @@ where
             roster,
             policy: policy
                 .unwrap_or_else(|| SpacePolicy::new_private(PrincipalId::from_bytes([0; 16]))),
+            floor: shared
+                .journals
+                .authority_state(Scope::Space(space), crate::floor::state_key())
+                .await?
+                .map(|bytes| decode(&bytes))
+                .transpose()?
+                .flatten(),
             backlog: VecDeque::new(),
             drained,
             consumed: 0,
@@ -658,6 +666,13 @@ where
         {
             self.policy = policy;
         }
+        self.floor = shared
+            .journals
+            .authority_state(scope, crate::floor::state_key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .flatten();
         let mut tx = shared
             .journals
             .primary
@@ -1164,6 +1179,14 @@ where
                 .await?
         {
             self.policy = decode(&bytes)?;
+            self.floor = self
+                .shared
+                .journals
+                .authority_state(Scope::Space(self.space), crate::floor::state_key())
+                .await?
+                .map(|bytes| decode(&bytes))
+                .transpose()?
+                .flatten();
         }
         self.state = state;
         Ok(state)
@@ -1384,7 +1407,6 @@ where
         }
         if header.kind != Kind::Reaction
             && self
-                .policy
                 .floor
                 .as_ref()
                 .is_some_and(|floor| !floor.allows(caller.principal, now))
@@ -2659,20 +2681,20 @@ where
         self.member_write(&caller).await?;
         let now = self.now();
         let mut policy = self.policy.clone();
+        let mut floor_state = self.floor.clone();
         let admin = crate::policy::holds(&policy.rights_of(caller.principal), rights::ADMIN);
-        match change.action {
+        match change.action.clone() {
             FloorAction::Enable if admin => {
-                if policy.floor.is_none() {
-                    policy.floor = Some(rtk_delivery::FloorControl::new());
+                if floor_state.is_none() {
+                    floor_state = Some(rtk_delivery::FloorControl::new());
                 }
             }
-            FloorAction::Disable if admin => policy.floor = None,
+            FloorAction::Disable if admin => floor_state = None,
             FloorAction::Request => {
                 if !crate::policy::holds(&policy.rights_of(caller.principal), rights::SEND) {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
-                let floor = policy
-                    .floor
+                let floor = floor_state
                     .as_mut()
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
                 floor.request(caller.principal);
@@ -2681,27 +2703,31 @@ where
                 if !self.roster.principals().contains(&holder) {
                     return Err(BrokerError::refused(Outcome::NotAdmitted));
                 }
-                policy
-                    .floor
+                floor_state
                     .as_mut()
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?
                     .grant(holder, deadline, now, Ok(()))?;
             }
             FloorAction::Yield => {
-                policy
-                    .floor
+                floor_state
                     .as_mut()
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?
                     .yield_floor(caller.principal, now)?;
             }
             _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
         }
+        if floor_state == self.floor {
+            return Ok(crate::floor::FloorStatus {
+                floor: self.floor.clone(),
+                generation: self.policy.generation,
+            });
+        }
         policy.generation = policy
             .generation
             .next()
             .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
         let result = crate::floor::FloorStatus {
-            floor: policy.floor.clone(),
+            floor: floor_state.clone(),
             generation: policy.generation,
         };
         self.change_policy_authorized(
@@ -2710,7 +2736,7 @@ where
                 space: self.space,
                 policy,
             },
-            true,
+            Some((change.action, floor_state)),
         )
         .await?;
         Ok(result)
@@ -2722,13 +2748,16 @@ where
         caller: Caller,
         change: PolicyChange,
     ) -> BrokerResult<AuthorityAck> {
-        self.change_policy_authorized(caller, change, false).await
+        self.change_policy_authorized(caller, change, None).await
     }
     async fn change_policy_authorized(
         &mut self,
         caller: Caller,
         change: PolicyChange,
-        floor_authorized: bool,
+        floor_update: Option<(
+            rtk_delivery::FloorAction,
+            Option<rtk_delivery::FloorControl>,
+        )>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -2737,9 +2766,11 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
-        if !floor_authorized {
-            policy.check_change(&current, caller.principal)?;
-        }
+        policy.check_change(
+            &current,
+            caller.principal,
+            floor_update.as_ref().map(|(action, _)| action),
+        )?;
         let listing = policy.visibility == Discoverability::Listed
             && (current.visibility != Discoverability::Listed || policy.card != current.card);
         if listing {
@@ -2764,7 +2795,13 @@ where
         let event = rtk_proto::AuthorityEvent::PolicyGeneration {
             space: self.space,
             generation: policy.generation,
-            policy: encode(&policy)?,
+            policy: match &floor_update {
+                Some((_, floor)) => encode(&crate::floor::PolicyRecord::FloorV1 {
+                    policy: policy.clone(),
+                    floor: floor.clone(),
+                })?,
+                None => encode(&policy)?,
+            },
         };
         let expected = current.generation;
         let budget_slices = policy.budgets.clone();
@@ -2788,6 +2825,9 @@ where
             })
             .await?;
         self.policy = policy;
+        if let Some((_, floor)) = floor_update {
+            self.floor = floor;
+        }
         self.state.policy_generation = self.policy.generation;
         shared.directory.set(
             rtk_proto::CardSubject::Space(self.space),
@@ -3458,7 +3498,14 @@ where
                         report: decode(&report)?,
                     }),
                     rtk_proto::AuthorityEvent::PolicyGeneration { policy, .. } => {
-                        Some(Notice::Policy(Box::new(decode(&policy)?)))
+                        let (policy, floor) = crate::floor::decode_policy(&policy)?;
+                        Some(match floor {
+                            Some(floor) => Notice::Floor {
+                                policy: Box::new(policy),
+                                floor,
+                            },
+                            None => Notice::Policy(Box::new(policy)),
+                        })
                     }
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         // A burn applied by a replay is decided too.

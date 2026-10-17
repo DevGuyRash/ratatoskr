@@ -198,7 +198,8 @@ fn apply_notice_payload(
         rtk_broker::wire::Notice::RequestForceClosed { report, .. } => {
             crate::safety::apply_force_close(ctx, annotation.space, report)?;
         }
-        rtk_broker::wire::Notice::Policy(policy) => {
+        rtk_broker::wire::Notice::Policy(policy)
+        | rtk_broker::wire::Notice::Floor { policy, .. } => {
             policy
                 .validate(annotation.space)
                 .map_err(|_| SdkError::from(Outcome::Malformed))?;
@@ -214,6 +215,10 @@ fn apply_notice_payload(
             }
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
+            if let rtk_broker::wire::Notice::Floor { floor, .. } = &notice.notice {
+                ctx.tx
+                    .put("native-broker-floor", annotation.space.as_bytes(), floor)?;
+            }
         }
         rtk_broker::wire::Notice::Burn(burn) => {
             // The burned message must precede its notice in the ordered log (§8.5).

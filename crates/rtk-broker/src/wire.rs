@@ -275,6 +275,11 @@ impl<'de> Deserialize<'de> for NoticeDeliver {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Notice {
+    /// Floor state and its policy generation (§6.6), without changing old policy layouts.
+    Floor {
+        policy: Box<SpacePolicy>,
+        floor: Option<rtk_delivery::FloorControl>,
+    },
     /// An operator force-closed a request; members retain its unfinished-work report (§14.4).
     RequestForceClosed {
         operator: PrincipalId,
@@ -316,7 +321,10 @@ impl Notice {
 
     /// Notices delivered first in catch-up (burns and policy changes, §15.2).
     pub fn is_authority(&self) -> bool {
-        matches!(self, Notice::Policy(_) | Notice::Burn(_))
+        matches!(
+            self,
+            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_)
+        )
     }
 }
 

@@ -1246,7 +1246,12 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             AuthorityEvent::PolicyGeneration {
                 generation, policy, ..
             } => {
-                tx.put(policy_key(), policy.clone()).await?;
+                let (policy, floor) = crate::floor::decode_policy(policy).map_err(store_invalid)?;
+                tx.put(policy_key(), store_encode(&policy)?).await?;
+                if let Some(floor) = floor {
+                    tx.put(crate::floor::state_key(), store_encode(&floor)?)
+                        .await?;
+                }
                 let mut state: SpaceState = match tx
                     .get_sequenced(StateTable::Registers, space_state_key())
                     .await?
