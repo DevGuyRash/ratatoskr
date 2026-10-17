@@ -1125,8 +1125,10 @@ impl ExternalRoleBinding {
         )
     }
 
-    /// Renews a passkey role using fresh assertions in both directions before expiry;
-    /// `authorized` is where the journal holds the renewal.
+    /// Renews a passkey role using fresh assertions in both directions before expiry. The
+    /// passkey, as this binding holds it until the renewal, counts among the controllers that
+    /// authorize the renewal and sign its attestation's controller direction, as any live
+    /// controller of the set does (§4.11); `authorized` is where the journal holds the renewal.
     ///
     /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
     #[allow(clippy::too_many_arguments)]
@@ -1153,10 +1155,11 @@ impl ExternalRoleBinding {
         {
             return Err(IdentityError::PolicyDenied);
         }
+        let authorizing = [controller_bindings, std::slice::from_ref(self)].concat();
         let mut renewed = Self::new_verified_passkey(
             attestation,
             controller_set,
-            controller_bindings,
+            &authorizing,
             authorization,
             verifier,
             now,
@@ -1482,8 +1485,11 @@ impl ExternalRoleBinding {
         };
     }
 
-    /// Re-signs both directions before the current binding expires. `authorized` is where the
-    /// journal holds the renewal's authorization, as for [`Self::new_verified_ed25519`].
+    /// Re-signs both directions before the current binding expires. The key, as this binding
+    /// holds it until the renewal, counts among the controllers that authorize the renewal and
+    /// sign its attestation's controller direction, as any live controller of the set does
+    /// (§4.11). `authorized` is where the journal holds the renewal's authorization, as for
+    /// [`Self::new_verified_ed25519`].
     ///
     /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
     #[allow(clippy::too_many_arguments)]
@@ -1530,12 +1536,16 @@ impl ExternalRoleBinding {
         if attestation.principal != self.principal || attestation.key != self.key {
             return Err(IdentityError::PolicyDenied);
         }
+        // The key, as this binding holds it until the renewal, is a live controller like any
+        // other of the set: it counts toward its own renewal's threshold and may sign its
+        // attestation's controller direction (§4.11).
+        let authorizing = [controller_bindings, std::slice::from_ref(self)].concat();
         authorize_role_binding(
             self.principal,
             self.role,
             &attestation,
             controller_set,
-            controller_bindings,
+            &authorizing,
             authorization,
             now,
             at,
@@ -1546,7 +1556,7 @@ impl ExternalRoleBinding {
         verify_binding_attestation(
             &attestation,
             controller_set,
-            controller_bindings,
+            &authorizing,
             external_openpgp,
             now,
             at,
