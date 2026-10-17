@@ -721,7 +721,7 @@ async fn native_burn_head_forks_stop_only_the_affected_space_and_survive_restart
 
 #[tokio::test]
 async fn a_verified_burn_survives_later_withdrawal_of_the_requesters_burn_right() {
-    verified_burn_after_authority_change(false).await;
+    verified_burn_after_authority_change(false, false).await;
 }
 
 /// Offline automatic burns use the authenticated sender history; an explicit request still
@@ -984,12 +984,22 @@ async fn first_seen_automatic_burns_survive_sender_retirement_and_prejoin_target
 
 #[tokio::test]
 async fn a_verified_burn_survives_retirement_of_its_original_signing_device() {
-    verified_burn_after_authority_change(true).await;
+    verified_burn_after_authority_change(true, false).await;
+}
+
+#[tokio::test]
+async fn pre_upgrade_burns_replay_after_rights_withdrawal() {
+    verified_burn_after_authority_change(false, true).await;
+}
+
+#[tokio::test]
+async fn pre_upgrade_burns_replay_after_sender_retirement() {
+    verified_burn_after_authority_change(true, true).await;
 }
 
 /// Reconnect must preserve an already verified authorization, while a new proof is checked
 /// against active authority (PRD §8.3, §8.6). The verifier reads existing identity history.
-async fn verified_burn_after_authority_change(retire_sender: bool) {
+async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: bool) {
     use rtk_crypto::KeyStore;
     use rtk_proto::{
         AuthorityEvent, BurnAuthorization, BurnRequest, JournalEntry, JournalHead, Scope, Signed,
@@ -999,7 +1009,7 @@ async fn verified_burn_after_authority_change(retire_sender: bool) {
     use rtk_sdk::Erasure;
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 19106, PrincipalKind::Human).await;
+    let mut alice = Member::enroll(&pki, 19106, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 19107, PrincipalKind::Human).await;
     common::introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
@@ -1148,6 +1158,31 @@ async fn verified_burn_after_authority_change(retire_sender: bool) {
                 .contains(&rtk_policy::Right::new("burn").unwrap())
         );
     }
+    let a = if pre_upgrade {
+        a.close().await;
+        // The previous implementation persisted the verified tombstone and erasure, but
+        // did not retain this policy-generation reference. Reopen that exact store (§8.6).
+        rtk_store::EndpointStore::open(&alice.db)
+            .unwrap()
+            .with_txn(|tx| {
+                assert_eq!(
+                    tx.execute(
+                        "DELETE FROM sdk_records WHERE kind='burn-policy-generation'",
+                        []
+                    )
+                    .unwrap(),
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+        alice.reopen(&pki).await;
+        let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        client
+    } else {
+        a
+    };
     let event = AuthorityEvent::Burn(tombstone.statement.notice().unwrap());
     let entry = JournalEntry::after(
         &JournalHead::genesis(Scope::Space(space)),
@@ -1188,6 +1223,22 @@ async fn verified_burn_after_authority_change(retire_sender: bool) {
         )
         .unwrap(),
     };
+    if pre_upgrade {
+        let (proof, annotation) = page.entries[0].statement.proof.clone().unwrap();
+        alice
+            .endpoint
+            .apply_burn_feed(
+                space,
+                vec![rtk_sdk::BurnFeedEntry {
+                    entry: entry.clone(),
+                    tombstone: Some(proof),
+                    annotation: Some(annotation),
+                }],
+                page.head.clone(),
+            )
+            .await
+            .unwrap();
+    }
     broker.burn_sync_page(space, Ok(page.clone()));
     a.synchronize_burns().await.unwrap();
     a.synchronize_burns().await.unwrap();
@@ -1195,6 +1246,14 @@ async fn verified_burn_after_authority_change(retire_sender: bool) {
         broker.burn_sync_query(space).unwrap().after,
         1,
         "a previously verified burn must remain verifiable after later authority changes"
+    );
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    assert!(
+        alice.endpoint.body(targets[0]).await.is_err(),
+        "replay preserves the committed erasure"
     );
 
     if !retire_sender {

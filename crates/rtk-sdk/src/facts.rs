@@ -693,6 +693,17 @@ pub(crate) fn verify_tombstone_with(
 ) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
     let statement = tombstone.verify(&ctx.inner.trust.broker)?;
     let space = statement.signed_header.statement.space;
+    if ctx
+        .tx
+        .get::<Signed<Tombstone>>("burn-tombstone", &seq_key(space, statement.seq))?
+        .as_ref()
+        == Some(tombstone)
+    {
+        // The trusted store already committed this exact proof and its erasure (§8.6).
+        // Pre-upgrade proofs have no policy-generation reference; replay advances the
+        // feed without reauthorizing an irreversible burn under today's rights or roster.
+        return Ok(None);
+    }
     let Some(record) = crate::space::find(ctx.tx, space)? else {
         return Ok(None);
     };
