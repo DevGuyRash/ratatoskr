@@ -103,6 +103,12 @@ struct Inner<P, J> {
     accepted: AtomicU64,
     receipts: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
+    /// The principals whose identity journals were read, in order.
+    identity_reads: StdMutex<Vec<rtk_types::PrincipalId>>,
+    /// The key that signs identity-journal receipts, when not this broker's.
+    identity_signer: StdMutex<Option<SigningKey>>,
+    /// The peers in the directory this broker signs.
+    peers: StdMutex<Vec<rtk_broker::wire::PeerKey>>,
 }
 
 /// The in-test broker.
@@ -152,6 +158,9 @@ where
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
+                identity_reads: StdMutex::new(Vec::new()),
+                identity_signer: StdMutex::new(None),
+                peers: StdMutex::new(Vec::new()),
             }),
         }
     }
@@ -190,6 +199,22 @@ where
 
     pub fn key(&self) -> VerifyingKey {
         self.inner.key.verifying_key()
+    }
+
+    /// The principals whose identity journals were read since the last call, in order.
+    pub fn take_identity_reads(&self) -> Vec<rtk_types::PrincipalId> {
+        std::mem::take(&mut *self.inner.identity_reads.lock().unwrap())
+    }
+
+    /// Sign identity-journal receipts with `key` from now on, as a peer homing the principals
+    /// would.
+    pub fn sign_identity_logs_with(&self, key: SigningKey) {
+        *self.inner.identity_signer.lock().unwrap() = Some(key);
+    }
+
+    /// The peers named in the directory this broker signs.
+    pub fn set_peers(&self, peers: Vec<rtk_broker::wire::PeerKey>) {
+        *self.inner.peers.lock().unwrap() = peers;
     }
 
     /// Advance decision time at the journal commit, before returning its acknowledgment.
@@ -667,6 +692,73 @@ where
                 return None;
             }
             return Some(vec![reply]);
+        }
+        // Every principal's identity journal holds one more controller statement than any read
+        // reaches: a journal that never runs out.
+        if frame.is::<rtk_broker::wire::IdentityLogRead>() {
+            let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
+            self.inner
+                .identity_reads
+                .lock()
+                .unwrap()
+                .push(read.principal);
+            let position = read.after + 1;
+            let at = rtk_types::Timestamp::from_millis(position);
+            let event = rtk_proto::AuthorityEvent::ControllerSetChange(
+                rtk_proto::SignedControllerStatement {
+                    statement: rtk_proto::ControllerStatement {
+                        principal: read.principal,
+                        body: rtk_proto::ControllerStatementBody::ControllerChange {
+                            base_version: 1,
+                            change: rtk_proto::ControllerSetChange::SetThresholds {
+                                use_threshold: 1,
+                                change_threshold: 1,
+                            },
+                            proposed_at: at,
+                        },
+                        signed_at: at,
+                    },
+                    signatures: Vec::new(),
+                },
+            );
+            let signer = self
+                .inner
+                .identity_signer
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| self.inner.key.clone());
+            let receipt = Signed::sign(
+                rtk_broker::wire::IdentitySequenced {
+                    principal: read.principal,
+                    position,
+                    event: event.dedup_key().ok()?.0,
+                    sequenced_at: self.inner.clock.now(),
+                },
+                &signer,
+            )
+            .ok()?;
+            let log = rtk_broker::wire::IdentityLog {
+                entries: vec![rtk_broker::wire::IdentityLogEntry { receipt, event }],
+                through: position,
+            };
+            return Some(vec![Frame::wrap(frame.corr, &log).ok()?]);
+        }
+        if frame.is::<rtk_broker::wire::PeerDirectoryRead>() {
+            let directory = Signed::sign(
+                rtk_broker::wire::PeerDirectory {
+                    peers: self.inner.peers.lock().unwrap().clone(),
+                },
+                &self.inner.key,
+            )
+            .ok()?;
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::PeerDirectoryResult { directory },
+                )
+                .ok()?,
+            ]);
         }
         if frame.is::<Receipts>() {
             if let Ok(receipts) = frame.open::<Receipts>() {
