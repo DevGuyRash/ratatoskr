@@ -1029,6 +1029,11 @@ impl ExternalRoleBinding {
     pub fn revoked_at(&self) -> Option<Timestamp> {
         self.revoked.map(|revoked| revoked.at)
     }
+    /// Where the recorded revocation took effect: its journal point, or the first point of its
+    /// time when only that is known.
+    pub fn revocation(&self) -> Option<crate::JournalPoint> {
+        self.revoked
+    }
     /// Start of the declared suspect range.
     pub fn compromised_since(&self) -> Option<Timestamp> {
         self.compromised_since
