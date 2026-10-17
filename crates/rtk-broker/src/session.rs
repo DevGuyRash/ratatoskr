@@ -132,6 +132,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
             wire::ops::AUTHORITY_HEADS
                 | wire::ops::PRINCIPAL_AUTHORITY_HEADS
                 | wire::ops::IDENTITY_LOG
+                | wire::ops::PEER_DIRECTORY
                 | wire::ops::KT_READ
                 | wire::ops::LINK_DIAGNOSTIC
         )
@@ -2144,6 +2145,19 @@ where
             let read: wire::IdentityLogRead = frame.open()?;
             let log = crate::identity::log(shared, &caller, read).await?;
             Ok(vec![Frame::wrap(0, &log)?])
+        }
+        (AUTHORITY_CAP, wire::ops::PEER_DIRECTORY) => {
+            let _: wire::PeerDirectoryRead = frame.open()?;
+            let directory = shared
+                .federation
+                .as_ref()
+                .map(|federation| federation.directory())
+                .unwrap_or_default();
+            let directory = Signed::sign(directory, shared.keys.signing())?;
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::PeerDirectoryResult { directory },
+            )?])
         }
         (AUTHORITY_CAP, wire::ops::KT_READ) => {
             let read: wire::KtRead = frame.open()?;

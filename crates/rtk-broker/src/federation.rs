@@ -305,6 +305,29 @@ pub enum PeerMessage {
         #[serde(with = "serde_bytes")]
         response: Option<Vec<u8>>,
     },
+    /// A page of the identity journal of a principal the receiver homes, for a member of
+    /// `space` (§4.6, §18.1): the sender sequences `space`, and its roster holds `reader` and
+    /// a device of the principal.
+    JournalRead {
+        /// The query.
+        id: u64,
+        /// The principal.
+        principal: rtk_types::PrincipalId,
+        /// The last position the member holds.
+        after: u64,
+        /// The space the member reads it through.
+        space: SpaceId,
+        /// The member.
+        reader: rtk_types::PrincipalId,
+    },
+    /// The answer to a journal read: the page with the receiver's receipts, or nothing when
+    /// it does not home the principal.
+    Journal {
+        /// The query.
+        id: u64,
+        /// The page.
+        page: Option<Box<crate::wire::IdentityLog>>,
+    },
     /// A heartbeat.
     Ping,
 }
@@ -946,6 +969,47 @@ impl Federation {
             .get(&device)
             .and_then(|peers| peers.get(&peer))
             .copied()
+    }
+
+    /// The pinned peers' broker keys and the orgs each homes.
+    pub(crate) fn directory(&self) -> crate::wire::PeerDirectory {
+        crate::wire::PeerDirectory {
+            peers: self
+                .peers
+                .values()
+                .map(|peer| crate::wire::PeerKey {
+                    key: peer.key,
+                    orgs: peer.orgs.iter().copied().collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Ask `peer`, which homes `principal`, for a page of its identity journal after `after`,
+    /// for `reader`, a member of `space` this broker sequences; `None` when there is no answer
+    /// or it does not home the principal.
+    pub(crate) async fn journal_read(
+        &self,
+        peer: BrokerId,
+        principal: rtk_types::PrincipalId,
+        after: u64,
+        space: SpaceId,
+        reader: rtk_types::PrincipalId,
+    ) -> Option<crate::wire::IdentityLog> {
+        self.require_trust(peer).ok()?;
+        match self
+            .ask(peer, |id| PeerMessage::JournalRead {
+                id,
+                principal,
+                after,
+                space,
+                reader,
+            })
+            .await
+        {
+            Some(PeerMessage::Journal { page, .. }) => page.map(|page| *page),
+            _ => None,
+        }
     }
 
     /// Resolve a handle through the KT of the peer hosting its domain.
@@ -1766,7 +1830,8 @@ where
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
-        | PeerMessage::Found { id, .. } => federation.answer(peer, id, message),
+        | PeerMessage::Found { id, .. }
+        | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
             // A query along a looping or over-long path is not answered or passed on.
             if path.last() != Some(&peer)
@@ -2002,6 +2067,31 @@ where
                 .send(ForeignEvent::Change(credential, event, route))
                 .await
                 .is_ok();
+        }
+        PeerMessage::JournalRead {
+            id,
+            principal,
+            after,
+            space,
+            reader,
+        } => {
+            // A page of a principal homed here, for a member of a space the asking peer
+            // sequences: the peer is pinned and its roster decides membership (§18.1, §18.2).
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
+                let page = crate::identity::homed_page(&shared, principal, after)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Box::new);
+                federation.notify(peer, PeerMessage::Journal { id, page });
+                drop(permit);
+            });
         }
         PeerMessage::Lookup { id, identifier } => {
             if shared.journals.require_not_fail_closed().is_err() {

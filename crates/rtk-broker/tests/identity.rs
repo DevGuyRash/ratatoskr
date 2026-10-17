@@ -116,6 +116,7 @@ async fn identity_journal(env: Env) {
                 after: 0,
                 authority: None,
                 space: None,
+                org: None,
             })
             .await,
     )
@@ -132,6 +133,7 @@ async fn identity_journal(env: Env) {
                 after: log.through,
                 authority: None,
                 space: None,
+                org: None,
             })
             .await,
     )
@@ -146,6 +148,7 @@ async fn identity_journal(env: Env) {
         after: 0,
         authority: None,
         space,
+        org: None,
     };
     assert_eq!(
         refused(&mallory.call(&through(None)).await),
@@ -457,6 +460,7 @@ async fn authority_journal(env: Env) {
         after: 0,
         authority,
         space: None,
+        org: None,
     };
     let log: IdentityLog = open_or_refusal(
         &operator

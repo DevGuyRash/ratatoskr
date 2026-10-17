@@ -166,6 +166,10 @@ pub mod ops {
     pub const IDENTITY_LOG: &str = "authority.identity-log";
     /// [`IdentityLog`](super::IdentityLog).
     pub const IDENTITY_LOG_RESULT: &str = "authority.identity-log-result";
+    /// [`PeerDirectoryRead`](super::PeerDirectoryRead).
+    pub const PEER_DIRECTORY: &str = "authority.peer-directory";
+    /// [`PeerDirectoryResult`](super::PeerDirectoryResult).
+    pub const PEER_DIRECTORY_RESULT: &str = "authority.peer-directory-result";
     /// [`KtPublish`](super::KtPublish).
     pub const KT_PUBLISH: &str = "authority.kt-publish";
     /// [`KtPublished`](super::KtPublished).
@@ -701,6 +705,12 @@ frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
 frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
 frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);
 frame_body!(IdentityLog, AUTHORITY_CAP, ops::IDENTITY_LOG_RESULT);
+frame_body!(PeerDirectoryRead, AUTHORITY_CAP, ops::PEER_DIRECTORY);
+frame_body!(
+    PeerDirectoryResult,
+    AUTHORITY_CAP,
+    ops::PEER_DIRECTORY_RESULT
+);
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
@@ -832,6 +842,11 @@ pub struct IdentityLogRead {
     /// journal. A read without one keeps the shape written before member reads existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<SpaceId>,
+    /// The principal's org, with a member's read: where the space's sequencer does not home the
+    /// principal, it asks the peer that homes this org for the journal (§18.1). A read without
+    /// one keeps the shape written before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<OrgId>,
 }
 
 impl<'de> Deserialize<'de> for IdentityLogRead {
@@ -845,6 +860,8 @@ impl<'de> Deserialize<'de> for IdentityLogRead {
             authority: compat::Newer<Option<AuthorityAccess>>,
             #[serde(default)]
             space: compat::Newer<Option<SpaceId>>,
+            #[serde(default)]
+            org: compat::Newer<Option<OrgId>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(IdentityLogRead {
@@ -852,6 +869,7 @@ impl<'de> Deserialize<'de> for IdentityLogRead {
             after: fields.after,
             authority: fields.authority.0,
             space: fields.space.0,
+            org: fields.org.0,
         })
     }
 }
@@ -872,6 +890,45 @@ pub struct IdentityLog {
     pub entries: Vec<IdentityLogEntry>,
     /// The last journal position the page covered; read on from here.
     pub through: u64,
+}
+
+/// Read the brokers this broker federates with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDirectoryRead {}
+
+/// A broker this broker federates with: its broker key and the orgs whose principals it homes,
+/// as this broker pins them (§18.1). The principals of those orgs have their identity journals
+/// sequenced there, and their receipts signed with this key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerKey {
+    /// The peer's broker key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// The orgs it homes.
+    pub orgs: Vec<OrgId>,
+}
+
+/// The brokers a broker federates with, signed by it. Its endpoints, which pin its key, verify
+/// with these the identity-journal receipts of the principals its peers home (§4.6, §18.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDirectory {
+    /// The pinned peers.
+    pub peers: Vec<PeerKey>,
+}
+
+impl rtk_proto::Statement for PeerDirectory {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.peer-directory",
+            rtk_crypto::KeyClass::Broker,
+        )
+    }
+}
+
+/// The broker's signed peer directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDirectoryResult {
+    /// The directory, signed with the broker key.
+    pub directory: Signed<PeerDirectory>,
 }
 
 /// A principal's KT entry, published by its org's identity authority (§4.1, §7.6). It replaces

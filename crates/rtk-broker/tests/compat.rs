@@ -322,6 +322,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
             after: 5,
             authority: None,
             space: None,
+            org: None,
         }
     );
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), legacy);
@@ -340,7 +341,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     let space = rtk_types::SpaceId::from_bytes([3; 16]);
     let bytes = rtk_codec::to_vec(&IdentityLogRead {
         space: Some(space),
-        ..decoded
+        ..decoded.clone()
     })
     .unwrap();
     assert_eq!(
@@ -348,6 +349,17 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
         Some(space)
     );
     vectors.push(("identity-log-read-space", bytes));
+    // It names the principal's org, so a sequencer that does not home the principal reaches
+    // the broker that does.
+    let org = rtk_types::OrgId::from_bytes([4; 16]);
+    let bytes = rtk_codec::to_vec(&IdentityLogRead {
+        space: Some(space),
+        org: Some(org),
+        ..decoded
+    })
+    .unwrap();
+    assert_eq!(decode::<IdentityLogRead>(&bytes).unwrap().org, Some(org));
+    vectors.push(("identity-log-read-org", bytes));
 
     // A KT publication signed before journal positions reflects the empty journal, and its
     // signature still verifies over the shape it was signed in.

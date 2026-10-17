@@ -18,7 +18,10 @@
 //! journal through that space, at the space's sequencer, whose roster must record both: the
 //! reader with its own principal and admitted key, and a device of the principal. A member homed
 //! at a peer reaches the sequencer through the federation link like any request for the space
-//! (§18.1). The sequencer serves only a journal it holds: one a peer homes is refused.
+//! (§18.1). When a peer homes the principal, the sequencer asks that peer, the one pinned for the
+//! org the read names, for the page over the same link; the peer serves a principal it homes on
+//! the sequencer's word that its roster holds both, and signs the receipts itself. A broker's
+//! endpoints verify those receipts with the peer keys it signs in its peer directory.
 //!
 //! KT publications come from the principal's org identity authority: a KT entry signed by an
 //! identity-authority key the pinned org root certifies, replacing exactly the entry it names
@@ -289,23 +292,22 @@ where
     Ok(())
 }
 
-/// Refuse a member's read of `principal`'s journal here when a peer homes it (§18.1): its
-/// journal is at its home broker, which this broker cannot read for the member, so the page here
-/// would be empty rather than its journal. A broker without peers homes every principal it
-/// serves; with peers, one homes the principals its KT holds of the orgs no peer homes.
+/// Whether this broker homes `principal`, and so holds its identity journal (§18.1). A broker
+/// without peers homes every principal it serves; with peers, one homes the principals its KT
+/// holds of the orgs no peer homes.
 async fn journal_homed_here<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
-) -> BrokerResult<()>
+) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let Some(federation) = shared.federation.clone() else {
-        return Ok(());
+        return Ok(true);
     };
     let kt = shared.kt.clone();
-    let homed = crate::space::run_compute(shared, move || {
+    crate::space::run_compute(shared, move || {
         Ok(kt.entry(principal).is_some_and(|entry| {
             !entry.credentials.is_empty()
                 && entry
@@ -314,11 +316,52 @@ where
                     .all(|credential| federation.home_of(credential.org).is_none())
         }))
     })
-    .await?;
-    if !homed {
-        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    .await
+}
+
+/// A member's read of `principal`'s journal through `space`, which this broker sequences, when
+/// a peer homes the principal: its journal is at that peer, the one pinned for the org the read
+/// names, which serves it for the member on this broker's word that the space's roster holds
+/// both (§4.6, §18.1, §18.2). Refused as unavailable when no peer homes that org or none
+/// answers, rather than answered with an empty page.
+async fn from_home<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    read: &IdentityLogRead,
+    space: rtk_types::SpaceId,
+    reader: rtk_types::PrincipalId,
+) -> BrokerResult<IdentityLog>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+    let federation = shared.federation.clone().ok_or_else(unavailable)?;
+    let home = read
+        .org
+        .and_then(|org| federation.home_of(org))
+        .ok_or_else(unavailable)?;
+    federation
+        .journal_read(home, read.principal, read.after, space, reader)
+        .await
+        .ok_or_else(unavailable)
+}
+
+/// A page of the journal of `principal`, when this broker homes it: for a peer that sequences a
+/// space the principal and a member share.
+pub(crate) async fn homed_page<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    after: u64,
+) -> BrokerResult<Option<IdentityLog>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    if !journal_homed_here(shared, principal).await? {
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some(page(shared, principal, after).await?))
 }
 
 /// Read a principal's identity journal, with a receipt for every identity event: the caller's
@@ -338,25 +381,40 @@ where
             (Some(access), _) => authority_access(shared, access, read.principal).await?,
             (None, Some(space)) => {
                 co_member(shared, caller, space, read.principal).await?;
-                journal_homed_here(shared, read.principal).await?;
+                if !journal_homed_here(shared, read.principal).await? {
+                    return from_home(shared, &read, space, caller.principal).await;
+                }
             }
             (None, None) => return Err(BrokerError::not_found()),
         }
     }
-    let scope = Scope::Principal(read.principal);
+    page(shared, read.principal, read.after).await
+}
+
+/// A page of `principal`'s identity journal after `after`, with this broker's receipts.
+async fn page<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    after: u64,
+) -> BrokerResult<IdentityLog>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let scope = Scope::Principal(principal);
     shared.journals.settle(scope).await?;
     let head = shared
         .journals
         .primary
         .applied_head(JournalKind::Authority, scope)
         .await?;
-    let mut through = read.after.min(head.position);
+    let mut through = after.min(head.position);
     let mut entries = Vec::new();
-    if read.after < head.position {
+    if after < head.position {
         let page = shared
             .journals
             .authority
-            .read_from(scope, read.after.saturating_add(1), LOG_PAGE)
+            .read_from(scope, after.saturating_add(1), LOG_PAGE)
             .await?;
         for entry in page {
             if entry.position() > head.position {
@@ -380,13 +438,7 @@ where
                 return Err(BrokerError::refused(Outcome::JournalUnavailable));
             };
             entries.push(IdentityLogEntry {
-                receipt: receipt(
-                    shared,
-                    read.principal,
-                    entry.position(),
-                    &event,
-                    sequenced_at,
-                )?,
+                receipt: receipt(shared, principal, entry.position(), &event, sequenced_at)?,
                 event,
             });
         }
