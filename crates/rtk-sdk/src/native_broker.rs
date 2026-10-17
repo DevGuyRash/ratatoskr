@@ -232,20 +232,22 @@ fn apply_notice_payload(
             if crate::receive::message(ctx.tx, burn.space, burn.seq)?.is_none() {
                 return crate::facts::record_burn_notice_only(ctx, burn);
             }
-            let verified = match crate::facts::verify_tombstone_with(
-                ctx,
-                tombstone,
-                Some(target_annotation),
-            ) {
-                Ok(Some(verified)) => verified,
-                Ok(None) => {
-                    // Pre-history is notice-only. Missing signer facts and future policies
-                    // remain pending for the ordinary authenticated-notice retry path.
-                    return crate::facts::record_burn_notice_only(ctx, burn);
+            let verified_notice = if crate::facts::has_verified_tombstone(ctx.tx, tombstone)? {
+                // Live notice replay obeys the same irreversible-burn rule as ordered
+                // catch-up, including pre-upgrade proofs without generation references.
+                tombstone.statement.notice()?
+            } else {
+                match crate::facts::verify_tombstone_with(ctx, tombstone, Some(target_annotation)) {
+                    Ok(Some(verified)) => verified.notice()?,
+                    Ok(None) => {
+                        // Pre-history is notice-only. Missing signer facts and future policies
+                        // remain pending for the ordinary authenticated-notice retry path.
+                        return crate::facts::record_burn_notice_only(ctx, burn);
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
             };
-            if verified.notice()? != *burn {
+            if verified_notice != *burn {
                 return Err(rtk_retention::Error::Contradicted(
                     "burn-notice-authorization-conflict",
                 )

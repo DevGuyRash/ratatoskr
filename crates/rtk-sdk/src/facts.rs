@@ -860,19 +860,23 @@ fn historical_burn_roster(
     Ok(roster)
 }
 
-fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
+/// Exact proof identity in the trusted endpoint store preserves a committed burn (PRD §8.6).
+pub(crate) fn has_verified_tombstone(tx: &Tx<'_>, tombstone: &Signed<Tombstone>) -> Result<bool> {
     let statement = &tombstone.statement;
-    // A native authority refresh follows full ordered replay. Reuse the already verified
-    // proof, including for a target outside the audience or a compacted historical range.
-    if ctx
-        .tx
+    Ok(tx
         .get::<Signed<Tombstone>>(
             "burn-tombstone",
             &seq_key(statement.signed_header.statement.space, statement.seq),
         )?
         .as_ref()
-        == Some(tombstone)
-    {
+        == Some(tombstone))
+}
+
+fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
+    let statement = &tombstone.statement;
+    // A native authority refresh follows full ordered replay. Reuse the already verified
+    // proof, including for a target outside the audience or a compacted historical range.
+    if has_verified_tombstone(ctx.tx, tombstone)? {
         return Ok(Some(statement.notice()?));
     }
     let held = crate::receive::message(
@@ -931,15 +935,7 @@ pub(crate) fn apply_burn_feed(
             Some(tombstone)
                 if crate::receive::message(ctx.tx, space, tombstone.statement.seq)?.is_some() =>
             {
-                if ctx
-                    .tx
-                    .get::<Signed<Tombstone>>(
-                        "burn-tombstone",
-                        &seq_key(space, tombstone.statement.seq),
-                    )?
-                    .as_ref()
-                    == Some(tombstone)
-                {
+                if has_verified_tombstone(ctx.tx, tombstone)? {
                     // A trusted proof already committed its erasure, but can stand only
                     // for its own canonical burn notice (PRD §8.6).
                     let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);

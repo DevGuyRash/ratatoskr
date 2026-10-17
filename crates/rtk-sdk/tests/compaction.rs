@@ -1286,6 +1286,37 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
     } else {
         a
     };
+    if pre_upgrade {
+        // The native session can replay the same proof before the ordered feed refresh.
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        let burn = rtk_broker::wire::Notice::Burn(tombstone.statement.notice().unwrap());
+        let annotation = Signed::sign(
+            rtk_proto::DeliveryAnnotation {
+                space,
+                seq: rtk_types::Seq(info.cursor.0 + 1),
+                generation: delivered.annotation.statement.generation,
+                delivered_at: pki.now(),
+                wake_granted: rtk_types::WakeLevel::None,
+                header_digest: burn.digest().unwrap(),
+                epoch: info.epoch,
+                franking_tag: rtk_crypto::FrankingTag([0; 32]),
+            },
+            &pki.broker,
+        )
+        .unwrap();
+        let mut notice = rtk_broker::wire::NoticeDeliver::new(annotation, burn, None);
+        notice.burn_proof = Some(Box::new((tombstone.clone(), delivered.annotation.clone())));
+        alice
+            .endpoint
+            .apply_initial_broker_notice(notice)
+            .await
+            .unwrap();
+        assert_eq!(
+            alice.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active,
+            "a live replay cannot revoke an already committed burn"
+        );
+    }
     let event = AuthorityEvent::Burn(tombstone.statement.notice().unwrap());
     let entry = JournalEntry::after(
         &JournalHead::genesis(Scope::Space(space)),

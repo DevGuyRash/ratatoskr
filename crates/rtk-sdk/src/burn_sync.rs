@@ -152,14 +152,9 @@ impl BrokerClient {
                                     tombstone.statement.seq,
                                 )?
                                 .is_some()
-                                    && ctx
-                                        .tx
-                                        .get::<rtk_proto::Signed<rtk_proto::Tombstone>>(
-                                            "burn-tombstone",
-                                            &seq_key(space, tombstone.statement.seq),
-                                        )?
-                                        .as_ref()
-                                        != Some(tombstone) =>
+                                    && !crate::facts::has_verified_tombstone(
+                                        ctx.tx, tombstone,
+                                    )? =>
                             {
                                 match crate::facts::verify_tombstone_with(
                                     ctx,
