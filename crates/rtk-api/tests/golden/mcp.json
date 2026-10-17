@@ -5642,6 +5642,74 @@
     }
   },
   {
+    "name": "interrupt_reports",
+    "description": "Read recipient-authenticated acknowledgement, safe-point and inability reports, with deadline status.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "MessageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.interrupt.reports/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
     "name": "safety_apply",
     "description": "Sequence cancellation, cleanup or cooperative interrupt reports.",
     "inputSchema": {

@@ -473,6 +473,12 @@
     "response": "38575984d7ccb5096667c9b4eb125c0bde29591dc1c52230b83a2d4e8b9a44aa",
     "schema": "cli.json.interrupt/2"
   },
+  "interrupt.reports": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "ea4e1a290fea41df9b519fcf020ca70f0359db1b93f9660c5f961c6633d15af9",
+    "response": "df74c1aa668e6928e5e3c3c489f4f3919cb0d238a231777ef239114df4758a5a",
+    "schema": "cli.json.interrupt.reports/1"
+  },
   "introduction.send": {
     "outcomes": "a04ba9c25fd8809c9e5368d714c76d6e898b40f78ab8292f96aaa43d0dfacd48",
     "request": "6729350bb4efdf060a4cebea6b2e0cb20bb33bd85346cdbf0b64272f0d44a948",
