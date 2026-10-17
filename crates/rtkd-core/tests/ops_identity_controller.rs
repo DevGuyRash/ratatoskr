@@ -1825,6 +1825,89 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
     );
     clock.resume();
     assert_eq!(revoked_at(&refused_target).await, None);
+
+    // Caught up from one page of the journal: in one instant, the working key and a third
+    // controller bind a key, then the native keys revoke the controller's binding and take the
+    // controller out of the set. The binding is installed under the set and the controller's
+    // binding as they stood where the journal holds it.
+    let third = key(95);
+    bind(binding(&third, &both, &[], endpoint.now())).await;
+    add(&third, 3).await;
+    let caught_up = key(96);
+    let instant = clock.pause();
+    let request = binding(&caught_up, &[&f.working], &[&third], instant);
+    let statement: rtk_proto::SignedControllerStatement = request.statement.decode().unwrap();
+    let evidence: rtk_identity::BindingEvidence = request.evidence.decode().unwrap();
+    let held = endpoint.external_bindings().await.unwrap();
+    let revocation = held
+        .iter()
+        .find(|binding| binding.key() == &material(&third))
+        .unwrap()
+        .revocation_statement(None)
+        .unwrap();
+    let revoked_by = |key: &SigningKey| {
+        (
+            KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                key.sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                    .unwrap(),
+            ),
+        )
+    };
+    let removal = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 4,
+                change: ControllerSetChange::RemoveKey(material(&third).id().unwrap()),
+                proposed_at: instant,
+            },
+            signed_at: instant,
+        },
+        &both,
+    )
+    .unwrap();
+    let client = f.members[0].sequencer().await.unwrap();
+    for event in [
+        rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::BindingEvidence {
+            principal,
+            statement: statement.digest().unwrap(),
+            evidence,
+        }),
+        rtk_identity::IdentityEvent::Statement(statement),
+        rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::BindingRevocation {
+            proof: rtk_identity::BindingRevocationProof::Controllers {
+                statement: revocation.clone(),
+                signatures: vec![revoked_by(&f.working), revoked_by(&f.recovery)],
+            },
+            revocation: revocation.clone(),
+        }),
+        rtk_identity::IdentityEvent::Statement(removal),
+    ] {
+        let receipt: rtk_broker::wire::IdentityReceipt = client
+            .request(
+                &rtk_broker::wire::IdentitySubmit {
+                    event: event.to_authority().unwrap(),
+                    authority: None,
+                },
+                REQUEST,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.receipt.statement.sequenced_at, instant);
+    }
+    clock.resume();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    assert_eq!(revoked_at(&caught_up).await, Some(None));
+    assert!(matches!(revoked_at(&third).await, Some(Some(_))));
+    let state = endpoint.identity_state().await.unwrap();
+    assert!(
+        !state
+            .controller_set
+            .unwrap()
+            .keys()
+            .contains(&material(&third))
+    );
     a.close().await;
     f.close().await;
 }
