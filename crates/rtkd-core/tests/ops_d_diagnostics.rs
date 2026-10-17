@@ -582,16 +582,26 @@ async fn held(api: &Api) -> Option<Held> {
     completed(api.call::<ops::DaemonStatus>(&Empty {}).await).held
 }
 
+/// Run `statements` against the endpoint database of a daemon, which is running and reading it.
+/// A reader of the database keeps the cleanup after the commit from finishing; the write has
+/// committed all the same, which is what the error says.
+fn write_endpoint_database(state: &std::path::Path, statements: &str) {
+    let written = rtk_store::EndpointStore::open(state.join("endpoint.db"))
+        .expect("the endpoint database")
+        .with_txn(|tx| {
+            tx.execute_batch(statements)
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
+        });
+    match written {
+        Ok(()) | Err(rtk_store::StoreError::CommittedCheckpointPending) => {}
+        Err(error) => panic!("write the endpoint database: {error}"),
+    }
+}
+
 /// Corrupt the MLS state stored in the endpoint database of a daemon (a medium that returns the
 /// wrong bytes), which no retry mends.
 fn corrupt_mls_state(state: &std::path::Path) {
-    rtk_store::EndpointStore::open(state.join("endpoint.db"))
-        .expect("the endpoint database")
-        .with_txn(|tx| {
-            tx.execute_batch("UPDATE mls_kv SET v = x'7b'")
-                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
-        })
-        .expect("corrupt the MLS state");
+    write_endpoint_database(state, "UPDATE mls_kv SET v = x'7b'");
 }
 
 /// The broker client of an endpoint that cannot apply a sequenced item stops after its bounded
@@ -725,15 +735,10 @@ async fn daemon_status_reports_the_message_its_broker_client_cannot_prepare() {
 /// A record queued for the broker that no longer decodes in the endpoint database of a daemon (a
 /// medium that returns the wrong bytes), which no retry mends.
 fn corrupt_queued_reports(state: &std::path::Path) {
-    rtk_store::EndpointStore::open(state.join("endpoint.db"))
-        .expect("the endpoint database")
-        .with_txn(|tx| {
-            tx.execute_batch(
-                "INSERT INTO sdk_records(kind, key, value) VALUES ('receipt-out', x'00', x'ffff')",
-            )
-            .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
-        })
-        .expect("corrupt the queued reports");
+    write_endpoint_database(
+        state,
+        "INSERT INTO sdk_records(kind, key, value) VALUES ('receipt-out', x'00', x'ffff')",
+    );
 }
 
 /// The steps of the session itself are bounded too (§10.1): the broker client of an endpoint that
