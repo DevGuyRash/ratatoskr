@@ -530,7 +530,6 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_through_the_binary() {
-    use rtk_crypto::KeyStore;
     use rtkd_core::endpoint::{EndpointRuntime, PublicBootstrap, RemoteBrokerProvision};
     use rtkd_core::monitoring::{MonitoringConfiguration, MonitoringDestination};
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
@@ -543,22 +542,6 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
         rtk_codec::from_slice(&std::fs::read(state.path().join("endpoint-bootstrap.rce")).unwrap())
             .unwrap();
     drop(initial);
-    let keys = state.path().join("endpoint");
-    let machine_key = rtk_crypto::MachineKey::load_or_create(&keys.join("machine.key")).unwrap();
-    let keystore = rtk_crypto::FileKeyStore::open(
-        &keys.join("keys.rce"),
-        rtk_crypto::Unlock::MachineKey(&machine_key),
-        &rtk_crypto::MachineId::detect().unwrap(),
-    )
-    .unwrap();
-    let owner_id = Identity {
-        principal: identity.credential.statement.principal_id,
-        device: identity.certificate.statement.device,
-        key: keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
-        certificate: identity.certificate.clone(),
-        credential: identity.credential.clone(),
-    };
-    drop(keystore);
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let retained = tempfile::tempdir().unwrap();
     let broker_keys = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
@@ -576,16 +559,8 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
         infrastructure: vec!["monitor-infra".into()],
     };
     let policy = WitnessPolicy::new(2, vec![w1, w2], excluded).unwrap();
-    let trust_anchor = rtk_broker::wire::TrustAnchor {
-        org: bootstrap.anchor.org,
-        root: bootstrap.anchor.root,
-        authorities: bootstrap.anchor.authorities.clone(),
-        namespace: bootstrap.anchor.namespace.clone(),
-        probationary: false,
-    };
     let broker = env
         .start(Start {
-            trust: Some(vec![trust_anchor]),
             witnessing: Some(rtk_broker::witnessing::JournalWitnessing {
                 policy: policy.clone(),
                 origin: registration.origin,
@@ -601,9 +576,19 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
             ..Start::default()
         })
         .await;
-    // Authenticate the real endpoint's first device so the real broker publishes its KT state.
-    let owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
-    owner.close().await;
+    let principal = identity.credential.statement.principal_id;
+    let mut entry = rtk_kt::KtEntry {
+        principal,
+        devices: vec![identity.certificate.statement.clone()],
+        custodian_keys: Vec::new(),
+        credentials: vec![identity.credential.statement.clone()],
+        controller_set: identity.credential.statement.controller_set.clone(),
+        attributes: Vec::new(),
+    };
+    broker.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(principal),
+        entry.clone(),
+    );
     broker.running.checkpoint_journals().await.unwrap();
     let https = Https::new(broker.addr, &env.ca);
     let checkpoint = https
@@ -718,36 +703,27 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
         rtk_sdk::MonitorState::Fresh,
         "an operator cycle failure must preserve the successful KT cycle"
     );
-    // An independently authenticated second device is legitimate at the broker but remains
-    // unexpected to this endpoint until its owner explicitly changes the monitoring baseline.
+    // The real broker's transparency API publishes an unexpected device. An observation
+    // remains an owner alert until the owner explicitly approves the expected entry.
     let linked_key =
         rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
     let mut certificate = identity.certificate.statement;
     certificate.device = rtk_types::DeviceId::from_bytes(random16());
     certificate.device_key = linked_key.verifying_key();
-    certificate.admitted_by = rtk_proto::Admitter::Device(owner_id.device);
     certificate.issued_at = now();
-    let linked_id = Identity {
-        principal: owner_id.principal,
-        device: certificate.device,
-        key: linked_key,
-        certificate: runtime
-            .endpoint()
-            .certify_device(certificate)
-            .await
-            .unwrap(),
-        credential: identity.credential,
-    };
-    let linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
-    linked.close().await;
+    let unexpected = certificate.device;
+    entry.devices.push(certificate);
+    broker
+        .running
+        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry);
     broker.running.checkpoint_journals().await.unwrap();
     let alert = wait_state(&runtime, rtk_sdk::MonitorState::Alert).await;
-    assert!(alert.alerts.iter().any(|alert| matches!(alert, rtk_kt::MonitorAlert::UnexpectedDevice(device) if device.device == linked_id.device)));
+    assert!(alert.alerts.iter().any(|alert| matches!(alert, rtk_kt::MonitorAlert::UnexpectedDevice(device) if device.device == unexpected)));
     let lookup = https
         .request(
             "POST",
             "/v1/kt/lookup",
-            rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(owner_id.principal)).unwrap(),
+            rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(principal)).unwrap(),
             &[],
         )
         .await;
