@@ -418,7 +418,18 @@ impl Endpoint {
         let invitation = self
             .invite(request.space, request.certificate.statement.principal)
             .await?;
+        let space = request.space;
+        let device = request.certificate.statement.device;
+        let egress = self
+            .run(move |ctx| {
+                ctx.tx.get(
+                    "admission-egress",
+                    &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
+                )
+            })
+            .await?;
         self.admit(crate::space::JoinOffer {
+            egress,
             invitation,
             key_package: request.key_package,
             consent: request.consent,

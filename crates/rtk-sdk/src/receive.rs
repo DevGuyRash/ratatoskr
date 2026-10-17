@@ -923,6 +923,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let mut record = space::load(ctx.tx, statement.space)?;
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
+    crate::label_state::advance(ctx, statement.space)?;
     Ok(Step::Applied)
 }
 
@@ -1297,7 +1298,13 @@ fn foreign_delivery(
     let (plaintext, aad, sender) = match processed {
         Ok(Decrypted::Application(parts)) => *parts,
         Ok(Decrypted::Commit(summary)) => {
-            space::record_commit(ctx, space_id, &summary, seq)?;
+            space::record_commit(
+                ctx,
+                space_id,
+                &summary,
+                seq,
+                annotation.statement.delivered_at,
+            )?;
             ctx.tx.put(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),

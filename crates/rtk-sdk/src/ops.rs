@@ -349,6 +349,19 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
+            #[cfg(feature = "gateway")]
+            "link-created" if !history_only => {
+                crate::egress::record_link_declaration(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::egress::REATTEST => {
+                crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;
+            }
             crate::gateway_inventory::CONTROL => {
                 crate::gateway_inventory::apply(
                     ctx,
@@ -440,6 +453,7 @@ pub(crate) fn apply_sequenced(
                 ctx,
                 record.space,
                 header.statement.sender_device,
+                annotation.statement.seq,
                 bytes,
             )?,
             LOCATOR_KEY_CONTROL => {
@@ -1649,6 +1663,42 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if let crate::TypedDecision::EgressExpansion {
+                space,
+                sequence,
+                destinations,
+            } = crate::ceremony::decision(&pending)?
+            {
+                let principal = ctx.principal()?;
+                if pending.principal != principal {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let devices = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(Outcome::NotAdmitted)?
+                    .device_set(ctx.now)?;
+                crate::ceremony::complete(
+                    &pending,
+                    &confirmation,
+                    &devices,
+                    crate::ceremony::Separation::Required,
+                    ctx.now,
+                )?;
+                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+                crate::egress::acknowledge(ctx, space, sequence, &destinations)?;
+                ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                let record = space::load(ctx.tx, space)?;
+                return outbox::queue(
+                    ctx,
+                    Compose::new(
+                        space,
+                        record.main_thread,
+                        Payload::Control(ControlPayload::Domain {
+                            name: "rtk-sdk.egress-growth-acknowledged".into(),
+                            body: rtk_codec::to_vec(&confirmation)?,
+                        }),
+                    ),
+                );
+            }
             if let crate::TypedDecision::SpaceFork {
                 sources,
                 destination,

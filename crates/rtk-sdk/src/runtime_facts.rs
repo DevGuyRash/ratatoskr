@@ -1,0 +1,98 @@
+//! Production projection into the single PRD §23.3 combination registry (spec 18).
+//! Facts come from certified leaves, signed declarations, policy, and the endpoint's verified
+//! release/KT state. The action's owning evaluator remains responsible for its operation facts.
+use crate::{
+    Result,
+    endpoint::Ctx,
+    space::{SpacePolicy, SpaceRecord},
+};
+use rtk_labels::{
+    ConfigFacts,
+    inventory::{DestinationKind, PlaintextInventory},
+    labels::LabelInputs,
+};
+use rtk_types::{ClientClass, ConfidentialityLabel, KeyCustody};
+
+pub(crate) fn facts(
+    ctx: &Ctx<'_>,
+    space: rtk_types::SpaceId,
+    policy: &SpacePolicy,
+    input: &LabelInputs,
+    inventory: &PlaintextInventory,
+) -> Result<ConfigFacts> {
+    let decision = rtk_labels::labels::evaluate(input, ctx.now);
+    let identity = ctx.identity()?;
+    let set: Option<rtk_proto::ControllerSet> =
+        ctx.tx.get(crate::store::kind::CONTROLLER, b"current")?;
+    let set = set
+        .as_ref()
+        .or(identity.credential.statement.controller_set.as_ref());
+    let mut facts = ConfigFacts {
+        host_confidential: decision.label == ConfidentialityLabel::HostConfidential,
+        admission_host_independent: input.admission == rtk_labels::labels::AdmissionPolicy::HostIndependent,
+        present_host_satisfiable_member: input.roster.iter().any(|m|m.admission.host_satisfiable()),
+        host_trusting_device: input.roster.iter().any(|m|m.certificate.client_class == ClientClass::HostTrusting),
+        host_operated_plaintext: input.plaintext_services.iter().any(|s|s.placement.host_operated(&input.host_parties)),
+        witnesses_independent: input.kt.independent_witnesses >= input.kt.required_witnesses,
+        bound_violated: !decision.unavailable_bounds.is_empty(),
+        bound_parameter: decision.unavailable_bounds.first().copied(),
+        kt_stale: !input.kt.fresh(ctx.now),
+        release_signer_host: input.operator.declares_release_signer,
+        enrollment_service_host: input.operator.declares_enrollment_service || input.roster.iter().any(|m|m.admission.enrollment_host_operated),
+        escrow_key_host: input.roster.iter().any(|m|matches!(&m.certificate.key_custody,KeyCustody::OperatedBy(p) if input.host_parties.contains(p))),
+        member_declaration_missing: inventory.members.iter().any(|m|m.freshness != rtk_labels::inventory::DeclarationFreshness::Current),
+        live_join_link_without_approval: input.join_links.iter().any(|p|ctx.now < p.expires_at && !p.approve_on_redeem),
+        embedded_sequencer_without_witnesses: input.member_embedded_sequencer && input.kt.independent_witnesses == 0,
+        bridged_pair: matches!(policy.kind,crate::SpaceKind::BridgedPair{..}),
+        one_key_controller: set.is_some_and(|s|s.keys().len()==1),
+        one_key_takeover_label_shown: true,
+        no_ceremony_channel: identity.credential.statement.kind == rtk_proto::PrincipalKind::Human && !crate::conformance::release_verified(ctx.tx)?,
+        retention_floor: Some(policy.retention_floor),
+        infinite_retention_ceiling: policy.retention_ceiling.is_none(),
+        ..Default::default()
+    };
+    for destination in &input.plaintext_services {
+        match &destination.kind {
+            DestinationKind::Gateway | DestinationKind::Delegate { .. } => {
+                facts.l3_gateway_or_delegate = true
+            }
+
+            DestinationKind::Bridge {
+                mode: rtk_proto::BridgeMode::Mirror | rtk_proto::BridgeMode::RelaySealed,
+                ..
+            } => facts.mirror_or_relay_bridge = true,
+            DestinationKind::Notify { .. } => facts.notify_registration = true,
+            DestinationKind::IngestRelay
+                if destination.placement.host_operated(&input.host_parties) =>
+            {
+                facts.host_terminated_ingest = true
+            }
+            DestinationKind::Shortener => facts.shortener_or_broker_consent = true,
+            _ => {}
+        }
+    }
+    facts.gateway_custodian = crate::egress::declarations(ctx, space)?.iter().any(|d| {
+        let destinations = &d.declaration().destinations;
+        destinations
+            .iter()
+            .any(|v| matches!(v.kind, DestinationKind::Gateway))
+            && destinations
+                .iter()
+                .any(|v| matches!(v.kind, DestinationKind::SecretCustodian { .. }))
+    });
+    Ok(facts)
+}
+pub(crate) fn report(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    input: &LabelInputs,
+    inventory: &PlaintextInventory,
+) -> Result<rtk_labels::CombinationReport> {
+    Ok(rtk_labels::combinations::validate(&facts(
+        ctx,
+        record.space,
+        &record.policy,
+        input,
+        inventory,
+    )?))
+}

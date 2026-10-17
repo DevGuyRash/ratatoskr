@@ -159,6 +159,7 @@ impl RawDevice {
             .unwrap();
         self.kp = Some((bytes.clone(), consent.clone()));
         JoinOffer {
+            egress: None,
             invitation,
             key_package: bytes,
             consent,

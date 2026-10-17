@@ -1,0 +1,128 @@
+//! Authenticated broker operator effects for confidentiality labels (PRD §3.5 input 3, §3.8).
+//! The operator statement can only lower claims. Release-log inclusion is verified by rtk-kt;
+//! an unlogged signed statement remains explicitly flagged and still opens its declared paths.
+use crate::{Endpoint, ReleaseTrust, Result};
+use rtk_types::{Outcome, SpaceId};
+impl Endpoint {
+    /// The service assembler records whether this endpoint's sequencer is its own broker
+    /// process (PRD §3.5, §7.6). This deployment fact grants no witness independence.
+    pub async fn record_member_embedded_sequencer(&self, embedded: bool) -> Result<()> {
+        self.run_changed(move |ctx| ctx.tx.put("label-member-embedded", b"current", &embedded))
+            .await
+    }
+    pub async fn record_operator_statement(
+        &self,
+        space: SpaceId,
+        signed: rtk_kt::SignedOperatorStatement,
+        inclusion: Option<rtk_broker::OperatorInclusion>,
+        release: Option<ReleaseTrust>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            crate::space::load(ctx.tx, space)?;
+            signed.verify(&ctx.inner.trust.broker)?;
+            let logged = match (inclusion, release) {
+                (Some(inclusion), Some(trust)) => {
+                    if inclusion.origin != trust.origin {
+                        return Err(Outcome::SignatureInvalid.into());
+                    }
+                    let freshness = rtk_kt::evaluate_freshness(
+                        &inclusion.checkpoint,
+                        None,
+                        &[],
+                        &trust.witnesses,
+                        ctx.now,
+                        trust.max_staleness,
+                        &trust.origin,
+                        &trust.log_key,
+                    )?;
+                    rtk_kt::verify_operator_statement(
+                        &signed,
+                        &ctx.inner.trust.broker,
+                        &freshness,
+                        inclusion.log_index,
+                        &inclusion.inclusion_proof,
+                        &trust.origin,
+                        ctx.now,
+                    )?;
+                    true
+                }
+                (None, _) => false,
+                _ => return Err(Outcome::PolicyInputStale.into()),
+            };
+            let statement = &signed.statement;
+            use rtk_kt::OperatorRole;
+            let mut effects = rtk_labels::labels::OperatorStatementEffects {
+                statements: vec![format!(
+                    "{} operator statement {} ({})",
+                    statement.operator,
+                    statement
+                        .digest()?
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                    if logged { "logged" } else { "unlogged" }
+                )],
+                declares_release_signer: statement.roles.contains(&OperatorRole::ReleaseSigner),
+                declares_enrollment_service: statement
+                    .roles
+                    .contains(&OperatorRole::EnrollmentService),
+                declares_plaintext_services: statement
+                    .roles
+                    .iter()
+                    .filter_map(|role| match role {
+                        OperatorRole::Proxy => Some("credential proxy"),
+                        OperatorRole::Custodian => Some("custodian"),
+                        OperatorRole::Gateway => Some("gateway"),
+                        OperatorRole::Bridge => Some("bridge"),
+                        OperatorRole::OpaqueServer => Some("OPAQUE server"),
+                        _ => None,
+                    })
+                    .map(str::to_owned)
+                    .collect(),
+            };
+            if let Some(previous) = ctx.tx.get::<rtk_labels::labels::OperatorStatementEffects>(
+                "label-operator-effects",
+                space.as_bytes(),
+            )? {
+                // A new self-description cannot retract an already declared host path. Actual
+                // removal needs independent policy/service evidence, not the host's omission.
+                effects.declares_release_signer |= previous.declares_release_signer;
+                effects.declares_enrollment_service |= previous.declares_enrollment_service;
+                effects
+                    .declares_plaintext_services
+                    .extend(previous.declares_plaintext_services);
+                effects.declares_plaintext_services.sort();
+                effects.declares_plaintext_services.dedup();
+            }
+            let mut parties: std::collections::BTreeSet<rtk_types::OperatingParty> = ctx
+                .tx
+                .get("label-operator-parties", space.as_bytes())?
+                .unwrap_or_default();
+            for party in std::iter::once(&statement.operator)
+                .chain(std::iter::once(&statement.independence.controlling_entity))
+                .chain(std::iter::once(&statement.independence.hosting_account))
+                .chain(statement.independence.infrastructure.iter())
+            {
+                if party.trim().is_empty() {
+                    continue;
+                }
+                parties.insert(
+                    party
+                        .parse::<rtk_types::OperatingParty>()
+                        .map_err(|_| crate::SdkError::from(Outcome::Malformed))?,
+                );
+            }
+            let digest = statement.digest()?;
+            ctx.tx.put(
+                "label-operator-statement",
+                &[space.as_bytes().as_slice(), &digest].concat(),
+                &signed,
+            )?;
+            ctx.tx
+                .put("label-operator-parties", space.as_bytes(), &parties)?;
+            ctx.tx
+                .put("label-operator-effects", space.as_bytes(), &effects)
+        })
+        .await
+    }
+}

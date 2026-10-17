@@ -83,6 +83,9 @@ pub enum SpaceState {
 /// rights. Its generation is the header's `policy_generation`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpacePolicy {
+    /// Sequenced admission and destination policy, PRD §3.5 and §7.5.
+    #[serde(default)]
+    pub labels: rtk_labels::labels::SpaceLabelPolicy,
     /// Member-visible name, covered by the creator's policy statement and sealed invitation.
     #[serde(default)]
     pub name: String,
@@ -459,6 +462,9 @@ pub(crate) fn verify_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
+    /// Inviter-authenticated prior ranges and admission facts; expiry never erases them.
+    #[serde(default)]
+    pub label_snapshot: crate::LabelStateSnapshot,
     /// The space.
     pub space: SpaceId,
     /// The inviting principal.
@@ -507,6 +513,8 @@ impl Statement for Invitation {
 /// join-consent bound to it, signed before any commit or Welcome exists.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinOffer {
+    #[serde(default)]
+    pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     /// The invitation answered.
     pub invitation: Signed<Invitation>,
     /// The KeyPackage, TLS-encoded.
@@ -695,6 +703,8 @@ pub(crate) const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 /// What a committer sends the members before an Add so each can run checks (a)–(f).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AdmissionData {
+    #[serde(default)]
+    pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     pub consent: Signed<JoinConsent>,
     pub certificate: Signed<DeviceCertificate>,
     pub committer: Signed<rtk_identity::CommitterAdmission>,
@@ -1474,6 +1484,7 @@ pub(crate) fn plan_space(
         template.policy.incident_retention_floor_days.unwrap_or(0),
     ));
     let mut policy = SpacePolicy {
+        labels: Default::default(),
         name: template.template.id().to_owned(),
         retention_options: None,
         template: template.template,
@@ -1561,6 +1572,8 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         policy_statement: planned.statement,
     };
     store(ctx.tx, &record)?;
+    crate::label_state::record_creator(ctx, &record, &cert)?;
+    crate::label_state::advance(ctx, space)?;
     // The space's locator key exists from its creation; members receive it on admission.
     crate::ops::initial_locator_key(ctx, space)?;
     tracing::info!(target: "rtk_sdk", "created a space");
@@ -1612,25 +1625,19 @@ pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
             ),
         ),
         _ => {
-            let mut label_text = label.render();
-            let destinations: BTreeSet<_> = crate::gateway_inventory::records(ctx, space)?
-                .into_iter()
-                .flat_map(|inventory| {
-                    inventory
-                        .statement
-                        .declaration
-                        .statement
-                        .destinations
-                        .into_iter()
-                        .map(|destination| destination.display_name())
-                })
-                .collect();
-            if !destinations.is_empty() {
-                label_text.push_str(&format!(
-                    " Members declare that content in this space reaches: {}.",
-                    destinations.into_iter().collect::<Vec<_>>().join(", ")
-                ));
-            }
+            let inventories = crate::label_state::inventories(ctx, space)?;
+            let lines = label.render_lines(
+                &inventories.history,
+                &inventories.plaintext,
+                &inventories.exported,
+            );
+            let label_text = [
+                lines.label,
+                lines.declared_destinations,
+                lines.history,
+                lines.exported_objects,
+            ]
+            .join("\n");
             (label.label, label_text)
         }
     };
@@ -1661,9 +1668,8 @@ pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
 }
 
 /// The label a space earns at this endpoint now (§3.4–§3.5), from `rtk-labels`'s evaluator
-/// over the roster it holds, its KT view and its release trust. Admission is host-independent
-/// by construction (each invitee signs its own join-consent for a principal-held key, §4.3);
-/// a device admitted by org enrollment counts as enrolled by a party that may be the host.
+/// over recorded admission provenance, the live roster and destinations, current admission
+/// policy, witnessed KT and release trust. Closing a policy never reconstructs provenance.
 pub(crate) fn earned_label(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -1671,10 +1677,34 @@ pub(crate) fn earned_label(
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
-    Ok(rtk_labels::labels::evaluate(
-        &label_inputs(ctx, space, policy, roster, epoch)?,
+    let input = label_inputs(ctx, space, policy, roster, epoch)?;
+    let declarations = crate::egress::declarations(ctx, space)?;
+    let generations = input
+        .roster
+        .iter()
+        .map(|m| {
+            (
+                (m.certificate.principal, m.certificate.device),
+                policy.generation,
+            )
+        })
+        .collect();
+    let inventory = rtk_labels::inventory::plaintext_inventory(
+        space,
+        &input.roster,
+        &declarations,
+        &generations,
         ctx.now,
-    ))
+    );
+    let facts = crate::runtime_facts::facts(ctx, space, policy, &input, &inventory)?;
+    let mut decision = rtk_labels::labels::evaluate(&input, ctx.now);
+    rtk_labels::combinations::apply_reductions(&mut decision, &facts);
+    crate::label_state::history(ctx.tx, space)?.qualify_current(
+        &input,
+        rtk_labels::Epoch(epoch),
+        &mut decision,
+    );
+    Ok(decision)
 }
 pub(crate) fn label_inputs(
     ctx: &Ctx<'_>,
@@ -1683,62 +1713,7 @@ pub(crate) fn label_inputs(
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelInputs> {
-    let marks = facts::marks(ctx.tx)?;
-    let roster = roster
-        .iter()
-        .map(|certificate| rtk_labels::inventory::Member {
-            certificate: certificate.clone(),
-            custodian_class: rtk_types::CustodianClass::Sc3,
-            admission: rtk_labels::inventory::AdmissionProvenance::new(
-                rtk_labels::Epoch(epoch),
-                "invite".into(),
-                true,
-                matches!(
-                    certificate.admitted_by,
-                    rtk_proto::Admitter::OrgEnrollment(_)
-                ),
-            ),
-        })
-        .collect();
-    let inventories = crate::gateway_inventory::records(ctx, space)?;
-    let plaintext_services = inventories
-        .iter()
-        .flat_map(|i| {
-            i.statement
-                .declaration
-                .statement
-                .destinations
-                .iter()
-                .cloned()
-        })
-        .collect();
-    let host_parties = inventories
-        .iter()
-        .flat_map(|i| i.statement.host_parties.iter().cloned())
-        .collect();
-    Ok(rtk_labels::LabelInputs {
-        broker_readable: policy.policy.confidentiality == Confidentiality::Transparent,
-        admission: rtk_labels::labels::AdmissionPolicy::HostIndependent,
-        join_links: Vec::new(),
-        roster,
-        plaintext_services,
-        host_parties,
-        standing_host_readable_paths: Vec::new(),
-        host_readable_exports_enabled: policy
-            .authority
-            .values()
-            .any(|s| s.statement.rules.host_exports),
-        kt: rtk_labels::labels::KtStatus {
-            head_at: marks.kt_at,
-            max_staleness: policy.kt_max_staleness,
-            required_witnesses: policy.witness_k,
-            independent_witnesses: marks.kt_witnesses,
-        },
-        release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
-        member_embedded_sequencer: false,
-        operator: rtk_labels::labels::OperatorStatementEffects::default(),
-        violated_bounds: BTreeSet::new(),
-    })
+    crate::label_state::inputs(ctx, space, policy, roster, epoch)
 }
 
 pub(crate) fn invite(
@@ -1800,6 +1775,7 @@ fn invite_with_intent(
         .entry(invitee)
         .or_insert_with(|| expected_rights(&record.policy, invitee));
     let invitation = Invitation {
+        label_snapshot: crate::label_state::snapshot(ctx, space)?,
         space,
         inviter: me,
         inviter_device: ctx.inner.device,
@@ -1828,6 +1804,7 @@ fn propose_direct(
     let me = ctx.principal()?;
     let planned = plan_space(ctx, template, SpaceKind::Direct { peer }, None)?;
     let invitation = Invitation {
+        label_snapshot: Default::default(),
         space: planned.space,
         inviter: me,
         inviter_device: ctx.inner.device,
@@ -2100,7 +2077,19 @@ fn join_offer(
         accepted_in_ceremony,
     };
     ctx.tx.put(kind::JOIN, &key_package.1.0, &pending)?;
+    let egress = ctx.tx.get(
+        "prepared-join-egress",
+        invitation.statement.space.as_bytes(),
+    )?;
+    crate::egress::check_join_declaration(
+        egress.as_ref(),
+        &cert,
+        invitation.statement.space,
+        &invitation.statement.policy,
+        ctx.now,
+    )?;
     Ok(JoinDecision::Offer(Box::new(JoinOffer {
+        egress,
         invitation,
         key_package: key_package.0,
         consent,
@@ -2321,6 +2310,21 @@ pub(crate) fn check_admission(
         inviter_principal: committer.principal,
         join_consent,
     };
+    let declaration = tx.get(
+        "admission-egress",
+        &[
+            record.space.as_bytes().as_slice(),
+            candidate.device.as_bytes(),
+        ]
+        .concat(),
+    )?;
+    crate::egress::check_join_declaration(
+        declaration.as_ref(),
+        candidate,
+        record.space,
+        &record.policy,
+        now,
+    )?;
     let mut policy = policy.clone();
     if let Some(intent) = tx.get::<Signed<crate::JoinIntent>>(
         "approved-join-intent",
@@ -2412,7 +2416,26 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
         rtk_identity::AdmissionRight::Admit
     };
     // The admission data reaches every current member before the commit that needs it.
+    crate::egress::check_join_declaration(
+        offer.egress.as_ref(),
+        &offer.certificate.statement,
+        space,
+        &record.policy,
+        ctx.now,
+    )?;
+    if let Some(d) = &offer.egress {
+        ctx.tx.put(
+            "admission-egress",
+            &[
+                space.as_bytes().as_slice(),
+                offer.certificate.statement.device.as_bytes(),
+            ]
+            .concat(),
+            d,
+        )?;
+    }
     let admission = AdmissionData {
+        egress: offer.egress.clone(),
         consent: offer.consent.clone(),
         certificate: offer.certificate.clone(),
         join_intent: offer.invitation.statement.join_intent.clone(),
@@ -2684,6 +2707,29 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         opened_at: ctx.now,
     };
     store(ctx.tx, &record)?;
+    crate::label_state::accept_snapshot(ctx, space, &statement.label_snapshot)?;
+    let members = crate::endpoint::with_mls_read(ctx, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?.members)
+    })?;
+    for member in &members {
+        if member.device == statement.policy_statement.statement.creator_device
+            && !statement
+                .label_snapshot
+                .admissions
+                .contains_key(&member.device)
+        {
+            crate::label_state::record_creator(ctx, &record, member)?;
+        }
+    }
+    crate::label_state::record_admission(
+        ctx,
+        &record,
+        &identity.certificate.statement,
+        epoch,
+        "invite",
+        commit.delivered_at,
+    )?;
+    crate::label_state::advance(ctx, space)?;
     Ok(space)
 }
 
@@ -2728,14 +2774,38 @@ pub(crate) fn commit_accepted(
     }
     match &**purpose {
         CommitPurpose::Add {
+            consent,
             welcome,
             invitation,
             candidate,
-            ..
         } => {
             record.membership_generation = record.membership_generation.saturating_add(1);
             if !held_growth {
                 record.acknowledged_generation = record.membership_generation;
+            }
+            let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+            let data: AdmissionData = ctx
+                .tx
+                .get(
+                    kind::ADMISSION_DATA,
+                    &admission_data_key(space, consent.statement.key_package_ref, me.device),
+                )?
+                .ok_or(SdkError::from(Outcome::NotAdmitted))?;
+            for certificate in &snapshot.members {
+                if certificate.device == data.certificate.statement.device {
+                    crate::label_state::record_admission(
+                        ctx,
+                        &record,
+                        certificate,
+                        snapshot.epoch,
+                        if invitation.statement.join_intent.is_some() {
+                            "approved-join-request"
+                        } else {
+                            "invite"
+                        },
+                        annotation.statement.delivered_at,
+                    )?;
+                }
             }
             let candidate_rights = expected_rights(&record.policy, *candidate);
             record
@@ -2888,6 +2958,7 @@ pub(crate) fn record_commit(
     space: SpaceId,
     summary: &CommitSummary,
     seq: Seq,
+    admitted_at: Timestamp,
 ) -> Result<()> {
     let mut record = load(ctx.tx, space)?;
     for removed in &summary.removes {
@@ -2902,6 +2973,14 @@ pub(crate) fn record_commit(
         record.membership_generation = record.membership_generation.saturating_add(1);
         record.grown_at = Some(ctx.now);
         for added in &summary.adds {
+            crate::label_state::record_admission(
+                ctx,
+                &record,
+                &added.certificate,
+                summary.to_epoch,
+                "admission-commit",
+                admitted_at,
+            )?;
             let added_rights = expected_rights(&record.policy, added.certificate.principal);
             record
                 .policy
@@ -3016,6 +3095,13 @@ pub(crate) fn check_admission_data(
         return Err(Outcome::PolicyDenied.into());
     }
     data.consent.verify(&certificate.device_key)?;
+    crate::egress::check_join_declaration(
+        data.egress.as_ref(),
+        certificate,
+        space,
+        &held.policy,
+        ctx.now,
+    )?;
     let candidate = facts::load(ctx.tx, certificate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let entry = candidate
@@ -3033,6 +3119,7 @@ pub(crate) fn record_admission_data(
     ctx: &Ctx<'_>,
     space: SpaceId,
     sender: DeviceId,
+    seq: Seq,
     body: &[u8],
 ) -> Result<()> {
     let data = check_admission_data(ctx, space, sender, body)?;
@@ -3046,6 +3133,15 @@ pub(crate) fn record_admission_data(
         return Ok(());
     }
     facts::record_committer_admission(ctx, data.committer.clone())?;
+    if let Some(d) = &data.egress {
+        let key = [
+            space.as_bytes().as_slice(),
+            data.certificate.statement.device.as_bytes(),
+        ]
+        .concat();
+        ctx.tx.put("admission-egress", &key, d)?;
+        ctx.tx.put("egress-sequenced", &key, &(seq, d))?;
+    }
     if let Some(intent) = &data.join_intent {
         ctx.tx.put(
             "approved-join-intent",

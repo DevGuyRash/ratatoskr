@@ -1,0 +1,572 @@
+//! Signed member declarations, sequenced growth holds, and standing paths (PRD §7.5, §3.5).
+use crate::{Compose, Endpoint, OutboxId, Result, SdkError, endpoint::Ctx};
+use rtk_labels::inventory::{
+    DestinationId, EgressDeclaration, OrgEgressAttestation, SequencedDeclaration,
+};
+use rtk_proto::{ControlPayload, Payload, Signed};
+use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+const HOLD: &str = "egress-growth-hold";
+pub(crate) const REATTEST: &str = "rtk-sdk.admission-reattest";
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressGrowth {
+    pub member: rtk_types::PrincipalId,
+    pub device: DeviceId,
+    pub sequence: Seq,
+    pub added: BTreeMap<DestinationId, rtk_labels::inventory::Destination>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandingPath {
+    pub id: rtk_labels::ledger::ExportedObjectId,
+    pub destination: Option<rtk_labels::inventory::Destination>,
+    pub join: Option<rtk_labels::labels::JoinPath>,
+    pub expires: rtk_types::Timestamp,
+    pub revoked: bool,
+    pub description: String,
+}
+fn error(e: rtk_labels::Error) -> SdkError {
+    e.outcome().into()
+}
+pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<SequencedDeclaration>> {
+    let mut result = Vec::new();
+    for (_, (seq, signed)) in ctx
+        .tx
+        .scan::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", space.as_bytes())?
+    {
+        let d = &signed.statement;
+        let key = crate::evidence::historical_key(ctx, d.device)?;
+        // Assurance is recomputed from authenticated org posture, never from a stored label.
+        let org = crate::facts::load(ctx.tx, d.member)?
+            .ok_or(SdkError::from(Outcome::NotAdmitted))?
+            .credential
+            .statement
+            .org;
+        let posture = crate::posture::current(ctx.tx, d.device, ctx.now)?;
+        let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
+            "egress-org-attestation",
+            &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+        )?;
+        let org_key = ctx.inner.trust.root(org)?.key();
+        let local = attestation
+            .as_ref()
+            .zip(posture.as_ref())
+            .filter(|(_, p)| p.declaration.enforcement == rtk_types::EnforcementClass::X2)
+            .map(|(a, p)| {
+                (
+                    a,
+                    &org_key,
+                    p.declaration.enforcement,
+                    a.statement.org_managed_policy,
+                    &org,
+                )
+            });
+        result.push(SequencedDeclaration::verify(signed, &key, seq, local).map_err(error)?);
+    }
+    Ok(result)
+}
+pub(crate) fn check_publication(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    declaration: &Signed<EgressDeclaration>,
+) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let d = &declaration.statement;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, d.member, d.device)?;
+    let verified =
+        SequencedDeclaration::verify(declaration.clone(), &key, Seq(0), None).map_err(error)?;
+    if d.space != space || d.policy_generation != record.policy.generation || d.issued_at > ctx.now
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if let Some(approved) = &record.policy.labels.approved_destinations {
+        verified.check_admission(approved).map_err(error)?;
+    }
+    if let Some((_, old)) = ctx.tx.get::<(Seq, Signed<EgressDeclaration>)>(
+        "egress-sequenced",
+        &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+    )? {
+        if old.statement.issued_at > d.issued_at {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+    }
+    let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
+    if d.destinations
+        .iter()
+        .any(|destination| destination.placement.host_operated(&host))
+    {
+        crate::space::host_export_for(&record, d.member)?;
+    }
+    Ok(())
+}
+pub(crate) fn applied(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    declaration: &Signed<EgressDeclaration>,
+) -> Result<()> {
+    let d = &declaration.statement;
+    let key = [space.as_bytes().as_slice(), d.device.as_bytes()].concat();
+    let old = ctx
+        .tx
+        .get::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", &key)?
+        .map(|(_, old)| {
+            old.statement
+                .destinations
+                .into_iter()
+                .map(|d| d.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    let after = d.destinations.iter().map(|d| d.id).collect();
+    let record = crate::space::load(ctx.tx, space)?;
+    let growth = rtk_labels::inventory::expansion(
+        &old,
+        &after,
+        record.policy.labels.egress_expansion,
+        false,
+    );
+    if !growth.added.is_empty() && d.device != ctx.inner.device {
+        let event = EgressGrowth {
+            member: d.member,
+            device: d.device,
+            sequence: seq,
+            added: d
+                .destinations
+                .iter()
+                .filter(|destination| growth.added.contains(&destination.id))
+                .map(|destination| (destination.id, destination.clone()))
+                .collect(),
+        };
+        ctx.tx.put(
+            "egress-growth-notification",
+            &crate::store::seq_key(space, seq),
+            &event,
+        )?;
+        if growth.sends_paused {
+            let mut held = event;
+            if let Some(previous) = ctx.tx.get::<EgressGrowth>(HOLD, space.as_bytes())? {
+                held.added.extend(previous.added);
+            }
+            ctx.tx.put(HOLD, space.as_bytes(), &held)?;
+            // Persist the confirmation in this successful sequenced transaction. A later
+            // content send returns a refusal, so writes in that transaction roll back.
+            hold_proposal(ctx, space)?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn check_send(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<()> {
+    // Control traffic must still sequence declarations and confirmations while content is held.
+    if !matches!(payload, Payload::Control(_)) && ctx.tx.exists(HOLD, space.as_bytes())? {
+        return Err(SdkError::CeremonyRequired(hold_proposal(ctx, space)?));
+    }
+    Ok(())
+}
+pub(crate) fn hold_proposal(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::ProposalId> {
+    let growth: EgressGrowth = ctx
+        .tx
+        .get(HOLD, space.as_bytes())?
+        .ok_or(SdkError::from(Outcome::NotFound))?;
+    let proposal = crate::ceremony::proposal(
+        ctx.principal()?,
+        &crate::TypedDecision::EgressExpansion {
+            space,
+            sequence: growth.sequence,
+            destinations: growth.added,
+        },
+        ctx.now,
+        ctx.now.saturating_add(ctx.operational()?.airlock_window),
+    )?;
+    if let Some(pending) = crate::ceremony::pending(ctx.tx, proposal.id)? {
+        if pending.expiry > ctx.now {
+            return Ok(pending.id);
+        }
+    }
+    crate::ceremony::keep(ctx.tx, &proposal)?;
+    Ok(proposal.id)
+}
+pub(crate) fn standing(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    host: &BTreeSet<rtk_types::OperatingParty>,
+) -> Result<(Vec<rtk_labels::labels::JoinPath>, Vec<String>)> {
+    let mut joins = Vec::new();
+    let mut paths = Vec::new();
+    for (_, path) in ctx
+        .tx
+        .scan::<StandingPath>("standing-plaintext-path", space.as_bytes())?
+    {
+        if path.revoked || ctx.now >= path.expires {
+            continue;
+        }
+        if let Some(join) = path.join {
+            joins.push(join);
+        }
+        if path
+            .destination
+            .as_ref()
+            .is_some_and(|d| d.placement.host_operated(host))
+        {
+            paths.push(path.description);
+        }
+    }
+    Ok((joins, paths))
+}
+impl Endpoint {
+    /// Publish every ordinary provider, proxy, backup and extension declaration as the same
+    /// signed sealed control message used by gateways. No destination is authorized until ack.
+    pub async fn publish_egress_declaration(
+        &self,
+        declaration: EgressDeclaration,
+        org: Option<Signed<OrgEgressAttestation>>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            if declaration.member != ctx.principal()? || declaration.device != ctx.inner.device {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let space = declaration.space;
+            let record = crate::space::load(ctx.tx, space)?;
+            let declaration = Signed::sign(declaration, ctx.inner.keys.signing())?;
+            check_publication(ctx, space, &declaration)?;
+            let inventory = Signed::sign(
+                crate::GatewayInventory {
+                    declaration,
+                    host_parties: BTreeSet::new(),
+                    org_attestation: org,
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: crate::gateway_inventory::CONTROL.into(),
+                        body: rtk_codec::to_vec(&inventory)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+    /// Repeat the current member declaration at a new issue time and policy generation.
+    pub async fn refresh_egress_declaration(&self, space: SpaceId) -> Result<OutboxId> {
+        let declaration = self
+            .run(move |ctx| {
+                let record = crate::space::load(ctx.tx, space)?;
+                let mut d = declarations(ctx, space)?
+                    .into_iter()
+                    .find(|d| d.declaration().device == ctx.inner.device)
+                    .ok_or(SdkError::from(Outcome::PolicyInputStale))?
+                    .declaration()
+                    .clone();
+                d.issued_at = ctx.now;
+                d.policy_generation = record.policy.generation;
+                Ok(d)
+            })
+            .await?;
+        // A changed declaration needs a new org signature to regain locally-enforced status.
+        self.publish_egress_declaration(declaration, None).await
+    }
+    pub async fn authorize_egress_destination(
+        &self,
+        space: SpaceId,
+        destination: DestinationId,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            crate::space::require_sendable(&record)?;
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let declaration = declarations(ctx, space)?
+                .into_iter()
+                .find(|d| d.declaration().device == ctx.inner.device)
+                .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
+            declaration
+                .authorize_destination(
+                    destination,
+                    record.policy.generation,
+                    ctx.now,
+                    record.policy.labels.approved_destinations.as_ref(),
+                )
+                .map_err(error)
+        })
+        .await
+    }
+    pub async fn egress_growth(&self, space: SpaceId) -> Result<Vec<EgressGrowth>> {
+        self.run(move |ctx| {
+            crate::space::load(ctx.tx, space)?;
+            Ok(ctx
+                .tx
+                .scan("egress-growth-notification", space.as_bytes())?
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect())
+        })
+        .await
+    }
+    pub async fn propose_egress_acknowledgment(
+        &self,
+        space: SpaceId,
+    ) -> Result<rtk_types::ProposalId> {
+        self.run_changed(move |ctx| hold_proposal(ctx, space)).await
+    }
+    pub async fn reattest_admission(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "invite") {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
+                Ok(rtk_mls::Group::from_space(space).info(p, v)?)
+            })?;
+            if !snapshot.members.iter().any(|m| m.device == device) {
+                return Err(Outcome::NotFound.into());
+            }
+            // This public method is a caller's explicit out-of-band verification assertion;
+            // its signature identifies the inviter who made that assertion to every peer.
+            let record_signed = Signed::sign(
+                rtk_labels::inventory::Reattestation {
+                    space,
+                    device,
+                    inviter: ctx.inner.device,
+                    epoch: rtk_labels::Epoch(snapshot.epoch),
+                    out_of_band_verified: true,
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: REATTEST.into(),
+                        body: rtk_codec::to_vec(&record_signed)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+}
+pub(crate) fn acknowledge(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sequence: Seq,
+    destinations: &BTreeMap<DestinationId, rtk_labels::inventory::Destination>,
+) -> Result<()> {
+    let held: EgressGrowth = ctx
+        .tx
+        .get(HOLD, space.as_bytes())?
+        .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
+    if held.sequence != sequence || held.added != *destinations {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    ctx.tx.delete(HOLD, space.as_bytes())
+}
+pub(crate) fn apply_reattestation(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: rtk_types::PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let signed: Signed<rtk_labels::inventory::Reattestation> = rtk_codec::from_slice(bytes)?;
+    let r = &signed.statement;
+    let record = crate::space::load(ctx.tx, space)?;
+    let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
+    })?;
+    if r.epoch.0 > epoch {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, r.inviter)?;
+    let storage = [space.as_bytes().as_slice(), r.device.as_bytes()].concat();
+    let mut provenance: rtk_labels::inventory::AdmissionProvenance = ctx
+        .tx
+        .get("label-admission", &storage)?
+        .ok_or(SdkError::from(Outcome::NotAdmitted))?;
+    provenance
+        .reattest(
+            signed.clone(),
+            &key,
+            record.policy.holds(sender, "invite"),
+            space,
+            r.device,
+        )
+        .map_err(error)?;
+    ctx.tx.put("label-admission", &storage, &provenance)
+}
+
+impl Endpoint {
+    /// Save the declaration to carry in a forthcoming, signed join offer. The inviter and all
+    /// receiving members enforce the approved list before the MLS Add creates new key material.
+    pub async fn prepare_join_egress(&self, declaration: EgressDeclaration) -> Result<()> {
+        self.run(move |ctx| {
+            if declaration.member != ctx.principal()?
+                || declaration.device != ctx.inner.device
+                || declaration.issued_at > ctx.now
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let signed = Signed::sign(declaration, ctx.inner.keys.signing())?;
+            SequencedDeclaration::verify(
+                signed.clone(),
+                &ctx.inner.keys.verifying_key(),
+                Seq(0),
+                None,
+            )
+            .map_err(error)?;
+            ctx.tx.put(
+                "prepared-join-egress",
+                signed.statement.space.as_bytes(),
+                &signed,
+            )
+        })
+        .await
+    }
+}
+pub(crate) fn check_join_declaration(
+    declaration: Option<&Signed<EgressDeclaration>>,
+    certificate: &rtk_proto::DeviceCertificate,
+    space: SpaceId,
+    policy: &crate::SpacePolicy,
+    now: rtk_types::Timestamp,
+) -> Result<()> {
+    let Some(declaration) = declaration else {
+        return if policy.labels.approved_destinations.is_some() {
+            Err(Outcome::NotAdmitted.into())
+        } else {
+            Ok(())
+        };
+    };
+    let d = &declaration.statement;
+    if d.member != certificate.principal
+        || d.device != certificate.device
+        || d.space != space
+        || d.policy_generation != policy.generation
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let verified =
+        SequencedDeclaration::verify(declaration.clone(), &certificate.device_key, Seq(0), None)
+            .map_err(error)?;
+    if verified.freshness(policy.generation, now)
+        != rtk_labels::inventory::DeclarationFreshness::Current
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if let Some(approved) = &policy.labels.approved_destinations {
+        verified.check_admission(approved).map_err(error)?;
+    }
+    if policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
+        && d.destinations
+            .iter()
+            .any(|d| d.placement.host_operated(&policy.labels.host_parties))
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
+}
+
+/// Consume rtk-links' existing sealed `link-created` control, authenticated by its MLS header.
+/// This records declared standing paths; it never manufactures a link or a journal receipt.
+#[cfg(feature = "gateway")]
+pub(crate) fn record_link_declaration(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: rtk_types::PrincipalId,
+    device: DeviceId,
+    bytes: &[u8],
+) -> Result<()> {
+    let declaration: rtk_links::machine::Declaration = rtk_codec::from_slice(bytes)?;
+    if declaration.space != space
+        || declaration.creator != sender
+        || declaration.device != device
+        || declaration.expiry <= declaration.created_at
+        || declaration.created_at > ctx.now
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::facts::device_key(ctx.tx, ctx.now, sender, device)?;
+    let destination = declaration
+        .gateway
+        .as_ref()
+        .map(|gateway| {
+            let placement = if gateway.declaration.independent() {
+                rtk_labels::inventory::Placement::Service {
+                    operator: gateway
+                        .declaration
+                        .operator
+                        .as_ref()
+                        .map(|s| s.parse())
+                        .transpose()
+                        .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                    infrastructure: gateway
+                        .declaration
+                        .infrastructure
+                        .as_ref()
+                        .map(|s| s.parse())
+                        .transpose()
+                        .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                }
+            } else {
+                rtk_labels::inventory::Placement::Service {
+                    operator: None,
+                    infrastructure: None,
+                }
+            };
+            let mut destination = rtk_labels::inventory::Destination {
+                id: DestinationId([0; 16]),
+                name: format!("link gateway {}", gateway.origin),
+                kind: rtk_labels::inventory::DestinationKind::Gateway,
+                placement,
+            };
+            destination.id = destination.expected_id().map_err(error)?;
+            Ok::<_, SdkError>(destination)
+        })
+        .transpose()?;
+    let record = crate::space::load(ctx.tx, space)?;
+    let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
+    if destination
+        .as_ref()
+        .is_some_and(|d| d.placement.host_operated(&host))
+    {
+        crate::space::host_export_for(&record, sender)?;
+    }
+    if record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
+        && declaration.verb == rtk_links::LinkVerb::JoinGuest
+        && !declaration.approve_on_redeem
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let path = StandingPath {
+        id: rtk_labels::ledger::ExportedObjectId::Link(declaration.link),
+        destination,
+        join: (declaration.verb == rtk_links::LinkVerb::JoinGuest).then_some(
+            rtk_labels::labels::JoinPath {
+                approve_on_redeem: declaration.approve_on_redeem,
+                expires_at: declaration.expiry,
+            },
+        ),
+        expires: declaration.expiry,
+        revoked: false,
+        description: format!("link {} reaches a host-operated gateway", declaration.link),
+    };
+    let object = rtk_codec::to_vec(&path.id)?;
+    let storage = [space.as_bytes().as_slice(), object.as_slice()].concat();
+    if let Some(old) = ctx
+        .tx
+        .get::<StandingPath>("standing-plaintext-path", &storage)?
+    {
+        return if old == path {
+            Ok(())
+        } else {
+            Err(Outcome::PolicyDenied.into())
+        };
+    }
+    ctx.tx.put("standing-plaintext-path", &storage, &path)
+}

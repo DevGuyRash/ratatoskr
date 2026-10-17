@@ -541,6 +541,21 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
             outcome,
         )?;
     }
+    if log.record_acked
+        && let (Some(record), Some(intent)) = (&log.record, &log.disclosure)
+    {
+        let event = rtk_proto::AttemptEvent::new(
+            record.clone(),
+            Some(intent.clone()),
+            log.approvals.clone(),
+        )?;
+        crate::label_state::record_event(ctx, log.space, &EvidenceEvent::Attempt(Box::new(event)))?;
+    }
+    if log.outcome_acked
+        && let Some(outcome) = &log.outcome
+    {
+        crate::label_state::record_event(ctx, log.space, &EvidenceEvent::Outcome(outcome.clone()))?;
+    }
     ctx.next_generation()?;
     Ok(())
 }
@@ -1452,7 +1467,8 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let mut storage = log_key(space, record.statement.request_id);
     storage.extend_from_slice(record.statement.attempt_id.as_bytes());
     storage.extend_from_slice(&record.statement.time.as_millis().to_be_bytes());
-    ctx.tx.put(kind::RECONCILIATION, &storage, &record)
+    ctx.tx.put(kind::RECONCILIATION, &storage, &record)?;
+    crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record))
 }
 
 /// Record an executor's sealed attempt copy, keyed by its effect.
@@ -1492,7 +1508,17 @@ pub(crate) fn receive_attempt_copy(
     attempt.verify(&crate::facts::device_key(
         ctx.tx, ctx.now, principal, sender,
     )?)?;
-    record_attempt(ctx, kind::ATTEMPT_COPY, attempt)
+    record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
+    if let Some(id) = record.disclosure_ref {
+        let storage = [space.as_bytes().as_slice(), id.as_bytes()].concat();
+        if let Some(intent) = ctx
+            .tx
+            .get::<Signed<DisclosureIntent>>("disclosure-intent", &storage)?
+        {
+            record_disclosure(ctx, &intent)?;
+        }
+    }
+    Ok(())
 }
 
 /// After a restore (§4.6 rules 97–98): every effect this endpoint touched with no recorded
@@ -1755,7 +1781,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 persist_log(ctx, &mut saved)?;
                 crate::approval::consume(ctx.tx, &approvals, space, request)?;
                 if let Some(intent) = &saved.disclosure {
-                    record_disclosure(ctx.tx, intent)?;
+                    record_disclosure(ctx, intent)?;
                 }
                 Ok(saved.revision)
             })
@@ -2211,10 +2237,8 @@ fn same_disclosure(
         _ => false,
     }
 }
-pub(crate) fn record_disclosure(
-    tx: &crate::store::Tx<'_>,
-    signed: &Signed<DisclosureIntent>,
-) -> Result<()> {
+pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>) -> Result<()> {
+    let tx = ctx.tx;
     let d = &signed.statement;
     let key = [d.space.as_bytes().to_vec(), d.ledger_id.as_bytes().to_vec()].concat();
     if let Some(old) = tx.get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?
@@ -2222,7 +2246,31 @@ pub(crate) fn record_disclosure(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    tx.put("disclosure-intent", &key, signed)
+    tx.put("disclosure-intent", &key, signed)?;
+    let attempt: Option<Signed<AttemptRecord>> = tx.get(
+        crate::evidence::ATTEMPT,
+        &crate::evidence::outcome_key(d.space, d.attempt_id),
+    )?;
+    let attempt = match attempt {
+        Some(attempt) => Some(attempt),
+        None => tx
+            .scan::<Signed<AttemptRecord>>(kind::ATTEMPT_COPY, &[])?
+            .into_iter()
+            .map(|(_, a)| a)
+            .find(|a| a.statement.attempt_id == d.attempt_id && a.statement.executor == d.actor),
+    };
+    if let Some(attempt) = attempt {
+        crate::label_state::record_event(
+            ctx,
+            d.space,
+            &EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
+                attempt,
+                Some(signed.clone()),
+                Default::default(),
+            )?)),
+        )?;
+    }
+    Ok(())
 }
 /// Endpoint-declared evidence is never presented as a broker observation. A missing or
 /// unknown outcome is a possible exposure; the intent is retained across burn and retries.
@@ -2280,5 +2328,5 @@ pub(crate) fn receive_disclosure(
         sender,
         intent.statement.actor,
     )?)?;
-    record_disclosure(ctx.tx, &intent)
+    record_disclosure(ctx, &intent)
 }

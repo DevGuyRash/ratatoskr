@@ -64,6 +64,7 @@ pub struct CreationOptions {
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
+    pub labels: Option<rtk_labels::labels::SpaceLabelPolicy>,
     pub policy: Option<TemplatePolicy>,
     pub confidentiality: Option<rtk_types::Confidentiality>,
     pub discoverability: Option<rtk_types::Discoverability>,
@@ -84,6 +85,10 @@ struct Change {
 }
 
 fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+    policy
+        .labels
+        .validate()
+        .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     // F1's product floor cannot be weakened by editing a built-in template.
     let mut document = TemplateDocument::builtin(policy.template);
     document.signature = vec![0; 64];
@@ -386,6 +391,9 @@ impl Endpoint {
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if let Some(labels) = options.labels {
+                next.labels = labels;
+            }
             if let Some(policy) = options.policy {
                 next.policy = policy;
             }

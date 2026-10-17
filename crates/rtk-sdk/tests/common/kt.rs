@@ -36,6 +36,14 @@ impl Log {
         }
     }
     pub fn record(&mut self, certificate: DeviceCertificate, now: Timestamp) -> KtProof {
+        self.record_with_attributes(certificate, Vec::new(), now)
+    }
+    pub fn record_with_attributes(
+        &mut self,
+        certificate: DeviceCertificate,
+        attributes: Vec<rtk_kt::KtAttribute>,
+        now: Timestamp,
+    ) -> KtProof {
         let principal = certificate.principal;
         let devices = self.devices.entry(principal).or_default();
         if !devices.contains(&certificate) {
@@ -50,7 +58,7 @@ impl Log {
                     custodian_keys: Vec::new(),
                     credentials: Vec::new(),
                     controller_set: None,
-                    attributes: Vec::new(),
+                    attributes,
                 },
                 now,
             )

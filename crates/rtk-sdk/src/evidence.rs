@@ -304,6 +304,7 @@ fn apply_event(
     event: EvidenceEvent,
     position: rtk_types::Seq,
 ) -> Result<()> {
+    crate::label_state::record_event(ctx, space, &event)?;
     match event {
         EvidenceEvent::Attempt(event) => {
             let record = event.record();
@@ -318,7 +319,7 @@ fn apply_event(
             }
             if let Some(intent) = event.disclosure() {
                 intent.verify(&historical_key(ctx, record.statement.executor)?)?;
-                crate::effect::record_disclosure(ctx.tx, intent)?;
+                crate::effect::record_disclosure(ctx, intent)?;
             }
             crate::effect::record_attempt(ctx, ATTEMPT, record)?;
             ctx.tx.put(

@@ -13,6 +13,8 @@ const RECORD: &str = "gateway-inventory";
 pub struct GatewayInventory {
     pub declaration: Signed<EgressDeclaration>,
     pub host_parties: BTreeSet<OperatingParty>,
+    #[serde(default)]
+    pub org_attestation: Option<Signed<rtk_labels::inventory::OrgEgressAttestation>>,
 }
 impl Statement for GatewayInventory {
     fn statement_class(&self) -> StatementClass {
@@ -104,8 +106,10 @@ impl Endpoint {
                 },
                 ctx.inner.keys.signing(),
             )?;
+            crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
                 GatewayInventory {
+                    org_attestation: None,
                     declaration,
                     host_parties: old
                         .map(|inventory| inventory.statement.host_parties)
@@ -141,6 +145,9 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
+            let mut host = record.policy.labels.host_parties.clone();
+            host.extend(host_parties.iter().cloned());
+            if destinations.iter().any(|d|d.placement.host_operated(&host)) { crate::space::host_export_gate(ctx,&record)?; }
             if host_parties.len() > 16 {
                 return Err(Outcome::Malformed.into());
             }
@@ -166,8 +173,9 @@ impl Endpoint {
             SequencedDeclaration::verify(
                 declaration.clone(), &ctx.inner.keys.verifying_key(), Seq(0), None,
             ).map_err(|e| SdkError::from(e.outcome()))?;
+            crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
-                GatewayInventory { declaration, host_parties }, ctx.inner.keys.signing(),
+                GatewayInventory { declaration, host_parties, org_attestation: None }, ctx.inner.keys.signing(),
             )?;
             crate::outbox::queue(ctx, Compose::new(
                 space,
@@ -217,6 +225,44 @@ pub(crate) fn apply(
     signed.verify(&key)?;
     SequencedDeclaration::verify(value.declaration.clone(), &key, seq, None)
         .map_err(|e| SdkError::from(e.outcome()))?;
+    let record = crate::space::load(ctx.tx, space)?;
+    let mut host = record.policy.labels.host_parties.clone();
+    host.extend(value.host_parties.iter().cloned());
+    if d.destinations
+        .iter()
+        .any(|d| d.placement.host_operated(&host))
+    {
+        crate::space::host_export_for(&record, sender)?;
+    }
+    crate::egress::check_publication(ctx, space, &value.declaration)?;
+    crate::egress::applied(ctx, space, seq, &value.declaration)?;
+    let attestation_key = [space.as_bytes().as_slice(), d.device.as_bytes()].concat();
+    if let Some(attestation) = &value.org_attestation {
+        let org = crate::facts::load(ctx.tx, sender)?
+            .ok_or(SdkError::from(Outcome::NotAdmitted))?
+            .credential
+            .statement
+            .org;
+        let posture = crate::posture::current(ctx.tx, d.device, ctx.now)?
+            .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
+        SequencedDeclaration::verify(
+            value.declaration.clone(),
+            &key,
+            seq,
+            Some((
+                attestation,
+                &ctx.inner.trust.root(org)?.key(),
+                posture.declaration.enforcement,
+                attestation.statement.org_managed_policy,
+                &org,
+            )),
+        )
+        .map_err(|e| SdkError::from(e.outcome()))?;
+        ctx.tx
+            .put("egress-org-attestation", &attestation_key, attestation)?;
+    } else {
+        ctx.tx.delete("egress-org-attestation", &attestation_key)?;
+    }
     ctx.tx.put(
         "egress-sequenced",
         &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),

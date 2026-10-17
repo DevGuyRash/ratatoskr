@@ -8,6 +8,125 @@ use rtk_types::{ConfidentialityLabel, HasOutcome, OperatingParty, Outcome};
 use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_cannot_raise_a_label_by_omitting_a_previously_declared_host_path() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7609, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.close().await;
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(1, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .apply_kt_checkpoint(alice.facts.kt[0].checkpoint.clone(), vec![])
+        .await
+        .unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().label,
+        ConfidentialityLabel::HostConfidential
+    );
+    let mut statement = rtk_kt::OperatorStatement {
+        operator: "broker operator".into(),
+        jurisdiction: "test jurisdiction".into(),
+        independence: Default::default(),
+        client_ip_retention: "none".into(),
+        session_log_retention: "none".into(),
+        audit_log_retention: "30 days".into(),
+        delivery_record_retention: "30 days".into(),
+        link_webhook_log_retention: "30 days".into(),
+        join_request_retention: "30 days".into(),
+        call_metadata_retention: "none".into(),
+        roles: BTreeSet::from([rtk_kt::OperatorRole::Proxy]),
+        at_rest_encryption: "encrypted disk".into(),
+        backup_retention_ms: None,
+        legal_demand_policy: "published".into(),
+        transparency_report_cadence: "annual".into(),
+        gateway_configs: vec![],
+    };
+    for omit in [false, true] {
+        if omit {
+            statement.roles.clear();
+        }
+        alice
+            .endpoint
+            .record_operator_statement(
+                space,
+                rtk_kt::sign_operator_statement(statement.clone(), &pki.broker).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.label, ConfidentialityLabel::Sealed);
+        assert!(info.label_text.contains("host operates credential proxy"));
+        assert!(
+            alice
+                .endpoint
+                .space_inventories(space)
+                .await
+                .unwrap()
+                .operator_statements
+                .iter()
+                .any(|statement| statement.contains("unlogged")),
+            "a signature is not release-log inclusion"
+        );
+    }
+    let mut destination = rtk_labels::inventory::Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "declared host proxy".into(),
+        kind: rtk_labels::inventory::DestinationKind::CredentialProxy,
+        placement: rtk_labels::inventory::Placement::Service {
+            operator: Some("broker operator".parse().unwrap()),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let declaration = rtk_labels::inventory::EgressDeclaration {
+        space,
+        member: alice.principal,
+        device: alice.device,
+        policy_generation: alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation,
+        issued_at: alice.endpoint.now(),
+        refresh_interval: rtk_types::DurationMs::from_days(1),
+        destinations: vec![destination],
+        persists_plaintext_to_disk: false,
+        user_backup: false,
+        backup_includes_custodian_keys: false,
+        unmediated_paths: vec![],
+        unknown_paths: vec![],
+    };
+    assert_eq!(
+        alice
+            .endpoint
+            .publish_egress_declaration(declaration, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "a broker-declared host party cannot evade the sequenced host-export gate"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
@@ -95,6 +214,19 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         destination.id = destination.expected_id().unwrap();
         destinations.push(destination);
     }
+    let grant = alice
+        .endpoint
+        .publish_authority(
+            inventory_space,
+            alice.principal,
+            AuthorityRules {
+                host_exports: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(grant, WAIT).await.unwrap();
     let inventory = alice
         .endpoint
         .publish_gateway_inventory(
@@ -123,6 +255,53 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
             "missing {recipient}"
         );
     }
+    let removed = alice
+        .endpoint
+        .publish_gateway_inventory(inventory_space, Vec::new(), BTreeSet::new())
+        .await
+        .unwrap();
+    client.wait_accepted(removed, WAIT).await.unwrap();
+    let disabled = alice
+        .endpoint
+        .publish_authority(inventory_space, alice.principal, AuthorityRules::default())
+        .await
+        .unwrap();
+    client.wait_accepted(disabled, WAIT).await.unwrap();
+    let waiting = alice.endpoint.space_info(inventory_space).await.unwrap();
+    if waiting.epoch == inventory_info.epoch {
+        assert_eq!(
+            waiting.label,
+            ConfidentialityLabel::Sealed,
+            "a stronger label waits for the MLS epoch"
+        );
+        let preflight = alice
+            .endpoint
+            .evaluate_preflight(
+                inventory_space,
+                rtk_policy::OperationRequest::new(
+                    "send",
+                    rtk_codec::to_vec(&"new content").unwrap(),
+                ),
+                rtk_explain::preflight::ActionKind::Send(
+                    rtk_wake::WakeRequest::new(rtk_types::WakeLevel::None, []).unwrap(),
+                ),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preflight.labels.decision.label,
+            ConfidentialityLabel::Sealed,
+            "preflight uses the same epoch barrier"
+        );
+    }
+    common::eventually(&alice.endpoint, || async {
+        let current = alice.endpoint.space_info(inventory_space).await.unwrap();
+        current.epoch > inventory_info.epoch
+            && current.label == ConfidentialityLabel::HostConfidential
+    })
+    .await;
     let team = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)

@@ -196,6 +196,16 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
+    pub fn kt_with_attributes(
+        &self,
+        certificate: rtk_proto::DeviceCertificate,
+        attributes: Vec<rtk_kt::KtAttribute>,
+    ) -> rtk_sdk::KtProof {
+        self.kt_log
+            .lock()
+            .unwrap()
+            .record_with_attributes(certificate, attributes, self.now())
+    }
 
     /// Fresh authority feed heads, as the broker would serve them.
     pub fn feeds(&self, position: u64) -> Signed<AuthorityFeeds> {
