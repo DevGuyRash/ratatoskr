@@ -1446,25 +1446,24 @@ async fn busy_time_burn(env: Env) {
         reads += 1;
     }
     assert!(reads > 1);
-    let response = owner
-        .call_frame(Frame {
-            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-            op: "burn.sync".into(),
-            corr: 900,
-            body: rtk_codec::to_vec(
-                &Signed::sign(
-                    rtk_broker::burn_feed::Query {
-                        space,
-                        after: 0,
-                        nonce: [35; 32],
-                    },
-                    &id.key,
-                )
-                .unwrap(),
+    let frame = owner.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "burn.sync".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(
+            &Signed::sign(
+                rtk_broker::burn_feed::Query {
+                    space,
+                    after: 0,
+                    nonce: [35; 32],
+                },
+                &id.key,
             )
             .unwrap(),
-        })
-        .await;
+        )
+        .unwrap(),
+    });
+    let response = owner.call_frame(frame).await;
     let signed: Signed<rtk_broker::burn_feed::Page> =
         rtk_codec::from_slice(&response.body).unwrap();
     let page = signed.verify(&broker.key).unwrap();
@@ -2070,6 +2069,10 @@ async fn retention_scans_only_when_the_next_deadline_is_due() {
     items(&mut owner, 2, WAIT).await;
     owner.close().await;
     let https = Https::new(broker.addr, &env.ca);
+    let before = env
+        .journal_head(Db::Authority, rtk_proto::Scope::Space(timed))
+        .await
+        .position;
     rtk_testkit::with_paused_time(async {
         // Drain startup and handoff reads before measuring maintenance alone.
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -2098,13 +2101,22 @@ async fn retention_scans_only_when_the_next_deadline_is_due() {
                 .journal_head(Db::Authority, rtk_proto::Scope::Space(timed))
                 .await
                 .position
-                < 2
+                <= before
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
+        // The journal append precedes primary application and the end-of-log read. A
+        // public actor request is an ordering barrier after the complete retention tick.
+        assert_eq!(
+            broker
+                .running
+                .delivery_outcome(accepted.annotation.statement.message_ref(), id.device)
+                .await,
+            Some(rtk_retention::copy::CopyState::Burned)
+        );
         assert_eq!(
             primary.take_reads(),
             vec![
@@ -2172,11 +2184,16 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
                 200
             );
         }
-        assert_eq!(
-            broker.running.tasks(),
-            baseline,
-            "the dormant actor has stopped despite its pending burn"
-        );
+        // The final HTTPS response can arrive before its connection task exits. Wait
+        // for cleanup with time still frozen, without sending any request to the space.
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while broker.running.tasks() > baseline {
+            assert!(
+                std::time::Instant::now() < wall_deadline,
+                "the dormant actor has not stopped despite its pending burn"
+            );
+            tokio::task::yield_now().await;
+        }
         assert_eq!(env.journal_head(Db::Authority, before.scope).await, before);
         clock.advance(DurationMs::from_secs(298));
         tokio::time::advance(std::time::Duration::from_secs(298)).await;
