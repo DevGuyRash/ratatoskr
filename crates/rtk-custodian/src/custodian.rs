@@ -221,21 +221,21 @@ impl Custodian {
         let custodian = Self { inner };
         if restored && !halted {
             // The database is older than the key store's counter: it was restored from an
-            // earlier state. Every partitioned slice held here may already be spent, and so may
-            // one received again since from a message the restored state predates: both are
-            // discarded, the second when it is accepted under the durable mark this sets. Every
-            // passport, reservation preflight and sequenced winner held here may already have
-            // been used: their cells end, and the count commands of a new epoch match no winner
-            // proved before, so a new execution spends new allowance. An E3 effect admitted and
-            // not finished in the restored state may have been performed since: with no
-            // authoritative evidence that it was not, it is `outcome-unknown`, never resumed
-            // (§7.11, §10.3). Finished results still answer their retries, and an E2 effect
-            // keeps its idempotency key's conditional retry. Every Tier L lineage's comparisons
-            // end, with the durable mark this sets, including a lineage received again since
-            // from a message the restored state predates: what N_try spent, and whether a
+            // earlier state. Every partitioned slice held here may already be spent: they are
+            // discarded. Every passport, reservation preflight and sequenced winner held here may
+            // already have been used: their cells end, and the count commands of a new epoch
+            // match no winner proved before, so a new execution spends new allowance. An E3
+            // effect admitted and not finished in the restored state may have been performed
+            // since: with no authoritative evidence that it was not, it is `outcome-unknown`,
+            // never resumed (§7.11, §10.3). Finished results still answer their retries, and an
+            // E2 effect keeps its idempotency key's conditional retry. Every Tier L lineage's
+            // comparisons end, under the durable mark this sets: what N_try spent, and whether a
             // comparison found the value, is unknown, and the bound holds for the lineage's
-            // lifetime (§7.11 Tier L, bounds table, register rollback). A later restore of any
-            // earlier state is detected again. An ordinary restart changes none of this.
+            // lifetime (§7.11 Tier L, bounds table). The fingerprint register is stale, rolled
+            // back below its anchored head: under the same mark nothing is registered, received,
+            // activated or minted against it again (§7.11, the fingerprint register), since this
+            // build recovers no authoritative history. A later restore of any earlier state is
+            // detected again. An ordinary restart changes none of this.
             tracing::warn!("custodian restored from an earlier state: discarding its slices");
             let now = custodian.now();
             let me = custodian.inner.keys.custodian_id();
@@ -282,6 +282,21 @@ impl Custodian {
             Box::pin(custodian.recover_issued()).await?;
         }
         Ok(custodian)
+    }
+
+    /// §7.11 (the fingerprint register): a register rolled back below its anchored head is
+    /// detected, and the custodian halts rather than minting against it. Every registration,
+    /// receipt, activation and mint first checks the durable restore mark; this build recovers
+    /// no authoritative history, so once set they stay refused, with the outcome a halted
+    /// custodian gives (`policy-denied`).
+    pub(crate) fn register_current(state: &crate::state::State) -> Result<()> {
+        if state.meta.restored_at.is_some() {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "restored custodian: its fingerprint register is stale",
+            ));
+        }
+        Ok(())
     }
 
     /// Finish local acceptance of a sealed issuer result after a crash. The issuance book

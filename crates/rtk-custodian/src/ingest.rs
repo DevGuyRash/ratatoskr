@@ -489,6 +489,7 @@ impl Custodian {
         let lineage = self
             .transact_v(
                 |state, _| {
+                    Self::register_current(state)?;
                     Ok(vec![(
                         state
                             .registry
@@ -715,6 +716,7 @@ impl Custodian {
         let result = self
             .transact_v(
                 |state, verifier| {
+                    Self::register_current(state)?;
                     Ok(vec![(
                         state.registry.registration_command(
                             &registration,

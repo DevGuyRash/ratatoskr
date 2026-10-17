@@ -973,8 +973,8 @@ impl Custodian {
                         "restored custodian: leakage ledger unverifiable",
                     ))
                 } else if comparisons_closed && admitted.candidate_comparisons() > 0 {
-                    // A lineage received again after a detected restore holds a fresh count,
-                    // but its comparisons ended with the restore.
+                    // After a detected restore the restored count admits comparisons that may
+                    // already have been made: they ended with the restore.
                     Err(rtk_secrets::Error::new(
                         Outcome::BoundViolated {
                             parameter: rtk_types::Param::NTry,
@@ -2058,9 +2058,8 @@ fn released_projection(
 }
 
 /// Whether a Tier L lineage's comparisons ended: a release matched, or this custodian detected
-/// a restore, after which what N_try spent is unknown for every lineage, including one received
-/// again since (§7.11 Tier L; the bounds table's N_try per lineage lifetime; §7.11 register
-/// rollback). The restore's mark is durable and never cleared.
+/// a restore, after which what N_try spent is unknown for every lineage (§7.11 Tier L; the
+/// bounds table's N_try per lineage lifetime). The restore's mark is durable and never cleared.
 pub(crate) fn comparisons_ended(txn: &Txn<'_>, lineage: rtk_types::LineageId) -> bool {
     let restored = txn.meta().restored_at.is_some();
     txn.registry()

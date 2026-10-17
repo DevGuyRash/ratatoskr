@@ -2491,14 +2491,16 @@ async fn a_detected_restore_ends_tier_l_comparisons() {
     assert_eq!(fake.seen().len(), 2);
 }
 
-/// B2 (§7.11 Tier L; bounds table: N_try per lineage lifetime; §7.11: a register rolled back
-/// below its anchored head is detected): a detected restore ends the comparisons of every Tier L
-/// lineage, including one the restored state predates. The snapshot is taken before the
-/// lineage is registered, and a match then ends its comparisons. After the restore its original
-/// sealed message, accepted again without a new ceremony, registers the lineage afresh, but its
-/// next use is refused `bound-violated: N_try` before the destination sees it.
+/// B2 and R7-B3 (§7.11, the fingerprint register: a register state rolled back below the
+/// anchored head is detected, and the custodian halts rather than minting against a stale
+/// register): after a detected restore nothing is registered against the restored register. The
+/// snapshot is taken before a Tier L lineage is registered, and a match then ends its
+/// comparisons. After the restore its original sealed message is refused `policy-denied` at the
+/// registration boundary, so the lineage is not registered afresh with a new count and its
+/// handle stays unknown (`not-found`); a fresh ingestion by the same creator is refused
+/// `policy-denied` too. The destination sees nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lineage_received_again_after_a_restore_compares_nothing() {
+async fn a_restored_custodian_registers_nothing_again() {
     let env = Env::new();
     let ca = rtk_testkit::TestCa::new();
     let fake = reflecting(&ca).await;
@@ -2520,44 +2522,82 @@ async fn a_lineage_received_again_after_a_restore_compares_nothing() {
         slices: Vec::new(),
     };
     let payload = import_payload(&custodian, &creator, &p, b"4271", env.now()).await;
-    let accept = |custodian: Custodian| {
-        let (payload, facts) = (
-            payload.clone(),
-            creator.facts(rtk_proto::IngestOrigin::Import),
-        );
-        async move { custodian.accept(payload, facts).await.map(|_| custodian) }
-    };
-    let custodian = accept(custodian).await.unwrap();
-    let facts = grant(&creator, &p, &clause, env.now());
-    let request = |custodian: Custodian, path: &'static str| {
-        let (env, p, clause, facts, origin) = (&env, &p, &clause, &facts, fake.origin.clone());
-        async move { one_request(env, &custodian, p, clause, facts, &origin, path).await }
-    };
+    let facts = || creator.facts(rtk_proto::IngestOrigin::Import);
+    custodian.accept(payload.clone(), facts()).await.unwrap();
+    let grant = grant(&creator, &p, &clause, env.now());
     assert_eq!(
-        request(custodian, "/resource?c=4271").await,
+        one_request(
+            &env,
+            &custodian,
+            &p,
+            &clause,
+            &grant,
+            &fake.origin,
+            "/resource?c=4271"
+        )
+        .await,
         (200, p.handle.to_string().into_bytes())
     );
+    drop(custodian);
     env.restore(&before_registration).await;
-    let custodian = accept(open().await)
-        .await
-        .expect("the original message registers the lineage again");
+    let custodian = open().await;
     assert_eq!(
-        request(custodian, "/resource?c=1000").await,
-        (403, n_try_refusal().into_bytes())
+        custodian
+            .accept(payload, facts())
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    let cell = Cell::register(&custodian, env.now()).await;
+    let answer = custodian
+        .use_secret(cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &params(&[]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await;
+    assert_eq!(refusal(&answer), Outcome::NotFound);
+    let (fresh, _) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    let request = creator.request(
+        &fresh,
+        rtk_proto::IngestOrigin::Import,
+        custodian.identity().custodian_key,
+        4,
+        env.now(),
+    );
+    let ingested = custodian
+        .put(
+            &creator.context(),
+            request,
+            zeroize::Zeroizing::new(b"8352".to_vec()),
+        )
+        .await;
+    assert!(
+        matches!(
+            ingested,
+            rtk_custodian::protocol::IngestAnswer::Refused(Outcome::PolicyDenied)
+        ),
+        "{ingested:?}"
     );
     assert_eq!(fake.seen().len(), 1);
 }
 
-/// Round 7b (§7.11: restoration cannot re-spend, and a custodian that detects its own
-/// restoration discards every partitioned slice it holds; a register rolled back below its
-/// anchored head is detected, and nothing is minted against it): a counted budget received again
-/// after a detected restore spends nothing. The snapshot is taken before the handle is
-/// registered, and its two uses then reach the destination; a third is refused. After the
-/// restore, the original sealed message, accepted again without a new ceremony, registers the
-/// handle afresh, but its next use is refused `secret-budget-exhausted` before the destination
-/// sees it, after an ordinary restart too.
+/// Round 7b and R7-B3 (§7.11: restoration cannot re-spend, and a custodian that detects its
+/// own restoration discards every partitioned slice it holds; the §7.11 use flow refuses a slice
+/// with no use left `secret-budget-exhausted`; the register halt): a counted budget spends
+/// nothing more after a detected restore. The snapshot is taken after the handle is registered
+/// and before its two uses reach the destination. After the restore its next use is refused
+/// `secret-budget-exhausted`; its original sealed message, which would register its version
+/// again, is refused `policy-denied` at the registration boundary; and the next use, after an
+/// ordinary restart too, is still refused `secret-budget-exhausted` before the destination sees
+/// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_count_received_again_after_a_restore_spends_nothing() {
+async fn a_restored_count_spends_nothing() {
     let env = Env::new();
     let ca = rtk_testkit::TestCa::new();
     let fake = Fake::start(&ca, |_| {
@@ -2573,8 +2613,6 @@ async fn a_count_received_again_after_a_restore_spends_nothing() {
         config.reviewed_adapters.insert(reviewed("acme-http"));
         Custodian::open(config).await.unwrap()
     };
-    drop(open().await);
-    let before_registration = env.snapshot().await;
     let custodian = open().await;
     let creator = Creator::new(1);
     let mut clause = bound(
@@ -2597,13 +2635,10 @@ async fn a_count_received_again_after_a_restore_spends_nothing() {
     // An issuer-shaped bearer key, far above Tier L: only the count limits its uses.
     let key = format!("acme_{}", data_encoding::HEXLOWER.encode(&random16()));
     let payload = import_payload(&custodian, &creator, &p, key.as_bytes(), env.now()).await;
-    let accept = |custodian: Custodian| {
-        let (payload, facts) = (
-            payload.clone(),
-            creator.facts(rtk_proto::IngestOrigin::Import),
-        );
-        async move { custodian.accept(payload, facts).await.map(|_| custodian) }
-    };
+    let facts = || creator.facts(rtk_proto::IngestOrigin::Import);
+    custodian.accept(payload.clone(), facts()).await.unwrap();
+    drop(custodian);
+    let registered = env.snapshot().await;
     let get = |custodian: Custodian| {
         let (env, creator, p, clause) = (&env, &creator, &p, &clause);
         async move {
@@ -2621,8 +2656,7 @@ async fn a_count_received_again_after_a_restore_spends_nothing() {
             (custodian, answer)
         }
     };
-    let custodian = accept(custodian).await.unwrap();
-    let (custodian, first) = get(custodian).await;
+    let (custodian, first) = get(open().await).await;
     done(&first);
     let (custodian, second) = get(custodian).await;
     done(&second);
@@ -2630,10 +2664,17 @@ async fn a_count_received_again_after_a_restore_spends_nothing() {
     assert_eq!(refusal(&third), Outcome::SecretBudgetExhausted);
     assert_eq!(fake.seen().len(), 2);
     drop(custodian);
-    env.restore(&before_registration).await;
-    let custodian = accept(open().await)
-        .await
-        .expect("the original message registers the handle again");
+    env.restore(&registered).await;
+    let (custodian, restored) = get(open().await).await;
+    assert_eq!(refusal(&restored), Outcome::SecretBudgetExhausted);
+    assert_eq!(
+        custodian
+            .accept(payload, facts())
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
     let (custodian, again) = get(custodian).await;
     assert_eq!(refusal(&again), Outcome::SecretBudgetExhausted);
     drop(custodian);
