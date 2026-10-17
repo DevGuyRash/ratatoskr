@@ -776,6 +776,8 @@ async fn a_lagging_joiner_can_accept_the_inviters_label_history() {
     let alice = Member::enroll(&pki, 10902, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 10903, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
+    // Postures precede both clocks; only the inviter's later history is ahead of the joiner.
+    clock.advance(DurationMs::from_secs(60));
     let space = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
