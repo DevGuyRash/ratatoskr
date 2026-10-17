@@ -2159,6 +2159,19 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
     let baseline = broker.running.tasks();
     let id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let phantom = rtk_types::SpaceId::from_bytes(random16());
+    assert_eq!(
+        refused(
+            &owner
+                .call(&rtk_proto::CursorRead {
+                    space: phantom,
+                    after: Seq(0),
+                    max: 1,
+                })
+                .await
+        ),
+        Outcome::NotFound
+    );
     let space = create_space(&mut owner).await;
     let header = altered_header(&id, space, &Spec::text(), b"dormant ciphertext", |h| {
         h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
@@ -2193,6 +2206,15 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
                 std::time::Instant::now() < wall_deadline,
                 "the dormant actor has not stopped despite its pending burn"
             );
+            tokio::task::yield_now().await;
+        }
+        // A phantom's initial scan marker is not a pending retention deadline. If it
+        // were registered, the zero-delay wake would recreate its actor after this tick.
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert_eq!(https.request("GET", "/r", Vec::new(), &[]).await.status, 200);
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while broker.running.tasks() > baseline {
+            assert!(std::time::Instant::now() < wall_deadline, "an unknown-space probe was woken as retention work");
             tokio::task::yield_now().await;
         }
         assert_eq!(env.journal_head(Db::Authority, before.scope).await, before);

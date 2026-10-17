@@ -714,7 +714,8 @@ where
     }
 
     async fn stop(&mut self) {
-        if !self.deposed
+        if self.exists()
+            && !self.deposed
             && let Some(at) = self.retention_next
         {
             self.shared
