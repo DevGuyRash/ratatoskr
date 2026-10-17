@@ -332,6 +332,40 @@ impl Custodian {
     }
 }
 
+/// Characters a placeholder is spelled with: lowercase letters and digits.
+const PLACEHOLDER_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+/// A placeholder's length: with at least ten usable characters, over 128 random bits.
+const PLACEHOLDER_LEN: usize = 40;
+
+/// A session's placeholder: random, and spelled without the first character of any encoding of
+/// the value or of a component of it, so that none of them can occur in it, however short the
+/// value. A request carrying the value is refused, and the placeholder rides in each of the
+/// tool's credential requests. Only a value whose encodings begin with all but nine of the
+/// letters and digits leaves too few characters, and opens no session.
+fn placeholder(custodian: &Custodian, scrubber: &crate::scrub::Scrubber) -> Result<String> {
+    let excluded: std::collections::BTreeSet<u8> = scrubber.leading_bytes().collect();
+    let alphabet: Vec<u8> = PLACEHOLDER_ALPHABET
+        .iter()
+        .copied()
+        .filter(|b| !excluded.contains(b))
+        .collect();
+    if alphabet.len() < 10 {
+        return Err(Error::denied("no placeholder distinct from the value"));
+    }
+    // Rejection sampling keeps every character uniform over the alphabet.
+    let limit = 256 - 256 % alphabet.len();
+    let mut placeholder = String::with_capacity(PLACEHOLDER_LEN);
+    while placeholder.len() < PLACEHOLDER_LEN {
+        for byte in custodian.random::<32>() {
+            let byte = usize::from(byte);
+            if byte < limit && placeholder.len() < PLACEHOLDER_LEN {
+                placeholder.push(char::from(alphabet[byte % alphabet.len()]));
+            }
+        }
+    }
+    Ok(placeholder)
+}
+
 /// A custodian-owned proxy session. Dropping `serve` cancels its JoinSet and closes all client
 /// connections. The caller owns the task running `serve` and its shutdown future.
 pub struct EgressProxy {
@@ -502,17 +536,7 @@ impl EgressProxy {
             .await?;
         let kind = record.bundle.policy.evidence.kind;
         let output_scrubber = credential_scrubber(&value, kind, route)?;
-        // The tool's requests carry the placeholder, and a request carrying the value is
-        // refused: no part of the placeholder's spelling carries it. It is random throughout,
-        // so a short value never collides with a fixed part of it.
-        let placeholder = (0..64)
-            .map(|_| {
-                data_encoding::BASE32_NOPAD
-                    .encode(&custodian.random::<20>())
-                    .to_ascii_lowercase()
-            })
-            .find(|placeholder| !output_scrubber.found(placeholder.as_bytes()))
-            .ok_or_else(|| Error::denied("no placeholder distinct from the value"))?;
+        let placeholder = placeholder(&custodian, &output_scrubber)?;
         let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {
             address: listener

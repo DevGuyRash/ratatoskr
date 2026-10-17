@@ -280,13 +280,13 @@ async fn run_secret(backend: common::Backend) {
             .find_map(|line| line.strip_prefix("CREDENTIAL="))
             .map(str::to_owned)
     };
-    // The custodian's proxy mints the placeholder random throughout: lowercase base32 of 20
-    // random bytes, with no fixed part a short value could fall into.
+    // The custodian's proxy mints the placeholder random throughout: forty lowercase letters
+    // and digits, with no fixed part a short value could fall into.
     let minted = |placeholder: &str| {
-        placeholder.len() == 32
+        placeholder.len() == 40
             && placeholder
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     };
     let first = placeholder(&run.output).expect("the tool's environment holds a placeholder");
     assert!(minted(&first), "placeholder: {first}");

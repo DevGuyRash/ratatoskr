@@ -136,6 +136,21 @@ impl Scrubber {
             .dedup_by(|a, b| a.hex == b.hex && a.bytes.as_slice() == b.bytes.as_slice());
     }
 
+    /// The first byte of each encoding as it is matched written out (hexadecimal in lower
+    /// case): no encoding can start in a string without these bytes, `%` and `+`.
+    #[cfg(feature = "egress-proxy")]
+    pub(crate) fn leading_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.patterns.iter().filter_map(|pattern| {
+            pattern.bytes.first().map(|b| {
+                if pattern.hex {
+                    b.to_ascii_lowercase()
+                } else {
+                    *b
+                }
+            })
+        })
+    }
+
     /// Whether `data` holds the value, or a component, in any encoding.
     pub(crate) fn found(&self, data: &[u8]) -> bool {
         (0..data.len()).any(|i| {

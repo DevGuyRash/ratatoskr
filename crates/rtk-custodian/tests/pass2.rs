@@ -2119,6 +2119,43 @@ async fn a_response_header_named_by_the_value_never_leaves_custody() {
     session.tasks.shutdown().await;
 }
 
+/// R3 (§7.11: Tier L mediated injection names no minimum length): a one-byte value opens its
+/// session every time. The placeholder is spelled without the first character of any encoding of
+/// the value, so none of them can occur in it: for `r`, worked out by hand, neither `r`, its
+/// hexadecimal `72`, nor the base64 characters `c` (`cg==`) and `y` (`AABy`) its bits fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_byte_value_opens_every_session() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let key = Cell::register(&custodian, env.now())
+        .await
+        .key
+        .verifying_key();
+    for value in b'!'..=b'~' {
+        let (p, clause) =
+            pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+        import(&custodian, &creator, &p, &[value], env.now()).await;
+        let sessions = if value == b'r' { 128 } else { 2 };
+        for _ in 0..sessions {
+            let proxy = output_session(&custodian, p.handle, &clause.name, key, p.expires)
+                .await
+                .unwrap_or_else(|error| panic!("value {:?}: {error:?}", char::from(value)));
+            if value == b'r' {
+                let placeholder = &proxy.info().placeholder;
+                assert!(
+                    !placeholder.contains(['r', 'c', 'y']) && !placeholder.contains("72"),
+                    "{placeholder}"
+                );
+            }
+        }
+    }
+}
+
 /// §7.11 scrubbing for a structured credential: an AWS re-signing session's tool output is
 /// scanned for the secret-access key and the session token on their own (and their encodings),
 /// as the adapter scrubs its own responses, not only for the stored triple.
