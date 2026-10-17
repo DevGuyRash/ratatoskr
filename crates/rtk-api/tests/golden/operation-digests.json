@@ -647,6 +647,12 @@
     "response": "4c3da33bc8e91627704a07b8358e9e83c6914f226623b9ecdf273a1e085d9de9",
     "schema": "cli.json.notify.remove/2"
   },
+  "outbox.redrive": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "5181abef7032f66b9e802d7409d57ccc8740a09c7bf776ed882f2dcf9320f781",
+    "response": "19bd0db644b7be2b4517a62a781dafa585eddceb9d1804bcc60aa6754ada8e58",
+    "schema": "cli.json.outbox.redrive/1"
+  },
   "pair": {
     "outcomes": "a8382a1778ec5c9adb0405f9f31a2440e5bd41b3db2fe93205dd31fc9c3dee32",
     "request": "9133a8c5fd79da1603caac562e5d5f16dcb9853599fdad6a262ef8bdae2badff",
