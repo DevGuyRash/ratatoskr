@@ -1962,13 +1962,17 @@ async fn a_tier_l_failure_is_checked_with_the_reply_that_caused_it() {
     assert_eq!(fake.seen().len(), 2);
 }
 
-/// R7-B1, a socket event: toward a Tier L release an event is queued with the frame it came in.
-/// A Slack Socket Mode frame carries the value only in a top-level field the adapter drops when
-/// it builds the event it returns; the receive still returns the handle as a whole, records the
-/// echo and ends the lineage's comparisons, so the next receive is refused before Slack sees it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tier_l_socket_event_is_checked_as_its_frame_arrived() {
-    use futures::SinkExt;
+/// A Tier L socket receive under the adapter's ordinary MRA-3 class (§7.11 Tier L; §7.11
+/// scrubbing: every match is recorded): after its handshake the `platform` gateway sends
+/// `frames`, the last a clean event, with the value `2347` somewhere outside what the event
+/// returns. The receive returns the handle as a whole and records the echo, which ends the
+/// lineage's comparisons, so the next receive is refused `bound-violated: N_try` before the
+/// gateway is read again.
+async fn a_tier_l_receive_checks_every_frame(
+    platform: &str,
+    frames: Vec<tokio_tungstenite::tungstenite::Message>,
+) {
+    use futures::{SinkExt, StreamExt};
     let value = "2347";
     let env = Env::new();
     let ca = rtk_testkit::TestCa::new();
@@ -1993,7 +1997,7 @@ async fn a_tier_l_socket_event_is_checked_as_its_frame_arrived() {
     config.reviewed_adapters.insert(reviewed("bridge-platform"));
     let custodian = Custodian::open(config).await.unwrap();
     let profile = Profile {
-        platform: "slack".into(),
+        platform: platform.into(),
         account: "workspace".into(),
         gateway,
         gateway_pin: pin,
@@ -2019,16 +2023,23 @@ async fn a_tier_l_socket_event_is_checked_as_its_frame_arrived() {
             .await
             .unwrap();
         let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
-        for frame in [
-            json!({"type": "hello"}),
-            json!({"type": "events_api", "envelope_id": "env-1", "retry_reason": value,
-                "payload": {"event_id": "event-1", "event": {"text": "public"}}}),
-        ] {
+        if platform == "discord" {
+            // A long heartbeat interval: only the one sent at once is due during the test.
             ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                frame.to_string().into(),
+                json!({"op": 10, "d": {"heartbeat_interval": 120000}})
+                    .to_string()
+                    .into(),
             ))
             .await
             .unwrap();
+            let identify = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&identify.into_data()).unwrap()["op"],
+                2
+            );
+        }
+        for frame in frames {
+            ws.send(frame).await.unwrap();
         }
         done_reading.notified().await;
         let _ = ws.close(None).await;
@@ -2046,7 +2057,11 @@ async fn a_tier_l_socket_event_is_checked_as_its_frame_arrived() {
             ))
         };
         let echoed = receive().await;
-        assert_eq!(done(&echoed), policy.handle.to_string().into_bytes());
+        assert_eq!(
+            done(&echoed),
+            policy.handle.to_string().into_bytes(),
+            "{platform}"
+        );
         assert!(matches!(
             echoed.result,
             UseResult::Done {
@@ -2062,8 +2077,97 @@ async fn a_tier_l_socket_event_is_checked_as_its_frame_arrived() {
         );
         done_reading.notify_one();
     };
-    tokio::join!(server, uses);
-    assert_eq!(fake.seen().len(), 1, "one connection opened");
+    // A hang guard only.
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        tokio::join!(server, uses);
+    })
+    .await
+    .expect("the receives finish");
+    assert_eq!(
+        fake.seen().len(),
+        usize::from(platform == "slack"),
+        "one connection opened"
+    );
+}
+
+fn ws_text(value: serde_json::Value) -> tokio_tungstenite::tungstenite::Message {
+    tokio_tungstenite::tungstenite::Message::Text(value.to_string().into())
+}
+
+/// R7-B1, a socket event: toward a Tier L release an event is queued with the frame it came in.
+/// A Slack Socket Mode frame carries the value only in a top-level field the adapter drops when
+/// it builds the event it returns; the receive still returns the handle as a whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_event_is_checked_as_its_frame_arrived() {
+    a_tier_l_receive_checks_every_frame(
+        "slack",
+        vec![
+            ws_text(json!({"type": "hello"})),
+            ws_text(
+                json!({"type": "events_api", "envelope_id": "env-1", "retry_reason": "2347",
+                "payload": {"event_id": "event-1", "event": {"text": "public"}}}),
+            ),
+        ],
+    )
+    .await;
+}
+
+/// R8-B1: a frame that queues no event is held for the session's next use, which keeps it with
+/// what it returns. The value is only in such a frame, followed by a clean event: a Slack
+/// `hello`, a ping's payload, a Discord heartbeat request and acknowledgment, and a `READY`
+/// dispatch. Each receive still returns the handle as a whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_control_frame_is_checked_with_the_next_event() {
+    use tokio_tungstenite::tungstenite::Message;
+    let event = || {
+        ws_text(json!({"type": "events_api", "envelope_id": "env-1",
+            "payload": {"event_id": "event-1", "event": {"text": "public"}}}))
+    };
+    let ready = |user: &str| {
+        ws_text(json!({"op": 0, "s": 1, "t": "READY",
+            "d": {"session_id": "session-1", "user": {"username": user}}}))
+    };
+    let message = || {
+        ws_text(json!({"op": 0, "s": 2, "t": "MESSAGE_CREATE",
+            "d": {"id": "message-1", "content": "public"}}))
+    };
+    a_tier_l_receive_checks_every_frame(
+        "slack",
+        vec![
+            ws_text(json!({"type": "hello", "debug_info": {"host": "2347"}})),
+            event(),
+        ],
+    )
+    .await;
+    a_tier_l_receive_checks_every_frame(
+        "slack",
+        vec![
+            Message::Ping(b"2347".to_vec().into()),
+            ws_text(json!({"type": "hello"})),
+            event(),
+        ],
+    )
+    .await;
+    a_tier_l_receive_checks_every_frame(
+        "discord",
+        vec![
+            ws_text(json!({"op": 1, "d": null, "trace": "2347"})),
+            ws_text(json!({"op": 11, "d": null})),
+            ready("bridge"),
+            message(),
+        ],
+    )
+    .await;
+    a_tier_l_receive_checks_every_frame(
+        "discord",
+        vec![
+            ws_text(json!({"op": 11, "d": null, "trace": "2347"})),
+            ready("bridge"),
+            message(),
+        ],
+    )
+    .await;
+    a_tier_l_receive_checks_every_frame("discord", vec![ready("2347"), message()]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
