@@ -1326,8 +1326,9 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
             revocation: statement,
         }
     };
+    let mut journaled = Vec::new();
     for record in [revoked_by(&first_binding), revoked_by(&second_binding)] {
-        let _: rtk_broker::wire::IdentityReceipt = d_client
+        let receipt: rtk_broker::wire::IdentityReceipt = d_client
             .request(
                 &rtk_broker::wire::IdentitySubmit {
                     event: rtk_identity::IdentityEvent::Record(record)
@@ -1339,6 +1340,7 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
             )
             .await
             .unwrap();
+        journaled.push(receipt.receipt.statement);
     }
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
@@ -1369,9 +1371,17 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
             .iter()
             .find(|binding| binding.key() == material)
             .unwrap()
-            .revoked_at()
+            .revocation()
     };
-    assert!(revoked_here(&material).is_some());
+    // Recorded where the journal holds it: a statement journaled before it, even in the same
+    // millisecond, keeps the key's signature (§4.11).
+    assert_eq!(
+        revoked_here(&material),
+        Some(rtk_identity::JournalPoint {
+            at: journaled[0].sequenced_at,
+            position: journaled[0].position,
+        })
+    );
     assert_eq!(revoked_here(&second_material), None);
 
     // Revoked as compromised since before it signed the set change: KT records the revocation
