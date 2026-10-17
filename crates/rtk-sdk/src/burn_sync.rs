@@ -241,7 +241,15 @@ impl BrokerClient {
                         {
                             return Err(Outcome::PolicyInputStale.into());
                         }
-                        feed.finish_sync(&page.head, &ctx.inner.trust.broker, ctx.now)?;
+                        match feed.finish_sync(&page.head, &ctx.inner.trust.broker, ctx.now) {
+                            Ok(()) => {}
+                            Err(rtk_retention::Error::Contradicted(reason)) => {
+                                ctx.tx.put("burn-head-conflict", space.as_bytes(), page)?;
+                                crate::space::contradict_with(ctx, space, reason)?;
+                                return Ok(Err(Outcome::PolicyDenied));
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
                         ctx.tx
                             .delete("native-burn-anchor-floor", space.as_bytes())?;
                         ctx.tx

@@ -612,6 +612,113 @@ async fn direct_burn_replay_advances_proofless_legacy_notices_without_deleting_h
     );
 }
 
+/// A broker-signed final head cannot disagree with its signed record at the same position.
+/// Native replay must apply the same sticky fork response as the direct adapter (§7.7, §8.5).
+#[tokio::test]
+async fn native_burn_head_forks_stop_only_the_affected_space_and_survive_restart() {
+    use rtk_proto::{EntryHash, FeedHead, JournalHead, Scope, Signed};
+    use rtk_retention::feed::{BurnFeedHead, BurnFeedRecord};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 19111, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let one = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let two = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let (bad, good) = if one < two { (one, two) } else { (two, one) };
+    for (space, record_hash, final_hash) in
+        [(bad, [111; 32], [112; 32]), (good, [113; 32], [113; 32])]
+    {
+        broker.burn_sync_page(
+            space,
+            Ok(rtk_broker::burn_feed::Page {
+                query: rtk_broker::burn_feed::Query {
+                    space,
+                    after: 0,
+                    nonce: [0; 32],
+                },
+                entries: vec![
+                    Signed::sign(
+                        BurnFeedRecord {
+                            head: JournalHead {
+                                scope: Scope::Space(space),
+                                position: 1,
+                                generation: Generation(1),
+                                hash: EntryHash(record_hash),
+                            },
+                            prev_hash: EntryHash::GENESIS,
+                            notice: None,
+                            proof: None,
+                        },
+                        &pki.broker,
+                    )
+                    .unwrap(),
+                ],
+                head: Signed::sign(
+                    BurnFeedHead {
+                        space,
+                        journal: FeedHead {
+                            position: 1,
+                            hash: final_hash,
+                        },
+                        through: rtk_types::Seq(1),
+                        at: pki.now(),
+                    },
+                    &pki.broker,
+                )
+                .unwrap(),
+            }),
+        );
+    }
+    client.synchronize_burns().await.unwrap();
+    client.synchronize_burns().await.unwrap();
+    assert_eq!(broker.burn_sync_query(good).unwrap().after, 1);
+    assert_eq!(
+        alice.endpoint.space_info(bad).await.unwrap().state,
+        rtk_sdk::SpaceState::Contradicted
+    );
+    assert_eq!(
+        alice.endpoint.space_info(good).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    let bad_thread = alice.endpoint.space_info(bad).await.unwrap().main_thread;
+    assert!(
+        alice
+            .endpoint
+            .send_text(bad, bad_thread, "must remain stopped".into())
+            .await
+            .is_err()
+    );
+    let good_thread = alice.endpoint.space_info(good).await.unwrap().main_thread;
+    let sent = alice
+        .endpoint
+        .send_text(good, good_thread, "other spaces keep working".into())
+        .await
+        .unwrap();
+    client.wait_accepted(sent, WAIT).await.unwrap();
+    client.close().await;
+    alice.reopen(&pki).await;
+    assert_eq!(
+        alice.endpoint.space_info(bad).await.unwrap().state,
+        rtk_sdk::SpaceState::Contradicted
+    );
+    assert!(
+        alice
+            .endpoint
+            .send_text(bad, bad_thread, "still stopped after restart".into())
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn a_verified_burn_survives_later_withdrawal_of_the_requesters_burn_right() {
     verified_burn_after_authority_change(false).await;
