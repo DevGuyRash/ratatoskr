@@ -805,7 +805,7 @@ async fn an_unaccepted_introduction_burns_after_the_airlock_window() {
     let alice = Member::enroll(&pki, 191, PrincipalKind::Human).await;
     let erin = Member::enroll(&pki, 192, PrincipalKind::Human).await;
     let settings = rtk_types::OperationalDefaults {
-        airlock_window: DurationMs::from_days(7),
+        airlock_window: rtk_types::DurationMs::from_days(7),
         ..Default::default()
     };
     alice
