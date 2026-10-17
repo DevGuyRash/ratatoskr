@@ -2498,9 +2498,11 @@ async fn a_detected_restore_ends_tier_l_comparisons() {
 /// comparisons. After the restore its original sealed message is refused `policy-denied` at the
 /// registration boundary, so the lineage is not registered afresh with a new count and its
 /// handle stays unknown (`not-found`); a fresh ingestion by the same creator is refused
-/// `policy-denied` too. The destination sees nothing more.
+/// `policy-denied` too, and so is the activation ceremony of an import put before the snapshot.
+/// The destination sees nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_custodian_registers_nothing_again() {
+    use rtk_custodian::protocol::IngestAnswer;
     let env = Env::new();
     let ca = rtk_testkit::TestCa::new();
     let fake = reflecting(&ca).await;
@@ -2509,10 +2511,31 @@ async fn a_restored_custodian_registers_nothing_again() {
         config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
         Custodian::open(config).await.unwrap()
     };
-    drop(open().await);
-    let before_registration = env.snapshot().await;
     let custodian = open().await;
     let creator = Creator::new(1);
+    let (waiting, _) =
+        pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    let request = creator.request(
+        &waiting,
+        rtk_proto::IngestOrigin::Import,
+        custodian.identity().custodian_key,
+        4,
+        env.now(),
+    );
+    let put = custodian
+        .put(
+            &creator.context(),
+            request,
+            zeroize::Zeroizing::new(b"1609".to_vec()),
+        )
+        .await;
+    assert!(
+        matches!(put, IngestAnswer::PendingActivation { .. }),
+        "{put:?}"
+    );
+    drop(custodian);
+    let before_registration = env.snapshot().await;
+    let custodian = open().await;
     let (mut p, clause) =
         pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
     p.budget = rtk_secrets::budget::BudgetPolicy {
@@ -2578,11 +2601,22 @@ async fn a_restored_custodian_registers_nothing_again() {
         )
         .await;
     assert!(
-        matches!(
-            ingested,
-            rtk_custodian::protocol::IngestAnswer::Refused(Outcome::PolicyDenied)
-        ),
+        matches!(ingested, IngestAnswer::Refused(Outcome::PolicyDenied)),
         "{ingested:?}"
+    );
+    let device = device_key();
+    let activated = custodian
+        .activate(
+            &creator.context(),
+            waiting.handle,
+            &creator.confirm_with_grants(&device, &waiting, &[], env.now()),
+            &device.verifying_key(),
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(activated, IngestAnswer::Refused(Outcome::PolicyDenied)),
+        "{activated:?}"
     );
     assert_eq!(fake.seen().len(), 1);
 }
