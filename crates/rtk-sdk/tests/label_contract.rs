@@ -8,6 +8,78 @@ use rtk_types::{ConfidentialityLabel, HasOutcome, OperatingParty, Outcome};
 use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn known_host_identities_survive_declaration_refresh_admission_and_restart() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 7612, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let host: OperatingParty = "known broker operator".parse().unwrap();
+    let recorded = alice
+        .endpoint
+        .publish_gateway_inventory(space, Vec::new(), BTreeSet::from([host.clone()]))
+        .await
+        .unwrap();
+    a.wait_accepted(recorded, WAIT).await.unwrap();
+    let refreshed = alice
+        .endpoint
+        .refresh_egress_declaration(space)
+        .await
+        .unwrap();
+    a.wait_accepted(refreshed, WAIT).await.unwrap();
+    let mut destination = rtk_labels::inventory::Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "host credential proxy".into(),
+        kind: rtk_labels::inventory::DestinationKind::CredentialProxy,
+        placement: rtk_labels::inventory::Placement::Service {
+            operator: Some(host),
+            infrastructure: Some("proxy infrastructure".parse().unwrap()),
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .publish_gateway_inventory(space, vec![destination.clone()], BTreeSet::new())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "refreshing an unrelated member statement cannot erase a known host identity"
+    );
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let mut b = Some(b);
+    for restart in [false, true] {
+        if restart {
+            b.take().expect("one restart").close().await;
+            bob.reopen(&pki).await;
+            bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+            broker.replay_evidence(&bob.endpoint, space).await;
+            bob.endpoint.complete_resync().await.unwrap();
+        }
+        assert_eq!(
+            bob.endpoint
+                .publish_gateway_inventory(space, vec![destination.clone()], BTreeSet::new())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied,
+            "the inviter's known host identities must reach the admitted member and survive restart"
+        );
+    }
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operator_cannot_raise_a_label_by_omitting_a_previously_declared_host_path() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();

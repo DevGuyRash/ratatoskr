@@ -22,11 +22,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ADMISSION: &str = "label-admission";
+const HOST_PARTIES: &str = "label-known-host-parties";
 /// Prior label ranges and admission facts authenticated by an inviting device's signature.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelStateSnapshot {
     pub history: LabelHistory,
     pub admissions: BTreeMap<DeviceId, AdmissionProvenance>,
+    /// Host identity observations survive member declaration refresh and later admissions.
+    #[serde(default)]
+    pub host_parties: BTreeSet<rtk_types::OperatingParty>,
     #[serde(default)]
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
     #[serde(default)]
@@ -126,6 +130,11 @@ pub(crate) fn host_parties(
     let mut parties = policy.labels.host_parties.clone();
     parties.extend(
         ctx.tx
+            .get::<BTreeSet<rtk_types::OperatingParty>>(HOST_PARTIES, space.as_bytes())?
+            .unwrap_or_default(),
+    );
+    parties.extend(
+        ctx.tx
             .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", space.as_bytes())?
             .unwrap_or_default(),
     );
@@ -135,6 +144,20 @@ pub(crate) fn host_parties(
             .flat_map(|i| i.statement.host_parties.iter().cloned()),
     );
     Ok(parties)
+}
+/// A fresh declaration can remove a service, but cannot erase a known host identity (§3.4).
+pub(crate) fn retain_host_parties(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    parties: &BTreeSet<rtk_types::OperatingParty>,
+) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    let mut known = host_parties(ctx, space, &record.policy)?;
+    known.extend(parties.iter().cloned());
+    if known.len() > 4096 {
+        return Err(Outcome::Overloaded.into());
+    }
+    ctx.tx.put(HOST_PARTIES, space.as_bytes(), &known)
 }
 pub(crate) fn inputs(
     ctx: &Ctx<'_>,
@@ -276,6 +299,7 @@ pub(crate) fn history(tx: &Tx<'_>, space: SpaceId) -> Result<LabelHistory> {
         .map(|h| h.unwrap_or_default())
 }
 pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapshot> {
+    let record = space::load(ctx.tx, space)?;
     let admissions = ctx
         .tx
         .scan::<AdmissionProvenance>(ADMISSION, space.as_bytes())?
@@ -292,6 +316,7 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
     Ok(LabelStateSnapshot {
         history: ledger(ctx.tx, space)?.1,
         admissions,
+        host_parties: host_parties(ctx, space, &record.policy)?,
         paths: ctx
             .tx
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
@@ -312,6 +337,7 @@ pub(crate) fn accept_snapshot(
     snapshot: &LabelStateSnapshot,
 ) -> Result<()> {
     if snapshot.admissions.len() > 4096
+        || snapshot.host_parties.len() > 4096
         || snapshot.history.ranges().len() > 100_000
         || snapshot.declarations.len() > 4096
         || snapshot.paths.len() > 4096
@@ -320,6 +346,7 @@ pub(crate) fn accept_snapshot(
         return Err(Outcome::Overloaded.into());
     }
     let record = space::load(ctx.tx, space)?;
+    retain_host_parties(ctx, space, &snapshot.host_parties)?;
     if snapshot
         .history
         .current_position()
