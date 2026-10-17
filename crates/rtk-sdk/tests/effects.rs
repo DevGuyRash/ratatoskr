@@ -705,6 +705,48 @@ fn e3_tolerant_target(fake: &ExternalFake) -> EffectTarget {
     }
 }
 
+/// The attempts an executor knows of an effect come from its own log of the request and the
+/// copies other executors sent. A log it cannot read is a fault of its storage, not a request it
+/// never ran: the attempts it reports, and the attempt a reconciler's resolution names, are not
+/// chosen from what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_attempt_log_is_not_an_absent_one() {
+    let _serial = FAILPOINTS.lock().await;
+    let p = pair(NOTIFY_E3, 351).await;
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    // Bob's claim opened his log of the request.
+    let database = rusqlite::Connection::open(&p.bob.db).unwrap();
+    database.busy_timeout(Duration::from_secs(5)).unwrap();
+    database
+        .execute_batch(
+            "CREATE TEMP TABLE kept AS SELECT kind, key, value FROM sdk_records WHERE kind='attempt'",
+        )
+        .unwrap();
+    let damaged = database
+        .execute(
+            "UPDATE sdk_records SET value=x'ffff' WHERE kind='attempt'",
+            [],
+        )
+        .unwrap();
+    assert!(damaged > 0, "an attempt log to damage");
+    let error = runner.known_attempts(p.space, p.request).await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::Failed);
+    database
+        .execute(
+            "UPDATE sdk_records SET value=(SELECT value FROM kept
+                WHERE kept.kind=sdk_records.kind AND kept.key=sdk_records.key)
+             WHERE kind='attempt'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        runner.known_attempts(p.space, p.request).await.unwrap(),
+        Vec::new()
+    );
+    p.a.close().await;
+    p.b.close().await;
+}
+
 /// A direct space of Alice and Bob, connected, with Alice's `op` request held by Bob and claimed
 /// by him at the first generation.
 struct Pair<P = rtk_store::SqlitePrimaryStore, J = rtk_store::SqliteJournalStore> {

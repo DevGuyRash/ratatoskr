@@ -681,14 +681,18 @@ impl EffectRunner {
             .await
     }
 
-    async fn log(&self, space: SpaceId, request: RequestId) -> Result<AttemptLog> {
+    /// The attempt log this endpoint keeps for the request: none unless it ran the effect. A log
+    /// that cannot be read is a fault of this endpoint's own storage, not an absent one.
+    async fn held_log(&self, space: SpaceId, request: RequestId) -> Result<Option<AttemptLog>> {
         self.endpoint
-            .run(move |ctx| {
-                ctx.tx
-                    .get(kind::ATTEMPT, &log_key(space, request))?
-                    .ok_or(SdkError::Outcome(Outcome::Fenced))
-            })
+            .run(move |ctx| ctx.tx.get(kind::ATTEMPT, &log_key(space, request)))
             .await
+    }
+
+    async fn log(&self, space: SpaceId, request: RequestId) -> Result<AttemptLog> {
+        self.held_log(space, request)
+            .await?
+            .ok_or(SdkError::Outcome(Outcome::Fenced))
     }
 
     async fn save(&self, log: &mut AttemptLog) -> Result<()> {
@@ -1199,7 +1203,7 @@ impl EffectRunner {
             .into_iter()
             .map(|record| record.statement.attempt_id)
             .collect();
-        if let Ok(log) = self.log(space, request).await {
+        if let Some(log) = self.held_log(space, request).await? {
             known.extend(log.attempts);
         }
         known.sort();
@@ -1326,7 +1330,7 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
             .await?;
-        let local = self.log(space, request).await.ok();
+        let local = self.held_log(space, request).await?;
         let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect, false).await?;
         if let Some(record) = local.as_ref().and_then(|log| log.record.clone())
             && !prior.contains(&record)
