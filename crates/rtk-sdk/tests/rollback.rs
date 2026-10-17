@@ -29,7 +29,7 @@ use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
     Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, Erasure,
-    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxStatus, RoleMutation, SpaceKind,
+    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, SpaceKind,
     SpaceState, StartupState,
 };
 use rtk_types::{
@@ -520,13 +520,19 @@ impl<C: Connector> Connector for Counted<C> {
     }
 }
 
-/// The status of `client` once it holds an item, and the proof that its driver ended: it let go
-/// of its connector, the other holder of `sessions`.
+/// The status of `client` once it holds an item (a delivery it cannot apply, or a queued message
+/// it cannot prepare), and the proof that its driver ended: it let go of its connector, the other
+/// holder of `sessions`.
 async fn held(client: &BrokerClient, sessions: &Arc<AtomicUsize>) -> ClientStatus {
     let mut status = client.status();
     let held = match tokio::time::timeout(
         Duration::from_secs(60),
-        status.wait_for(|status| matches!(status, ClientStatus::DeliveryHeld { .. })),
+        status.wait_for(|status| {
+            matches!(
+                status,
+                ClientStatus::DeliveryHeld { .. } | ClientStatus::SendHeld { .. }
+            )
+        }),
     )
     .await
     {
@@ -1015,23 +1021,9 @@ async fn a_stored_body_that_no_longer_opens_does_not_deny_the_message() {
     a.close().await;
 }
 
-/// A queued message fails for a verdict on it, never for a fault of the endpoint that holds it.
-/// The gateway's standing record for a delegate that cannot be read is such a fault: the message
-/// is not failed `policy-denied`, nobody is told anything, the client keeps trying, and once the
-/// record reads again the message is sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unreadable_delegate_record_does_not_fail_the_queued_message() {
-    let _serial = FAILPOINTS.lock().await;
-    let Pair {
-        broker,
-        alice,
-        bob,
-        a,
-        space,
-        ..
-    } = pair(131).await;
-    // Nothing is sent while the gateway's message is queued.
-    a.close().await;
+/// A message queued for a delegate of the gateway, behind the attribution the gateway sends
+/// ahead of it, on an endpoint with no client to send it. Returns the message and the delegate.
+async fn queued_for_a_delegate(alice: &Member, space: SpaceId) -> (OutboxId, PrincipalId) {
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let token = alice
         .endpoint
@@ -1060,31 +1052,181 @@ async fn an_unreadable_delegate_record_does_not_fail_the_queued_message() {
         .send_text(space, thread, "sent for a delegate".into())
         .await
         .unwrap();
+    (id, principal)
+}
 
-    // The record stops reading, and a client takes up the outbox: it meets the fault when it
-    // gates the message, after the attribution it sends ahead of it, and its session ends with
-    // that fault.
+/// A queued message fails for a verdict on it, never for a fault of the endpoint that holds it.
+/// The gateway's standing record for a delegate that cannot be read, and that no retry mends, is
+/// such a fault: the message is not failed `policy-denied` and nobody is told anything. The
+/// client holds at once and says which message; the message stays queued and durable, and a
+/// client started again sends it once the record reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_delegate_record_does_not_fail_the_queued_message() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(131).await;
+    // Nothing is sent while the gateway's message is queued.
+    a.close().await;
+    let (id, _) = queued_for_a_delegate(&alice, space).await;
+
+    // The record stops decoding, and a client takes up the outbox: it meets the fault when it
+    // gates the message, after the attribution it sends ahead of it, and holds there.
     let damage = Damage::undecodable(&alice, "delegate-revoked");
-    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-    tokio::time::timeout(
-        WAIT,
-        a.status()
-            .wait_for(|status| matches!(status, ClientStatus::Disconnected(Some(Outcome::Failed)))),
-    )
-    .await
-    .expect("the session ends on the fault")
-    .unwrap();
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let a = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    assert_eq!(
+        held(&a, &sessions).await,
+        ClientStatus::SendHeld {
+            space: Some(space),
+            entry: Some(id),
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        1,
+        "a fault that does not mend is not tried again"
+    );
     assert_eq!(
         alice.endpoint.outbox_status(id).await.unwrap(),
         OutboxStatus::Queued
     );
 
-    // The record reads again and the message goes out.
+    // The record reads again, and a client started again sends the message.
     damage.lift();
-    a.wait_accepted(id, WAIT).await.unwrap();
+    let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    b.wait_accepted(id, WAIT).await.unwrap();
     assert_eq!(denials_queued(&alice), 0);
     assert_eq!(denials_queued(&bob), 0);
     a.close().await;
+    b.close().await;
+}
+
+/// A message the endpoint keeps failing to prepare is not prepared again for ever (§10.1: retries
+/// are bounded): after the bound the client holds and says which message, nothing is failed or
+/// told to anyone, and the message stays queued. A client started again sends it once the medium
+/// works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_keeps_failing_to_prepare_holds_the_client_after_the_bound() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(149).await;
+    a.close().await;
+    let (id, principal) = queued_for_a_delegate(&alice, space).await;
+
+    // The record cannot be read from the database, today and the next time.
+    let damage = Damage::unreadable(&alice, "delegate-revoked", principal.as_bytes().to_vec());
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let a = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    assert_eq!(
+        held(&a, &sessions).await,
+        ClientStatus::SendHeld {
+            space: Some(space),
+            entry: Some(id),
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize,
+        "one session for each attempt, and no more"
+    );
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    assert_eq!(denials_queued(&alice), 0);
+
+    damage.lift();
+    let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    b.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(denials_queued(&bob), 0);
+    a.close().await;
+    b.close().await;
+}
+
+/// The same bound holds when the message is prepared and only its frame cannot be made: every
+/// session prepares it, so the count must outlast a preparation that succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_cannot_be_put_in_a_frame_holds_the_client_after_the_bound() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(151).await;
+    a.close().await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "framed when the record reads".into())
+        .await
+        .unwrap();
+
+    // The record the framing of this message reads is of a type the database cannot return.
+    let database = rusqlite::Connection::open(&alice.db).unwrap();
+    database.busy_timeout(Duration::from_secs(5)).unwrap();
+    database
+        .execute(
+            "INSERT INTO sdk_records(kind, key, value) VALUES ('automatic-self-remove', ?1, 0)",
+            [id.0.as_slice()],
+        )
+        .unwrap();
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let a = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    assert_eq!(
+        held(&a, &sessions).await,
+        ClientStatus::SendHeld {
+            space: Some(space),
+            entry: Some(id),
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize,
+        "one session for each attempt, and no more"
+    );
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    database
+        .execute(
+            "DELETE FROM sdk_records WHERE kind='automatic-self-remove' AND key=?1",
+            [id.0.as_slice()],
+        )
+        .unwrap();
+    let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    b.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(denials_queued(&bob), 0);
+    a.close().await;
+    b.close().await;
 }
 
 /// A control whose effect cannot be applied is void: the message stays in the history without it.

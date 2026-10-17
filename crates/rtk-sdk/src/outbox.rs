@@ -1020,15 +1020,68 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     space::store(ctx.tx, &record)
 }
 
+/// What a pass over the outbox was working on when it failed: the space, and the first open
+/// entry of it, which is the entry a space's sends wait for. A client charges a failed pass to it.
+#[derive(Default)]
+pub(crate) struct Working(std::sync::Mutex<(Option<SpaceId>, Option<OutboxId>)>);
+
+impl Working {
+    fn space(&self, space: SpaceId) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (Some(space), None);
+    }
+
+    fn entry(&self, entry: Option<OutboxId>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1 = entry;
+    }
+
+    /// The pass finished: a failure after it (the commit) is not tied to anything it worked on.
+    fn finished<T>(&self, result: Result<T>) -> Result<T> {
+        if result.is_ok() {
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = (None, None);
+        }
+        result
+    }
+
+    fn get(&self) -> (Option<SpaceId>, Option<OutboxId>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A pass over the outbox that failed because of this endpoint's own storage or runtime, with
+/// what it was working on.
+pub(crate) struct PreparationFault {
+    pub space: Option<SpaceId>,
+    pub entry: Option<OutboxId>,
+    pub error: SdkError,
+}
+
 /// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
-pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId, SendMessage)>> {
+pub(crate) fn sendable(
+    ctx: &mut Ctx<'_>,
+    limit: usize,
+    working: &Working,
+) -> Result<Vec<(OutboxId, SendMessage)>> {
     if crate::recovery_evidence::require_ready(ctx).is_err() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     for space in space::all(ctx.tx)? {
+        working.space(space.space);
+        working.entry(first_open(ctx.tx, space.space)?.map(|entry| entry.id));
         // A failed self-remove must not block unrelated spaces (§5). Roll back its MLS and
         // outbox writes together before continuing the outbound pass.
         ctx.tx.raw().execute_batch("SAVEPOINT self_remove")?;
@@ -1047,6 +1100,7 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
             continue;
         }
         let next = first_open(ctx.tx, space.space)?;
+        working.entry(next.as_ref().map(|entry| entry.id));
         if let Some(entry) = &next
             && let Some(carrier) = ctx
                 .tx
@@ -1180,7 +1234,28 @@ impl Endpoint {
         if limit == 0 || limit > 128 {
             return Err(Outcome::Overloaded.into());
         }
-        self.run(move |ctx| sendable(ctx, limit)).await
+        self.run(move |ctx| sendable(ctx, limit, &Working::default()))
+            .await
+    }
+
+    /// [`outbox_batch`](Self::outbox_batch) for the broker client, which bounds its retries of a
+    /// message it fails to prepare: a failure names the space and the entry it was working on.
+    pub(crate) async fn prepare_sends(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<(OutboxId, SendMessage)>, PreparationFault> {
+        let working = std::sync::Arc::new(Working::default());
+        let at = working.clone();
+        self.run(move |ctx| at.finished(sendable(ctx, limit, &at)))
+            .await
+            .map_err(|error| {
+                let (space, entry) = working.get();
+                PreparationFault {
+                    space,
+                    entry,
+                    error,
+                }
+            })
     }
 
     /// Queue a message. It is `durably-queued` when this returns; a connected

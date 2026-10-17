@@ -21,6 +21,12 @@
 //! and the cursor still before the item. A client started again resumes from there and tries
 //! again.
 //!
+//! A queued message this endpoint's own storage or runtime fails to prepare for sending ends the
+//! session in the same way, and is bounded in the same way: after [`MAX_APPLY_ATTEMPTS`] failed
+//! preparations of it, or at once when a record it needs is corrupt, the client stops with
+//! [`ClientStatus::SendHeld`]. The message stays queued and durable, so a client started again
+//! prepares and sends it.
+//!
 //! Between attempts to reconnect the client waits an exponentially growing delay, from 25 ms to
 //! five seconds, and jitters it: the wait is drawn from the endpoint's own randomness in the
 //! upper half of the delay, so that clients cut off together do not come back together (§10.1:
@@ -133,6 +139,20 @@ pub enum ClientStatus {
         /// The typed outcome of the last failure.
         outcome: Outcome,
     },
+    /// The endpoint could not prepare a queued message for sending in [`MAX_APPLY_ATTEMPTS`]
+    /// sessions, or found its MLS state or a record it stored corrupt, and the client stopped
+    /// reconnecting. The message stays queued and durable, and so does everything queued behind
+    /// it in its space (sends in a space go in order); nothing is failed or told to anyone. A
+    /// client started again prepares it again and sends it.
+    SendHeld {
+        /// The space of the message, when the failure was tied to one.
+        space: Option<SpaceId>,
+        /// The message that could not be prepared, when the failure was tied to one: a failure
+        /// of the space as a whole, or of the outbox as a whole, names none.
+        entry: Option<OutboxId>,
+        /// The typed outcome of the last failure.
+        outcome: Outcome,
+    },
     /// Closed by its owner.
     Closed,
 }
@@ -178,12 +198,14 @@ const EVIDENCE_WINDOW: usize = 64;
 /// retry recognize it (§19).
 const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
 /// N of §10.1 ("poison-message quarantine applies after N failed handling attempts") for this
-/// endpoint's own application of one sequenced item: after this many failed attempts, a session
-/// apart with the reconnect backoff between them, the client stops retrying and holds (spec 09
-/// §3.2–3.3, "not retried further"). The PRD gives N no value (spec 09 §5: an operational
-/// default). Its poison rule is carried out for agent handling and egress by `rtk-delivery`;
-/// applying an item at a cursor is neither, and nothing is skipped: the cursor stays before the
-/// item, so a mandatory control that cannot be applied is not passed over.
+/// endpoint's own handling of one item: applying a sequenced item at the cursor, or preparing a
+/// queued message for sending. After this many failed attempts, a session apart with the
+/// reconnect backoff between them, the client stops retrying and holds (spec 09 §3.2–3.3, "not
+/// retried further"). The PRD gives N no value (spec 09 §5: an operational default). Its poison
+/// rule is carried out for agent handling and egress by `rtk-delivery`; neither handling is
+/// either, and nothing is skipped or failed: the cursor stays before the item, so a mandatory
+/// control that cannot be applied is not passed over, and the message stays queued, so a send
+/// that cannot be prepared is neither lost nor refused.
 pub const MAX_APPLY_ATTEMPTS: u32 = 8;
 
 impl BrokerClient {
@@ -588,6 +610,12 @@ enum SessionEnd {
         seq: Seq,
         outcome: Outcome,
     },
+    /// A queued message cannot be prepared; the client stops with the message still queued.
+    SendHeld {
+        space: Option<SpaceId>,
+        entry: Option<OutboxId>,
+        outcome: Outcome,
+    },
 }
 
 /// Failed attempts to apply sequenced items, kept across sessions: the bound on the automatic
@@ -604,20 +632,66 @@ impl ApplyAttempts {
     /// Applying the item at `at` failed with `error`, which ends the session so that the broker
     /// delivers the item again: until the bound is spent, then the client holds.
     fn failed(&mut self, at: (SpaceId, Seq), error: SdkError) -> Result<Option<SessionEnd>> {
-        let attempts = self.0.entry(at).or_default();
-        *attempts = attempts.saturating_add(1);
-        // State that is corrupt or incompatible does not mend between tries.
-        if *attempts < MAX_APPLY_ATTEMPTS && !receive::permanent_fault(&error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts = *attempts, "an item was not applied; ending the session so the broker delivers it again");
+        let attempts = count(&mut self.0, at);
+        if !spent(attempts, &error) {
+            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "an item was not applied; ending the session so the broker delivers it again");
             return Err(error);
         }
-        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts = *attempts, "an item cannot be applied; holding the client with the cursor before it");
+        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "an item cannot be applied; holding the client with the cursor before it");
         Ok(Some(SessionEnd::Held {
             space: at.0,
             seq: at.1,
             outcome: error.outcome(),
         }))
     }
+}
+
+/// What a failed preparation of the outbox is charged to: the queued message being prepared when
+/// it failed, with its space; or, when the failure was not tied to a message, its space; or, when
+/// it was not tied to a space either, the outbox as a whole.
+type Blame = (Option<SpaceId>, Option<OutboxId>);
+
+/// Failed preparations of queued messages, kept across sessions: the bound on the automatic
+/// recovery from a failed preparation, which is to end the session and prepare again after the
+/// reconnect backoff.
+#[derive(Default)]
+struct SendAttempts(BTreeMap<Blame, u32>);
+
+impl SendAttempts {
+    /// A pass over the outbox prepared what it had to, and sent it: whatever failed before did not
+    /// fail for good, and the next failure is a first one.
+    fn prepared(&mut self) {
+        self.0.clear();
+    }
+
+    /// Preparing for `blame` failed with `error`, which ends the session so that the next one
+    /// prepares again: until the bound is spent, then the client holds. The message stays queued.
+    fn failed(&mut self, blame: Blame, error: SdkError) -> Result<Option<SessionEnd>> {
+        let attempts = count(&mut self.0, blame);
+        if !spent(attempts, &error) {
+            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a queued message was not prepared; ending the session to prepare it again");
+            return Err(error);
+        }
+        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a queued message cannot be prepared; holding the client with the message still queued");
+        Ok(Some(SessionEnd::SendHeld {
+            space: blame.0,
+            entry: blame.1,
+            outcome: error.outcome(),
+        }))
+    }
+}
+
+/// Count a failed attempt at `key`, and return how many there have been.
+fn count<K: Ord>(counts: &mut BTreeMap<K, u32>, key: K) -> u32 {
+    let attempts = counts.entry(key).or_default();
+    *attempts = attempts.saturating_add(1);
+    *attempts
+}
+
+/// Whether the bound on failed attempts is spent: `attempts` have reached [`MAX_APPLY_ATTEMPTS`],
+/// or the failure does not mend between tries (state that is corrupt or incompatible).
+fn spent(attempts: u32, error: &SdkError) -> bool {
+    attempts >= MAX_APPLY_ATTEMPTS || receive::permanent_fault(error)
 }
 
 /// The delays between attempts to reconnect (§10.1: exponential backoff with jitter): the delay
@@ -666,6 +740,7 @@ async fn drive<C: Connector>(
     let explicit_cursor_reads = !sending;
     let mut backoff = Backoff::new();
     let mut attempts = ApplyAttempts::default();
+    let mut sends = SendAttempts::default();
     loop {
         if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
             status.send_replace(ClientStatus::Connecting);
@@ -683,6 +758,7 @@ async fn drive<C: Connector>(
                         explicit_cursor_reads,
                         native,
                         attempts: &mut attempts,
+                        sends: &mut sends,
                     },
                 )
                 .await;
@@ -706,6 +782,18 @@ async fn drive<C: Connector>(
                 status.send_replace(ClientStatus::DeliveryHeld {
                     space,
                     seq,
+                    outcome,
+                });
+                return;
+            }
+            SessionEnd::SendHeld {
+                space,
+                entry,
+                outcome,
+            } => {
+                status.send_replace(ClientStatus::SendHeld {
+                    space,
+                    entry,
                     outcome,
                 });
                 return;
@@ -873,12 +961,13 @@ struct Inflight {
     read_next: BTreeMap<SpaceId, Seq>,
 }
 
-/// How a session runs, and the count of failed attempts to apply items that the driver keeps
-/// from one session to the next.
+/// How a session runs, and the counts of failed attempts to apply items and to prepare queued
+/// messages that the driver keeps from one session to the next.
 struct SessionMode<'a> {
     explicit_cursor_reads: bool,
     native: bool,
     attempts: &'a mut ApplyAttempts,
+    sends: &'a mut SendAttempts,
 }
 
 async fn run_session<T: FrameTransport>(
@@ -894,6 +983,7 @@ async fn run_session<T: FrameTransport>(
         explicit_cursor_reads,
         native,
         attempts,
+        sends,
     } = mode;
     let initial_spaces = endpoint.spaces().await?.into_iter().collect();
     let mut session = handshake(endpoint, transport, exporter).await?;
@@ -934,8 +1024,13 @@ async fn run_session<T: FrameTransport>(
             session.send(reads).await?;
         }
         let held = endpoint.broker_regressed();
-        if *sending && !held && inflight.catching_up.is_empty() {
-            flush(endpoint, &mut session, &mut inflight, native).await?;
+        if *sending
+            && !held
+            && inflight.catching_up.is_empty()
+            && let Some(end) = flush(endpoint, &mut session, &mut inflight, native, sends).await?
+        {
+            fail_evidence(&mut inflight);
+            return Ok(end);
         }
         flush_receipts(endpoint, &mut session).await?;
         tokio::select! {
@@ -1116,45 +1211,63 @@ fn fail_evidence(inflight: &mut Inflight) {
     }
 }
 
-/// Send prepared outbox entries not yet in flight, within the send window.
+/// Send prepared outbox entries not yet in flight, within the send window. A message this
+/// endpoint fails to prepare, or to put in a frame, ends the session until the bound on such
+/// failures is spent, and then ends the client: that end is returned.
 async fn flush<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
     inflight: &mut Inflight,
     native: bool,
-) -> Result<()> {
+    sends: &mut SendAttempts,
+) -> Result<Option<SessionEnd>> {
     if inflight.sends.len() >= SEND_WINDOW {
-        return Ok(());
+        return Ok(None);
     }
-    let ready = endpoint.outbox_batch(SEND_WINDOW * 2).await?;
+    let ready = match endpoint.prepare_sends(SEND_WINDOW * 2).await {
+        Ok(ready) => ready,
+        Err(fault) => return sends.failed((fault.space, fault.entry), fault.error),
+    };
     let mut frames = Vec::new();
     for (id, message) in ready {
-        if native
-            && !inflight
-                .subscribed
-                .contains(&message.header.statement.space)
-        {
+        let space = message.header.statement.space;
+        if native && !inflight.subscribed.contains(&space) {
             continue;
         }
         if inflight.ids.contains(&id) || inflight.sends.len() >= SEND_WINDOW {
             continue;
         }
         let corr = session.corr();
-        frames.push(
-            if let Some(frame) =
-                crate::space_management::self_remove_frame(endpoint, id, &message, corr).await?
-            {
-                frame
-            } else if native {
-                crate::native_broker::outbox_frame(endpoint, id, message, corr).await?
-            } else {
-                Frame::wrap(corr, &message)?
-            },
-        );
+        match send_frame(endpoint, id, message, corr, native).await {
+            Ok(frame) => frames.push(frame),
+            Err(error) => return sends.failed((Some(space), Some(id)), error),
+        }
         inflight.sends.insert(corr, id);
         inflight.ids.insert(id);
     }
-    session.send(frames).await
+    session.send(frames).await?;
+    // Everything this pass had to prepare, it prepared and put in a frame.
+    sends.prepared();
+    Ok(None)
+}
+
+/// The frame that sends a prepared outbox entry.
+async fn send_frame(
+    endpoint: &Endpoint,
+    id: OutboxId,
+    message: rtk_proto::SendMessage,
+    corr: u64,
+    native: bool,
+) -> Result<Frame> {
+    if let Some(frame) =
+        crate::space_management::self_remove_frame(endpoint, id, &message, corr).await?
+    {
+        Ok(frame)
+    } else if native {
+        crate::native_broker::outbox_frame(endpoint, id, message, corr).await
+    } else {
+        Ok(Frame::wrap(corr, &message)?)
+    }
 }
 
 /// Report queued receipts and typed denials, deleting them once the session has sent them; a
@@ -1486,6 +1599,58 @@ mod tests {
         assert_eq!(low.wait(Some(0)), MAX_BACKOFF / 2);
         assert!(high.wait(Some(u64::MAX)) < MAX_BACKOFF);
         assert_eq!(fixed.wait(None), MAX_BACKOFF);
+    }
+
+    /// The bound on failed preparations is per message: failures of one message accumulate across
+    /// sessions until it is spent (a pass that prepared and sent everything starts the count
+    /// again), a different message counts on its own, and a fault no retry mends spends it at once.
+    #[test]
+    fn failed_preparations_are_counted_for_each_message_until_a_pass_succeeds() {
+        let storage = || SdkError::Store(rtk_store::StoreError::Backend("medium".into()));
+        let space = Some(SpaceId::from_bytes([1; 16]));
+        let blame = |entry: u8| (space, Some(OutboxId([entry; 16])));
+        let mut sends = SendAttempts::default();
+        // One message fails in session after session; the others are not charged for it.
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(sends.failed(blame(1), storage()).is_err());
+            assert!(sends.failed(blame(2), storage()).is_err());
+            // Both are one failure short of the bound, whichever was charged first.
+        }
+        match sends.failed(blame(1), storage()).unwrap() {
+            Some(SessionEnd::SendHeld {
+                space: held_space,
+                entry,
+                outcome,
+            }) => {
+                assert_eq!((held_space, entry), blame(1));
+                assert_eq!(outcome, Outcome::Failed);
+            }
+            _ => panic!("the bound is spent"),
+        }
+        // A pass that went through starts the count again.
+        sends.prepared();
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(sends.failed(blame(1), storage()).is_err());
+        }
+        // A failure that is not about one message or one space is bounded too.
+        let outbox = (None, None);
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(sends.failed(outbox, storage()).is_err());
+        }
+        assert!(matches!(
+            sends.failed(outbox, storage()).unwrap(),
+            Some(SessionEnd::SendHeld {
+                space: None,
+                entry: None,
+                ..
+            })
+        ));
+        // Corrupt state does not mend: the first failure holds.
+        let corrupt = SdkError::Store(rtk_store::StoreError::Invalid("does not decode".into()));
+        assert!(matches!(
+            SendAttempts::default().failed(blame(3), corrupt).unwrap(),
+            Some(SessionEnd::SendHeld { .. })
+        ));
     }
 
     /// Draws spread the waits: distinct draws give distinct waits, in the order of the draws.
