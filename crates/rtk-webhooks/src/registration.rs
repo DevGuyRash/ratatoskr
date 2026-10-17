@@ -118,6 +118,17 @@ pub struct Registration {
     rotation_due: bool,
     internal_exception: Option<String>,
 }
+/// PRD §10.2 and §25 C1: qualification must cover every window the driver can use.
+/// OutboundMachine still implements the fixed C1 lifetime/redrive windows. Requested
+/// shorter windows cannot reduce sink retention until that owner accepts timing inputs.
+pub(crate) fn retention_horizons(
+    settings: &rtk_types::OperationalDefaults,
+) -> (DurationMs, DurationMs) {
+    (
+        settings.retry_horizon.max(defaults::RETRY_HORIZON),
+        settings.redrive_window.max(defaults::REDRIVE_WINDOW),
+    )
+}
 impl Registration {
     pub async fn propose(
         config: Config,
@@ -156,8 +167,9 @@ impl Registration {
                 "use ingest registration with verified sender profile",
             ));
         }
+        let (retry_horizon, redrive_window) = retention_horizons(&operational);
         if matches!(&config.stance, Stance::E2 { idempotency_window, .. }
-            if *idempotency_window <= operational.retry_horizon.saturating_add(operational.redrive_window))
+            if *idempotency_window <= retry_horizon.saturating_add(redrive_window))
         {
             config.stance = Stance::AtMostOnce;
         }
@@ -179,9 +191,7 @@ impl Registration {
             idempotency_window,
         } = &config.stance
         {
-            let horizon = operational
-                .retry_horizon
-                .saturating_add(operational.redrive_window);
+            let horizon = retry_horizon.saturating_add(redrive_window);
             defaults::check_dedup_retention(
                 *idempotency_window,
                 horizon,

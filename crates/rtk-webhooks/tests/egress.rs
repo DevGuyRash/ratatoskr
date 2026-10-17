@@ -1864,7 +1864,7 @@ async fn configured_challenge_lapse_and_retry_backoff_survive_registration_stora
 }
 
 #[tokio::test]
-async fn configured_e2_retention_qualification_and_event_caps_use_the_registration_settings() {
+async fn configured_webhook_retention_covers_implemented_and_requested_horizons() {
     let f = Fixture::new().await;
     let mut conf = config(&f.origin.url, registration::Kind::Egress, 1);
     conf.stance = Stance::E2 {
@@ -1886,7 +1886,9 @@ async fn configured_e2_retention_qualification_and_event_caps_use_the_registrati
     )
     .await
     .unwrap();
-    assert!(matches!(reg.config().stance, Stance::E2 { .. }));
+    // C1's still-implemented 24-hour retry plus 7-day redrive window exceeds
+    // this sink's seven days. Requesting two hours cannot silently strengthen E3 to E2.
+    assert_eq!(reg.config().stance, Stance::AtMostOnce);
     let payload = event(&reg, 1);
     let error = dispatcher::DeliveryJob::new(
         &reg,
@@ -1907,6 +1909,44 @@ async fn configured_e2_retention_qualification_and_event_caps_use_the_registrati
         error.skipped().is_some(),
         "oversize events must be reported, never truncated"
     );
+    for (retention_days, qualifies) in [(11, false), (14, true)] {
+        let mut config = config(&f.origin.url, registration::Kind::Egress, 2);
+        config.stance = Stance::E2 {
+            lookup_url: format!("{}/lookup", f.origin.url),
+            idempotency_window: DurationMs::from_days(retention_days),
+        };
+        // The requested 2-day retry plus 10-day redrive window is 12 days.
+        let reg = registration::Registration::propose_with_defaults(
+            config,
+            checks(),
+            &f.dispatcher.network,
+            f.clock.now(),
+            OperationalDefaults {
+                retry_horizon: DurationMs::from_days(2),
+                redrive_window: DurationMs::from_days(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(matches!(reg.config().stance, Stance::E2 { .. }), qualifies);
+        let job = dispatcher::DeliveryJob::new(
+            &reg,
+            event(&reg, 2),
+            RequestId::from_bytes([2; 16]),
+            Generation(1),
+            common::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            job.machine().effect().classification().class(),
+            if qualifies {
+                EffectClass::E2
+            } else {
+                EffectClass::E3
+            }
+        );
+    }
 }
 
 #[tokio::test]

@@ -347,6 +347,8 @@ impl DeliveryJob {
 }
 fn classification(registration: &Registration) -> Result<EffectClassification> {
     let config = registration.config();
+    let (retry_horizon, redrive_horizon) =
+        crate::registration::retention_horizons(registration.operational_defaults());
     let (class, stance, retention, lookup) = match &config.stance {
         _ if config.kind == Kind::Ping => (
             EffectClass::E3,
@@ -384,8 +386,8 @@ fn classification(registration: &Registration) -> Result<EffectClassification> {
         durable_external_keys: lookup,
         external_lookup: lookup,
         external_retention: retention,
-        retry_horizon: registration.operational_defaults().retry_horizon,
-        redrive_horizon: registration.operational_defaults().redrive_window,
+        retry_horizon,
+        redrive_horizon,
         clock_skew: registration.operational_defaults().signature_freshness,
     }))?)
 }
