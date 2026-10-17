@@ -269,7 +269,13 @@ impl Endpoint {
             let inventory = Signed::sign(
                 crate::GatewayInventory {
                     declaration,
-                    host_parties: BTreeSet::new(),
+                    host_parties: crate::gateway_inventory::records(ctx, space)?
+                        .into_iter()
+                        .find(|inventory| {
+                            inventory.statement.declaration.statement.device == ctx.inner.device
+                        })
+                        .map(|inventory| inventory.statement.host_parties)
+                        .unwrap_or_default(),
                     org_attestation: org,
                 },
                 ctx.inner.keys.signing(),
