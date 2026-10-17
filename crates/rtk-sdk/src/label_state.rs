@@ -22,13 +22,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ADMISSION: &str = "label-admission";
-const HOST_PARTIES: &str = "label-known-host-parties";
 /// Prior label ranges and admission facts authenticated by an inviting device's signature.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelStateSnapshot {
     pub history: LabelHistory,
     pub admissions: BTreeMap<DeviceId, AdmissionProvenance>,
-    /// Host identity observations survive member declaration refresh and later admissions.
+    /// Host identities observed by the inviter; member assertions do not become permanent authority.
     #[serde(default)]
     pub host_parties: BTreeSet<rtk_types::OperatingParty>,
     #[serde(default)]
@@ -130,11 +129,6 @@ pub(crate) fn host_parties(
     let mut parties = policy.labels.host_parties.clone();
     parties.extend(
         ctx.tx
-            .get::<BTreeSet<rtk_types::OperatingParty>>(HOST_PARTIES, space.as_bytes())?
-            .unwrap_or_default(),
-    );
-    parties.extend(
-        ctx.tx
             .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", space.as_bytes())?
             .unwrap_or_default(),
     );
@@ -149,20 +143,6 @@ pub(crate) fn host_parties(
             .flat_map(|i| i.statement.host_parties.iter().cloned()),
     );
     Ok(parties)
-}
-/// A fresh declaration can remove a service, but cannot erase a known host identity (§3.4).
-pub(crate) fn retain_host_parties(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    parties: &BTreeSet<rtk_types::OperatingParty>,
-) -> Result<()> {
-    let record = space::load(ctx.tx, space)?;
-    let mut known = host_parties(ctx, space, &record.policy)?;
-    known.extend(parties.iter().cloned());
-    if known.len() > 4096 {
-        return Err(Outcome::Overloaded.into());
-    }
-    ctx.tx.put(HOST_PARTIES, space.as_bytes(), &known)
 }
 pub(crate) fn inputs(
     ctx: &Ctx<'_>,
@@ -354,7 +334,6 @@ pub(crate) fn accept_snapshot(
         return Err(Outcome::Overloaded.into());
     }
     let record = space::load(ctx.tx, space)?;
-    retain_host_parties(ctx, space, &snapshot.host_parties)?;
     if snapshot
         .history
         .current_position()

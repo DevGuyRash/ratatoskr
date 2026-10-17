@@ -220,7 +220,6 @@ pub(crate) fn apply(
     signed.verify(&key)?;
     SequencedDeclaration::verify(value.declaration.clone(), &key, seq, None)
         .map_err(|e| SdkError::from(e.outcome()))?;
-    crate::label_state::retain_host_parties(ctx, space, &value.host_parties)?;
     let record = crate::space::load(ctx.tx, space)?;
     let mut host = record.policy.labels.host_parties.clone();
     host.extend(value.host_parties.iter().cloned());
