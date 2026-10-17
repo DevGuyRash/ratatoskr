@@ -1228,6 +1228,7 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
         &authorization,
         &external.verifying_key(),
         at(2),
+        None,
         at(2),
         DurationMs::from_hours(1),
         None,
@@ -1370,6 +1371,7 @@ fn a_journaled_binding_revocation_takes_effect_only_with_its_proof_at_its_positi
         &authorization,
         &external.verifying_key(),
         at(2),
+        None,
         at(2),
         DurationMs::from_hours(1),
         None,
@@ -1583,6 +1585,7 @@ fn bound(p: &Principal, external: &SigningKey) -> ExternalRoleBinding {
         &authorization,
         &external.verifying_key(),
         at(2),
+        None,
         at(2),
         DurationMs::from_hours(1),
         None,
@@ -1832,4 +1835,114 @@ fn a_binding_revocation_is_in_force_from_its_journal_position_also_in_the_same_i
         state(&replayed, &change),
         StatementState::Refused(IdentityError::PolicyDenied)
     );
+}
+
+#[test]
+fn a_binding_counts_only_for_what_the_journal_holds_after_its_grant() {
+    let p = Principal::new();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(4193), KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    // The external key holds its binding from hour 20 on, though its signed validity starts at
+    // hour 1.
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: at(1),
+                expiry: at(100 * HOUR),
+                status_sources: vec![],
+            }),
+        },
+        &[&p.controllers[0], &p.controllers[1]],
+    )
+    .unwrap();
+    let granted = |grant: Option<JournalPoint>| {
+        ExternalRoleBinding::new_verified_ed25519(
+            p.id,
+            BindingRole::Controller,
+            IdentityAttestation::sign_ed25519(
+                p.id,
+                key.clone(),
+                at(1),
+                at(100 * HOUR),
+                &p.controllers[0],
+                &external,
+                None,
+            )
+            .unwrap(),
+            &p.set(2),
+            &[],
+            &authorization,
+            &external.verifying_key(),
+            at(20 * HOUR),
+            grant,
+            at(20 * HOUR),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+            key.clone(),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    // The external key alone proposes a change at hour 10, before its grant, and another at
+    // hour 30, after it.
+    let early = p.change(12, &[&external], 10);
+    let late = p.change(13, &[&external], 30);
+    let replay = |binding: &ExternalRoleBinding| {
+        replay_identity(
+            &[
+                JournaledIdentity {
+                    position: 1,
+                    sequenced_at: at(10 * HOUR),
+                    event: IdentityEvent::Statement(early.clone()),
+                },
+                JournaledIdentity {
+                    position: 4,
+                    sequenced_at: at(30 * HOUR),
+                    event: IdentityEvent::Statement(late.clone()),
+                },
+            ],
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &set,
+                device_set: &p.devices,
+                root: Some(&p.root),
+                bindings: std::slice::from_ref(binding),
+                kt_head_at: at(31 * HOUR),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                recorded: &[],
+                verifier: None,
+            },
+            at(31 * HOUR),
+        )
+        .unwrap()
+    };
+    let decided = replay(&granted(Some(JournalPoint {
+        at: at(20 * HOUR),
+        position: 3,
+    })));
+    assert_eq!(
+        state(&decided, &early),
+        StatementState::Refused(IdentityError::PolicyDenied)
+    );
+    assert!(matches!(state(&decided, &late), StatementState::Pending(_)));
+    // A binding decided by time alone counts from its signed validity, as before.
+    assert!(matches!(
+        state(&replay(&granted(None)), &early),
+        StatementState::Pending(_)
+    ));
 }

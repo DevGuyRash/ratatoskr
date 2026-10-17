@@ -776,6 +776,8 @@ fn validate_role_binding(
     Ok(binding.role)
 }
 
+/// The authorization's controllers count at its change threshold, each through a binding live
+/// at `at`, where the journal holds the authorization, or the time alone (§4.11).
 #[allow(clippy::too_many_arguments)]
 fn authorize_role_binding(
     principal: PrincipalId,
@@ -785,6 +787,7 @@ fn authorize_role_binding(
     controller_bindings: &[ExternalRoleBinding],
     authorization: &SignedControllerStatement,
     now: Timestamp,
+    at: crate::JournalPoint,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
@@ -806,7 +809,7 @@ fn authorize_role_binding(
         authorization,
         controller_bindings,
         now,
-        now,
+        at,
         kt_head_at,
         kt_max_staleness,
         verifier,
@@ -840,6 +843,7 @@ fn verify_attestation_controller(
     set: &rtk_proto::ControllerSet,
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
+    at: crate::JournalPoint,
     head: Timestamp,
     max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
@@ -861,7 +865,7 @@ fn verify_attestation_controller(
             &body,
             bindings,
             now,
-            now.into(),
+            at,
             head,
             max_staleness,
             verifier,
@@ -879,6 +883,7 @@ fn verify_binding_attestation(
     bindings: &[ExternalRoleBinding],
     external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
     now: Timestamp,
+    at: crate::JournalPoint,
     head: Timestamp,
     max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
@@ -888,6 +893,7 @@ fn verify_binding_attestation(
         set,
         bindings,
         now,
+        at,
         head,
         max_staleness,
         verifier,
@@ -973,6 +979,10 @@ pub struct ExternalRoleBinding {
     pub(crate) status_sources: Vec<String>,
     pub(crate) openpgp_certificate: Option<String>,
     pub(crate) initial_validity_start: Timestamp,
+    /// Where the principal's journal put the binding in force, when it was decided against the
+    /// journal: it counts only for what the journal holds after that point, whatever validity
+    /// its signers gave it (§4.11).
+    granted: Option<crate::JournalPoint>,
 }
 
 impl ExternalRoleBinding {
@@ -1041,6 +1051,7 @@ impl ExternalRoleBinding {
 
     /// Passkey enrollment has the same two directions and controller-change threshold as every
     /// other external role. Its external direction uses the adopted WebAuthn adapter.
+    /// `authorized` is as for [`Self::new_verified_ed25519`].
     #[allow(clippy::too_many_arguments)]
     pub fn new_verified_passkey(
         attestation: IdentityAttestation,
@@ -1049,9 +1060,11 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         verifier: &dyn crate::external::WebAuthnVerifier,
         now: Timestamp,
+        authorized: Option<crate::JournalPoint>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
     ) -> Result<Self, IdentityError> {
+        let at = authorized.unwrap_or(now.into());
         let role = validate_role_binding(
             &attestation,
             &authorization.statement,
@@ -1067,6 +1080,7 @@ impl ExternalRoleBinding {
             controller_bindings,
             authorization,
             now,
+            at,
             kt_head_at,
             kt_max_staleness,
             Some(verifier),
@@ -1083,6 +1097,7 @@ impl ExternalRoleBinding {
             controller_set,
             controller_bindings,
             now,
+            at,
             kt_head_at,
             kt_max_staleness,
             Some(verifier),
@@ -1100,10 +1115,17 @@ impl ExternalRoleBinding {
             },
             assertion,
         )?;
-        Self::new(role, attestation, None, &authorization.statement)
+        Self::new(
+            role,
+            attestation,
+            None,
+            &authorization.statement,
+            authorized,
+        )
     }
 
-    /// Renews a passkey role using fresh assertions in both directions before expiry.
+    /// Renews a passkey role using fresh assertions in both directions before expiry;
+    /// `authorized` is where the journal holds the renewal.
     ///
     /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
     #[allow(clippy::too_many_arguments)]
@@ -1115,6 +1137,7 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         verifier: &dyn crate::external::WebAuthnVerifier,
         now: Timestamp,
+        authorized: Option<crate::JournalPoint>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
     ) -> Result<(), IdentityError> {
@@ -1136,6 +1159,7 @@ impl ExternalRoleBinding {
             authorization,
             verifier,
             now,
+            authorized,
             kt_head_at,
             kt_max_staleness,
         )?;
@@ -1149,6 +1173,7 @@ impl ExternalRoleBinding {
             return Err(IdentityError::PolicyDenied);
         }
         renewed.initial_validity_start = self.initial_validity_start;
+        renewed.granted = self.granted;
         renewed.status_high_water = if renewed.status_sources == self.status_sources {
             self.status_high_water
         } else {
@@ -1159,6 +1184,13 @@ impl ExternalRoleBinding {
     }
 
     /// Creates an external Ed25519 role binding only after both attestation directions verify.
+    ///
+    /// `now` is the time it is verified at. `authorized`, when the binding is decided against the
+    /// principal's journal, is where the journal holds its authorization: the controllers that
+    /// sign it count only through bindings live at that point, which a later grant does not
+    /// reach back to and a later revocation does not undo, and the binding counts only for
+    /// what the journal holds after it (§4.11). Without it, they count through bindings live at
+    /// `now`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_verified_ed25519(
         principal: PrincipalId,
@@ -1169,6 +1201,7 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         external_key: &VerifyingKey,
         now: Timestamp,
+        authorized: Option<crate::JournalPoint>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
@@ -1177,6 +1210,7 @@ impl ExternalRoleBinding {
         if attestation.key != KeyMaterial::ExternalEd25519(*external_key) {
             return Err(IdentityError::PolicyDenied);
         }
+        let at = authorized.unwrap_or(now.into());
         authorize_role_binding(
             principal,
             role,
@@ -1185,6 +1219,7 @@ impl ExternalRoleBinding {
             controller_bindings,
             authorization,
             now,
+            at,
             kt_head_at,
             kt_max_staleness,
             verifier,
@@ -1195,6 +1230,7 @@ impl ExternalRoleBinding {
             controller_bindings,
             None,
             now,
+            at,
             kt_head_at,
             kt_max_staleness,
             verifier,
@@ -1204,11 +1240,13 @@ impl ExternalRoleBinding {
             attestation,
             external_key_expiry,
             &authorization.statement,
+            authorized,
         )
     }
 
     /// Creates a binding for an SSH or OpenPGP external key after adopted verification of both
-    /// attestation directions and controller-set authorization.
+    /// attestation directions and controller-set authorization. `authorized` is as for
+    /// [`Self::new_verified_ed25519`].
     #[allow(clippy::too_many_arguments)]
     pub fn new_verified_external(
         principal: PrincipalId,
@@ -1219,11 +1257,13 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
         now: Timestamp,
+        authorized: Option<crate::JournalPoint>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<Self, IdentityError> {
+        let at = authorized.unwrap_or(now.into());
         authorize_role_binding(
             principal,
             role,
@@ -1232,6 +1272,7 @@ impl ExternalRoleBinding {
             controller_bindings,
             authorization,
             now,
+            at,
             kt_head_at,
             kt_max_staleness,
             verifier,
@@ -1242,6 +1283,7 @@ impl ExternalRoleBinding {
             controller_bindings,
             external_openpgp,
             now,
+            at,
             kt_head_at,
             kt_max_staleness,
             verifier,
@@ -1253,6 +1295,7 @@ impl ExternalRoleBinding {
             attestation,
             external_key_expiry,
             &authorization.statement,
+            authorized,
         )
     }
 
@@ -1309,21 +1352,24 @@ impl ExternalRoleBinding {
             controller_bindings,
             external_openpgp,
             now,
+            now.into(),
             kt_head_at,
             kt_max_staleness,
             verifier,
         )?;
         let external_key_expiry =
             verified_external_expiry(&attestation.key, external_openpgp, external_key_expiry)?;
-        Self::new(role, attestation, external_key_expiry, authorization)
+        Self::new(role, attestation, external_key_expiry, authorization, None)
     }
 
-    /// Creates a binding from the already verified attestation and authorization.
+    /// Creates a binding from the already verified attestation and authorization, in force
+    /// after `granted` when the journal decided it.
     fn new(
         role: BindingRole,
         attestation: IdentityAttestation,
         external_key_expiry: Option<Timestamp>,
         authorization: &rtk_proto::ControllerStatement,
+        granted: Option<crate::JournalPoint>,
     ) -> Result<Self, IdentityError> {
         check_external_binding_lifetime(
             attestation.validity_start,
@@ -1347,7 +1393,16 @@ impl ExternalRoleBinding {
             status_sources: binding.status_sources.clone(),
             openpgp_certificate: None,
             initial_validity_start: binding.validity_start,
+            granted,
         })
+    }
+
+    /// The binding in force only from `point` on, when the journal put it in force later than
+    /// where it holds the authorization: after an objection window (§12.9). It never comes into
+    /// force earlier.
+    pub fn effective_from(mut self, point: crate::JournalPoint) -> Self {
+        self.granted = Some(self.granted.map_or(point, |granted| granted.max(point)));
+        self
     }
 
     /// Current lifecycle state with the monitor polling bound, for a statement sequenced at
@@ -1392,9 +1447,11 @@ impl ExternalRoleBinding {
             }
             crate::rotation::StatementStatus::Rejected => BindingState::Expired,
             crate::rotation::StatementStatus::Suspect => BindingState::Suspect,
+            // Not yet in force for what the journal holds up to its grant.
             crate::rotation::StatementStatus::Valid
                 if sequenced_at < self.initial_validity_start
-                    || now < self.initial_validity_start =>
+                    || now < self.initial_validity_start
+                    || self.granted.is_some_and(|granted| sequenced <= granted) =>
             {
                 BindingState::Expired
             }
@@ -1424,7 +1481,8 @@ impl ExternalRoleBinding {
         };
     }
 
-    /// Re-signs both directions before the current binding expires.
+    /// Re-signs both directions before the current binding expires. `authorized` is where the
+    /// journal holds the renewal's authorization, as for [`Self::new_verified_ed25519`].
     ///
     /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
     #[allow(clippy::too_many_arguments)]
@@ -1438,6 +1496,7 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
         now: Timestamp,
+        authorized: Option<crate::JournalPoint>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
@@ -1446,6 +1505,7 @@ impl ExternalRoleBinding {
         let ControllerStatementBody::RoleBinding(binding) = &authorization.statement.body else {
             return Err(IdentityError::PolicyDenied);
         };
+        let at = authorized.unwrap_or(now.into());
         if validity_start == self.validity_start
             && expiry == self.expiry
             && binding.status_sources != self.status_sources
@@ -1477,6 +1537,7 @@ impl ExternalRoleBinding {
             controller_bindings,
             authorization,
             now,
+            at,
             kt_head_at,
             kt_max_staleness,
             verifier,
@@ -1487,6 +1548,7 @@ impl ExternalRoleBinding {
             controller_bindings,
             external_openpgp,
             now,
+            at,
             kt_head_at,
             kt_max_staleness,
             verifier,

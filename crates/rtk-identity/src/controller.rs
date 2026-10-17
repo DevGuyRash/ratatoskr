@@ -131,6 +131,10 @@ pub struct ControllerSetHistory {
     pub sequenced_at: Timestamp,
     /// Authenticated set at that position.
     pub set: WireControllerSet,
+    /// Where the journal put it in force: after the change that made it, or from the end of
+    /// that change's objection window. What the journal holds after this point is decided
+    /// under it, ties of time included (§4.11).
+    pub point: JournalPoint,
 }
 
 /// Reverts a controller set to the most recent version sequenced before `compromised_since`.

@@ -198,7 +198,7 @@ pub struct DeviceSet {
 /// principal's identity journal. Points are in journal order: by time, and within one instant by
 /// position (§4.11). A device set read against the journal decides by the position alone, a set
 /// read on its own by the time alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct JournalPoint {
     /// When it was sequenced.
     pub at: Timestamp,

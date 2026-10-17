@@ -960,6 +960,7 @@ impl Replay<'_, '_> {
                         self.history.push(ControllerSetHistory {
                             sequenced_at: item.ends,
                             set: self.set.clone(),
+                            point: JournalPoint::first_at(item.ends),
                         });
                         record.state = RecoveryState::Applied { at: item.ends };
                     }
@@ -991,6 +992,7 @@ impl Replay<'_, '_> {
                         self.history.push(ControllerSetHistory {
                             sequenced_at: item.ends,
                             set: self.set.clone(),
+                            point: JournalPoint::first_at(item.ends),
                         });
                     }
                     StatementState::Applied { at: item.ends }
@@ -1166,6 +1168,7 @@ impl Replay<'_, '_> {
                     self.history.push(ControllerSetHistory {
                         sequenced_at,
                         set: self.set.clone(),
+                        point,
                     });
                 }
                 self.statements[index].state = StatementState::Applied { at: sequenced_at };
@@ -1502,6 +1505,7 @@ pub fn replay_identity(
         history: vec![ControllerSetHistory {
             sequenced_at: Timestamp::from_millis(0),
             set: cx.initial_set.clone(),
+            point: JournalPoint::first_at(Timestamp::from_millis(0)),
         }],
         statements: Vec::new(),
         recoveries: Vec::new(),

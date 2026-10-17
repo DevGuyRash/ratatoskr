@@ -806,9 +806,11 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         ControllerSetHistory {
             sequenced_at: Timestamp::from_millis(1),
             set: set.clone(),
+            point: Timestamp::from_millis(1).into(),
         },
         ControllerSetHistory {
             sequenced_at: Timestamp::from_millis(2),
+            point: Timestamp::from_millis(2).into(),
             set: match applied {
                 ControllerEvaluation::Applied(ref changed) => changed.clone(),
                 _ => unreachable!(),
@@ -2307,6 +2309,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         &authorization,
         &external.verifying_key(),
         Timestamp::from_millis(2),
+        None,
         Timestamp::from_millis(2),
         DurationMs::from_hours(1),
         None,

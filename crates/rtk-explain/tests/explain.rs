@@ -639,6 +639,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
         &authorization,
         &external.verifying_key(),
         now(),
+        None,
         now(),
         DurationMs::from_hours(1),
         None,
