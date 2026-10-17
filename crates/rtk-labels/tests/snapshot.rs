@@ -34,7 +34,7 @@ proptest::proptest! {
         let claim=ExposureRecord::ConfirmedNotOccurred{ledger,at:Timestamp::from_millis(at.saturating_add(1))};
         let peer=history(vec![mark.clone(),claim.clone()]);
         let merged=local.merge_declared_snapshot(&peer).unwrap();
-        proptest::prop_assert_eq!(merged.exposures(),&[mark.clone()]);
+        proptest::prop_assert_eq!(merged.exposures(),std::slice::from_ref(&mark));
         let verified=history(vec![mark,claim]);
         let retained=verified.merge_declared_snapshot(&LabelHistory::new()).unwrap();
         proptest::prop_assert_eq!(retained.exposures(),verified.exposures());
