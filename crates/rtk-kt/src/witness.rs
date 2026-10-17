@@ -573,8 +573,7 @@ impl<S: WitnessStore> Witness<S> {
     pub fn published_policy(&self) -> UniformWitnessPolicy {
         self.policy
     }
-    /// Accepted keys immediately drive add-checkpoint verification for that origin. The service
-    /// driver persists its registration configuration and republishes this uniform policy.
+    /// Restore durable deployment pins at startup, refusing conflicts with existing pins.
     pub fn restore_deployments(
         &mut self,
         registrations: impl IntoIterator<Item = (String, TransparencyPublicKey)>,

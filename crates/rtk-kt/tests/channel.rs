@@ -214,3 +214,75 @@ fn installer_version_is_an_immutable_floor_before_the_first_update() {
     channel.accept(&newer, b"release four", now).unwrap();
     assert_eq!(channel.installed_artifact().unwrap(), Some(newer.artifact));
 }
+
+#[test]
+fn channel_rotation_requires_remaining_threshold_and_persists_across_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("rotation.db");
+    let keys = [10, 11, 12, 13].map(|seed| signer(seed, KeyClass::ReleaseSigner));
+    let mut trust = trust();
+    trust.signers = ReleaseSignerSet::new(
+        keys[..3].iter().map(SigningKey::verifying_key).collect(),
+        2,
+    )
+    .unwrap();
+    let mut next = ReleaseSignerSet::new(
+        keys[1..].iter().map(SigningKey::verifying_key).collect(),
+        2,
+    )
+    .unwrap();
+    next.generation = 1;
+    let signatures = keys[1..3]
+        .iter()
+        .map(|key| sign_release_signer_rotation(key, &trust.signers, &next).unwrap())
+        .collect::<Vec<_>>();
+    let mut channel = ReleaseChannel::open(&path, trust.clone()).unwrap();
+    assert_eq!(
+        channel.rotate(&next, &signatures[..1]),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    let removed = sign_release_signer_rotation(&keys[0], &trust.signers, &next).unwrap();
+    assert_eq!(
+        channel.rotate(&next, &[removed, signatures[0].clone()]),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    let mut skipped = next.clone();
+    skipped.generation = 2;
+    let skipped_signatures = keys[1..3]
+        .iter()
+        .map(|key| sign_release_signer_rotation(key, &trust.signers, &skipped).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        channel.rotate(&skipped, &skipped_signatures),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    channel.rotate(&next, &signatures).unwrap();
+    drop(channel);
+    let mut channel = ReleaseChannel::open(&path, trust.clone()).unwrap();
+    // Replaying an already authorized document requires no new authorization.
+    channel.rotate(&next, &[]).unwrap();
+    let mut substituted = next.clone();
+    substituted.keys[2] = keys[0].verifying_key();
+    assert_eq!(
+        channel.rotate(&substituted, &[]),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    let now = Timestamp::from_millis(1_000_000);
+    let mut log = RecordLog::open("release.example/log".into(), MemoryStore::new()).unwrap();
+    let mut release = update(&mut log, 2, b"rotated release", None, now);
+    // The former threshold (including the removed key) no longer authorizes an update.
+    assert_eq!(
+        channel.accept(&release, b"rotated release", now),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    release.signatures = keys[1..3]
+        .iter()
+        .map(|key| sign_release(key, &release.artifact).unwrap())
+        .collect();
+    channel.accept(&release, b"rotated release", now).unwrap();
+    drop(channel);
+    assert_eq!(
+        ReleaseChannel::open(&path, trust).unwrap().accepted().unwrap(),
+        Some(release.artifact)
+    );
+}
