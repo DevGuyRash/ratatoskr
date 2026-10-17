@@ -1748,7 +1748,7 @@ async fn hold_before_automatic_expiry(env: Env) {
 }
 
 /// Pre-proof authority bytes are independent compatibility fixtures; the member response
-/// redacts them while retaining the original chain hash (PRD §8.5–§8.6, §19).
+/// hides them and their guessable hashes without rewriting the journal (PRD §8.5–§8.6, §19).
 async fn legacy_burn_page(env: Env) {
     use rtk_store::JournalStore;
     use std::collections::BTreeSet;
@@ -1808,6 +1808,27 @@ async fn legacy_burn_page(env: Env) {
     .unwrap();
     owner.close().await;
     broker.stop().await;
+    let previous = env.journal_head(Db::Authority, event.scope()).await;
+    let guessed_body = rtk_codec::to_vec(&LegacyRecord {
+        event: event.clone(),
+        data: LegacyData {
+            card: None,
+            credential: None,
+            delivery: Some(LegacyHistory {
+                target,
+                delivered: BTreeSet::new(),
+                burned: true,
+            }),
+        },
+    })
+    .unwrap();
+    let guessed_empty = rtk_proto::JournalEntry::after(
+        &previous,
+        previous.generation,
+        event.dedup_key().unwrap(),
+        guessed_body,
+    )
+    .unwrap();
     async fn append<J: JournalStore>(
         journal: J,
         event: &rtk_proto::AuthorityEvent,
@@ -1892,11 +1913,21 @@ async fn legacy_burn_page(env: Env) {
     );
     let page: Signed<rtk_broker::burn_feed::Page> = rtk_codec::from_slice(&response.body).unwrap();
     let page = page.verify(&broker.key).unwrap();
+    // Both delivery sets are small public guesses. Publishing the original body digest
+    // would disclose the set even after removing its cleartext fields (§8.5).
+    for guess in [original.hash, guessed_empty.hash()] {
+        assert!(
+            !response.body.windows(32).any(|bytes| bytes == guess.0),
+            "private journal hashes are not member-facing commitments"
+        );
+    }
     let mut feed = rtk_retention::feed::BurnFeed::new(space);
     for entry in &page.entries {
         feed.apply_record(entry, &broker.key, None, true).unwrap();
     }
-    assert_eq!(feed.journal_head(), original);
+    assert_eq!(feed.journal_head().position, original.position);
+    assert_eq!(feed.journal_head().generation, original.generation);
+    assert_ne!(feed.journal_head().hash, original.hash);
     assert_eq!(feed.notice(&target), Some(&notice));
     feed.finish_sync(&page.head, &broker.key, now()).unwrap();
     assert!(
@@ -1924,6 +1955,32 @@ async fn legacy_burn_page(env: Env) {
         .await;
     let snapshot: Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
         rtk_codec::from_slice(&snapshot.body).unwrap();
+    let mut raw_heads = Vec::new();
+    for scope in BTreeSet::from([
+        rtk_proto::Scope::Principal(owner_id.principal),
+        rtk_proto::Scope::Org(env.org.id),
+        rtk_proto::Scope::Deployment,
+        rtk_proto::Scope::Space(space),
+    ]) {
+        let head = env.journal_head(Db::Authority, scope).await;
+        raw_heads.push((scope, head.position, head.hash));
+    }
+    let unblinded =
+        rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &raw_heads).unwrap();
+    assert_ne!(
+        snapshot
+            .verify(&broker.key)
+            .unwrap()
+            .feeds
+            .verify(&broker.key)
+            .unwrap()
+            .burn_head
+            .unwrap()
+            .0
+            .hash,
+        unblinded,
+        "aggregate snapshots must not expose the same dictionary oracle"
+    );
     assert!(
         snapshot
             .verify(&broker.key)

@@ -23,8 +23,8 @@ impl Statement for BurnFeedHead {
 }
 
 /// Broker-signed member projection of an authority entry (PRD §8.5–§8.6).
-/// The original journal digest is retained as an opaque chain anchor: private journal bodies,
-/// including historical delivery sets, are never disclosed or rewritten to produce this view.
+/// Anchors blind the private journal hashes under the broker's MAC key, so small delivery
+/// sets cannot be guessed from a body digest. The independent journal is never rewritten.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BurnFeedRecord {
     pub head: JournalHead,
@@ -34,7 +34,7 @@ pub struct BurnFeedRecord {
 }
 impl Statement for BurnFeedRecord {
     fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.burn-feed-record", KeyClass::Broker)
+        StatementClass::new("ratatoskr.burn-feed-record/2", KeyClass::Broker)
     }
 }
 
@@ -102,6 +102,11 @@ impl BurnFeed {
     }
     pub fn journal_head(&self) -> JournalHead {
         self.head
+    }
+    /// Last confirmed coverage, retained as a rollback floor when a driver changes the
+    /// member projection's private hash namespace (PRD §8.5).
+    pub fn confirmed_head(&self) -> Option<&BurnFeedHead> {
+        self.confirmed.as_ref()
     }
     /// Resume an atomic snapshot loaded from the endpoint's trusted store. The driver decodes
     /// it using storage limits: a complete history is not limited to one network frame.

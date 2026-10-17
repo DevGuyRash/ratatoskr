@@ -392,7 +392,7 @@ async fn offline_ceiling_burn_uses_its_authenticated_policy_generation_after_a_l
 async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofless_legacy_burns() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 19105, PrincipalKind::Human).await;
+    let mut alice = Member::enroll(&pki, 19105, PrincipalKind::Human).await;
     let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     let one = alice
@@ -447,7 +447,53 @@ async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofl
         &pki.broker,
     )
     .unwrap();
+    // Model the old persisted raw-journal cursor through the public adapter. A private
+    // projection must replay once, preserve the old rollback floor and survive restart.
+    alice
+        .endpoint
+        .apply_burn_feed(
+            good,
+            vec![rtk_sdk::BurnFeedEntry {
+                entry: entry.clone(),
+                tombstone: None,
+                annotation: None,
+            }],
+            head.clone(),
+        )
+        .await
+        .unwrap();
     broker.burn_sync_page(bad, Err(Outcome::PolicyInputStale));
+    broker.burn_sync_page(
+        good,
+        Ok(rtk_broker::burn_feed::Page {
+            query: rtk_broker::burn_feed::Query {
+                space: good,
+                after: 0,
+                nonce: [0; 32],
+            },
+            entries: Vec::new(),
+            head: rtk_proto::Signed::sign(
+                rtk_retention::feed::BurnFeedHead {
+                    journal: rtk_proto::FeedHead {
+                        position: 0,
+                        hash: [0; 32],
+                    },
+                    through: rtk_types::Seq(target.seq.0 + 1),
+                    ..head.statement.clone()
+                },
+                &pki.broker,
+            )
+            .unwrap(),
+        }),
+    );
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    alice.reopen(&pki).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.synchronize_burns().await.unwrap();
+    let mut private_head = head.statement.clone();
+    private_head.journal.hash = [96; 32];
     broker.burn_sync_page(
         good,
         Ok(rtk_broker::burn_feed::Page {
@@ -459,7 +505,10 @@ async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofl
             entries: vec![
                 rtk_proto::Signed::sign(
                     rtk_retention::feed::BurnFeedRecord {
-                        head: entry.head(),
+                        head: rtk_proto::JournalHead {
+                            hash: rtk_proto::EntryHash([96; 32]),
+                            ..entry.head()
+                        },
                         prev_hash: entry.prev_hash(),
                         notice: Some(notice),
                         proof: None,
@@ -468,7 +517,7 @@ async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofl
                 )
                 .unwrap(),
             ],
-            head,
+            head: rtk_proto::Signed::sign(private_head, &pki.broker).unwrap(),
         }),
     );
     client.synchronize_burns().await.unwrap();

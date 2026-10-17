@@ -3,9 +3,10 @@
 //! One 32-byte seed, kept in `broker.seed` (mode `0600`, refused when group or others can read
 //! it), derives every broker key by HKDF-SHA-256 under a distinct label: the broker-class
 //! signing key (delivery annotations, `accepted-by-broker` receipts, session challenges, the
-//! operator statement), the franking MAC key (§9.4), and the key-transparency VRF and checkpoint
-//! keys. The seed is created from the operating system's generator the first time the broker
-//! starts. Derived keys live only in zeroizing containers with no `Debug` or serialization.
+//! operator statement), the franking MAC key (§9.4), key-transparency VRF and checkpoint keys,
+//! and private member-feed anchors (§8.5). The seed is created from the operating system's
+//! generator the first time the broker starts. Derived keys live only in zeroizing containers
+//! with no `Debug` or serialization.
 //!
 //! A signing key is derived by seeding [`SeededRng`] with its HKDF output and generating the key
 //! from it: each derived seed is secret and used exactly once.
@@ -15,9 +16,10 @@ use std::path::Path;
 
 use rtk_crypto::{
     BrokerFrankingKey, KeyClass, OsRng, SeededRng, SigningKey, VerifyingKey, hkdf_sha256,
+    hmac_sha256,
 };
 use rtk_kt::{NoteRole, TransparencySigningKey, VrfKey};
-use rtk_proto::BrokerId;
+use rtk_proto::{BrokerId, EntryHash, Scope};
 use zeroize::Zeroizing;
 
 use crate::error::{BrokerError, BrokerResult};
@@ -29,6 +31,7 @@ const SALT: &[u8] = b"ratatoskr.broker.keys/1";
 pub struct BrokerKeys {
     signing: SigningKey,
     franking: BrokerFrankingKey,
+    member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_log: TransparencySigningKey,
 }
@@ -53,6 +56,7 @@ impl BrokerKeys {
         Ok(Self {
             signing,
             franking,
+            member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
             kt_log,
         })
@@ -86,6 +90,22 @@ impl BrokerKeys {
 
     pub(crate) fn franking(&self) -> &BrokerFrankingKey {
         &self.franking
+    }
+
+    /// Hide guesses about private journal bodies from members (PRD §8.5). The real journal
+    /// hash stays unchanged for restoration and witnessing; genesis remains the public zero.
+    pub(crate) fn member_journal_hash(
+        &self,
+        scope: Scope,
+        hash: EntryHash,
+    ) -> BrokerResult<EntryHash> {
+        if hash == EntryHash::GENESIS {
+            return Ok(hash);
+        }
+        Ok(EntryHash(hmac_sha256(
+            self.member_journal.as_slice(),
+            &rtk_codec::to_vec(&(scope, hash))?,
+        )))
     }
 
     /// The key-transparency VRF key (a fresh handle on the same secret).

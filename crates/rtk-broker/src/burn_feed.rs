@@ -85,10 +85,12 @@ where
             let (event, data) = crate::journal::authority_record(entry.body())?;
             // This projection also redacts entries written before it existed. The independent
             // journal stays byte-for-byte intact so restore and witnessed hashes remain valid.
+            let mut head = entry.head();
+            head.hash = shared.keys.member_journal_hash(scope, head.hash)?;
             Ok(Signed::sign(
                 rtk_retention::feed::BurnFeedRecord {
-                    head: entry.head(),
-                    prev_hash: entry.prev_hash(),
+                    head,
+                    prev_hash: shared.keys.member_journal_hash(scope, entry.prev_hash())?,
                     notice: match event {
                         rtk_proto::AuthorityEvent::Burn(notice) => Some(notice),
                         _ => None,
@@ -105,7 +107,7 @@ where
             space: query.space,
             journal: rtk_proto::FeedHead {
                 position: journal.position,
-                hash: journal.hash.0,
+                hash: shared.keys.member_journal_hash(scope, journal.hash)?.0,
             },
             through,
             at,

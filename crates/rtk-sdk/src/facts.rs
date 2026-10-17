@@ -303,7 +303,7 @@ pub struct AuthorityFeeds {
 
 impl Statement for AuthorityFeeds {
     fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.authority-feeds", KeyClass::Broker)
+        StatementClass::new("ratatoskr.sdk.authority-feeds/2", KeyClass::Broker)
     }
 }
 
@@ -585,16 +585,34 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     let mut marks = marks(ctx.tx)?;
+    let (mut revocation_private, mut burn_private): (bool, bool) = ctx
+        .tx
+        .get(kind::SINGLETON, b"private-authority-heads-v2")?
+        .unwrap_or_default();
+    // Version 2 blinds private journal digests. Rebind each hash namespace once, while
+    // retaining the existing position and timestamp checks for old endpoint stores (§8.5).
+    let check_head =
+        |old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp), private: bool| {
+            let old = old.map(|(mut head, at)| {
+                if !private {
+                    head.hash = new.0.hash;
+                }
+                (head, at)
+            });
+            advance(old, new)
+        };
     if let Some(head) = feeds.revocation_head {
-        advance(marks.revocation, head)?;
+        check_head(marks.revocation, head, revocation_private)?;
         marks.revocation = Some(head);
+        revocation_private = true;
     } else if !feeds.revoked_tokens.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     marks.revoked.extend(feeds.revoked_tokens);
     if let Some(head) = feeds.burn_head {
-        advance(marks.burn, head)?;
+        check_head(marks.burn, head, burn_private)?;
         marks.burn = Some(head);
+        burn_private = true;
     } else if !feeds.tombstones.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -626,6 +644,11 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
                 .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
         }
     }
+    ctx.tx.put(
+        kind::SINGLETON,
+        b"private-authority-heads-v2",
+        &(revocation_private, burn_private),
+    )?;
     Ok(())
 }
 

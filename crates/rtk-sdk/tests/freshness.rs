@@ -9,6 +9,102 @@ use rtk_sdk::SpaceKind;
 use rtk_types::DurationMs;
 use rtk_types::{HasOutcome, Outcome};
 
+/// Pre-v2 stores have authority marks but no private-hash namespace record. Rebinding a
+/// hash once must not erase the old position/time floors or permit later forks (§8.5, §19).
+#[tokio::test]
+async fn private_authority_hash_upgrade_keeps_floors_and_rebinds_each_head_only_once() {
+    use rtk_proto::{FeedHead, Signed};
+    use rtk_sdk::AuthorityFeeds;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 3510, PrincipalKind::Human).await;
+    let document = |revocation, burn| AuthorityFeeds {
+        revocation_head: revocation,
+        revoked_tokens: Vec::new(),
+        burn_head: burn,
+        tombstones: Vec::new(),
+        kt_head: None,
+        kt_at: None,
+    };
+    let head = |position, byte, at| {
+        (
+            FeedHead {
+                position,
+                hash: [byte; 32],
+            },
+            at,
+        )
+    };
+    let at = pki.now();
+    alice
+        .endpoint
+        .apply_feeds(
+            Signed::sign(
+                document(Some(head(17, 41, at)), Some(head(19, 42, at))),
+                &pki.broker,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    // This is an old-format store fixture, not an alternate way to update live authority.
+    rtk_store::EndpointStore::open(&alice.db)
+        .unwrap()
+        .with_txn(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
+                    rusqlite::params!["singleton", b"private-authority-heads-v2".as_slice()]
+                )
+                .unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    for regressed in [
+        head(16, 43, at),
+        head(
+            17,
+            43,
+            rtk_types::Timestamp::from_millis(at.as_millis() - 1),
+        ),
+    ] {
+        assert_eq!(
+            alice
+                .endpoint
+                .apply_feeds(Signed::sign(document(Some(regressed), None), &pki.broker).unwrap())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyInputStale
+        );
+    }
+    alice
+        .endpoint
+        .apply_feeds(Signed::sign(document(Some(head(17, 44, at)), None), &pki.broker).unwrap())
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .apply_feeds(Signed::sign(document(None, Some(head(19, 45, at))), &pki.broker).unwrap())
+        .await
+        .unwrap();
+    for changed in [
+        document(Some(head(17, 46, at)), None),
+        document(None, Some(head(19, 47, at))),
+    ] {
+        assert_eq!(
+            alice
+                .endpoint
+                .apply_feeds(Signed::sign(changed, &pki.broker).unwrap())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
+}
+
 #[tokio::test]
 async fn recovery_authority_needs_an_active_devices_signed_binding() {
     use rtk_crypto::KeyStore;

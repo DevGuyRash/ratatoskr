@@ -32,7 +32,7 @@ pub struct AuthorityFeeds {
 }
 impl Statement for AuthorityFeeds {
     fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.authority-feeds", KeyClass::Broker)
+        StatementClass::new("ratatoskr.sdk.authority-feeds/2", KeyClass::Broker)
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -103,7 +103,11 @@ where
         position = position
             .checked_add(head.position)
             .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-        heads.push((scope, head.position, head.hash));
+        heads.push((
+            scope,
+            head.position,
+            shared.keys.member_journal_hash(scope, head.hash)?,
+        ));
         let mut from = 1;
         while from <= head.position {
             let entries = shared
@@ -135,7 +139,7 @@ where
     }
     let head = FeedHead {
         position,
-        hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set", &heads)?,
+        hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
     };
     let kt = shared.kt.head();
     let feeds = Signed::sign(

@@ -66,6 +66,31 @@ impl BrokerClient {
             let query = self
                 .endpoint
                 .run(move |ctx| {
+                    if !ctx
+                        .tx
+                        .exists("native-burn-private-anchors-v2", space.as_bytes())?
+                    {
+                        if let Some(old) = ctx.tx.get::<rtk_retention::feed::BurnFeed>(
+                            kind::BURN_FEED,
+                            space.as_bytes(),
+                        )? {
+                            ctx.tx.put(
+                                "native-burn-anchor-floor",
+                                space.as_bytes(),
+                                &(old.journal_head(), old.confirmed_head().cloned()),
+                            )?;
+                        }
+                        // Replay once into the private namespace. Keep verified tombstones,
+                        // erasure facts and policy history, and retain the old rollback floors
+                        // until this pass completes, including across a restart (§8.5, §19).
+                        ctx.tx.put(
+                            kind::BURN_FEED,
+                            space.as_bytes(),
+                            &rtk_retention::feed::BurnFeed::new(space),
+                        )?;
+                        ctx.tx
+                            .put("native-burn-private-anchors-v2", space.as_bytes(), &true)?;
+                    }
                     let feed: rtk_retention::feed::BurnFeed = ctx
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
@@ -203,7 +228,25 @@ impl BrokerClient {
                     }
                     let complete = feed.journal_head().position == head.journal.position;
                     if complete {
+                        if let Some((old, confirmed)) = ctx.tx.get::<(
+                            rtk_proto::JournalHead,
+                            Option<rtk_retention::feed::BurnFeedHead>,
+                        )>(
+                            "native-burn-anchor-floor",
+                            space.as_bytes(),
+                        )? {
+                            if feed.journal_head().position < old.position
+                                || feed.journal_head().generation < old.generation
+                                || confirmed.is_some_and(|old| {
+                                    head.through < old.through || head.at < old.at
+                                })
+                            {
+                                return Err(Outcome::PolicyInputStale.into());
+                            }
+                        }
                         feed.finish_sync(&page.head, &ctx.inner.trust.broker, ctx.now)?;
+                        ctx.tx
+                            .delete("native-burn-anchor-floor", space.as_bytes())?;
                         ctx.tx
                             .delete_prefix("native-burn-pending", space.as_bytes())?;
                     } else if page.entries.is_empty() {
