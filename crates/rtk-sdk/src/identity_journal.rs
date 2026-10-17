@@ -54,8 +54,16 @@ const NOTICE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 };
 /// How long an identity submission waits for the sequencer's receipt.
 const SUBMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-/// Entries read per identity-log page, as the broker bounds them.
+/// Identity-log pages one read of a journal takes at most, each of at most the broker's page of
+/// entries.
 const MAX_LOG_PAGES: usize = 64;
+/// Identity-journal pages one maintenance round reads for all the other principals of this
+/// device's spaces together: the bound one round has for this device's own principal's journal.
+/// Each page holds at most the broker's page of entries (128), and each request has its own
+/// timeout, so a round's member reads stay within this many requests whatever the membership.
+const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
+/// The principal after which the next round's member reads start.
+const MEMBER_NEXT: &[u8] = b"member-identity-next";
 
 /// A journaled identity event and the sequencer's signed receipt for it: the copy each device
 /// keeps and the body of a broadcast notice.
@@ -803,6 +811,19 @@ fn dry_run(ctx: &Ctx<'_>, event: &IdentityEvent) -> Result<IdentityState> {
     replay(ctx, ctx.principal()?, true, Some(event))
 }
 
+/// The order one maintenance round reads the other principals' journals in: principal order,
+/// from the first principal after `from`, the last one the previous round read, around to it.
+fn member_turns(
+    members: &std::collections::BTreeMap<PrincipalId, SpaceId>,
+    from: Option<PrincipalId>,
+) -> std::collections::VecDeque<(PrincipalId, SpaceId)> {
+    let (before, after): (Vec<_>, Vec<_>) = members
+        .iter()
+        .map(|(principal, space)| (*principal, *space))
+        .partition(|(principal, _)| from.is_none_or(|from| *principal <= from));
+    after.into_iter().chain(before).collect()
+}
+
 /// The result of a statement as the replay decided it.
 fn write_of(state: &IdentityState, digest: [u8; 32]) -> Result<ControllerWrite> {
     let record = state
@@ -1163,14 +1184,17 @@ impl Endpoint {
         Err(Outcome::Overloaded.into())
     }
 
-    /// Read the identity journal of every other principal of this device's spaces, through a
+    /// Read the identity journal of the other principals of this device's spaces, through a
     /// space it shares with each, and record what it holds as a broadcast notice is recorded
     /// (§4.6, §12.9): a principal that lost every device has none left to broadcast a recovery
     /// or re-issuance into its spaces, and its members withhold its high-risk rights while one is
-    /// open all the same. A journal that cannot be read now (the principal left the space) is
-    /// read again in a later round.
+    /// open all the same. One round reads at most 64 pages (`MEMBER_READ_PAGES`) for all of them
+    /// together, one page of each in turn, in principal order from where the last round stopped,
+    /// so every principal is reached in turn however many there are; the rest is read in later
+    /// rounds. A journal that cannot be read now (the principal left the space) is tried again
+    /// in a later round.
     pub async fn sync_member_identities(&self, client: &BrokerClient) -> Result<()> {
-        let members = self
+        let (members, from) = self
             .run(|ctx| {
                 let own = ctx.principal()?;
                 let mut members = std::collections::BTreeMap::new();
@@ -1184,56 +1208,66 @@ impl Endpoint {
                         }
                     }
                 }
-                Ok(members)
+                let from = ctx.tx.get::<PrincipalId>(kind::SINGLETON, MEMBER_NEXT)?;
+                Ok((members, from))
             })
             .await?;
-        for (principal, space) in members {
-            if let Err(error) = self.read_member_journal(client, principal, space).await {
-                tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
+        let mut turn = member_turns(&members, from);
+        let mut last = None;
+        for _ in 0..MEMBER_READ_PAGES {
+            let Some((principal, space)) = turn.pop_front() else {
+                break;
+            };
+            last = Some(principal);
+            match self.read_member_page(client, principal, space).await {
+                Ok(true) => turn.push_back((principal, space)),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
+                }
             }
+        }
+        if let Some(last) = last {
+            self.run(move |ctx| ctx.tx.put(kind::SINGLETON, MEMBER_NEXT, &last))
+                .await?;
         }
         Ok(())
     }
 
-    /// Read `principal`'s identity journal from where this endpoint read it through, as a
-    /// member of `space`.
-    async fn read_member_journal(
+    /// Read one page of `principal`'s identity journal after where this endpoint read it
+    /// through, as a member of `space`; `true` when more may follow it.
+    async fn read_member_page(
         &self,
         client: &BrokerClient,
         principal: PrincipalId,
         space: SpaceId,
-    ) -> Result<()> {
-        for _ in 0..MAX_LOG_PAGES {
-            let after = self
-                .run(move |ctx| {
-                    Ok(ctx
-                        .tx
-                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
-                        .unwrap_or(0))
-                })
-                .await?;
-            let page: rtk_broker::wire::IdentityLog = client
-                .request(
-                    &IdentityLogRead {
-                        principal,
-                        after,
-                        authority: None,
-                        space: Some(space),
-                    },
-                    SUBMIT_TIMEOUT,
-                )
-                .await?;
-            if page.through < after {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            let done = page.entries.is_empty() && page.through == after;
-            self.run_changed(move |ctx| record_read(ctx, principal, page))
-                .await?;
-            if done {
-                return Ok(());
-            }
+    ) -> Result<bool> {
+        let after = self
+            .run(move |ctx| {
+                Ok(ctx
+                    .tx
+                    .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
+                    .unwrap_or(0))
+            })
+            .await?;
+        let page: rtk_broker::wire::IdentityLog = client
+            .request(
+                &IdentityLogRead {
+                    principal,
+                    after,
+                    authority: None,
+                    space: Some(space),
+                },
+                SUBMIT_TIMEOUT,
+            )
+            .await?;
+        if page.through < after {
+            return Err(Outcome::PolicyInputStale.into());
         }
-        Err(Outcome::Overloaded.into())
+        let more = !page.entries.is_empty();
+        self.run_changed(move |ctx| record_read(ctx, principal, page))
+            .await?;
+        Ok(more)
     }
 
     /// As the org identity authority of `access`'s principal, journal its own `record` there:
@@ -1318,5 +1352,31 @@ impl Endpoint {
     ) -> Result<bool> {
         self.run(move |ctx| withholds_high_risk(ctx, principal, device))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_round_reads_members_from_the_one_after_where_the_last_round_stopped() {
+        let member = |n: u8| PrincipalId::from_bytes([n; 16]);
+        let order = |members: &[u8], from: Option<u8>| {
+            let members = members
+                .iter()
+                .map(|n| (member(*n), SpaceId::from_bytes([0; 16])))
+                .collect();
+            member_turns(&members, from.map(member))
+                .into_iter()
+                .map(|(principal, _)| principal)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&[1, 2, 3, 4], None), [1, 2, 3, 4].map(member));
+        assert_eq!(order(&[1, 2, 3, 4], Some(2)), [3, 4, 1, 2].map(member));
+        assert_eq!(order(&[1, 2, 3, 4], Some(4)), [1, 2, 3, 4].map(member));
+        // The principal the last round stopped at has left every space since.
+        assert_eq!(order(&[1, 3, 4], Some(2)), [3, 4, 1].map(member));
+        assert_eq!(order(&[], Some(2)), []);
     }
 }
