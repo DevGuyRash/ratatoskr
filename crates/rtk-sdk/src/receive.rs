@@ -181,16 +181,19 @@ pub(crate) fn queue_denial(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -
 }
 
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
+/// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
+/// storage or runtime, which says nothing about the message.
 pub(crate) fn validate_opened(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     opened: Opened,
     sender: &DeviceCertificate,
-) -> std::result::Result<ValidatedMessage, Outcome> {
-    validate_steps(ctx, record, opened, sender).map_err(|rejection| match rejection {
-        Rejection::Step(_, outcome) => outcome,
-        Rejection::Local(error) => error.outcome(),
-    })
+) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    match validate_steps(ctx, record, opened, sender) {
+        Ok(validated) => Ok(Ok(validated)),
+        Err(Rejection::Step(_, outcome)) => Ok(Err(outcome)),
+        Err(Rejection::Local(error)) => Err(error),
+    }
 }
 
 /// Why steps 2–5 did not validate a message.
@@ -240,7 +243,7 @@ fn validate_steps(
     // Step 3: header honesty, including the quote rules: a quote names a target in this space
     // and carries its excerpt's own digest, and never weakens the target's class.
     let header = opened.header().statement.clone();
-    check_quote(ctx, record, &opened).map_err(|outcome| (3, outcome))?;
+    check_quote(ctx, record, &opened).map_err(at_step(3))?;
     let registry = match &opened.body().payload {
         Payload::Request(request) => {
             let descriptor = ctx.inner.registry.resolve(&request.op);
@@ -288,10 +291,10 @@ fn validate_steps(
         &opened.body().payload,
         attribution,
     )
-    .map_err(|o| (4, o))?;
+    .map_err(at_step(4))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
-            check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;
+            check_request(ctx, record, &header, sender, payload).map_err(at_step(4))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
@@ -301,7 +304,7 @@ fn validate_steps(
                 payload,
                 opened.annotation().statement.message_ref(),
             )
-            .map_err(|o| (4, o))?;
+            .map_err(at_step(4))?;
             RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?
         }
         _ => RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?,
@@ -339,45 +342,44 @@ fn validate_steps(
 
 /// Step 3's quote shape (§6.7): a quote rides on a reply to a message of the same space, and its
 /// digest is its own excerpt's (redaction markers are keyed by it).
-fn check_quote(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    opened: &Opened,
-) -> std::result::Result<(), Outcome> {
+///
+/// What the check reads from this endpoint's own storage is not evidence about the message: a
+/// failed read, or a stored record that does not decode, is this endpoint's fault and comes back
+/// as such, apart from the verdicts it reaches about the quote itself.
+fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<()> {
     let body = opened.body();
     if let Some(target) = body.reply_to
         && target.space != record.space
     {
-        return Err(Outcome::HeaderMismatch);
+        return Err(Outcome::HeaderMismatch.into());
     }
     if let Some(quote) = &body.quote {
         if body.reply_to.is_none() {
-            return Err(Outcome::HeaderMismatch);
+            return Err(Outcome::HeaderMismatch.into());
         }
         let digest =
             rtk_retention::derivatives::excerpt_digest(&quote.excerpt).map_err(|e| e.outcome())?;
         if digest != quote.excerpt_digest {
-            return Err(Outcome::QuoteNotInTarget);
+            return Err(Outcome::QuoteNotInTarget.into());
         }
         if let Some(target) = body.reply_to {
-            let held = message(ctx.tx, target.space, target.seq).map_err(|e| e.outcome())?;
-            let plaintext =
-                message_body(ctx.tx, target.space, target.seq).map_err(|e| e.outcome())?;
+            let held = message(ctx.tx, target.space, target.seq)?;
+            let plaintext = message_body(ctx.tx, target.space, target.seq)?;
+            // The endpoint stored this plaintext after it had decoded it.
             let target_body = plaintext
                 .as_ref()
                 .map(|p| rtk_proto::SealedBody::from_plaintext(p))
                 .transpose()
-                .map_err(|e| e.outcome())?;
+                .map_err(|_| crate::store::undecodable("message body"))?;
             if let (Some(held), Some(target_body)) = (&held, &target_body) {
                 if held.reference() != target {
-                    return Err(Outcome::TargetMismatch);
+                    return Err(Outcome::TargetMismatch.into());
                 }
                 let feed = ctx
                     .tx
-                    .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, record.space.as_bytes())
-                    .map_err(|e| e.outcome())?
+                    .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, record.space.as_bytes())?
                     .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(record.space));
-                let roster = crate::dispatch::roster(ctx.tx, ctx.now).map_err(|e| e.outcome())?;
+                let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
                 let source = rtk_retention::derivatives::SourceClass {
                     source: opened.annotation().statement.message_ref(),
                     sequenced_at: opened.annotation().statement.delivered_at,
@@ -448,26 +450,26 @@ fn dispatch_consent(
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and
-/// executor, the ancestry and hop limit, and the budget reservation.
+/// executor, the ancestry and hop limit, and the budget reservation. An error of this
+/// endpoint's own storage is returned as such, not as a verdict about the request.
 fn check_request(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
     sender: &DeviceCertificate,
     payload: &rtk_proto::RequestPayload,
-) -> std::result::Result<(), Outcome> {
+) -> Result<()> {
     if payload.deadline <= ctx.now {
-        return Err(Outcome::TimedOut);
+        return Err(Outcome::TimedOut.into());
     }
     if payload.args.len() > rtk_policy_args_limit() {
-        return Err(Outcome::Malformed);
+        return Err(Outcome::Malformed.into());
     }
     // Ancestry: a root needs `request:root`; a child names a parent this endpoint holds.
     let parent = match header.parent_request {
         None => None,
         Some(parent) => {
-            let held =
-                crate::request::load(ctx.tx, record.space, parent).map_err(|e| e.outcome())?;
+            let held = crate::request::load(ctx.tx, record.space, parent)?;
             let held = held.ok_or(Outcome::PolicyDenied)?;
             Some(rtk_delivery::ParentAncestry {
                 request: parent,
@@ -479,13 +481,11 @@ fn check_request(
     let root_authorized = record.policy.holds(sender.principal, "request:root");
     rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)
         .map_err(|e| e.outcome())?;
-    crate::budget::check(ctx, record, header).map_err(|e| e.outcome())?;
+    crate::budget::check(ctx, record, header)?;
     // The policy generation the sender acted under is newer than this endpoint's: the
     // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
-    if header.policy_generation
-        > space::header_generation(ctx.tx, record).map_err(|e| e.outcome())?
-    {
-        return Err(Outcome::PolicyInputStale);
+    if header.policy_generation > space::header_generation(ctx.tx, record)? {
+        return Err(Outcome::PolicyInputStale.into());
     }
     authority(
         ctx,
@@ -510,7 +510,7 @@ pub(crate) fn authority(
     op: &str,
     args: &[u8],
     boundary: Boundary,
-) -> std::result::Result<(), Outcome> {
+) -> Result<()> {
     let operation = OperationRequest {
         space: Some(record.space),
         thread: Some(header.thread),
@@ -518,8 +518,12 @@ pub(crate) fn authority(
         budget: header.budget_claim.as_ref().map(|c| c.ledger.clone()),
         ..OperationRequest::new(op.to_owned(), args.to_vec())
     };
-    let attribution =
-        crate::delegate::attribution(ctx.tx, record.space, sender.device, header.idempotency_key)?;
+    let attribution = crate::delegate::recorded_attribution(
+        ctx.tx,
+        record.space,
+        sender.device,
+        header.idempotency_key,
+    )?;
     operation_authority(
         ctx,
         record,
@@ -546,11 +550,10 @@ pub(crate) fn operation_authority(
     holder: rtk_crypto::VerifyingKey,
     boundary: Boundary,
     intersect_member: bool,
-) -> std::result::Result<std::collections::BTreeSet<rtk_policy::Right>, Outcome> {
+) -> Result<std::collections::BTreeSet<rtk_policy::Right>> {
     let gateway_registry;
     let registry = if intersect_member {
-        gateway_registry =
-            crate::delegate::authority_registry(ctx, &operation.op).map_err(|e| e.outcome())?;
+        gateway_registry = crate::delegate::authority_registry(ctx, &operation.op)?;
         &gateway_registry
     } else {
         &ctx.inner.registry
@@ -563,11 +566,10 @@ pub(crate) fn operation_authority(
             sender.principal,
             sender.device,
             &ctx.inner.registry.resolve(&operation.op).required_rights,
-        )
-        .map_err(|e| e.outcome())?;
+        )?;
     }
     let token = CapabilityToken::from_bytes(capability.0.clone()).map_err(|e| e.outcome())?;
-    let marks = facts::marks(ctx.tx).map_err(|e| e.outcome())?;
+    let marks = facts::marks(ctx.tx)?;
     let (_, revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
@@ -575,7 +577,7 @@ pub(crate) fn operation_authority(
     // one active device, so accept the token when its concrete holder is any current device of
     // that principal. No principal-level authority is inferred from a failed candidate.
     let mut holders = vec![holder];
-    if let Some(principal_facts) = facts::load(ctx.tx, sender.principal).map_err(|e| e.outcome())? {
+    if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
         let device_set = principal_facts
             .device_set(ctx.now)
             .map_err(|e| e.outcome())?;
@@ -618,8 +620,7 @@ pub(crate) fn operation_authority(
         .authority
         .get(&sender.principal)
         .map_or(&defaults, |s| &s.statement.rules);
-    let declared = crate::posture::current(ctx.tx, sender.device, ctx.now)
-        .map_err(|e| e.outcome())?
+    let declared = crate::posture::current(ctx.tx, sender.device, ctx.now)?
         .filter(|p| p.principal == sender.principal)
         .map(|p| p.declaration);
     if rules
@@ -627,12 +628,11 @@ pub(crate) fn operation_authority(
         .as_ref()
         .is_some_and(|expected| Some(expected) != declared.as_ref())
     {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
     let mut restrictions = rules.restrictions.clone();
     restrictions.authority_generation = record.policy.generation;
-    let andon =
-        crate::andon::in_force(ctx.tx, record.space, sender.principal).map_err(|e| e.outcome())?;
+    let andon = crate::andon::in_force(ctx.tx, record.space, sender.principal)?;
     restrictions.pause_dispatch |= andon.pause_dispatch;
     restrictions.stop_execution |= andon.stop_execution;
     let mut input = rtk_policy::AuthorityInput {
@@ -656,16 +656,15 @@ pub(crate) fn operation_authority(
         input.token = None;
         let member = rtk_policy::effective_authority(&input);
         if !member.allowed {
-            return Err(member.outcome.unwrap_or(Outcome::PolicyDenied));
+            return Err(member.outcome.unwrap_or(Outcome::PolicyDenied).into());
         }
     }
     if !decision.allowed {
-        return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied));
+        return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
     }
     if let Some(policy) = ctx
         .tx
-        .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())
-        .map_err(|e| e.outcome())?
+        .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())?
     {
         let broker_rights = policy.rights_of(sender.principal);
         input.token = None;
@@ -673,7 +672,7 @@ pub(crate) fn operation_authority(
         input.grants = &[];
         let checked = rtk_policy::effective_authority(&input);
         if !checked.allowed {
-            return Err(checked.outcome.unwrap_or(Outcome::PolicyDenied));
+            return Err(checked.outcome.unwrap_or(Outcome::PolicyDenied).into());
         }
     }
     Ok(verification.rights)
@@ -893,7 +892,9 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
 /// endpoint's storage or runtime (the transaction rolls back and the item comes again). An MLS
-/// state that cannot be read or written is the endpoint's, whatever the message was.
+/// state that cannot be read or written is the endpoint's, whatever the message was, and so is a
+/// stored record that does not decode ([`crate::store::undecodable`]); a decoding error of wire
+/// input is the item's.
 pub(crate) fn item_error(error: &SdkError) -> bool {
     !matches!(
         error,
@@ -904,6 +905,16 @@ pub(crate) fn item_error(error: &SdkError) -> bool {
             | SdkError::Failpoint(_)
             | SdkError::Transport(_)
             | SdkError::Net(_)
+    )
+}
+
+/// Whether a fault of this endpoint's own storage recurs on every attempt: a stored record that
+/// does not decode, or MLS state that is corrupt, reads the same bytes again.
+pub(crate) fn permanent_fault(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Store(rtk_store::StoreError::Invalid(_))
+            | SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt))
     )
 }
 

@@ -5,8 +5,10 @@
 //! the messages after it.
 //!
 //! A failed write to the endpoint's own storage is a fault of this endpoint, not a verdict on the
-//! message it was applying: the delivery rolls back whole, nothing is denied or contradicted, and
-//! the item processes cleanly when it comes again. A client does not make it come again for ever
+//! message it was applying; so is a failed read, and so is a record it stored that no longer
+//! decodes, whichever check meets it (a quote's target, an andon row, the sender's facts): the
+//! delivery rolls back whole, nothing is denied or contradicted, and the item processes cleanly
+//! when it comes again. A client does not make it come again for ever
 //! (§10.1: retries are bounded, a message is quarantined after N failed handling attempts): after
 //! the bound it holds, with the cursor still before the item, and a client started again applies
 //! the item once the medium works.
@@ -18,9 +20,10 @@ mod common;
 use common::{Member, Pki, WAIT, introduce, join};
 use rtk_env::failpoints::{self, Action};
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{Deliver, DispatchPayload, Payload, PrincipalKind};
+use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
-    BrokerClient, ClientStatus, Connector, HistoryStatus, MAX_APPLY_ATTEMPTS, SpaceKind, SpaceState,
+    Andon, AndonScope, BrokerClient, ClientStatus, Connector, HistoryStatus, InboxState,
+    MAX_APPLY_ATTEMPTS, SpaceKind, SpaceState,
 };
 use rtk_types::{MessageRef, Outcome, Seq, SpaceId};
 use std::sync::Arc;
@@ -642,6 +645,236 @@ async fn corrupt_mls_state_holds_the_client_without_further_attempts() {
     a.close().await;
     b.close().await;
     c.close().await;
+}
+
+/// Damage what Bob's database holds under a kind of record, or under one key, until the handle
+/// puts it back: bytes that do not decode (a medium that returns them wrong), or a cell of a
+/// type the endpoint's read cannot take (a read of the database that fails).
+struct Damage {
+    database: rusqlite::Connection,
+    kind: &'static str,
+    key: Option<Vec<u8>>,
+}
+impl Damage {
+    fn new(
+        member: &Member,
+        kind: &'static str,
+        key: Option<Vec<u8>>,
+        value: impl rusqlite::ToSql,
+    ) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database.busy_timeout(Duration::from_secs(5)).unwrap();
+        database
+            .execute_batch("CREATE TEMP TABLE kept(kind, key, value)")
+            .unwrap();
+        database
+            .execute(
+                "INSERT INTO kept SELECT kind, key, value FROM sdk_records
+                 WHERE kind=?1 AND (?2 IS NULL OR key=?2)",
+                rusqlite::params![kind, key],
+            )
+            .unwrap();
+        let changed = database
+            .execute(
+                "UPDATE sdk_records SET value=?3 WHERE kind=?1 AND (?2 IS NULL OR key=?2)",
+                rusqlite::params![kind, key, value],
+            )
+            .unwrap();
+        assert!(changed > 0, "a {kind} record to damage");
+        Self {
+            database,
+            kind,
+            key,
+        }
+    }
+    /// Records of `kind` whose bytes do not decode.
+    fn undecodable(member: &Member, kind: &'static str) -> Self {
+        Self::new(member, kind, None, [0xffu8, 0xff].as_slice())
+    }
+    /// The record of `kind` under `key`, which the endpoint cannot read from its database.
+    fn unreadable(member: &Member, kind: &'static str, key: Vec<u8>) -> Self {
+        Self::new(member, kind, Some(key), 0i64)
+    }
+    fn lift(self) {
+        self.database
+            .execute(
+                "UPDATE sdk_records SET value=(SELECT value FROM kept
+                    WHERE kept.kind=sdk_records.kind AND kept.key=sdk_records.key)
+                 WHERE kind=?1 AND (?2 IS NULL OR key=?2)",
+                rusqlite::params![self.kind, self.key],
+            )
+            .unwrap();
+    }
+}
+
+/// An andon row that no longer decodes is a fault of the endpoint holding it, not a verdict on
+/// the control that meets it (§14.5: both controls are mandatory restrictions; §5: a session
+/// resumes from the cursor). The control is not denied and not skipped: the cursor stays before
+/// it, and once the row reads again it takes effect on top of what the row held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrupt_andon_row_does_not_deny_the_control_that_meets_it() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(121).await;
+    let before = bob.endpoint.space_info(space).await.unwrap().cursor;
+
+    // Bob holds an andon row once he has applied a pause.
+    let pause = alice
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::PauseDispatch, true)
+        .await
+        .unwrap();
+    a.wait_accepted(pause, WAIT).await.unwrap();
+    let paused = items_after(&broker, space, before).await.remove(0);
+    bob.endpoint.process_delivery(paused).await.unwrap();
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    assert_eq!(
+        bob.endpoint.andons(space).await.unwrap(),
+        [(
+            AndonScope::Space,
+            Andon {
+                pause_dispatch: true,
+                stop_execution: false
+            }
+        )]
+    );
+
+    // The row stops decoding, and a stop reaches Bob.
+    let damage = Damage::undecodable(&bob, "andon");
+    let stop = alice
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::StopExecution, true)
+        .await
+        .unwrap();
+    a.wait_accepted(stop, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(stop).await.unwrap();
+    let stopped = items_after(&broker, space, cursor).await.remove(0);
+    let failed = bob.endpoint.process_delivery(stopped.clone()).await;
+    assert!(failed.is_err(), "the delivery reports the endpoint's fault");
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert_eq!(bob.endpoint.refusal(message).await.unwrap(), None);
+    assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
+    damage.lift();
+
+    // It comes again, and the stop takes effect on top of the pause.
+    let reports = bob.endpoint.process_delivery(stopped).await.unwrap();
+    assert!(reports[0].denial.is_none());
+    assert_eq!(
+        bob.endpoint.andons(space).await.unwrap(),
+        [(
+            AndonScope::Space,
+            Andon {
+                pause_dispatch: true,
+                stop_execution: true
+            }
+        )]
+    );
+    a.close().await;
+}
+
+/// A failed read of the message a reply quotes is a fault of the endpoint reading it, not a
+/// verdict on the reply: nothing is denied, the cursor stays before the reply, and it is applied
+/// when it comes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_read_of_the_quoted_message_does_not_deny_the_reply() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(123).await;
+    let before = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+
+    // Bob holds the original.
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "the quick brown fox".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let original = alice.endpoint.sent_ref(id).await.unwrap();
+    let first = items_after(&broker, space, before).await.remove(0);
+    bob.endpoint.process_delivery(first).await.unwrap();
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+
+    // Reading it fails in Bob's database when the reply that quotes it arrives.
+    let id = alice
+        .endpoint
+        .reply(
+            original,
+            thread,
+            "indeed".into(),
+            Some("quick brown".into()),
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let reply = alice.endpoint.sent_ref(id).await.unwrap();
+    let quoting = items_after(&broker, space, cursor).await.remove(0);
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(&original.seq.0.to_be_bytes());
+    let damage = Damage::unreadable(&bob, "message", key);
+    let failed = bob.endpoint.process_delivery(quoting.clone()).await;
+    assert!(failed.is_err(), "the delivery reports the endpoint's fault");
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert_eq!(bob.endpoint.refusal(reply).await.unwrap(), None);
+    assert!(bob.endpoint.history_entry(reply).await.unwrap().is_none());
+    damage.lift();
+
+    // It comes again, and the reply is Bob's, undenied.
+    let reports = bob.endpoint.process_delivery(quoting).await.unwrap();
+    assert!(reports[0].denial.is_none());
+    assert_eq!(text_of(&bob, reply).await, "indeed");
+    a.close().await;
+}
+
+/// The same holds when the message is dispatched: facts about its sender that cannot be read at
+/// that boundary are a fault of the endpoint, so the message is not held and its sender is not
+/// told `failed`. It stays pending, and dispatches when the facts read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatch_that_meets_unreadable_facts_leaves_the_message_pending() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(125).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "dispatched when the facts are".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, cursor).await.remove(0);
+    bob.endpoint.process_delivery(delivery).await.unwrap();
+
+    let damage = Damage::undecodable(&bob, "peer");
+    assert!(bob.endpoint.dispatch(message).await.is_err());
+    damage.lift();
+    let entry = bob.endpoint.inbox_entry(message).await.unwrap().unwrap();
+    assert_eq!(entry.state, InboxState::Pending);
+
+    assert_eq!(
+        text_of(&bob, message).await,
+        "dispatched when the facts are"
+    );
+    a.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

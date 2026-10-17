@@ -17,8 +17,9 @@
 //! next one resumes from the cursor and the broker delivers it again. That recovery is bounded
 //! (§10.1: retries are bounded, and a message is quarantined after N failed handling attempts):
 //! after [`MAX_APPLY_ATTEMPTS`] failed attempts at one item, or at once when the endpoint's MLS
-//! state is corrupt, the client stops with [`ClientStatus::DeliveryHeld`] and the cursor still
-//! before the item. A client started again resumes from there and tries again.
+//! state or a record it stored is corrupt, the client stops with [`ClientStatus::DeliveryHeld`]
+//! and the cursor still before the item. A client started again resumes from there and tries
+//! again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -115,10 +116,10 @@ pub enum ClientStatus {
         broker: Seq,
     },
     /// The endpoint could not apply the item at `seq` of `space` in [`MAX_APPLY_ATTEMPTS`]
-    /// sessions, or found its MLS state corrupt, and the client stopped reconnecting. The cursor
-    /// stays before the item, so neither it nor anything after it in its space is applied (a
-    /// mandatory control is never skipped); nothing is denied. A client started again resumes from
-    /// the cursor and tries again.
+    /// sessions, or found its MLS state or a record it stored corrupt, and the client stopped
+    /// reconnecting. The cursor stays before the item, so neither it nor anything after it in
+    /// its space is applied (a mandatory control is never skipped); nothing is denied. A client
+    /// started again resumes from the cursor and tries again.
     DeliveryHeld {
         /// The space.
         space: SpaceId,
@@ -600,11 +601,7 @@ impl ApplyAttempts {
         let attempts = self.0.entry(at).or_default();
         *attempts = attempts.saturating_add(1);
         // State that is corrupt or incompatible does not mend between tries.
-        let permanent = matches!(
-            error,
-            SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt))
-        );
-        if *attempts < MAX_APPLY_ATTEMPTS && !permanent {
+        if *attempts < MAX_APPLY_ATTEMPTS && !receive::permanent_fault(&error) {
             tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts = *attempts, "an item was not applied; ending the session so the broker delivers it again");
             return Err(error);
         }

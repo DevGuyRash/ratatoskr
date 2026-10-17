@@ -425,29 +425,33 @@ pub(crate) fn roster(tx: &Tx<'_>, now: rtk_types::Timestamp) -> Result<DeviceRos
 
 /// Rebuild steps 1–5 from the held copy (§6.4): the annotation and header signatures and the
 /// header binding are verified again, then admission, honesty, request authority and consent.
-pub(crate) fn revalidate(
+/// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
+/// storage or runtime, which says nothing about the message and must not be recorded as one.
+pub(crate) fn revalidated(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
-) -> std::result::Result<ValidatedMessage, Outcome> {
-    let held = receive::message(ctx.tx, message.space, message.seq)
-        .map_err(|e| e.outcome())?
-        .ok_or(Outcome::NotFound)?;
+) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(Err(Outcome::NotFound));
+    };
     match held.status {
         MessageStatus::Validated | MessageStatus::Own => {}
         // A stale bundle's content is history only: never dispatched, never executed (§5.1).
-        MessageStatus::HistoryOnly => return Err(Outcome::BundleStale),
-        _ => return Err(Outcome::NotVisible),
+        MessageStatus::HistoryOnly => return Ok(Err(Outcome::BundleStale)),
+        _ => return Ok(Err(Outcome::NotVisible)),
     }
-    let plaintext = receive::message_body(ctx.tx, message.space, message.seq)
-        .map_err(|e| e.outcome())?
-        .ok_or(Outcome::TargetBurned)?;
-    let sender = held
-        .sender_certificate
-        .clone()
-        .ok_or(Outcome::NotAdmitted)?;
-    let aad = held.header.aad().map_err(|e| e.outcome())?;
-    let opened = UnvalidatedMessage::new(
+    let Some(plaintext) = receive::message_body(ctx.tx, message.space, message.seq)? else {
+        return Ok(Err(Outcome::TargetBurned));
+    };
+    let Some(sender) = held.sender_certificate.clone() else {
+        return Ok(Err(Outcome::NotAdmitted));
+    };
+    let aad = match held.header.aad() {
+        Ok(aad) => aad,
+        Err(error) => return Ok(Err(error.outcome())),
+    };
+    let opened = match UnvalidatedMessage::new(
         held.annotation.clone(),
         held.header.clone(),
         held.mls.clone(),
@@ -457,9 +461,21 @@ pub(crate) fn revalidate(
         &sender.device_key,
         &aad,
         &plaintext,
-    )
-    .map_err(|e| e.outcome())?;
+    ) {
+        Ok(opened) => opened,
+        Err(error) => return Ok(Err(error.outcome())),
+    };
     receive::validate_opened(ctx, record, opened, &sender)
+}
+
+/// [`revalidated`] for the callers whose answer is an outcome: a fault of this endpoint's own
+/// storage is refused as `failed` at that boundary, and nothing is recorded about the message.
+pub(crate) fn revalidate(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    message: MessageRef,
+) -> std::result::Result<ValidatedMessage, Outcome> {
+    revalidated(ctx, record, message).unwrap_or_else(|error| Err(error.outcome()))
 }
 
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
@@ -574,7 +590,9 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     ) {
         return Ok(Gate::Settled(InboxState::Held(Outcome::PolicyDenied)));
     }
-    let validated = match revalidate(ctx, &record, entry.message) {
+    // A fault of this endpoint's own storage ends the pass with that error: the entry stays
+    // pending and is dispatched again, instead of being held and its sender told `failed`.
+    let validated = match revalidated(ctx, &record, entry.message)? {
         Ok(validated) => validated,
         Err(Outcome::TargetBurned | Outcome::NotVisible) => {
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
@@ -1069,7 +1087,7 @@ impl Endpoint {
                     other => other,
                 }));
             }
-            let validated = match revalidate(ctx, &record, executing) {
+            let validated = match revalidated(ctx, &record, executing)? {
                 Ok(validated) => validated,
                 Err(outcome) => return Ok(Err(outcome)),
             };
@@ -1081,7 +1099,7 @@ impl Endpoint {
             let sender = held
                 .sender_certificate
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            if let Err(outcome) = receive::authority(
+            match receive::authority(
                 ctx,
                 &record,
                 &validated.header().statement,
@@ -1090,7 +1108,9 @@ impl Endpoint {
                 &args,
                 rtk_policy::Boundary::ToolCall,
             ) {
-                return Ok(Err(outcome));
+                Ok(()) => {}
+                Err(error) if receive::item_error(&error) => return Ok(Err(error.outcome())),
+                Err(error) => return Err(error),
             }
             let request = crate::request::require(
                 ctx.tx,

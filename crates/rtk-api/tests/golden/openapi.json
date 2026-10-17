@@ -3477,7 +3477,7 @@
         "type": "string"
       },
       "HeldDelivery": {
-        "description": "A sequenced item this endpoint could not apply. Applying it failed in the endpoint's own\nstorage or runtime in every one of the broker client's bounded attempts (§10.1), or the\nendpoint's MLS state is corrupt, so the client stopped reconnecting. A failure to apply is\nnever silent (P8, §21.3: no message is lost silently). The cursor stays before the item:\nneither it nor anything after it in the space is applied, nothing is denied, and a mandatory\ncontrol such as an andon is never skipped. A broker client started again resumes from the\ncursor and tries the item again.",
+        "description": "A sequenced item this endpoint could not apply. Applying it failed in the endpoint's own\nstorage or runtime in every one of the broker client's bounded attempts (§10.1), or its MLS\nstate or a record it stored is corrupt, so the client stopped reconnecting. A failure to\napply is never silent (P8, §21.3: no message is lost silently). The cursor stays before the\nitem: neither it nor anything after it in the space is applied, nothing is denied, and a\nmandatory control such as an andon is never skipped. A broker client started again resumes\nfrom the cursor and tries the item again.",
         "properties": {
           "outcome": {
             "$ref": "#/components/schemas/Outcome",

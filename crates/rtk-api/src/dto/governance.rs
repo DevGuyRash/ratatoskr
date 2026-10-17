@@ -72,12 +72,12 @@ pub struct DaemonStatus {
 }
 
 /// A sequenced item this endpoint could not apply. Applying it failed in the endpoint's own
-/// storage or runtime in every one of the broker client's bounded attempts (§10.1), or the
-/// endpoint's MLS state is corrupt, so the client stopped reconnecting. A failure to apply is
-/// never silent (P8, §21.3: no message is lost silently). The cursor stays before the item:
-/// neither it nor anything after it in the space is applied, nothing is denied, and a mandatory
-/// control such as an andon is never skipped. A broker client started again resumes from the
-/// cursor and tries the item again.
+/// storage or runtime in every one of the broker client's bounded attempts (§10.1), or its MLS
+/// state or a record it stored is corrupt, so the client stopped reconnecting. A failure to
+/// apply is never silent (P8, §21.3: no message is lost silently). The cursor stays before the
+/// item: neither it nor anything after it in the space is applied, nothing is denied, and a
+/// mandatory control such as an andon is never skipped. A broker client started again resumes
+/// from the cursor and tries the item again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HeldDelivery {
     #[schemars(with = "Via<SpaceId>")]

@@ -187,29 +187,29 @@ pub(crate) fn apply_claim(
 /// with the `complete` transition at the current claim generation, and comes from the claim's
 /// device; the request must still be open (or closed by this very result, when it is checked
 /// again from the held copy). Anything else is refused: a result never closes a request in
-/// another space, without a claim, from a stale holder, or twice.
+/// another space, without a claim, from a stale holder, or twice. A failure to read the held
+/// request is an error of this endpoint's own storage, returned as such: it is no verdict about
+/// the result.
 pub(crate) fn check_result(
     tx: &Tx<'_>,
     header: &PublicHeader,
     payload: &ResultPayload,
     message: MessageRef,
-) -> std::result::Result<(), Outcome> {
+) -> Result<()> {
     if header.parent_request != Some(payload.request)
         || header.claimed_state_change != Some(StateChange::Complete)
     {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
-    let held = load(tx, header.space, payload.request)
-        .map_err(|e| rtk_types::HasOutcome::outcome(&e))?
-        .ok_or(Outcome::PolicyDenied)?;
+    let held = load(tx, header.space, payload.request)?.ok_or(Outcome::PolicyDenied)?;
     let claim = held.claim.ok_or(Outcome::Fenced)?;
     if claim.device != header.sender_device || claim.generation != header.claim_generation {
-        return Err(Outcome::Fenced);
+        return Err(Outcome::Fenced.into());
     }
     match &held.result {
         None => Ok(()),
         Some((_, by)) if *by == message => Ok(()),
-        Some(_) => Err(Outcome::PolicyDenied),
+        Some(_) => Err(Outcome::PolicyDenied.into()),
     }
 }
 
@@ -222,7 +222,7 @@ pub(crate) fn close(
     message: MessageRef,
     at: Timestamp,
 ) -> Result<()> {
-    check_result(tx, header, payload, message).map_err(SdkError::Outcome)?;
+    check_result(tx, header, payload, message)?;
     let mut held = require(tx, header.space, payload.request)?;
     if held.result.is_some() {
         return Ok(());

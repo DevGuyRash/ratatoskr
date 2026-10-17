@@ -7,8 +7,7 @@ use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_policy::{Boundary, CapabilityToken, OperationRequest};
 use rtk_proto::{CapabilityRef, ControlPayload, IdempotencyKey, Payload, Signed, Statement};
 use rtk_types::{
-    Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId,
-    WakeLevel,
+    Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -122,13 +121,12 @@ impl Endpoint {
             if held.reference() != message {
                 return Err(Outcome::NotFound.into());
             }
-            attribution(
+            recorded_attribution(
                 ctx.tx,
                 message.space,
                 held.header.statement.sender_device,
                 held.header.statement.idempotency_key,
             )
-            .map_err(SdkError::from)
         })
         .await
     }
@@ -311,8 +309,7 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         delegate.holder,
         Boundary::ToolCall,
         true,
-    )
-    .map_err(SdkError::from)?;
+    )?;
     if delegate.bearer && !rtk_policy::link_grants_allowed(&registry, &rights) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -584,14 +581,6 @@ pub(crate) fn recorded_attribution(
         .get::<Signed<DelegateAttribution>>(ATTRIBUTION, &key)?
         .map(|s| s.statement))
 }
-pub(crate) fn attribution(
-    tx: &Tx<'_>,
-    space: SpaceId,
-    device: rtk_types::DeviceId,
-    message: IdempotencyKey,
-) -> std::result::Result<Option<DelegateAttribution>, Outcome> {
-    recorded_attribution(tx, space, device, message).map_err(|e| e.outcome())
-}
 pub(crate) fn receive(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -617,7 +606,8 @@ pub(crate) fn receive(
     ctx.tx.put(ATTRIBUTION, &key, &signed)
 }
 /// Step 4 for a message a gateway delegated: `attribution` is what the gateway recorded for it,
-/// read by the caller (none for an ordinary message).
+/// read by the caller (none for an ordinary message). An error of this endpoint's own storage
+/// is returned as such, not as a verdict about the message.
 pub(crate) fn check_received(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
@@ -625,7 +615,7 @@ pub(crate) fn check_received(
     sender: &rtk_proto::DeviceCertificate,
     payload: &Payload,
     attribution: Option<DelegateAttribution>,
-) -> std::result::Result<(), Outcome> {
+) -> Result<()> {
     let Some(a) = attribution else {
         return Ok(());
     };
@@ -637,7 +627,7 @@ pub(crate) fn check_received(
         || a.capability_digest != rtk_crypto::sha256(&token.0)
         || header.wake_requested != WakeLevel::None
     {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
     let op = match payload {
         Payload::Text(_) => "send",
@@ -648,18 +638,18 @@ pub(crate) fn check_received(
             "claim"
         }
         Payload::Progress(_) | Payload::Result(_) => "progress.send",
-        _ => return Err(Outcome::UnsupportedForReachClass),
+        _ => return Err(Outcome::UnsupportedForReachClass.into()),
     };
     if op != a.operation {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
     if a.bearer
         && !rtk_policy::link_grants_allowed(
-            &authority_registry(ctx, op).map_err(|e| e.outcome())?,
+            &authority_registry(ctx, op)?,
             &ctx.inner.registry.resolve(op).required_rights,
         )
     {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
     let operation = OperationRequest {
         space: Some(record.space),
@@ -706,13 +696,12 @@ pub(crate) fn recheck_queued(
     record: &crate::space::SpaceRecord,
     entry: &crate::outbox::OutboxEntry,
 ) -> Result<()> {
-    let Some(a) = attribution(
+    let Some(a) = recorded_attribution(
         ctx.tx,
         entry.space,
         ctx.inner.device,
         IdempotencyKey(entry.id.0),
-    )
-    .map_err(SdkError::from)?
+    )?
     else {
         return Ok(());
     };
@@ -743,5 +732,4 @@ pub(crate) fn recheck_queued(
         true,
     )
     .map(|_| ())
-    .map_err(SdkError::from)
 }

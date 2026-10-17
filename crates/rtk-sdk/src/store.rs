@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use zeroize::Zeroizing;
 
-use crate::error::Result;
+use crate::error::{Result, SdkError};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mls_kv(k BLOB PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
@@ -152,8 +152,24 @@ pub(crate) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
     Ok(rtk_codec::to_vec(value)?)
 }
 
-pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(rtk_codec::from_slice_with_limits(bytes, STORED)?)
+}
+
+/// A record this endpoint stored that does not decode. The endpoint wrote the bytes itself, so
+/// this is a fault of its own storage (corrupt, or written by an incompatible version) and never
+/// a verdict about a message; a retry reads the same bytes. It is a [`StoreError`], which the
+/// receive path treats as the endpoint's own fault, where a [`SdkError::Codec`] from decoding
+/// wire input is an item refusal.
+pub(crate) fn undecodable(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!(
+        "stored {what} does not decode"
+    )))
+}
+
+/// Decode the stored record of `kind`.
+fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
+    decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))
 }
 
 /// The endpoint database.
@@ -223,7 +239,7 @@ impl Tx<'_> {
                 |row| row.get(0),
             )
             .optional()?;
-        value.map(|bytes| decode(&bytes)).transpose()
+        value.map(|bytes| stored(kind, &bytes)).transpose()
     }
 
     /// The secret column of the record of `kind` under `key`.
@@ -367,7 +383,7 @@ impl Tx<'_> {
         let mut out = Vec::new();
         for row in rows {
             let (key, value) = row?;
-            out.push((key, decode(&value)?));
+            out.push((key, stored(kind, &value)?));
         }
         Ok(out)
     }
@@ -393,7 +409,7 @@ impl Tx<'_> {
             ),
         }
         .optional()?;
-        row.map(|(key, value)| Ok((key, decode(&value)?)))
+        row.map(|(key, value)| Ok((key, stored(kind, &value)?)))
             .transpose()
     }
 
@@ -444,4 +460,40 @@ fn device_gate(key: [u8; 32]) -> Arc<Mutex<()>> {
     let gate = Arc::new(Mutex::new(()));
     gates.insert(key, Arc::downgrade(&gate));
     gate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receive::{item_error, permanent_fault};
+    use rtk_types::{HasOutcome, Outcome};
+
+    /// A record this endpoint stored that does not decode is the endpoint's own fault, whichever
+    /// way it is read, and recurs on every read; the same bytes as wire input are the item's.
+    #[test]
+    fn a_stored_record_that_does_not_decode_is_this_endpoints_fault_and_wire_input_is_not() {
+        let db = Db::new(EndpointStore::in_memory().unwrap(), [7; 32]).unwrap();
+        db.txn(|tx| {
+            tx.raw().execute(
+                "INSERT INTO sdk_records(kind,key,value) VALUES (?1, x'01', x'ffff')",
+                [kind::ANDON],
+            )?;
+            let faults = [
+                tx.get::<(u64, bool)>(kind::ANDON, &[1]).map(drop),
+                tx.scan::<(u64, bool)>(kind::ANDON, &[]).map(drop),
+                tx.last::<(u64, bool)>(kind::ANDON, &[]).map(drop),
+            ];
+            for fault in faults {
+                let error = fault.unwrap_err();
+                assert!(!item_error(&error), "{error}");
+                assert!(permanent_fault(&error));
+                assert_eq!(error.outcome(), Outcome::Failed);
+            }
+            let wire = rtk_codec::from_slice::<(u64, bool)>(&[0xff, 0xff]);
+            let error = SdkError::from(wire.unwrap_err());
+            assert!(item_error(&error) && !permanent_fault(&error), "{error}");
+            Ok(())
+        })
+        .unwrap();
+    }
 }
