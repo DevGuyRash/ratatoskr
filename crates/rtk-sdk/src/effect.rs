@@ -1784,17 +1784,20 @@ impl<S: ExternalSystem> Run<'_, S> {
         // Prepare bounded encrypted detail before PB1: no local validation can strand an
         // acknowledged at-most-once attempt between the journal and its call (§10.3).
         if let Some(intent) = &log.disclosure {
-            self.endpoint()
-                .retain_disclosure_detail(
-                    log.space,
-                    intent.statement.ledger_id,
-                    rtk_labels::ledger::SinkDetail {
-                        identity: rtk_net::Destination::parse_with_defaults(self.system.target(), &self.endpoint().operational_defaults().await?)
-                            .map(|destination| destination.origin().as_str().to_owned())
-                            .unwrap_or_else(|_| self.system.target().to_owned()),
-                        url: self.system.target().to_owned(),
-                    },
+            let space = log.space;
+            let ledger = intent.statement.ledger_id;
+            let settings = self.endpoint().operational_defaults().await?;
+            let detail = rtk_labels::ledger::SinkDetail {
+                identity: rtk_net::Destination::parse_with_defaults(
+                    self.system.target(),
+                    &settings,
                 )
+                .map(|destination| destination.origin().as_str().to_owned())
+                .unwrap_or_else(|_| self.system.target().to_owned()),
+                url: self.system.target().to_owned(),
+            };
+            self.endpoint()
+                .run(move |ctx| crate::ledger_retention::seal(ctx, space, ledger, &detail))
                 .await?;
         }
 

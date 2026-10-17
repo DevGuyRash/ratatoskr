@@ -860,10 +860,21 @@ async fn host_sink_probe(target: String, unauthorized_retraction: bool) {
     b.connected(WAIT).await.unwrap();
     let space = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
         .await
         .unwrap();
     common::join(&pki, &alice, &a, &bob, space).await;
+    assert!(
+        !bob.endpoint
+            .managed_policy(space)
+            .await
+            .unwrap()
+            .rights
+            .get(&bob.principal)
+            .is_some_and(|rights| rights
+                .iter()
+                .any(|right| right.covers(&Right::new("reconcile").unwrap())))
+    );
     let id = alice
         .endpoint
         .publish_authority(
