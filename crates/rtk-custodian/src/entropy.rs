@@ -4,6 +4,9 @@
 //! length × log2(alphabet) after their recognized public structure is stripped.
 //! This is an advisory estimate, not an entropy proof: the small dictionary and
 //! pattern rules cannot detect weak generator seeds or all human choices (T-ENTROPY).
+//! Every estimate is a function of the value's exact length, so it is conditional on the
+//! length and on anything coarser a use makes public, such as whether a Tier L value or
+//! component exceeds the comparison bound (`scrub::WHOLE_VALUE_BOUND`).
 use rtk_types::SecretKind;
 
 /// Public prefixes of well-known token formats, stripped before estimating. Split so the

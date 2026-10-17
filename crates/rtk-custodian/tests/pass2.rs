@@ -586,7 +586,8 @@ async fn a_tier_l_failure_to_project_is_decided_with_its_check() {
 /// component, never of the value's own length, so a Tier L value longer than that is never
 /// compared. A use whose release would compare one is refused `capability-absent` before the
 /// destination sees it: a bound use, a contained use, and the live session that would carry
-/// contained uses, which does not open.
+/// contained uses, which does not open. Since a refusal shows that a value is longer, every
+/// Tier L handle says that this is public and that H is conditional on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
     let env = Env::new();
@@ -628,7 +629,16 @@ async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
         .cycle()
         .take(rtk_custodian::scrub::WHOLE_VALUE_BOUND + 44)
         .collect();
-    import(&custodian, &creator, &p, &value, env.now()).await;
+    let handle = import(&custodian, &creator, &p, &value, env.now()).await;
+    let bound = format!(
+        "up to {} bytes, with the same work whatever their length; whether one is longer is public and H is conditional on it",
+        rtk_custodian::scrub::WHOLE_VALUE_BOUND
+    );
+    assert!(
+        handle.labels().iter().any(|label| label.contains(&bound)),
+        "{:?}",
+        handle.labels()
+    );
     let cell = Cell::register(&custodian, env.now()).await;
     let answer = custodian
         .use_secret(cell.call(

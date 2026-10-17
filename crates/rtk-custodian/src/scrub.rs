@@ -305,6 +305,20 @@ impl Scrubber {
 /// refused.
 pub const WHOLE_VALUE_BOUND: usize = 256;
 
+/// What every Tier L handle says of [`WHOLE_VALUE_BOUND`]. A use that would compare a longer
+/// value or component is refused, so whether one is longer is public, and H must be
+/// conditional on it (§7.11: H is a lower bound "conditional on everything public about" the
+/// value). The custodian's estimate (`entropy::estimate`) is a function of the value's exact
+/// length and so already is; a declared H must be too.
+pub(crate) fn comparison_bound_label() -> String {
+    format!(
+        "whole-value comparisons cover a value and each of its components up to \
+         {WHOLE_VALUE_BOUND} bytes, with the same work whatever their length; whether one is \
+         longer is public and H is conditional on it: a longer one is never compared, and a \
+         use that would compare it is refused"
+    )
+}
+
 /// The refusal of a use whose release would compare a Tier L value longer than
 /// [`WHOLE_VALUE_BOUND`]: no check can compare it with work that shows nothing of its length.
 pub(crate) fn incomparable() -> crate::Error {

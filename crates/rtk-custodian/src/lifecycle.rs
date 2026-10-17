@@ -238,6 +238,9 @@ impl Custodian {
             if restored {
                 labels.push("Unavailable: this custodian was restored from an earlier state; its slices were discarded and its leakage ledger cannot be shown complete".to_owned());
             }
+            if ledger.tier() == rtk_secrets::ledger::Tier::L {
+                labels.push(crate::scrub::comparison_bound_label());
+            }
             labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
             panel.handle = SecretHandle::new(
                 panel.handle.id(),
