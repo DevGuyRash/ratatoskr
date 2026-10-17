@@ -13,7 +13,7 @@ use rtk_types::{
 
 const ROW: &str = "delivery-handling";
 const POLICY: &[u8] = b"handling-retry-policy";
-fn policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<RetryPolicy> {
+pub(crate) fn policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<RetryPolicy> {
     if let Some(policy) = ctx.tx.get("space-handling-policy", space.as_bytes())? {
         return Ok(policy);
     }
@@ -133,6 +133,7 @@ pub(crate) fn begin(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
 }
 impl Endpoint {
     /// Configure the deployment's bounded handling attempts and poison threshold (§10.1).
+    /// Send retransmissions use the same backoff, horizon and attempt cap; poison applies only after acceptance.
     pub async fn handling_policy(&self, retry: RetryPolicy) -> Result<()> {
         self.run_changed(move |ctx| {
             DeliveryQueue::new(retry, 1)?;

@@ -142,7 +142,7 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 const SEND_WINDOW: usize = 32;
 const SESSION_LIFETIME: DurationMs = DurationMs::from_hours(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
-const RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAINTENANCE_TICK: Duration = Duration::from_millis(100);
 /// Execution-evidence appends awaiting the broker's acknowledgment at once, at most: past it an
 /// append is refused with `overloaded` until acknowledgments arrive (§10.3).
 const EVIDENCE_WINDOW: usize = 64;
@@ -738,7 +738,8 @@ struct Inflight {
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     control: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
     domains: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
-    /// Entries to retry after a short delay (overloaded, epoch-stale).
+    /// Release these in-flight IDs at the next maintenance tick. Their actual retry due
+    /// times and attempt budgets are persisted by `transmission` (§10.1).
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet.
     catching_up: BTreeMap<SpaceId, Seq>,
@@ -790,7 +791,7 @@ async fn run_session<T: FrameTransport>(
         resume(endpoint, &mut session, &mut inflight, native).await?;
     }
     let mut changes = endpoint.changes();
-    let mut retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
+    let mut maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
     loop {
         let mut reads = Vec::new();
         for _ in 0..SEND_WINDOW {
@@ -889,8 +890,8 @@ async fn run_session<T: FrameTransport>(
                     resume(endpoint, &mut session, &mut inflight, native).await?;
                 }
             }
-            _ = &mut retry_timer => {
-                retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
+            _ = &mut maintenance_timer => {
+                maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                 inflight.control.retain(|_, waiting| !waiting.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());
@@ -1001,17 +1002,38 @@ async fn flush<T: FrameTransport>(
     if inflight.sends.len() >= SEND_WINDOW {
         return Ok(());
     }
-    let ready = endpoint.outbox_batch(SEND_WINDOW * 2).await?;
+    let ready: Vec<_> = endpoint
+        .outbox_batch(SEND_WINDOW * 2)
+        .await?
+        .into_iter()
+        .filter(|(id, message)| {
+            (!native
+                || inflight
+                    .subscribed
+                    .contains(&message.header.statement.space))
+                && !inflight.ids.contains(id)
+        })
+        .take(SEND_WINDOW - inflight.sends.len())
+        .collect();
+    if ready.is_empty() {
+        return Ok(());
+    }
+    let candidates: Vec<_> = ready.iter().map(|(id, _)| *id).collect();
+    // One bounded transaction admits the whole transport batch before any bytes leave.
+    let admitted = endpoint
+        .run(move |ctx| {
+            let mut admitted = BTreeSet::new();
+            for id in candidates {
+                if crate::transmission::admit(ctx, id)? {
+                    admitted.insert(id);
+                }
+            }
+            Ok(admitted)
+        })
+        .await?;
     let mut frames = Vec::new();
     for (id, message) in ready {
-        if native
-            && !inflight
-                .subscribed
-                .contains(&message.header.statement.space)
-        {
-            continue;
-        }
-        if inflight.ids.contains(&id) || inflight.sends.len() >= SEND_WINDOW {
+        if !admitted.contains(&id) {
             continue;
         }
         let corr = session.corr();

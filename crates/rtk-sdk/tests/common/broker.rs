@@ -102,6 +102,9 @@ struct Inner<P, J> {
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
     receipts: AtomicU64,
+    overload_sends: AtomicU64,
+    send_attempts: AtomicU64,
+    hold_overloads: AtomicBool,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
 }
 
@@ -151,6 +154,9 @@ where
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
+                overload_sends: AtomicU64::new(0),
+                send_attempts: AtomicU64::new(0),
+                hold_overloads: AtomicBool::new(false),
                 keys: StdMutex::new(BTreeMap::new()),
             }),
         }
@@ -227,6 +233,16 @@ where
     /// Receipts endpoints reported.
     pub fn receipts(&self) -> u64 {
         self.inner.receipts.load(Ordering::SeqCst)
+    }
+
+    /// Refuse before acceptance, optionally withholding the replies until the client closes.
+    pub fn overload_sends(&self, count: u64, hold: bool) {
+        self.inner.overload_sends.store(count, Ordering::SeqCst);
+        self.inner.hold_overloads.store(hold, Ordering::SeqCst);
+    }
+
+    pub fn send_attempts(&self) -> u64 {
+        self.inner.send_attempts.load(Ordering::SeqCst)
     }
 
     pub fn unknown_next_acceptance(&self) {
@@ -635,6 +651,26 @@ where
         }
         if frame.is::<SendMessage>() {
             let send: SendMessage = frame.open().ok()?;
+            self.inner.send_attempts.fetch_add(1, Ordering::SeqCst);
+            if self
+                .inner
+                .overload_sends
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                if self.inner.hold_overloads.load(Ordering::SeqCst) {
+                    return None;
+                }
+                return Some(vec![
+                    Frame::wrap(
+                        frame.corr,
+                        &Refused {
+                            outcome: Outcome::Overloaded,
+                        },
+                    )
+                    .unwrap(),
+                ]);
+            }
             {
                 let mut state = self.inner.state.lock().await;
                 if let Some(handle) = state.sessions.get_mut(&session) {

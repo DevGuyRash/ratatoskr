@@ -108,7 +108,8 @@ pub enum OutboxStatus {
         /// The sequence number the broker assigned.
         seq: Seq,
     },
-    /// A typed refusal that retrying the same send cannot fix.
+    /// Automatic sends stopped with this typed outcome. `outcome-unknown` retains the
+    /// immutable prepared entry and can still be resolved by authenticated acceptance.
     Failed(Outcome),
 }
 
@@ -287,6 +288,7 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
     ) {
         tx.put(kind::OUTBOX_OPEN, &key, &())
     } else {
+        crate::transmission::clear(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
 }
@@ -1058,6 +1060,11 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
         }
         ctx.tx.raw().execute_batch("RELEASE self_remove")?;
         erase(ctx, space.space)?;
+        if let Some(entry) = first_open(ctx.tx, space.space)?
+            && !crate::transmission::ready(ctx, entry.id)?
+        {
+            continue;
+        }
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
         if !record.is_operational() && record.state != space::SpaceState::Leaving {
@@ -1225,9 +1232,15 @@ impl Endpoint {
     /// Where an outbox entry stands.
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| {
-            Ok(load(ctx.tx, id)?
+            let status = load(ctx.tx, id)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?
-                .status())
+                .status();
+            if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx.tx, id)? {
+                return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
+                    reason: None,
+                }));
+            }
+            Ok(status)
         })
         .await
     }
@@ -1239,6 +1252,9 @@ impl Endpoint {
             match entry.state {
                 EntryState::Accepted { annotation, .. } => Ok(annotation.statement.message_ref()),
                 EntryState::Failed(outcome) => Err(SdkError::Outcome(outcome)),
+                _ if crate::transmission::exhausted(ctx.tx, id)? => {
+                    Err(Outcome::OutcomeUnknown { reason: None }.into())
+                }
                 _ => Err(SdkError::Outcome(Outcome::DurablyQueued)),
             }
         })
