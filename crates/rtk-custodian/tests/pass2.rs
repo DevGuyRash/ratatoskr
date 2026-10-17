@@ -4550,10 +4550,11 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
     servers.join_next().await.unwrap().unwrap();
 }
 
-/// R7-B1 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): toward a Tier L release an
-/// SSH use keeps everything it reads as it arrives: stderr, which no projection shows, and the
-/// stdout of a command that then fails. Two Tier L keys (patterned seeds) reach one git host
-/// under the adapter's ordinary MRA-1 class. For the first, the host answers upload-pack
+/// R7-B1 and R8-B2 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): toward a Tier L
+/// release an SSH use keeps everything it reads, each stream whole as it arrived: stderr, which
+/// no projection shows, and the stdout of a command that then fails. Two Tier L keys (patterned
+/// seeds) reach one git host under the adapter's ordinary MRA-1 class, and the host splits the
+/// value across channel messages of 8 bytes each. For the first key, it answers upload-pack
 /// cleanly with the value on stderr; for the second, it sends the value on stdout and closes
 /// without an exit status, which fails the use. Each of those uses returns the handle as a
 /// whole and records the echo, and each key's next use is refused `bound-violated: N_try`
@@ -4615,16 +4616,20 @@ async fn a_tier_l_ssh_use_checks_stderr_and_the_output_of_a_failed_command() {
             let user = self.user.unwrap_or_default();
             let value = self.seeds[user].to_vec();
             if echo && user == 1 {
-                // The value on stdout, then no exit status: the command fails.
-                session.data(channel, value)?;
+                // The value on stdout, 8 bytes per message, then no exit status: the command
+                // fails.
+                for chunk in value.chunks(8) {
+                    session.data(channel, chunk.to_vec())?;
+                }
             } else {
                 session.data(channel, b"000eversion 2\n0000".to_vec())?;
-                let stderr = if echo {
-                    value
+                if echo {
+                    for chunk in value.chunks(8) {
+                        session.extended_data(channel, 1, chunk.to_vec())?;
+                    }
                 } else {
-                    b"remote: counting objects".to_vec()
-                };
-                session.extended_data(channel, 1, stderr)?;
+                    session.extended_data(channel, 1, b"remote: counting objects".to_vec())?;
+                }
                 session.exit_status_request(channel, 0)?;
             }
             session.eof(channel)?;
