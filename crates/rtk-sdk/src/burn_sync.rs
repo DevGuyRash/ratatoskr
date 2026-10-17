@@ -234,15 +234,12 @@ impl BrokerClient {
                         )>(
                             "native-burn-anchor-floor",
                             space.as_bytes(),
-                        )? {
-                            if feed.journal_head().position < old.position
-                                || feed.journal_head().generation < old.generation
-                                || confirmed.is_some_and(|old| {
-                                    head.through < old.through || head.at < old.at
-                                })
-                            {
-                                return Err(Outcome::PolicyInputStale.into());
-                            }
+                        )? && (feed.journal_head().position < old.position
+                            || feed.journal_head().generation < old.generation
+                            || confirmed
+                                .is_some_and(|old| head.through < old.through || head.at < old.at))
+                        {
+                            return Err(Outcome::PolicyInputStale.into());
                         }
                         feed.finish_sync(&page.head, &ctx.inner.trust.broker, ctx.now)?;
                         ctx.tx
