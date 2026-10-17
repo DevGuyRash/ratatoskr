@@ -186,6 +186,88 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 .is_none()
         );
     }
+    // Sender-authenticated source lineage may lower trust or tighten read limits,
+    // never erase inherited sources or raise their provenance (§14.8, §8.8).
+    let mut compose = Compose::new(
+        space,
+        info.main_thread,
+        Payload::External(rtk_proto::ExternalPayload {
+            source: "mail:fixture".into(),
+            event_id: "lineage-source".into(),
+            content: b"untrusted input".to_vec(),
+            received_at: pki.now(),
+        }),
+    );
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::AfterNReads { n: 3 }]),
+        ..Default::default()
+    });
+    let outbox = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(outbox, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(outbox).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= source.seq
+    })
+    .await;
+    let mut intermediate = source;
+    for variant in 0..3u8 {
+        let id = RequestId::from_bytes([60 + variant; 16]);
+        let header = PublicHeader {
+            request_id: id,
+            ancestry_digest: AncestryDigest::root(&space, &id),
+            idempotency_key: IdempotencyKey([60 + variant; 16]),
+            burn_class: HeaderBurnClass {
+                triggers: BurnClass::new([BurnTrigger::AfterNReads { n: 1 }]),
+                ..Default::default()
+            },
+            ..header_template.clone()
+        };
+        let mut body = SealedBody::new(
+            Payload::Text(TextPayload {
+                text: "derived input".into(),
+                supersedes: None,
+            }),
+            raw.franking(),
+        );
+        body.lineage
+            .derived_from
+            .insert(if variant == 2 { intermediate } else { source });
+        body.lineage.trust_floor = if variant == 0 {
+            rtk_proto::TrustFloor::MemberVerified
+        } else {
+            rtk_proto::TrustFloor::External
+        };
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reference = accepted.annotation.statement.message_ref();
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(space).await.unwrap().cursor >= reference.seq
+            })
+            .await;
+            let status = member
+                .endpoint
+                .history(space)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.message == reference)
+                .unwrap()
+                .status;
+            assert_eq!(
+                status,
+                if variant == 1 {
+                    HistoryStatus::Validated
+                } else {
+                    HistoryStatus::Denied(Outcome::HeaderMismatch)
+                }
+            );
+        }
+        if variant == 1 {
+            intermediate = reference;
+        }
+    }
     // A malicious member bypasses the sender's projection checks. The receiver must
     // bound even a validly signed manifest before writing its per-source indexes.
     for variant in 0..5u8 {

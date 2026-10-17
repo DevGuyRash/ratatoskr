@@ -128,63 +128,26 @@ pub(crate) fn check(
             }
         }
         let source_header = &held.header.statement;
-        let source_at = held.annotation.statement.delivered_at;
-        let outgoing_cap = cap(
-            header.retention_class,
-            &header.burn_class,
-            opened.annotation().statement.delivered_at,
-        );
-        if let Some(source_cap) = cap(
-            source_header.retention_class,
-            &source_header.burn_class,
-            source_at,
-        ) && outgoing_cap.is_none_or(|at| at > source_cap)
-        {
-            return Err(Outcome::QuoteWeakensClass);
-        }
-        if source_header
-            .burn_class
-            .triggers
-            .triggers()
-            .iter()
-            .any(|trigger| {
-                !matches!(
-                    trigger,
-                    rtk_types::BurnTrigger::AtTime { .. }
-                        | rtk_types::BurnTrigger::AfterDuration { .. }
-                ) && !header.burn_class.triggers.triggers().contains(trigger)
-            })
-        {
-            return Err(Outcome::QuoteWeakensClass);
-        }
-        let source_retention = held.header.statement.retention_class;
-        if header.retention_class.floor() < source_retention.floor() {
-            return Err(Outcome::QuoteWeakensClass);
-        }
+        let record = crate::space::load(ctx.tx, header.space)
+            .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
+        let envelope = crate::space_management::thread_envelope(ctx.tx, &record, header.thread)
+            .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
+        rtk_retention::derivatives::check_quote_class(
+            &rtk_retention::derivatives::SourceClass {
+                source: opened.annotation().statement.message_ref(),
+                sequenced_at: opened.annotation().statement.delivered_at,
+                burn: header.burn_class.clone(),
+                retention: header.retention_class,
+            },
+            &rtk_retention::derivatives::SourceClass {
+                source: *reference,
+                sequenced_at: held.annotation.statement.delivered_at,
+                burn: source_header.burn_class.clone(),
+                retention: source_header.retention_class,
+            },
+            &envelope,
+        )
+        .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
     }
     Ok(())
-}
-
-fn cap(
-    retention: rtk_types::RetentionClass,
-    burn: &HeaderBurnClass,
-    at: rtk_types::Timestamp,
-) -> Option<rtk_types::Timestamp> {
-    retention
-        .ceiling()
-        .map(|duration| at.saturating_add(duration))
-        .into_iter()
-        .chain(
-            burn.triggers
-                .triggers()
-                .iter()
-                .filter_map(|trigger| match trigger {
-                    rtk_types::BurnTrigger::AtTime { at } => Some(*at),
-                    rtk_types::BurnTrigger::AfterDuration { after } => {
-                        Some(at.saturating_add(*after))
-                    }
-                    _ => None,
-                }),
-        )
-        .min()
 }
