@@ -194,6 +194,22 @@ impl AgentDirectory {
         }
         Ok(())
     }
+    /// PRD §3.8: every managed endpoint monitors its own authenticated broker connection.
+    pub async fn refresh_operator_labels(&self) {
+        let endpoints = self
+            .0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, _)| endpoint.clone())
+            .collect::<Vec<_>>();
+        for endpoint in endpoints {
+            if let Err(error) = endpoint.refresh_broker_operator_labels().await {
+                tracing::warn!(outcome = %error.outcome(), "managed endpoint operator statement read failed");
+            }
+        }
+    }
     pub async fn is_managed(&self) -> bool {
         self.0.lock().await.owner.is_some()
     }

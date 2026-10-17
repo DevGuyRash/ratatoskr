@@ -462,7 +462,8 @@ async fn run(
         .await?;
         let mut signal_result = Ok(());
         let mut retention_result = Ok(());
-        let retention_endpoint = context.endpoint()?.endpoint().clone();
+        let operator_runtime = context.endpoint()?.clone();
+        let retention_endpoint = operator_runtime.endpoint().clone();
         let api_result = api
             .run(async {
                 let signal = shutdown_signal();
@@ -486,6 +487,22 @@ async fn run(
                     if let Err(error) = context.agents.maintain_disclosure_details().await {
                         retention_result = Err(error);
                         break;
+                    }
+                    // Monitor without requiring an inventory read. Failed reads retain the
+                    // last authenticated statement; they never improve a label (PRD §3.8).
+                    let monitor = async {
+                        if let Err(error) = operator_runtime.refresh_broker_operator_labels().await {
+                            tracing::warn!(outcome = %error.outcome(), "operator statement refresh failed");
+                        }
+                        context.agents.refresh_operator_labels().await;
+                    };
+                    // Dropping a read closes its connection. Recording an already verified
+                    // statement is idempotent and owns its endpoint transaction on the pool.
+                    tokio::select! {
+                        biased;
+                        result = &mut signal => { signal_result = result; break; },
+                        _ = context.lifecycle.shutdown.cancelled() => break,
+                        _ = monitor => {},
                     }
                 }
             })

@@ -24,7 +24,8 @@ use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
 use rtk_sdk::{Endpoint, EndpointConfig, Identity, KtTrust, SpaceInfo, SpaceKind, TrustAnchors};
 use rtk_store::EndpointStore;
 use rtk_types::{
-    ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, Outcome, PrincipalId, Timestamp,
+    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, OrgId, Outcome, PrincipalId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -552,6 +553,10 @@ impl EndpointRuntime {
         self.prepare_broker_spaces(&session.client).await?;
         session.client.flush();
         *slot = Some(session);
+        drop(slot);
+        if let Err(error) = self.refresh_broker_operator_labels().await {
+            tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
+        }
         Ok(())
     }
 
@@ -612,6 +617,10 @@ impl EndpointRuntime {
             port: None,
             remote: Some(endpoint.to_owned()),
         });
+        drop(slot);
+        if let Err(error) = self.refresh_broker_operator_labels().await {
+            tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
+        }
         Ok(())
     }
 

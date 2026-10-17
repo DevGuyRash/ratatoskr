@@ -316,3 +316,59 @@ async fn operational_bundle_settings_change_real_daemon_exports_after_restart() 
     );
     evidence.passed();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operational_network_limits_affect_the_daemon_after_configuration_restart() {
+    let mut daemon = Daemon::start().await;
+    let up = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    let current = completed(daemon.call::<ops::ConfigGet>(&Empty {}).await);
+    let mut document: toml::Value = toml::from_str(&current.toml).unwrap();
+    document["operational"]["response-body-read-max"] = toml::Value::Integer(1);
+    completed(
+        daemon
+            .call::<ops::ConfigSet>(&ConfigDocument {
+                toml: toml::to_string(&document).unwrap(),
+            })
+            .await,
+    );
+    daemon.restart().await;
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    let response = daemon
+        .call::<ops::SpaceInventory>(&SpaceRequest {
+            space: up.solo.space,
+        })
+        .await;
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::BoundViolated {
+                    parameter: rtk_types::Param::ResponseBodyReadMax
+                },
+                ..
+            }
+        ),
+        "the configured read cap must reach the real HTTPS connector: {response:?}"
+    );
+    completed(
+        daemon
+            .call::<ops::SpaceGet>(&SpaceRequest {
+                space: up.solo.space,
+            })
+            .await,
+    );
+}

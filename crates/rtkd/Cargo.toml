@@ -13,6 +13,7 @@ name = "rtkd"
 path = "src/main.rs"
 
 [dependencies]
+tracing.workspace = true
 rtkd-core.workspace = true
 rtk-types.workspace = true
 rtk-api.workspace = true
