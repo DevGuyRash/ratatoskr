@@ -708,13 +708,12 @@ pub async fn dispatch(
                     .await
                     .map_err(domain)?
                     .is_some()
+                    && found.replace(space).is_some()
                 {
-                    if found.replace(space).is_some() {
-                        return Err(Error::refused(
-                            Outcome::CasConflict,
-                            "ambiguous request ID across spaces",
-                        ));
-                    }
+                    return Err(Error::refused(
+                        Outcome::CasConflict,
+                        "ambiguous request ID across spaces",
+                    ));
                 }
             }
             let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
