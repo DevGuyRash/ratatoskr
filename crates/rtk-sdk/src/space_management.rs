@@ -252,8 +252,11 @@ impl Endpoint {
         })
         .await
     }
-    /// Forks at the same or a stronger label execute immediately. A weaker destination
-    /// requires declassification authority and a separated approval (§6.6, §6.9).
+    /// Forks that do not weaken confidentiality, discoverability, retention or a locked
+    /// audience execute immediately. Declassification requires authority and a separated
+    /// approval (§6.6, §6.9).
+    /// Attachment-bearing seed drafts remain held until the destination is published and
+    /// [`complete_fork_attachments`](Self::complete_fork_attachments) finishes their uploads.
     pub async fn fork_space(
         &self,
         sources: Vec<rtk_types::MessageRef>,
@@ -269,18 +272,23 @@ impl Endpoint {
             let certificate = ctx.identity()?.certificate.statement.clone();
             let destination_label =
                 space::earned_label(ctx, planned.space, &planned.policy, &[certificate], 0)?.label;
-            let mut weaker = false;
+            let audience = BTreeSet::from([ctx.principal()?]);
+            let weaker = crate::derivation::requires_declassification(
+                ctx,
+                &sources,
+                &planned.policy,
+                planned.space,
+                destination_label,
+                &audience,
+            )?;
             for source in &sources {
                 let record = space::load(ctx.tx, source.space)?;
                 space::require_sendable(&record)?;
                 if !record.policy.holds(ctx.principal()?, "project") {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                if destination_label > space::info(ctx, source.space)?.label {
-                    weaker = true;
-                    if !record.policy.holds(ctx.principal()?, "declassify") {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
+                if weaker && !record.policy.holds(ctx.principal()?, "declassify") {
+                    return Err(Outcome::PolicyDenied.into());
                 }
                 crate::dispatch::retention_gate(ctx, *source)?.map_err(SdkError::Outcome)?;
             }

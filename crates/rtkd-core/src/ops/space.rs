@@ -304,6 +304,15 @@ pub async fn dispatch(
                     .publish_space(&client, space)
                     .await
                     .map_err(domain)?;
+                endpoint
+                    .endpoint()
+                    .complete_fork_attachments(
+                        space,
+                        rtk_proto::MAX_BUNDLE_LEN as u64,
+                        client.as_ref(),
+                    )
+                    .await
+                    .map_err(domain)?;
                 client.flush();
             }
             crate::api::completed(

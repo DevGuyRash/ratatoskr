@@ -647,15 +647,26 @@ impl EndpointRuntime {
             Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale)) => true,
             Err(error) => return Err(domain(error)),
         };
-        if needs_feeds {
+        let feeds_ready = if needs_feeds {
             match client.refresh_authority().await {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale)) => {
                     eprintln!(
                         "rtkd: startup authority feeds are stale; execution remains suspended"
                     );
+                    false
                 }
                 Err(error) => return Err(domain(error)),
+            }
+        } else {
+            true
+        };
+        if feeds_ready {
+            for space in self.endpoint.spaces().await.map_err(domain)? {
+                self.endpoint
+                    .complete_fork_attachments(space, rtk_proto::MAX_BUNDLE_LEN as u64, client)
+                    .await
+                    .map_err(domain)?;
             }
         }
         client.register_endpoint_state().await.map_err(domain)?;

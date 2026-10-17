@@ -381,6 +381,19 @@ where
         .verify(&alice.endpoint.device_key())
         .unwrap();
     assert!(matches!(&content.payloads[0], Payload::Text(t) if t.text == "selected source"));
+    assert_eq!(
+        content.text().unwrap().as_deref(),
+        Some("selected source\nsource with 63 attachments")
+    );
+    assert_eq!(
+        carol
+            .endpoint
+            .search(destination, "selected source".into(), 10)
+            .await
+            .unwrap(),
+        vec![copy],
+        "copied prose is indexed as readable content, without indexing its binary manifest"
+    );
     assert_ne!(
         content.manifest.statement.attachments[0].ciphertext_hash,
         source_hash

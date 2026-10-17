@@ -280,6 +280,15 @@ pub async fn dispatch_with_caller(
                     .publish_space(&client, destination)
                     .await
                     .map_err(domain)?;
+                endpoint
+                    .endpoint()
+                    .complete_fork_attachments(
+                        destination,
+                        rtk_proto::MAX_BUNDLE_LEN as u64,
+                        client.as_ref(),
+                    )
+                    .await
+                    .map_err(domain)?;
                 client.flush();
             }
             let info = endpoint

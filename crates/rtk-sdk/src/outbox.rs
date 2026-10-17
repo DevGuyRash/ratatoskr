@@ -295,6 +295,19 @@ pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<
     tx.get_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))
 }
 
+/// Complete a held fork draft before any header or MLS ciphertext has been prepared (§6.6).
+pub(crate) fn replace_queued_body(tx: &Tx<'_>, entry: &OutboxEntry, bytes: &[u8]) -> Result<()> {
+    if !matches!(entry.state, EntryState::Queued) {
+        return Err(Outcome::CasConflict.into());
+    }
+    tx.put_with_secret(
+        kind::OUTBOX,
+        &entry_key(entry.space, entry.order),
+        entry,
+        Some(bytes),
+    )
+}
+
 /// Drop the body an outbox entry kept for sending: once the message is sequenced its only
 /// plaintext copy is the history's, so a burn there is the burn of every copy.
 pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result<()> {
@@ -870,6 +883,12 @@ fn prepare_entry(
     let space = record.space;
     if !matches!(entry.state, EntryState::Queued) {
         return Ok(true);
+    }
+    if ctx.tx.exists(
+        crate::derivation::FORK_ATTACHMENTS,
+        &crate::derivation::fork_attachment_key(space, entry.id),
+    )? {
+        return Ok(false);
     }
     if record.pending_commit.is_some() {
         return Ok(false);
