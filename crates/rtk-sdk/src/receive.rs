@@ -1808,12 +1808,15 @@ impl Endpoint {
                 return Ok(Erasure::Burned);
             }
             let sealed_in = held.annotation.statement.epoch;
+            // A group that is gone has no epoch left to hold the keys; one that cannot be read
+            // is a fault of this endpoint's storage, and says nothing about the erasure.
             let current = with_mls(ctx, |p, v| {
-                Ok(Group::from_space(message.space)
-                    .info(p, v)
-                    .ok()
-                    .filter(|snapshot| snapshot.active)
-                    .map(|snapshot| snapshot.epoch))
+                match Group::from_space(message.space).info(p, v) {
+                    Ok(snapshot) => Ok(Some(snapshot).filter(|snapshot| snapshot.active)),
+                    Err(error @ rtk_mls::Error::Storage(_)) => Err(error.into()),
+                    Err(_) => Ok(None),
+                }
+                .map(|snapshot| snapshot.map(|snapshot| snapshot.epoch))
             })?;
             Ok(match current {
                 Some(epoch) if epoch <= sealed_in => Erasure::Burned,

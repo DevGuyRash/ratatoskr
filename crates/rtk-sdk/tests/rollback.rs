@@ -28,9 +28,9 @@ use rtk_env::failpoints::{self, Action};
 use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
-    Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, HistoryStatus,
-    InboxState, MAX_APPLY_ATTEMPTS, OutboxStatus, RoleMutation, SpaceKind, SpaceState,
-    StartupState,
+    Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, Erasure,
+    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxStatus, RoleMutation, SpaceKind,
+    SpaceState, StartupState,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
@@ -1500,6 +1500,52 @@ async fn a_group_that_cannot_be_read_is_not_an_empty_roster() {
             .unwrap()
             .members
             .contains(&bob.principal)
+    );
+    a.close().await;
+}
+
+/// A message is reported erased only once the epoch it was sealed under has ended. A group that
+/// cannot be read cannot tell that: it is a fault of this endpoint's storage, not an erasure
+/// completed, so the report fails instead of saying `erased`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_that_cannot_be_read_does_not_report_a_message_erased() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        pki,
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+    } = pair(147).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "burned here".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, cursor).await.remove(0);
+    bob.endpoint.process_delivery(delivery).await.unwrap();
+    // Bob's copy burns; the epoch it was sealed under is still current.
+    let feeds = pki.global_burn(&broker, &alice, message, 2).await;
+    bob.endpoint.apply_feeds(feeds).await.unwrap();
+    assert_eq!(
+        bob.endpoint.erasure(message).await.unwrap(),
+        Erasure::Burned
+    );
+
+    let corruption = CorruptMlsState::on(&bob);
+    assert_eq!(
+        bob.endpoint.erasure(message).await.unwrap_err().outcome(),
+        Outcome::Failed
+    );
+    corruption.restore();
+    assert_eq!(
+        bob.endpoint.erasure(message).await.unwrap(),
+        Erasure::Burned
     );
     a.close().await;
 }
