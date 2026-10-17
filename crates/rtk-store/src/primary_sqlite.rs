@@ -813,15 +813,7 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
             .execute_batch("ALTER TABLE space_log ADD COLUMN burned INTEGER NOT NULL DEFAULT 0")
             .map_err(sqlite_error)?;
     }
-    for table in [StateTable::LabelHistory, StateTable::ExposureMarks] {
-        let name = table.name();
-        connection.execute_batch(&format!("
-            CREATE TABLE IF NOT EXISTS {name}(space_id BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,position INTEGER NOT NULL CHECK(position>0),PRIMARY KEY(space_id,key),UNIQUE(space_id,position));
-            CREATE TRIGGER IF NOT EXISTS {name}_no_update BEFORE UPDATE ON {name} BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
-            CREATE TRIGGER IF NOT EXISTS {name}_no_delete BEFORE DELETE ON {name} BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
-            CREATE TRIGGER IF NOT EXISTS {name}_no_replace BEFORE INSERT ON {name} WHEN EXISTS(SELECT 1 FROM {name} WHERE space_id=NEW.space_id AND (key=NEW.key OR position=NEW.position)) BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
-        ")).map_err(sqlite_error)?;
-    }
+    crate::label_records::initialize_sqlite(connection)?;
     transaction.commit().map_err(sqlite_error)
 }
 
