@@ -90,6 +90,7 @@ pub enum WorkflowStepState {
     OutcomeUnknown,
     Cancelling,
     Compensated,
+    Cancelled,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowStep {
@@ -103,6 +104,8 @@ pub struct Workflow {
     steps: BTreeMap<RequestId, WorkflowStep>,
     states: BTreeMap<RequestId, WorkflowStepState>,
     executing_generations: BTreeMap<RequestId, rtk_types::Generation>,
+    started: BTreeSet<RequestId>,
+    cancelled: BTreeSet<RequestId>,
 }
 impl Workflow {
     pub fn new(steps: Vec<WorkflowStep>) -> Result<Self> {
@@ -150,18 +153,38 @@ impl Workflow {
             steps: map,
             states,
             executing_generations: BTreeMap::new(),
+            started: BTreeSet::new(),
+            cancelled: BTreeSet::new(),
         })
     }
     pub fn state(&self, id: RequestId) -> Option<WorkflowStepState> {
         self.states.get(&id).copied()
     }
     pub fn ready(&self, id: RequestId) -> bool {
-        self.state(id) == Some(WorkflowStepState::Pending)
-            && self.steps.get(&id).is_some_and(|step| {
-                step.dependencies
-                    .iter()
-                    .all(|d| self.state(*d) == Some(WorkflowStepState::Done))
+        if self.state(id) != Some(WorkflowStepState::Pending) {
+            return false;
+        }
+        let owners: BTreeSet<_> = self
+            .steps
+            .values()
+            .filter(|step| step.compensation == Some(id))
+            .map(|step| step.request)
+            .collect();
+        if !owners.is_empty()
+            && !owners.iter().any(|owner| {
+                self.started.contains(owner)
+                    && self.state(*owner) == Some(WorkflowStepState::Cancelling)
             })
+        {
+            return false;
+        }
+        self.steps.get(&id).is_some_and(|step| {
+            step.dependencies.iter().all(|dependency| {
+                self.state(*dependency) == Some(WorkflowStepState::Done)
+                    || (owners.contains(dependency)
+                        && self.state(*dependency) == Some(WorkflowStepState::Cancelling))
+            })
+        })
     }
     pub fn begin(
         &mut self,
@@ -180,6 +203,7 @@ impl Workflow {
         if !self.ready(id) {
             return Err(Outcome::DependencyMissing.into());
         }
+        self.started.insert(id);
         self.states.insert(id, WorkflowStepState::Executing);
         self.executing_generations.insert(id, generation);
         Ok(())
@@ -212,6 +236,24 @@ impl Workflow {
         self.executing_generations.insert(id, generation);
         Ok(())
     }
+    /// Every execution boundary uses the generation that actually began or resumed this step.
+    /// Taking over a request claim alone cannot continue the previous claimant's workflow step.
+    pub fn check_execution(
+        &self,
+        id: RequestId,
+        claim: &crate::ClaimCoordinator,
+        holder: rtk_types::DeviceId,
+        generation: rtk_types::Generation,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        if self.state(id) != Some(WorkflowStepState::Executing) {
+            return Err(Outcome::DependencyMissing.into());
+        }
+        if claim.request_id() != id || self.executing_generations.get(&id) != Some(&generation) {
+            return Err(Outcome::Fenced.into());
+        }
+        claim.check(holder, generation, now)
+    }
     pub fn finish(&mut self, id: RequestId, outcome: Option<Outcome>) -> Result<()> {
         if self.state(id) != Some(WorkflowStepState::Executing) {
             return Err(DeliveryError::Invalid("workflow step is not executing"));
@@ -234,6 +276,12 @@ impl Workflow {
         self.states.insert(
             id,
             match resolution {
+                rtk_proto::Resolution::ConfirmedDone if self.cancelled.contains(&id) => {
+                    WorkflowStepState::Cancelling
+                }
+                rtk_proto::Resolution::ConfirmedNotDone if self.cancelled.contains(&id) => {
+                    WorkflowStepState::Cancelled
+                }
                 rtk_proto::Resolution::ConfirmedDone => WorkflowStepState::Done,
                 rtk_proto::Resolution::ConfirmedNotDone => WorkflowStepState::Pending,
                 rtk_proto::Resolution::Abandoned => WorkflowStepState::Failed,
@@ -245,11 +293,18 @@ impl Workflow {
         if !self.steps.contains_key(&id) {
             return Err(Outcome::NotFound.into());
         }
+        let compensators: BTreeSet<_> = self
+            .steps
+            .values()
+            .filter_map(|step| step.compensation)
+            .collect();
         let mut affected = BTreeSet::from([id]);
         loop {
             let n = affected.len();
             for step in self.steps.values() {
-                if !step.dependencies.is_disjoint(&affected) {
+                if !compensators.contains(&step.request)
+                    && !step.dependencies.is_disjoint(&affected)
+                {
                     affected.insert(step.request);
                 }
             }
@@ -258,9 +313,24 @@ impl Workflow {
             }
         }
         for id in &affected {
-            if self.state(*id) != Some(WorkflowStepState::OutcomeUnknown) {
-                self.states.insert(*id, WorkflowStepState::Cancelling);
+            if !self.cancelled.insert(*id) {
+                continue;
             }
+            let prior = self.state(*id).ok_or(Outcome::NotFound)?;
+            let state = if prior == WorkflowStepState::OutcomeUnknown {
+                WorkflowStepState::OutcomeUnknown
+            } else if prior == WorkflowStepState::Executing
+                && self.steps.get(id).is_some_and(|step| {
+                    matches!(step.effect_class, EffectClass::E2 | EffectClass::E3)
+                })
+            {
+                WorkflowStepState::OutcomeUnknown
+            } else if !self.started.contains(id) || self.compensation(*id).is_none() {
+                WorkflowStepState::Cancelled
+            } else {
+                WorkflowStepState::Cancelling
+            };
+            self.states.insert(*id, state);
         }
         Ok(affected.into_iter().collect())
     }

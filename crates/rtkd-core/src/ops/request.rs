@@ -529,14 +529,21 @@ pub async fn dispatch(
                 .command
                 .decode()
                 .map_err(|_| Error::malformed("coordination command"))?;
+            let client = endpoint.sequencer().await?;
+            if matches!(
+                &command,
+                rtk_delivery::CoordinationCommand::BeginStep { .. }
+            ) {
+                // Step execution checks the capability against a live signed revocation feed,
+                // including on a newly bootstrapped endpoint whose request was only accepted.
+                client.refresh_authority().await.map_err(domain)?;
+            }
             let id = endpoint
                 .endpoint()
                 .coordinate(input.space, command)
                 .await
                 .map_err(domain)?;
-            let accepted = endpoint
-                .sequencer()
-                .await?
+            let accepted = client
                 .wait_accepted(id, BROKER_WAIT)
                 .await
                 .map_err(domain)?;
@@ -711,6 +718,8 @@ pub async fn dispatch(
                 }
             }
             let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            let client = endpoint.sequencer().await?;
+            client.synchronize_evidence(space).await.map_err(domain)?;
             let runner = EffectRunner::new(endpoint.endpoint().clone());
             if let Some(attempt) = input.attempt
                 && runner
@@ -727,12 +736,7 @@ pub async fn dispatch(
                 ));
             }
             runner
-                .reconcile(
-                    endpoint.sequencer().await?.as_ref(),
-                    space,
-                    input.request,
-                    input.resolution,
-                )
+                .reconcile(&client, space, input.request, input.resolution)
                 .await
                 .map_err(domain)?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)

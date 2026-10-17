@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.coordination";
 const ROUND: &str = "coordination-round";
 const WORKFLOW: &str = "coordination-workflow";
+const STEP_WORKFLOW: &str = "coordination-step-workflow";
 const OWNER: &str = "coordination-owner";
 const WAIT: &str = "causal-wait";
 
@@ -174,11 +175,25 @@ pub(crate) fn apply(
                 if request.requester != sender
                     || request.history_only
                     || request.header.statement.effect_class != Some(step.effect_class)
+                    || request.claim.is_some()
+                    || request.result.is_some()
+                    || crate::request_lifecycle::load(ctx, &request)?.state()
+                        != rtk_delivery::RequestState::Submitted
+                    || !crate::effect::unresolved_attempts(ctx, space, step.request)?.is_empty()
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
             }
+            let requests: Vec<_> = steps.iter().map(|step| step.request).collect();
+            for request in &requests {
+                if ctx.tx.exists(STEP_WORKFLOW, &key(space, *request))? {
+                    return Err(Outcome::CasConflict.into());
+                }
+            }
             let workflow = Workflow::new(steps)?;
+            for request in requests {
+                ctx.tx.put(STEP_WORKFLOW, &key(space, request), &id)?;
+            }
             ctx.tx.put(WORKFLOW, &key(space, id), &workflow)?;
             ctx.tx.put(OWNER, &key(space, id), &sender)?;
         }
@@ -194,7 +209,12 @@ pub(crate) fn apply(
             }
             let mut graph = workflow(ctx, space, id)?;
             let held = crate::request::require(ctx.tx, space, request)?;
-            let authority = crate::dispatch::revalidate(ctx, &record, held.message()).map(|_| ());
+            let authority = if resume {
+                crate::dispatch::revalidate_execution(ctx, &record, held.message())
+            } else {
+                crate::dispatch::revalidate(ctx, &record, held.message())
+            }
+            .map(|_| ());
             crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
             let claim = claimed(ctx, space, request, device, generation, at)?;
             if resume {
@@ -210,7 +230,7 @@ pub(crate) fn apply(
             generation,
             outcome,
         } => {
-            claimed(ctx, space, request, device, generation, at)?;
+            let claim = claimed(ctx, space, request, device, generation, at)?;
             let held = crate::request::require(ctx.tx, space, request)?;
             let actual = match held.result {
                 Some((ResultStatus::Completed, _)) => None,
@@ -221,6 +241,7 @@ pub(crate) fn apply(
                 return Err(Outcome::HeaderMismatch.into());
             }
             let mut graph = workflow(ctx, space, id)?;
+            graph.check_execution(request, &claim, device, generation, at)?;
             graph.finish(request, outcome)?;
             ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
         }
@@ -484,4 +505,38 @@ impl Endpoint {
         .map_err(|_| SdkError::Outcome(Outcome::TimedOut))??;
         Ok(result)
     }
+}
+
+/// Requests bound to a workflow execute only inside their sequenced step. This gate is shared by tool calls and EffectRunner (§6.6).
+pub(crate) fn execution_gate(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    let Some(id) = ctx
+        .tx
+        .get::<RequestId>(STEP_WORKFLOW, &key(space, request))?
+    else {
+        return Ok(());
+    };
+    let graph = workflow(ctx, space, id)?;
+    if graph.state(request) != Some(rtk_delivery::WorkflowStepState::Executing) {
+        return Err(Outcome::DependencyMissing.into());
+    }
+    let held = crate::request::require(ctx.tx, space, request)?;
+    let generation = held
+        .claim
+        .ok_or(SdkError::Outcome(Outcome::Fenced))?
+        .generation;
+    let claim = claimed(ctx, space, request, ctx.inner.device, generation, ctx.now)?;
+    graph.check_execution(request, &claim, ctx.inner.device, generation, ctx.now)?;
+    Ok(())
+}
+/// Dispatch may brief a ready step; execution still needs BeginStep, its live claim and a fresh authority check.
+pub(crate) fn dispatch_ready(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    let Some(id) = ctx
+        .tx
+        .get::<RequestId>(STEP_WORKFLOW, &key(space, request))?
+    else {
+        return Ok(true);
+    };
+    let graph = workflow(ctx, space, id)?;
+    Ok(graph.ready(request)
+        || graph.state(request) == Some(rtk_delivery::WorkflowStepState::Executing))
 }

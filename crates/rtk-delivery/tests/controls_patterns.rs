@@ -484,3 +484,83 @@ fn inherited_constraints_and_durable_workflow_resume_after_reconciliation() {
         .unwrap();
     assert!(replacement.ready(r(2)));
 }
+
+#[test]
+fn workflow_compensation_waits_for_reconciliation_and_never_runs_as_forward_work() {
+    use rtk_delivery::{ClaimCoordinator, QuorumStatus, Workflow, WorkflowStep, WorkflowStepState};
+    use rtk_types::{DeviceId, DurationMs, EffectClass, Timestamp};
+    let first = rtk_types::RequestId::from_bytes([81; 16]);
+    let next = rtk_types::RequestId::from_bytes([82; 16]);
+    let undo = rtk_types::RequestId::from_bytes([83; 16]);
+    let device = DeviceId::from_bytes([84; 16]);
+    let now = Timestamp::from_millis(1);
+    let steps = vec![
+        WorkflowStep {
+            request: first,
+            effect_class: EffectClass::E3,
+            compensation: Some(undo),
+            dependencies: Default::default(),
+        },
+        WorkflowStep {
+            request: next,
+            effect_class: EffectClass::E1,
+            compensation: None,
+            dependencies: [first].into(),
+        },
+        WorkflowStep {
+            request: undo,
+            effect_class: EffectClass::E1,
+            compensation: None,
+            dependencies: [first].into(),
+        },
+    ];
+    for resolution in [
+        rtk_proto::Resolution::ConfirmedDone,
+        rtk_proto::Resolution::ConfirmedNotDone,
+    ] {
+        let mut graph = Workflow::new(steps.clone()).unwrap();
+        assert!(
+            !graph.ready(undo),
+            "a declared compensation is not forward work"
+        );
+        let mut claim = ClaimCoordinator::new(first);
+        claim.set_quorum(QuorumStatus::Established);
+        let lease = claim
+            .acquire(device, now, DurationMs::from_secs(30))
+            .unwrap();
+        graph
+            .begin(first, Ok(()), &claim, device, lease.claim_generation, now)
+            .unwrap();
+        assert_eq!(graph.cancel(first).unwrap(), vec![first, next]);
+        assert_eq!(graph.state(first), Some(WorkflowStepState::OutcomeUnknown));
+        assert!(
+            !graph.ready(undo),
+            "an executing external effect may have happened; resolve it first"
+        );
+        graph.reconciled(first, resolution).unwrap();
+        if resolution == rtk_proto::Resolution::ConfirmedNotDone {
+            assert_eq!(graph.state(first), Some(WorkflowStepState::Cancelled));
+            assert!(!graph.ready(undo));
+        } else {
+            assert!(graph.ready(undo));
+            let mut claim = ClaimCoordinator::new(undo);
+            claim.set_quorum(QuorumStatus::Established);
+            let lease = claim
+                .acquire(device, now, DurationMs::from_secs(30))
+                .unwrap();
+            graph
+                .begin(undo, Ok(()), &claim, device, lease.claim_generation, now)
+                .unwrap();
+            graph.finish(undo, None).unwrap();
+            graph.compensated(first).unwrap();
+            assert_eq!(graph.state(first), Some(WorkflowStepState::Compensated));
+            graph.cancel(first).unwrap();
+            assert_eq!(
+                graph.state(first),
+                Some(WorkflowStepState::Compensated),
+                "a repeated cancellation cannot schedule compensation twice"
+            );
+        }
+        assert!(!graph.ready(next));
+    }
+}

@@ -496,6 +496,7 @@ pub(crate) fn verify_local_permit(
         return Err(Outcome::PolicyDenied.into());
     }
     crate::dispatch::retention_gate(ctx, request.message())?.map_err(SdkError::Outcome)?;
+    crate::coordination::execution_gate(ctx, permit.space, permit.request)?;
     crate::dispatch::revalidate_execution(ctx, &space, request.message())
         .map_err(SdkError::Outcome)?;
     Ok(())
@@ -763,8 +764,12 @@ impl EffectRunner {
                 crate::recovery_evidence::require_ready(ctx)?;
                 let record = space::load(ctx.tx, message.space)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
-                let authority =
-                    crate::dispatch::revalidate_execution(ctx, &record, message).map(|_| ());
+                let authority = crate::dispatch::revalidate_execution(ctx, &record, message)
+                    .map(|_| ())
+                    .and_then(|()| {
+                        crate::coordination::execution_gate(ctx, message.space, request_id)
+                            .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+                    });
                 // A warning, or an andon in force for this principal, holds every effect: none
                 // starts, and none continues (§20, §14.5).
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
@@ -2315,8 +2320,24 @@ pub(crate) fn unresolved_attempts(
     {
         attempts.insert(record.statement.attempt_id, record);
     }
+    let reconciled: BTreeSet<_> = ctx
+        .tx
+        .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &log_key(space, request))?
+        .into_iter()
+        .map(|(_, record)| record.statement)
+        .filter(|record| {
+            matches!(
+                record.resolution,
+                Resolution::ConfirmedDone | Resolution::ConfirmedNotDone
+            )
+        })
+        .map(|record| record.attempt_id)
+        .collect();
     let mut unresolved = BTreeSet::new();
     for (attempt, _) in attempts {
+        if reconciled.contains(&attempt) {
+            continue;
+        }
         if local
             .as_ref()
             .is_some_and(|log| log.not_sent == Some(attempt))

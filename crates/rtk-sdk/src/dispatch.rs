@@ -441,6 +441,10 @@ pub(crate) fn revalidate_execution(
     record: &SpaceRecord,
     message: MessageRef,
 ) -> std::result::Result<ValidatedMessage, Outcome> {
+    // Causal waits also bind direct tool/effect calls, which need not fetch another briefing.
+    if !crate::coordination::wait_gate(ctx, message).map_err(|error| error.outcome())? {
+        return Err(Outcome::DependencyMissing);
+    }
     revalidate_at(ctx, record, message, true)
 }
 fn revalidate_at(
@@ -621,6 +625,17 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         Err(error) => return Ok(Gate::Settled(InboxState::Held(error.outcome()))),
     }
     let record = space::load(ctx.tx, entry.message.space)?;
+    if entry.kind == Kind::Request {
+        let held = receive::message(ctx.tx, entry.message.space, entry.message.seq)?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        if !crate::coordination::dispatch_ready(
+            ctx,
+            entry.message.space,
+            held.header.statement.request_id,
+        )? {
+            return Ok(Gate::Settled(InboxState::Pending));
+        }
+    }
     if matches!(
         record.state,
         SpaceState::Contradicted | SpaceState::Leaving | SpaceState::Removed
@@ -1159,6 +1174,11 @@ impl Endpoint {
                 executing.space,
                 validated.header().statement.request_id,
             )?;
+            if let Err(error) =
+                crate::coordination::execution_gate(ctx, executing.space, request.request_id())
+            {
+                return Ok(Err(error.outcome()));
+            }
             let approvals = crate::approval::plan(ctx, &record, &request, &op, &args)?;
             if ctx.inner.registry.resolve(&op).effect_class == rtk_types::EffectClass::E1 {
                 crate::approval::consume(
