@@ -406,6 +406,19 @@ pub(crate) fn journal_records(
         .collect())
 }
 
+/// The position through which this endpoint has read `principal`'s identity journal in order
+/// from its sequencer: its own principal's, or another's as its identity authority or a member
+/// of its spaces. Entries beyond it may have arrived ahead of earlier ones it does not hold yet.
+pub(crate) fn read_through(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<u64> {
+    Ok(if principal == ctx.principal()? {
+        ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?
+    } else {
+        ctx.tx
+            .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
+    }
+    .unwrap_or(0))
+}
+
 /// The controller set in force for this principal.
 pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<rtk_proto::ControllerSet> {
     settle(ctx)?
@@ -763,6 +776,7 @@ fn replay(
         });
     };
     let bindings = crate::identity_bindings::live(ctx, principal)?;
+    let recorded = crate::identity_bindings::recorded_revocations(ctx, principal, &entries)?;
     let suspect = crate::identity_bindings::suspect(ctx, principal)?;
     let kt_head_at = crate::facts::marks(ctx.tx)?
         .kt_at
@@ -777,6 +791,7 @@ fn replay(
         kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
         window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
         suspect: &suspect,
+        recorded: &recorded,
         verifier: ctx.inner.webauthn(),
     };
     Ok(rtk_identity::replay_identity(&entries, &cx, ctx.now)?)

@@ -171,6 +171,7 @@ impl Principal {
                 kt_max_staleness: DurationMs::from_hours(1),
                 window: WINDOW,
                 suspect,
+                recorded: &[],
                 verifier: None,
             },
             at(now),
@@ -1258,6 +1259,7 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
                 kt_max_staleness: DurationMs::from_hours(1),
                 window: WINDOW,
                 suspect: &[],
+                recorded: &[],
                 verifier: None,
             },
             at(now),
@@ -1310,6 +1312,7 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
             kt_max_staleness: DurationMs::from_hours(1),
             window: WINDOW,
             suspect: &[],
+            recorded: &[],
             verifier: None,
         },
         at(200 * HOUR),
@@ -1392,6 +1395,7 @@ fn a_journaled_binding_revocation_takes_effect_only_with_its_proof_at_its_positi
                 kt_max_staleness: DurationMs::from_hours(1),
                 window: WINDOW,
                 suspect: &[],
+                recorded: &[],
                 verifier: None,
             },
             at(20 * HOUR),
@@ -1534,4 +1538,167 @@ fn a_journaled_binding_revocation_takes_effect_only_with_its_proof_at_its_positi
             vec![RevocationState::Authorized]
         );
     }
+}
+
+/// A role binding for `key`, authorized by both of the principal's native controllers.
+fn bound(p: &Principal, external: &SigningKey) -> ExternalRoleBinding {
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let both = [&p.controllers[0], &p.controllers[1]];
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: at(1),
+                expiry: at(100 * HOUR),
+                status_sources: vec![],
+            }),
+        },
+        &both,
+    )
+    .unwrap();
+    ExternalRoleBinding::new_verified_ed25519(
+        p.id,
+        BindingRole::Controller,
+        IdentityAttestation::sign_ed25519(
+            p.id,
+            key,
+            at(1),
+            at(100 * HOUR),
+            &p.controllers[0],
+            external,
+            None,
+        )
+        .unwrap(),
+        &p.set(2),
+        &[],
+        &authorization,
+        &external.verifying_key(),
+        at(2),
+        at(2),
+        DurationMs::from_hours(1),
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_revocation_takes_effect_before_the_next_entry_of_the_journal_is_decided() {
+    let p = Principal::new();
+    // Two bound external keys; the first is also a controller, in a set whose change threshold
+    // is two of three.
+    let first = SigningKey::generate(&mut SeededRng::from_u64(4190), KeyClass::Controller);
+    let second = SigningKey::generate(&mut SeededRng::from_u64(4191), KeyClass::Controller);
+    let first_binding = bound(&p, &first);
+    let second_binding = bound(&p, &second);
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+            KeyMaterial::Ed25519(p.controllers[1].verifying_key()),
+            KeyMaterial::ExternalEd25519(first.verifying_key()),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    let revoke = |binding: &ExternalRoleBinding, signers: &[(&SigningKey, bool)]| {
+        let revocation = binding.revocation_statement(None).unwrap();
+        IdentityEvent::Record(IdentityRecord::BindingRevocation {
+            proof: BindingRevocationProof::Controllers {
+                statement: revocation.clone(),
+                signatures: signers
+                    .iter()
+                    .map(|(key, external)| {
+                        let material = if *external {
+                            KeyMaterial::ExternalEd25519(key.verifying_key())
+                        } else {
+                            KeyMaterial::Ed25519(key.verifying_key())
+                        };
+                        (
+                            material.id().unwrap(),
+                            rtk_proto::ControllerSignature::Ed25519(
+                                key.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            },
+            revocation,
+        })
+    };
+    let decide = |entries: &[(u64, IdentityEvent)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        replay_identity(
+            &entries,
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &set,
+                device_set: &p.devices,
+                root: Some(&p.root),
+                bindings: &[first_binding.clone(), second_binding.clone()],
+                kt_head_at: at(20 * HOUR),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                recorded: &[],
+                verifier: None,
+            },
+            at(20 * HOUR),
+        )
+        .unwrap()
+        .revocations
+        .into_iter()
+        .map(|record| record.state)
+        .collect::<Vec<_>>()
+    };
+    let working = (&p.controllers[0], false);
+    let offline = (&p.controllers[1], false);
+    let external = (&first, true);
+    // The first key and the working key revoke the first key's binding; then the same two sign
+    // the second binding's revocation. Only the working key still holds authority there, below
+    // the threshold, in the same page of the journal as in the same instant.
+    for (first_at, second_at) in [(10, 11), (10, 10)] {
+        assert_eq!(
+            decide(&[
+                (
+                    first_at * HOUR,
+                    revoke(&first_binding, &[working, external])
+                ),
+                (
+                    second_at * HOUR,
+                    revoke(&second_binding, &[working, external])
+                ),
+            ]),
+            vec![
+                RevocationState::Authorized,
+                RevocationState::Refused(IdentityError::PolicyDenied)
+            ]
+        );
+    }
+    // Before the first key's binding is revoked, its signature counts; the native keys keep
+    // theirs after it.
+    assert_eq!(
+        decide(&[
+            (10 * HOUR, revoke(&second_binding, &[working, external])),
+            (11 * HOUR, revoke(&first_binding, &[working, offline])),
+            (12 * HOUR, revoke(&second_binding, &[working, offline])),
+        ]),
+        vec![
+            RevocationState::Authorized,
+            RevocationState::Authorized,
+            RevocationState::Authorized
+        ]
+    );
 }

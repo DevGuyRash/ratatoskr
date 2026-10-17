@@ -262,6 +262,41 @@ pub(crate) fn live(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<External
     Ok(built)
 }
 
+/// The journal positions of `principal`'s binding revocations recorded here: each was decided
+/// against the journal it followed when it was recorded, and stays in force where the journal
+/// holds it without being decided again.
+pub(crate) fn recorded_revocations(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    entries: &[rtk_identity::JournaledIdentity],
+) -> Result<Vec<u64>> {
+    let (store, prefix) = store_of(ctx, principal)?;
+    let mut recorded = Vec::new();
+    for entry in entries {
+        let rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::BindingRevocation {
+            proof,
+            revocation,
+        }) = &entry.event
+        else {
+            continue;
+        };
+        let key = [prefix.as_slice(), &revocation.binding].concat();
+        if ctx
+            .tx
+            .get::<BindingRecord>(store, &key)?
+            .is_some_and(|installed| {
+                installed
+                    .revocations
+                    .iter()
+                    .any(|old| old.proof == *proof && old.statement == *revocation)
+            })
+        {
+            recorded.push(entry.position);
+        }
+    }
+    Ok(recorded)
+}
+
 /// Controller keys of `principal` whose binding declares a `compromised-since` time.
 pub(crate) fn suspect(
     ctx: &Ctx<'_>,
@@ -519,15 +554,21 @@ pub(crate) fn install_authorized(
 /// journal positions, against the installed bindings they revoke, from their sequencing time,
 /// whichever device of the principal journaled them; `true` when one was new here. A journal
 /// receipt grants no authority: a revocation whose proof does not authorize it is never
-/// recorded, and one of a binding not installed here yet waits.
+/// recorded, and one of a binding not installed here yet waits. So does one this endpoint holds
+/// beyond the position it read the journal through: an earlier entry it does not hold yet (a
+/// revocation of a key that signs it, say) could still decide it.
 pub(crate) fn apply_journaled_revocations(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     state: &IdentityState,
 ) -> Result<bool> {
     let (store, prefix) = store_of(ctx, principal)?;
+    let through = crate::identity_journal::read_through(ctx, principal)?;
     let mut changed = false;
     for record in &state.revocations {
+        if record.position > through {
+            continue;
+        }
         match &record.state {
             RevocationState::Authorized => {}
             RevocationState::Unbound => continue,

@@ -1226,6 +1226,139 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
             .is_empty()
     );
 
+    // A second external key is bound. Then two revocations go straight to the sequencer and
+    // are read in one page: the first key and the working key revoke the first key's binding,
+    // and the same two sign the second binding's revocation. The first takes effect before the
+    // second is decided, so the first key's signature no longer counts there and the second,
+    // below the change threshold, revokes nothing, at the device and at the authority alike
+    // (§4.11).
+    let second = SigningKey::generate(&mut SeededRng::from_u64(83), KeyClass::Controller);
+    let second_material = KeyMaterial::ExternalEd25519(second.verifying_key());
+    let second_id = second_material.id().unwrap();
+    let bound_at = d_runtime.endpoint().now();
+    let second_until = bound_at.saturating_add(DurationMs::from_days(1));
+    let second_statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: rtk_proto::ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: second_material.clone(),
+                validity_start: bound_at,
+                expiry: second_until,
+                status_sources: vec![],
+            }),
+            signed_at: bound_at,
+        },
+        &both,
+    )
+    .unwrap();
+    let second_evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        second_material.clone(),
+        bound_at,
+        second_until,
+        &keys.working,
+        &second,
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    confirm(proposed(
+        d.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&second_statement).unwrap(),
+            evidence: Rce::new(&second_evidence).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    let installed = d_runtime.endpoint().external_bindings().await.unwrap();
+    let binding_of = |material: &KeyMaterial| {
+        installed
+            .iter()
+            .find(|binding| binding.key() == material)
+            .unwrap()
+            .clone()
+    };
+    let (first_binding, second_binding) = (binding_of(&material), binding_of(&second_material));
+    let revoked_by = |binding: &rtk_identity::ExternalRoleBinding| {
+        let statement = binding.revocation_statement(None).unwrap();
+        let signatures = vec![
+            (
+                KeyMaterial::Ed25519(keys.working.verifying_key())
+                    .id()
+                    .unwrap(),
+                rtk_proto::ControllerSignature::Ed25519(
+                    keys.working
+                        .sign(rtk_identity::BINDING_REVOCATION, &statement)
+                        .unwrap(),
+                ),
+            ),
+            (
+                key_id,
+                rtk_proto::ControllerSignature::Ed25519(
+                    external
+                        .sign(rtk_identity::BINDING_REVOCATION, &statement)
+                        .unwrap(),
+                ),
+            ),
+        ];
+        rtk_identity::IdentityRecord::BindingRevocation {
+            proof: rtk_identity::BindingRevocationProof::Controllers {
+                statement: statement.clone(),
+                signatures,
+            },
+            revocation: statement,
+        }
+    };
+    for record in [revoked_by(&first_binding), revoked_by(&second_binding)] {
+        let _: rtk_broker::wire::IdentityReceipt = d_client
+            .request(
+                &rtk_broker::wire::IdentitySubmit {
+                    event: rtk_identity::IdentityEvent::Record(record)
+                        .to_authority()
+                        .unwrap(),
+                    authority: None,
+                },
+                REQUEST,
+            )
+            .await
+            .unwrap();
+    }
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let entry = client
+        .request::<_, KtCurrent>(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let revoked_in_kt = |id: rtk_proto::ControllerKeyId| {
+        entry
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint == id.as_bytes().to_vec() =>
+                {
+                    Some(binding.revoked_at)
+                }
+                _ => None,
+            })
+    };
+    assert!(matches!(revoked_in_kt(key_id), Some(Some(_))));
+    assert_eq!(revoked_in_kt(second_id), Some(None));
+    let installed = d_runtime.endpoint().external_bindings().await.unwrap();
+    let revoked_here = |material: &KeyMaterial| {
+        installed
+            .iter()
+            .find(|binding| binding.key() == material)
+            .unwrap()
+            .revoked_at()
+    };
+    assert!(revoked_here(&material).is_some());
+    assert_eq!(revoked_here(&second_material), None);
+
     // Revoked as compromised since before it signed the set change: KT records the revocation
     // and the set returns to its version before the range.
     let sign = |key: &SigningKey| {

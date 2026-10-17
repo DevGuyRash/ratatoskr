@@ -513,7 +513,9 @@ pub struct IdentityContext<'a> {
     pub device_set: &'a DeviceSet,
     /// The pinned root of the principal's org, for identity-authority vetoes and announcements.
     pub root: Option<&'a OrgRoot>,
-    /// The principal's external-key role bindings.
+    /// The principal's external-key role bindings, with the revocations recorded here applied.
+    /// The replay applies each further revocation where the journal holds it and its proof
+    /// authorizes it, so what follows it is decided with the binding revoked.
     pub bindings: &'a [ExternalRoleBinding],
     /// When the KT head the bindings were read at was current.
     pub kt_head_at: Timestamp,
@@ -523,6 +525,10 @@ pub struct IdentityContext<'a> {
     pub window: DurationMs,
     /// Controller keys with a declared `compromised-since` time (§4.11).
     pub suspect: &'a [(ControllerKeyId, Timestamp)],
+    /// The journal positions of the binding revocations recorded here: each was decided against
+    /// the journal it followed when it was recorded, and stays in force where the journal holds
+    /// it without being decided again, whatever inputs this replay has (§4.11).
+    pub recorded: &'a [u64],
     /// The adopted WebAuthn verifier, for passkey controller signatures.
     pub verifier: Option<&'a dyn crate::WebAuthnVerifier>,
 }
@@ -737,8 +743,10 @@ enum Evaluated {
 
 /// Run one statement through its owning evaluator. Identity-authority vetoes are offered one
 /// at a time because the evaluators take at most one (a set has one identity authority).
+#[allow(clippy::too_many_arguments)]
 fn evaluate(
     cx: &IdentityContext<'_>,
+    bindings: &[ExternalRoleBinding],
     set: &ControllerSet,
     statement: &SignedControllerStatement,
     sequenced_at: Timestamp,
@@ -779,7 +787,7 @@ fn evaluate(
                 &vetoes.recovery,
                 cx.device_set,
                 pending,
-                cx.bindings,
+                bindings,
                 cx.kt_head_at,
                 cx.kt_max_staleness,
                 cx.verifier,
@@ -803,7 +811,7 @@ fn evaluate(
                 &vetoes.recovery,
                 cx.device_set,
                 pending,
-                cx.bindings,
+                bindings,
                 cx.kt_head_at,
                 cx.kt_max_staleness,
                 cx.verifier,
@@ -844,6 +852,9 @@ struct Replay<'a, 'b> {
     cx: &'a IdentityContext<'b>,
     now: Timestamp,
     vetoes: Vetoes,
+    /// The principal's role bindings as the journal stands at the entry being replayed: those
+    /// it holds, with each revocation the journal authorized so far applied, in journal order.
+    bindings: Vec<ExternalRoleBinding>,
     set: ControllerSet,
     history: Vec<ControllerSetHistory>,
     statements: Vec<StatementRecord>,
@@ -884,6 +895,7 @@ impl Replay<'_, '_> {
             }
             match evaluate(
                 self.cx,
+                &self.bindings,
                 &self.set,
                 &record.statement,
                 record.sequenced_at,
@@ -902,7 +914,7 @@ impl Replay<'_, '_> {
                     signers: valid_controller_signers(
                         &self.set,
                         &record.statement,
-                        self.cx.bindings,
+                        &self.bindings,
                         self.now,
                         record.sequenced_at,
                         self.cx.kt_head_at,
@@ -951,6 +963,7 @@ impl Replay<'_, '_> {
             let contested = self.contested(record.sequenced_at, item.ends);
             let state = match evaluate(
                 self.cx,
+                &self.bindings,
                 &self.set,
                 &record.statement,
                 record.sequenced_at,
@@ -985,7 +998,7 @@ impl Replay<'_, '_> {
                         signers: valid_controller_signers(
                             &self.set,
                             &record.statement,
-                            self.cx.bindings,
+                            &self.bindings,
                             self.now,
                             record.sequenced_at,
                             self.cx.kt_head_at,
@@ -1024,6 +1037,7 @@ impl Replay<'_, '_> {
             }
             if let Ok(Evaluated::Deadlocked) = evaluate(
                 self.cx,
+                &self.bindings,
                 &self.set,
                 &record.statement,
                 record.sequenced_at,
@@ -1097,7 +1111,7 @@ impl Replay<'_, '_> {
         let signers = match valid_controller_signers(
             &self.set,
             statement,
-            self.cx.bindings,
+            &self.bindings,
             self.now,
             sequenced_at,
             self.cx.kt_head_at,
@@ -1124,6 +1138,7 @@ impl Replay<'_, '_> {
         };
         let state = match evaluate(
             self.cx,
+            &self.bindings,
             &self.set,
             statement,
             sequenced_at,
@@ -1172,7 +1187,9 @@ impl Replay<'_, '_> {
 
     /// Decide a journaled binding revocation at its journal position (§4.11): the journal
     /// receipt grants nothing, its proof must authorize it against the controller set in force
-    /// there and the device set as it stood there.
+    /// there, the role bindings as the earlier revocations left them and the device set as it
+    /// stood there. One it authorizes takes effect at once, so what the journal holds after it
+    /// is decided with the binding revoked.
     fn revocation(
         &mut self,
         proof: &BindingRevocationProof,
@@ -1180,20 +1197,26 @@ impl Replay<'_, '_> {
         position: u64,
         sequenced_at: Timestamp,
     ) {
-        let binding = self.cx.bindings.iter().find(|binding| {
+        let index = self.bindings.iter().position(|binding| {
             binding.principal() == revocation.principal
                 && binding.binding_id().ok() == Some(revocation.binding)
         });
-        let state = match binding {
+        let state = match index {
             _ if revocation.principal != self.cx.owner => {
                 RevocationState::Refused(IdentityError::NotAdmitted)
             }
             None => RevocationState::Unbound,
-            Some(binding) => match binding.authorizes(
+            Some(index) if self.cx.recorded.contains(&position) => {
+                match self.bindings[index].record_journaled_revocation(revocation, sequenced_at) {
+                    Ok(()) => RevocationState::Authorized,
+                    Err(error) => RevocationState::Refused(error),
+                }
+            }
+            Some(index) => match self.bindings[index].authorizes(
                 proof,
                 revocation,
                 &self.set,
-                self.cx.bindings,
+                &self.bindings,
                 self.cx.device_set,
                 JournalPoint {
                     at: sequenced_at,
@@ -1204,7 +1227,12 @@ impl Replay<'_, '_> {
                 self.cx.kt_max_staleness,
                 self.cx.verifier,
             ) {
-                Ok(()) => RevocationState::Authorized,
+                Ok(()) => match self.bindings[index]
+                    .record_journaled_revocation(revocation, sequenced_at)
+                {
+                    Ok(()) => RevocationState::Authorized,
+                    Err(error) => RevocationState::Refused(error),
+                },
                 Err(error) => RevocationState::Refused(error),
             },
         };
@@ -1455,6 +1483,7 @@ pub fn replay_identity(
         cx,
         now,
         vetoes,
+        bindings: cx.bindings.to_vec(),
         set: cx.initial_set.clone(),
         history: vec![ControllerSetHistory {
             sequenced_at: Timestamp::from_millis(0),
