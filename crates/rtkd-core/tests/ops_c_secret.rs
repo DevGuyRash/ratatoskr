@@ -618,14 +618,14 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     else {
         panic!("up");
     };
+    // Token imports are single-line. Preserve 256 random bits while guaranteeing the
+    // declared token alphabet, rather than occasionally sending a forbidden newline.
+    let prefix = b"Aa0_";
+    let mut metadata = import_metadata(&up);
+    metadata.value_len = (prefix.len() + data_encoding::BASE64URL_NOPAD.encode_len(32)) as u64;
     let Reply::Completed { result: plan } = daemon
         .client
-        .call::<ops::SecretPut>(
-            &SecretPutRequest {
-                metadata: import_metadata(&up),
-            },
-            DEADLINE,
-        )
+        .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
         .await
         .unwrap()
         .reply
@@ -647,8 +647,11 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         connection.await.unwrap();
     }));
-    let mut value = zeroize::Zeroizing::new([0; 32]);
-    OsRng.fill_bytes(&mut *value);
+    let mut entropy = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *entropy);
+    let encoded = zeroize::Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(&*entropy));
+    let mut value = zeroize::Zeroizing::new(prefix.to_vec());
+    value.extend_from_slice(encoded.as_bytes());
     let request = http::Request::builder()
         .method("PUT")
         .uri(format!("/v1/imports/{}", plan.request))
@@ -659,16 +662,27 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
     let response = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(matches!(
-        serde_json::from_slice::<IngestAnswer>(&response).unwrap(),
-        IngestAnswer::PendingActivation { .. }
-    ));
+    let answer = serde_json::from_slice::<IngestAnswer>(&response).unwrap();
+    let observation = match &answer {
+        IngestAnswer::Refused(outcome) => format!("refused: {outcome}"),
+        IngestAnswer::PendingActivation { .. } => "pending activation".into(),
+        IngestAnswer::NeedsPolicy { .. } => "needs policy".into(),
+        IngestAnswer::Sealed { .. } => "sealed without activation".into(),
+    };
+    assert!(
+        matches!(answer, IngestAnswer::PendingActivation { .. }),
+        "{observation}"
+    );
     drop(sender);
     drop(driver);
     daemon.stop().await;
     for path in ["endpoint.db", "custodian/custodian.db"] {
         let stored = std::fs::read(state.path().join(path)).unwrap();
-        assert!(!stored.windows(value.len()).any(|bytes| bytes == *value));
+        assert!(
+            !stored
+                .windows(value.len())
+                .any(|bytes| bytes == value.as_slice())
+        );
     }
 }
 
