@@ -1250,7 +1250,7 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
         })
         .await;
     let Reply::Reported {
-        outcome: Outcome::TargetUnavailable,
+        outcome: Outcome::PolicyInputStale,
         result: Some(result),
         reason: Some(reason),
         ..
@@ -1258,7 +1258,7 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
     else {
         panic!("missing fresh external status must be explicit: {response:?}");
     };
-    assert!(reason.contains("fresh KT"));
+    assert!(reason.contains("KT role evidence"));
     let observed = result.key.unwrap();
     assert_eq!(observed.bindings.len(), 1);
     assert_eq!(observed.bindings[0].decode().unwrap(), binding);
@@ -1298,8 +1298,26 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
             diagram: false,
         })
         .await;
+    let result = match response.reply {
+        Reply::Completed { result }
+        | Reply::Reported {
+            outcome: Outcome::PolicyInputStale,
+            result: Some(result),
+            ..
+        } => result,
+        other => panic!("revoked key metadata must remain visible: {other:?}"),
+    };
+    assert!(result.key.as_ref().unwrap().revoked);
+    let detail = result.detail.unwrap();
     assert!(
-        matches!(response.reply, Reply::Reported { outcome: Outcome::TargetUnavailable, result: Some(result), .. } if result.key.as_ref().unwrap().revoked)
+        detail["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |property| property["name"] == "role binding live at a fresh KT head"
+                    && property["holds"] == false
+            )
     );
     a.close().await;
     f.close().await;
