@@ -75,3 +75,31 @@ async fn original_requests_backfill_and_void_register_writes_stay_void() {
     let count: u32 = db.query_row("SELECT count(*) FROM sdk_records WHERE kind IN ('request-lifecycle','register-log-accepted-v1')", [], |row| row.get(0)).unwrap();
     assert_eq!(count, 2);
 }
+
+#[tokio::test]
+async fn an_expired_legacy_request_backfills_timeout_uncertainty_without_becoming_failed() {
+    let pki = system_pki();
+    let member = Member::enroll(&pki, 7702, rtk_proto::PrincipalKind::Human).await;
+    let space = SpaceId::from_bytes([1; 16]);
+    let request = RequestId::from_bytes([7; 16]);
+    let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+    let db = rusqlite::Connection::open(&member.db).unwrap();
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES('request',?1,?2)",
+        rusqlite::params![
+            key,
+            bytes(include_str!("fixtures/expired-request-ca52d187.hex"))
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let snapshot = member
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.state, rtk_delivery::RequestState::Submitted);
+    assert_eq!(snapshot.outcome, Some(rtk_types::Outcome::TimedOut));
+    assert!(!snapshot.accepted);
+}

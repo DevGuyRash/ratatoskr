@@ -78,6 +78,9 @@ pub(crate) fn ensure(
         held.deadline
             .max(at.saturating_add(rtk_types::DurationMs::from_millis(1))),
     )?;
+    if held.deadline <= at {
+        lifecycle.record_outcome(Outcome::TimedOut)?;
+    }
     if let Some((status, result)) = &held.result {
         let closed_at = crate::receive::message(tx, result.space, result.seq)?
             .filter(|message| message.reference() == *result)
