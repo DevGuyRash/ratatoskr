@@ -148,6 +148,7 @@ pub struct AdmittedUse {
     pub(crate) response_alphabet: crate::ledger::Charge,
     pub(crate) charge_source: crate::release::ChargeSource,
     output: Option<crate::custody::OutputDisposition>,
+    candidates: u64,
 }
 
 impl AdmittedUse {
@@ -186,6 +187,11 @@ impl AdmittedUse {
     }
     pub fn output(&self) -> Option<crate::custody::OutputDisposition> {
         self.output
+    }
+    /// Whole-value comparisons of agent-supplied candidates this use makes, each one attempt
+    /// against N_try (§7.11 Tier L).
+    pub fn candidate_comparisons(&self) -> u64 {
+        self.candidates
     }
 }
 
@@ -839,6 +845,7 @@ impl UseState {
                 custodian: context.custodian,
             },
             output,
+            candidates,
         })
     }
     /// D3 records the residual as soon as a controller grants a write without an
