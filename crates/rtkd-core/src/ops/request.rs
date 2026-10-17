@@ -645,6 +645,14 @@ pub async fn dispatch(
                 rtk_api::dto::Rce::new(&row).map_err(|_| Error::malformed("handling view"))?;
             crate::api::completed(operation, row)
         }
+        (OperationId::OutboxRedrive, Request::OutboxRedrive(input)) => {
+            endpoint
+                .endpoint()
+                .redrive_submission(input.space, input.idempotency_key)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
         (OperationId::RequestRedrive, Request::RequestRedrive(input)) => {
             endpoint
                 .sequencer()

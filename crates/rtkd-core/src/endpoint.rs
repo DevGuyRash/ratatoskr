@@ -669,19 +669,9 @@ impl EndpointRuntime {
                     .await;
                 if let Err(error) = recovered {
                     let outcome = rtk_types::HasOutcome::outcome(&error);
-                    if matches!(
-                        outcome,
-                        Outcome::DeclinedByRecipientPolicy
-                            | Outcome::PolicyDenied
-                            | Outcome::TargetBurned
-                            | Outcome::NotVisible
-                    ) {
-                        // §6.6/§10.1: a refused pending copy stays held. Its source gate must
-                        // not prevent this endpoint from serving unrelated spaces after restart.
-                        eprintln!("rtkd: pending fork remains held: {outcome}");
-                    } else {
-                        return Err(domain(error));
-                    }
+                    // Per-copy retry/quarantine is durable in the SDK (§10.1). A bad
+                    // draft must not prevent attaching or serving unrelated messages.
+                    eprintln!("rtkd: pending fork remains held: {outcome}");
                 }
             }
         }

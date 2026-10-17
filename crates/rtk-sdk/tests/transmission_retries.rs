@@ -50,9 +50,21 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
         .await
         .unwrap()
         .main_thread;
+    let submission = rtk_types::RequestId::from_bytes([89; 16]);
     let id = member
         .endpoint
-        .send_text(source, thread, "unaccepted message".into())
+        .send_idempotent(
+            rtk_sdk::Compose::new(
+                source,
+                thread,
+                Payload::Text(rtk_proto::TextPayload {
+                    text: "unaccepted message".into(),
+                    supersedes: None,
+                }),
+            ),
+            submission,
+            [89; 32],
+        )
         .await
         .unwrap();
     let original = member
@@ -70,8 +82,8 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
     client.close().await;
     // The process ended after writing the durable send-admission row and before any reply.
     member.reopen(&pki).await;
-    broker.overload_sends(100, false);
-    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    broker.overload_sends(100, true);
+    let mut client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     for expected in 2..=4 {
         clock.advance(DurationMs::from_secs(4));
@@ -80,7 +92,12 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
             broker.send_attempts() >= expected
         })
         .await;
+        client.close().await;
+        client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
     }
+    clock.advance(DurationMs::from_secs(4));
+    client.flush();
     eventually(&member.endpoint, || async {
         matches!(
             member.endpoint.outbox_status(id).await.unwrap(),
@@ -114,6 +131,24 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
         broker.send_attempts(),
         5,
         "the exhausted send is not retried while another space progresses"
+    );
+    let later = member
+        .endpoint
+        .send_text(source, thread, "queued behind exhaustion".into())
+        .await
+        .unwrap();
+    member
+        .endpoint
+        .redrive_submission(source, submission)
+        .await
+        .unwrap();
+    client.flush();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    client.wait_accepted(later, WAIT).await.unwrap();
+    assert_eq!(
+        broker.send_attempts(),
+        7,
+        "redrive releases the original and the later send"
     );
     // A late, authenticated acceptance resolves uncertainty without a new header or send key.
     let frame = broker.sequence_raw(member.device, original.clone()).await;
@@ -190,4 +225,51 @@ async fn elapsed_retry_horizon_does_not_admit_another_transmission() {
         member.endpoint.outbox_status(id).await.unwrap(),
         OutboxStatus::Failed(Outcome::OutcomeUnknown { .. })
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_overload_refusals_do_not_consume_the_ambiguous_attempt_cap() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 8903, PrincipalKind::Human).await;
+    member
+        .endpoint
+        .handling_policy(policy(2, DurationMs::from_hours(1)))
+        .await
+        .unwrap();
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    broker.overload_sends(4, false);
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let id = member
+        .endpoint
+        .send_text(space, thread, "definitely refused, then recovered".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if matches!(
+                member.endpoint.outbox_status(id).await.unwrap(),
+                OutboxStatus::Accepted { .. }
+            ) {
+                break;
+            }
+            clock.advance(DurationMs::from_secs(4));
+            client.flush();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(broker.send_attempts(), 5);
+    client.close().await;
 }

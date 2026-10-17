@@ -36,6 +36,7 @@ pub fn responses() -> BTreeMap<String, Value> {
             ),
         ),
         ("wait-for", json!(true)),
+        ("outbox.redrive", committed.clone()),
         ("handling.begin", committed),
         (
             "handling.report",
@@ -182,6 +183,10 @@ pub fn requests() -> BTreeMap<String, Value> {
         (
             "safety.get",
             json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16]),"interrupt":null}),
+        ),
+        (
+            "outbox.redrive",
+            json!({"space":example_message().space,"idempotency_key":rtk_types::RequestId::from_bytes([0;16])}),
         ),
         ("request.force-close", reference.clone()),
         ("request.force-close-get", reference.clone()),

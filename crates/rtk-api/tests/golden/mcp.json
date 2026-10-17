@@ -7702,6 +7702,59 @@
     }
   },
   {
+    "name": "outbox_redrive",
+    "description": "Redrive an exhausted immutable send with its original idempotency key after reauthorization.",
+    "inputSchema": {
+      "$defs": {
+        "OutboxRedriveRequest": {
+          "additionalProperties": false,
+          "description": "Redrive the original send identified by its caller-chosen idempotency key (§10.1).",
+          "properties": {
+            "idempotency_key": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "idempotency_key"
+          ],
+          "type": "object"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.outbox.redrive/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Redrive the original send identified by its caller-chosen idempotency key (§10.1).",
+      "properties": {
+        "idempotency_key": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "idempotency_key"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "request_redrive",
     "description": "Deliberately redrive dead-lettered work after reauthorization.",
     "inputSchema": {

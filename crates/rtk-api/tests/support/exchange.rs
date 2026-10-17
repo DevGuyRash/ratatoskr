@@ -96,6 +96,7 @@ pub fn exchange(
         Request::RequestCancel(args) => Box::pin(unary::<ops::RequestCancel>(client, args)),
         Request::RequestDispute(args) => Box::pin(unary::<ops::RequestDispute>(client, args)),
         Request::RequestResolve(args) => Box::pin(unary::<ops::RequestResolve>(client, args)),
+        Request::OutboxRedrive(args) => Box::pin(unary::<ops::OutboxRedrive>(client, args)),
         Request::RequestRedrive(args) => Box::pin(unary::<ops::RequestRedrive>(client, args)),
         Request::Claim(args) => Box::pin(unary::<ops::Claim>(client, args)),
         Request::ClaimRenew(args) => Box::pin(unary::<ops::ClaimRenew>(client, args)),

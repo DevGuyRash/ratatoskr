@@ -840,80 +840,150 @@ impl Endpoint {
         max_attachment_bytes: u64,
         blobs: &B,
     ) -> Result<()> {
-        let drafts = self
+        let ids = self
             .run(move |ctx| {
-                let mut drafts = Vec::new();
-                for (key, id) in ctx
-                    .tx
-                    .scan::<OutboxId>(FORK_ATTACHMENTS, destination.as_bytes())?
-                {
-                    let entry = crate::outbox::load(ctx.tx, id)?
-                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                    if matches!(entry.state, crate::outbox::EntryState::Failed(_)) {
-                        ctx.tx.delete(FORK_ATTACHMENTS, &key)?;
-                        continue;
-                    }
-                    if !matches!(entry.state, crate::outbox::EntryState::Queued) {
-                        return Err(Outcome::CasConflict.into());
-                    }
-                    let bytes = crate::outbox::body(ctx.tx, &entry)?
-                        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                    let body = SealedBody::from_plaintext(&bytes)?;
-                    let Payload::External(value) = body.payload else {
-                        return Err(Outcome::Malformed.into());
-                    };
-                    let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
-                    let plan = content.manifest.statement.selection;
-                    if plan.destination != destination || entry.space != destination {
-                        return Err(Outcome::TargetMismatch.into());
-                    }
-                    prepare(ctx, &plan, true, true)?;
-                    drafts.push((id, plan));
-                }
-                Ok(drafts)
+                ctx.tx
+                    .scan::<OutboxId>(FORK_ATTACHMENTS, destination.as_bytes())
             })
             .await?;
-        for (id, plan) in drafts {
-            let attachments = self
-                .copy_export_attachments(&plan, max_attachment_bytes, blobs)
+        let mut failure = None;
+        for (key, id) in ids {
+            let held = self
+                .run(move |ctx| {
+                    let retry: Option<(u32, rtk_types::Timestamp, rtk_types::Timestamp, Outcome)> =
+                        ctx.tx.get("fork-copy-retry", &id.0)?;
+                    Ok(retry
+                        .filter(|(_, _, due, _)| *due > ctx.now)
+                        .map(|(_, _, _, reason)| reason))
+                })
                 .await?;
-            self.run_changed(move |ctx| {
+            if let Some(reason) = held {
+                failure.get_or_insert(reason);
+                continue;
+            }
+            if let Err(error) = self
+                .complete_fork_attachment(destination, id, max_attachment_bytes, blobs)
+                .await
+            {
+                let reason = rtk_types::HasOutcome::outcome(&error);
+                failure.get_or_insert(reason.clone());
+                self.run_changed(move |ctx| {
+                    let (attempts, started, _, _) = ctx
+                        .tx
+                        .get::<(u32, rtk_types::Timestamp, rtk_types::Timestamp, Outcome)>(
+                            "fork-copy-retry",
+                            &id.0,
+                        )?
+                        .unwrap_or((0, ctx.now, ctx.now, reason.clone()));
+                    let attempts = attempts.saturating_add(1);
+                    let retry = rtk_delivery::retry_after(
+                        crate::handling::policy(ctx)?,
+                        attempts,
+                        ctx.now,
+                        started,
+                        ctx.rng,
+                    )?;
+                    match retry {
+                        rtk_delivery::RetryDecision::RetryAt(due) => ctx.tx.put(
+                            "fork-copy-retry",
+                            &id.0,
+                            &(attempts, started, due, reason),
+                        )?,
+                        _ => {
+                            if let Some(mut entry) = crate::outbox::load(ctx.tx, id)? {
+                                crate::outbox::unlink_refused(ctx, &entry)?;
+                                entry.state = crate::outbox::EntryState::Failed(reason.clone());
+                                crate::outbox::store(ctx.tx, &entry)?;
+                            }
+                            ctx.tx.put(
+                                "fork-copy-quarantine",
+                                &id.0,
+                                &(attempts, started, ctx.now, reason),
+                            )?;
+                            ctx.tx.delete(FORK_ATTACHMENTS, &key)?;
+                            ctx.tx.delete("fork-copy-retry", &id.0)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        failure.map_or(Ok(()), |outcome| Err(outcome.into()))
+    }
+
+    async fn complete_fork_attachment<B: crate::BlobTransport>(
+        &self,
+        destination: SpaceId,
+        id: OutboxId,
+        max_attachment_bytes: u64,
+        blobs: &B,
+    ) -> Result<()> {
+        let plan = self
+            .run(move |ctx| {
                 let key = fork_attachment_key(destination, id);
-                if !ctx.tx.exists(FORK_ATTACHMENTS, &key)? {
-                    return Ok(());
-                }
-                let entry =
-                    crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                if let crate::outbox::EntryState::Failed(outcome) = &entry.state {
-                    return Err(outcome.clone().into());
+                let entry = crate::outbox::load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+                if matches!(entry.state, crate::outbox::EntryState::Failed(_)) {
+                    ctx.tx.delete(FORK_ATTACHMENTS, &key)?;
+                    return Ok(None);
                 }
                 if !matches!(entry.state, crate::outbox::EntryState::Queued) {
                     return Err(Outcome::CasConflict.into());
                 }
-                let bytes = crate::outbox::body(ctx.tx, &entry)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let mut body = SealedBody::from_plaintext(&bytes)?;
-                send_check(ctx, &body.payload)?;
-                let Payload::External(value) = &mut body.payload else {
+                let bytes = crate::outbox::body(ctx.tx, &entry)?.ok_or(Outcome::TargetBurned)?;
+                let body = SealedBody::from_plaintext(&bytes)?;
+                let Payload::External(value) = body.payload else {
                     return Err(Outcome::Malformed.into());
                 };
-                let mut content: DerivedContent = rtk_codec::from_slice(&value.content)?;
-                if content.manifest.statement.selection != plan {
+                let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
+                let plan = content.manifest.statement.selection;
+                if plan.destination != destination || entry.space != destination {
                     return Err(Outcome::TargetMismatch.into());
                 }
-                content.manifest.statement.attachments =
-                    attachments.iter().map(|a| a.info()).collect();
-                content.manifest =
-                    Signed::sign(content.manifest.statement, ctx.inner.keys.signing())?;
-                value.content = rtk_codec::to_vec(&content)?;
-                body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
-                let (_, bytes) = body.to_plaintext(&[])?;
-                crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
-                ctx.tx.delete(FORK_ATTACHMENTS, &key)
+                prepare(ctx, &plan, true, true)?;
+                Ok(Some(plan))
             })
             .await?;
-        }
-        Ok(())
+        let Some(plan) = plan else {
+            return Ok(());
+        };
+        let attachments = self
+            .copy_export_attachments(&plan, max_attachment_bytes, blobs)
+            .await?;
+        self.run_changed(move |ctx| {
+            let key = fork_attachment_key(destination, id);
+            if !ctx.tx.exists(FORK_ATTACHMENTS, &key)? {
+                return Ok(());
+            }
+            let entry =
+                crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if let crate::outbox::EntryState::Failed(outcome) = &entry.state {
+                return Err(outcome.clone().into());
+            }
+            if !matches!(entry.state, crate::outbox::EntryState::Queued) {
+                return Err(Outcome::CasConflict.into());
+            }
+            let bytes = crate::outbox::body(ctx.tx, &entry)?
+                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            let mut body = SealedBody::from_plaintext(&bytes)?;
+            send_check(ctx, &body.payload)?;
+            let Payload::External(value) = &mut body.payload else {
+                return Err(Outcome::Malformed.into());
+            };
+            let mut content: DerivedContent = rtk_codec::from_slice(&value.content)?;
+            if content.manifest.statement.selection != plan {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            content.manifest.statement.attachments = attachments.iter().map(|a| a.info()).collect();
+            content.manifest = Signed::sign(content.manifest.statement, ctx.inner.keys.signing())?;
+            value.content = rtk_codec::to_vec(&content)?;
+            body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
+            let (_, bytes) = body.to_plaintext(&[])?;
+            crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
+            ctx.tx.delete("fork-copy-retry", &id.0)?;
+            ctx.tx.delete(FORK_ATTACHMENTS, &key)
+        })
+        .await
     }
 
     async fn copy_export_attachments<B: crate::BlobTransport>(

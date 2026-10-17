@@ -1292,3 +1292,59 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     }
     Ok(())
 }
+
+fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
+    let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+    if !matches!(entry.state, EntryState::Prepared { .. }) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if ctx.now.saturating_since(entry.created_at) >= rtk_types::defaults::REDRIVE_WINDOW {
+        return Err(Outcome::TimedOut.into());
+    }
+    match entry_gate(ctx, &entry)? {
+        SendGate::Open => {}
+        SendGate::Paused(proposal) => return Err(SdkError::CeremonyRequired(proposal)),
+        SendGate::Refused => return Err(Outcome::PolicyDenied.into()),
+    }
+    let record = space::load(ctx.tx, entry.space)?;
+    let bytes = body(ctx.tx, &entry)?.ok_or(Outcome::TargetBurned)?;
+    SealedBody::from_plaintext(&bytes)?;
+    if ctx.tx.exists(kind::OUTBOX_REDACTED, &entry.id.0)?
+        || ctx.tx.exists("derived-burn-pending", &entry.id.0)?
+    {
+        return Err(Outcome::TargetBurned.into());
+    }
+    if let EntryState::Prepared { header, .. } = &entry.state {
+        crate::budget::check(ctx, &record, &header.statement)?;
+        rtk_retention::policy::check_send(
+            &crate::space_management::thread_envelope(ctx.tx, &record, entry.meta.thread)?,
+            &header.statement.burn_class,
+            ctx.now,
+        )?;
+    }
+    crate::transmission::redrive(ctx, entry.id)
+}
+
+impl Endpoint {
+    /// Deliberately retry an exhausted immutable send with every current send gate (§10.1).
+    pub async fn redrive_outbox(&self, id: OutboxId) -> Result<()> {
+        self.run_changed(move |ctx| redrive_entry(ctx, id)).await
+    }
+    /// Resolve the caller's original surface idempotency key, including ordinary prose,
+    /// before redriving the same immutable outbox entry (PRD §10.1, §25 C1).
+    pub async fn redrive_submission(
+        &self,
+        space: SpaceId,
+        idempotency_key: RequestId,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let submission: Submission = ctx
+                .tx
+                .get(SUBMISSIONS, &submission_key(ctx, space, idempotency_key))?
+                .ok_or(Outcome::NotFound)?;
+            if load(ctx.tx, submission.outbox)?.is_none_or(|entry| entry.space != space) { return Err(Outcome::TargetMismatch.into()); }
+            redrive_entry(ctx, submission.outbox)
+        })
+        .await
+    }
+}

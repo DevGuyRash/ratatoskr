@@ -50,11 +50,21 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
         return Ok(false);
     }
     retry.attempts += 1;
-    retry.due =
-        match rtk_delivery::retry_after(policy, retry.attempts, ctx.now, retry.started, ctx.rng)? {
-            RetryDecision::RetryAt(at) => at,
-            RetryDecision::DeadLetter | RetryDecision::Quarantine => ctx.now,
-        };
+    let refused = ctx
+        .tx
+        .get::<u32>("outbox-transmission-refusals", &id.0)?
+        .unwrap_or(0);
+    policy.max_attempts = u32::MAX;
+    retry.due = match rtk_delivery::retry_after(
+        policy,
+        retry.attempts.saturating_add(refused),
+        ctx.now,
+        retry.started,
+        ctx.rng,
+    )? {
+        RetryDecision::RetryAt(at) => at,
+        RetryDecision::DeadLetter | RetryDecision::Quarantine => ctx.now,
+    };
     ctx.tx.put(RETRY, &id.0, &retry)?;
     Ok(true)
 }
@@ -64,5 +74,43 @@ pub(crate) fn exhausted(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
 }
 
 pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.delete("outbox-transmission-refusals", &id.0)?;
     tx.delete(RETRY, &id.0)
+}
+
+/// A signed pre-acceptance refusal proves this transmission was not ambiguous (§10.1).
+pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+    if let Some(mut retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? {
+        retry.attempts = retry.attempts.saturating_sub(1);
+        retry.exhausted = false;
+        ctx.tx.put(RETRY, &id.0, &retry)?;
+        let refused = ctx
+            .tx
+            .get::<u32>("outbox-transmission-refusals", &id.0)?
+            .unwrap_or(0)
+            .saturating_add(1);
+        ctx.tx
+            .put("outbox-transmission-refusals", &id.0, &refused)?;
+    }
+    Ok(())
+}
+pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+    let previous = ctx
+        .tx
+        .get::<Retry>(RETRY, &id.0)?
+        .ok_or(Outcome::NotFound)?;
+    if !previous.exhausted {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    clear(ctx.tx, id)?;
+    ctx.tx.put(
+        RETRY,
+        &id.0,
+        &Retry {
+            started: ctx.now,
+            attempts: 0,
+            due: ctx.now,
+            exhausted: false,
+        },
+    )
 }

@@ -1158,6 +1158,9 @@ async fn handle_frame(
         }
     } else if frame.is::<Overloaded>() {
         if let Some(id) = inflight.sends.remove(&frame.corr) {
+            endpoint
+                .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
+                .await?;
             inflight.retry.insert(id);
         } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
             let _ = reply.send(Err(SdkError::Outcome(Outcome::Overloaded)));
@@ -1234,11 +1237,19 @@ async fn refuse(
     inflight.ids.remove(&id);
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
+            if outcome == Outcome::Overloaded {
+                endpoint
+                    .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
+                    .await?;
+            }
             // The broker may already have sequenced it. Preserve its signed header, MLS bytes
             // and idempotency key so the retry resolves the original send or pending commit.
             inflight.retry.insert(id);
         }
         Outcome::EpochStale => {
+            endpoint
+                .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
+                .await?;
             // Catch up on the missing commit first; the same header is re-sealed and retried.
             let commit = endpoint
                 .run_changed(move |ctx| {

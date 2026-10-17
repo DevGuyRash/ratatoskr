@@ -1001,3 +1001,166 @@ async fn a_bad_stored_copy_is_quarantined_without_blocking_a_later_message() {
     );
     team.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
+    let team = Team::new(7750).await;
+    team.alice
+        .endpoint
+        .handling_policy(rtk_delivery::RetryPolicy::webhook(4, 2).unwrap())
+        .await
+        .unwrap();
+    let source = team
+        .alice
+        .endpoint
+        .create_space(
+            team.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let id = team
+        .alice
+        .endpoint
+        .publish_authority(
+            source,
+            team.alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(
+                    [
+                        "send",
+                        "read",
+                        "project",
+                        "declassify",
+                        "space:admin",
+                        "invite",
+                        "admit",
+                        "claim",
+                        "request:root",
+                        "grant:issue",
+                        "wake:normal",
+                    ]
+                    .into_iter()
+                    .map(|right| rtk_policy::Right::new(right).unwrap())
+                    .collect(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(source)
+        .await
+        .unwrap()
+        .main_thread;
+    let blobs = common::blobs::Blobs::start(&team.pki).await;
+    let id = team
+        .alice
+        .endpoint
+        .publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let attachment = team
+        .alice
+        .endpoint
+        .prepare_attachment(
+            source,
+            std::io::Cursor::new(vec![72; 4096]),
+            "copy.txt".into(),
+            "text/plain".into(),
+            8192,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        source,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "fork source".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+    compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    compose.attachments.push(attachment);
+    let id = team.alice.endpoint.send(compose).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let reference = team.alice.endpoint.sent_ref(id).await.unwrap();
+    let destination = team
+        .alice
+        .endpoint
+        .fork_space(
+            vec![reference],
+            team.pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::space_management::CreationOptions {
+                name: "bounded fork".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: None,
+                group: rtk_mls::GroupPolicy::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(destination)
+        .await
+        .unwrap()
+        .main_thread;
+    let later = team
+        .alice
+        .endpoint
+        .send_text(destination, thread, "after bad fork copy".into())
+        .await
+        .unwrap();
+    assert!(
+        team.alice
+            .endpoint
+            .complete_fork_attachments(destination, 1, &blobs)
+            .await
+            .is_err()
+    );
+    team.clock.advance(DurationMs::from_secs(5));
+    assert!(
+        team.alice
+            .endpoint
+            .complete_fork_attachments(destination, 1, &blobs)
+            .await
+            .is_err()
+    );
+    team.a.flush();
+    team.a.wait_accepted(later, WAIT).await.unwrap();
+    let db = rusqlite::Connection::open(&team.alice.db).unwrap();
+    assert_eq!(
+        db.query_row::<u32, _, _>(
+            "SELECT count(*) FROM sdk_records WHERE kind='fork-attachments-pending'",
+            [],
+            |row| row.get(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row::<u32, _, _>(
+            "SELECT count(*) FROM sdk_records WHERE kind='fork-copy-quarantine'",
+            [],
+            |row| row.get(0)
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    team.close().await;
+}
