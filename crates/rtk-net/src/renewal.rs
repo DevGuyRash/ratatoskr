@@ -111,15 +111,13 @@ impl CertificateRenewal {
         }
         let tls = ClientTls::new(roots, None, None, clock.clone())?;
         let network = Network::new(policy, Arc::new(SystemDns::new()?), tls);
-        let store = Arc::new(
-            SealedState::open(&config.state_dir, bootstrap).map_err(|error| {
-                if error.kind == ErrorKind::Acme {
-                    Error::new(ErrorKind::AcmeState)
-                } else {
-                    error
-                }
-            })?,
-        );
+        let store = Arc::new(SealedState::open(&config.state_dir).map_err(|error| {
+            if error.kind == ErrorKind::Acme {
+                Error::new(ErrorKind::AcmeState)
+            } else {
+                error
+            }
+        })?);
         let saved = store
             .read("identity")
             .map_err(|_| Error::new(ErrorKind::AcmeState))?;
@@ -127,8 +125,17 @@ impl CertificateRenewal {
             .as_ref()
             .map(|data| decode_identity(data).map_err(|_| Error::new(ErrorKind::AcmeState)))
             .transpose()?;
-        let lifecycle =
-            CertificateLifecycle::pending(saved_identity.as_ref().or(bootstrap), clients, clock)?;
+        let now = clock.now();
+        let mut serving = None;
+        let mut expires_at = now;
+        for identity in saved_identity.as_ref().into_iter().chain(bootstrap) {
+            let (not_before, not_after) = crate::acme::validity(identity)?;
+            if not_before <= now && not_after > expires_at {
+                serving = Some(identity);
+                expires_at = not_after;
+            }
+        }
+        let lifecycle = CertificateLifecycle::pending(serving, clients, clock)?;
         let pool = ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)
             .map_err(|_| Error::new(ErrorKind::Acme))?;
         Ok(Self {
@@ -384,7 +391,7 @@ struct SealedState {
     _lock: std::fs::File,
 }
 impl SealedState {
-    fn open(dir: &Path, bootstrap: Option<&TlsIdentity>) -> Result<Self> {
+    fn open(dir: &Path) -> Result<Self> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -433,47 +440,14 @@ impl SealedState {
                     .map_err(|_| Error::new(ErrorKind::AcmeStateKey))?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Preserve existing encrypted state when upgrading from bootstrap-key wrapping.
-                let legacy = ["identity", "account", "order"]
+                if ["identity", "account", "order"]
                     .iter()
-                    .any(|name| dir.join(name).exists());
-                if legacy {
-                    let bootstrap = bootstrap.ok_or_else(|| Error::new(ErrorKind::AcmeStateKey))?;
-                    rtk_crypto::hkdf_sha256(
-                        b"ratatoskr.acme.state/1",
-                        bootstrap.key_bytes(),
-                        b"account-order-certificate",
-                        &mut *key,
-                    )
-                    .map_err(|_| Error::new(ErrorKind::AcmeStateKey))?;
-                } else {
-                    rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut *key)
-                        .map_err(|_| Error::new(ErrorKind::EntropyUnavailable))?;
+                    .any(|name| dir.join(name).exists())
+                {
+                    return Err(Error::new(ErrorKind::AcmeState));
                 }
-                if legacy {
-                    let check = AeadKey::from_bytes(key.clone());
-                    for name in ["identity", "account", "order"] {
-                        if dir.join(name).exists() {
-                            let mut bytes = Vec::new();
-                            std::fs::File::open(dir.join(name))
-                                .map_err(io_error)?
-                                .take((MAX_STATE + 1) as u64)
-                                .read_to_end(&mut bytes)
-                                .map_err(io_error)?;
-                            if bytes.len() < 12 || bytes.len() > MAX_STATE {
-                                return Err(Error::new(ErrorKind::AcmeState));
-                            }
-                            let nonce = AeadNonce(
-                                bytes[..12]
-                                    .try_into()
-                                    .map_err(|_| Error::new(ErrorKind::AcmeState))?,
-                            );
-                            check
-                                .open(&nonce, name.as_bytes(), &bytes[12..])
-                                .map_err(|_| Error::new(ErrorKind::AcmeState))?;
-                        }
-                    }
-                }
+                rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut *key)
+                    .map_err(|_| Error::new(ErrorKind::EntropyUnavailable))?;
                 let mut file = tempfile::NamedTempFile::new_in(dir).map_err(io_error)?;
                 file.write_all(&*key).map_err(io_error)?;
                 file.as_file().sync_all().map_err(io_error)?;

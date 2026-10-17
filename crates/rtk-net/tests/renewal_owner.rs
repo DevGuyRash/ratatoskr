@@ -257,7 +257,7 @@ async fn expired_and_absent_bootstraps_recover_after_ca_outage_and_restore_witho
         );
         stop.cancel();
         task.await.unwrap();
-        ca.mode.store(acme_ca::ISSUE, Ordering::SeqCst);
+        ca.mode.store(acme_ca::SHORT_LIVED, Ordering::SeqCst);
         let owner = CertificateRenewal::new(config.clone(), None, None, pki.clock.clone()).unwrap();
         let observer = owner.tls();
         let stop = CancellationToken::new();
@@ -273,12 +273,57 @@ async fn expired_and_absent_bootstraps_recover_after_ca_outage_and_restore_witho
         stop.cancel();
         task.await.unwrap();
         assert!(
-            CertificateRenewal::new(config, None, None, pki.clock.clone())
+            CertificateRenewal::new(config.clone(), None, None, pki.clock.clone())
                 .unwrap()
                 .tls()
                 .current()
                 .is_some()
         );
+        // The persisted leaf expires in 90 minutes. Prefer whichever currently
+        // valid identity lasts longer, including an operator's outage stop-gap.
+        let shorter = Ca::at(rtk_types::Timestamp::from_millis(
+            NOW.as_millis() - 29 * 86_400_000 + 3_600_000,
+        ));
+        let future = Ca::at(rtk_types::Timestamp::from_millis(
+            NOW.as_millis() + 62 * 86_400_000,
+        ));
+        let later = rtk_types::Timestamp::from_millis(NOW.as_millis() + 2 * 3_600_000);
+        for (at, bootstrap, expected) in [
+            (
+                NOW,
+                Some(&shorter.identity),
+                Some(NOW.as_millis() + 90 * 60_000),
+            ),
+            (
+                NOW,
+                Some(&pki.identity),
+                Some(NOW.as_millis() + 29 * 86_400_000),
+            ),
+            (
+                NOW,
+                Some(&future.identity),
+                Some(NOW.as_millis() + 90 * 60_000),
+            ),
+            (
+                later,
+                Some(&pki.identity),
+                Some(NOW.as_millis() + 29 * 86_400_000),
+            ),
+            (later, None, None),
+        ] {
+            pki.clock.set(at);
+            let owner = CertificateRenewal::new(config.clone(), bootstrap, None, pki.clock.clone())
+                .unwrap();
+            let rtk_net::tls::ServerTls::Managed(lifecycle) = owner.tls() else {
+                unreachable!("renewal owns managed TLS");
+            };
+            assert_eq!(lifecycle.current().is_some(), expected.is_some());
+            assert_eq!(
+                lifecycle.renewal_failed().serving_current_until,
+                expected.map(rtk_types::Timestamp::from_millis),
+                "serving identity at {at:?} must be currently valid and expire last"
+            );
+        }
         ca.shutdown().await;
     }
 }
@@ -321,12 +366,30 @@ async fn invalid_acme_configuration_and_state_report_the_failed_condition() {
     drop(owner);
     std::fs::write(config.state_dir.join("state.key"), [0; 3]).unwrap();
     assert_eq!(
-        CertificateRenewal::new(config, None, None, pki.clock.clone())
+        CertificateRenewal::new(config.clone(), None, None, pki.clock.clone())
             .err()
             .unwrap()
             .kind,
         rtk_net::ErrorKind::AcmeStateKey
     );
+    std::fs::remove_file(config.state_dir.join("state.key")).unwrap();
+    for name in ["identity", "account", "order"] {
+        let path = config.state_dir.join(name);
+        std::fs::write(&path, b"existing state").unwrap();
+        for bootstrap in [None, Some(&pki.identity)] {
+            assert_eq!(
+                CertificateRenewal::new(config.clone(), bootstrap, None, pki.clock.clone())
+                    .err()
+                    .unwrap()
+                    .kind,
+                rtk_net::ErrorKind::AcmeState,
+                "existing {name} without its state key must refuse startup"
+            );
+            assert!(!config.state_dir.join("state.key").exists());
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing state");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
     ca.shutdown().await;
 }
 
