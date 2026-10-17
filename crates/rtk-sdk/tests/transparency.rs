@@ -404,7 +404,20 @@ async fn monitoring_retains_the_best_cosigned_prefix_and_does_not_pin_an_unwitne
             Err(_) => break,
         }
     }
-    assert!(oversized.as_bytes().len() > 16_000);
+    assert!(
+        oversized
+            .with_signature(
+                prefix
+                    .checkpoint
+                    .signatures()
+                    .iter()
+                    .find(|s| s.name == "w1")
+                    .unwrap()
+                    .clone()
+            )
+            .is_err(),
+        "the fixture fills the adopted signed-note parser's signature capacity"
+    );
     // This observation comes first and is individually parseable, but its extra lines
     // must not crowd out the actual quorum or fail an otherwise fresh cycle (§7.6).
     observations.insert(
