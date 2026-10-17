@@ -108,10 +108,10 @@ impl Endpoint {
                 return Err(Outcome::TargetBurned.into());
             }
             // Verify that the granted state can produce exactly this endpoint's one permit.
-            grant
-                .prior
-                .clone()
-                .record_attempt(&grant.receipt, &crate::dispatch::roster(ctx.tx, ctx.now)?)?;
+            grant.prior.clone().record_attempt(
+                &grant.receipt,
+                &crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?,
+            )?;
             ctx.tx.put(GRANT, &key, &grant)?;
             if let Some(mut entry) = crate::dispatch::inbox_entry(ctx.tx, message)?
                 && entry.state == InboxState::Held(Outcome::CapabilityAbsent)

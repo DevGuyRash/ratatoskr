@@ -314,7 +314,7 @@ impl Endpoint {
                 if owner.credential.statement.expiry <= ctx.now {
                     continue;
                 }
-                let devices = owner.device_set(ctx.now)?;
+                let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                 let mut valid = false;
                 for entry in &owner.chain {
                     let certificate = &entry.certificate.statement;

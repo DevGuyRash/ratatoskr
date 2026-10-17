@@ -171,7 +171,11 @@ impl Endpoint {
                     return Err(SdkError::Outcome(Outcome::NotAdmitted));
                 }
                 peer.verify(&crate::facts::device_key(
-                    ctx.tx, ctx.now, principal, p.observer,
+                    ctx.tx,
+                    ctx.now,
+                    &ctx.inner.trust,
+                    principal,
+                    p.observer,
                 )?)?;
                 peer_generation = Some(peer_generation.unwrap_or(0).max(p.generation));
             }
@@ -179,6 +183,7 @@ impl Endpoint {
             let active = crate::facts::device_key(
                 ctx.tx,
                 ctx.now,
+                &ctx.inner.trust,
                 identity.credential.statement.principal_id,
                 ctx.inner.device,
             )

@@ -158,7 +158,13 @@ pub(crate) fn record_revocation(
     bytes: &[u8],
 ) -> Result<()> {
     let revocation: Signed<Revocation> = rtk_codec::from_slice(bytes)?;
-    let value = revocation.verify(&facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    let value = revocation.verify(&facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        device,
+    )?)?;
     if value.device != device
         || value.approval.statement.approver_principal != sender
         || value.message.space != space
@@ -241,9 +247,13 @@ pub(crate) fn record_ceremony(
     body: &[u8],
 ) -> Result<()> {
     let mut evidence: CeremonyEvidence = rtk_codec::from_slice(body)?;
-    evidence
-        .signed_approval
-        .verify(&facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    evidence.signed_approval.verify(&facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        device,
+    )?)?;
     if evidence.signed_approval.digest()? != evidence.approval
         || evidence.signed_approval.statement.space_id != space
         || evidence.signed_approval.statement.approver_principal != sender
@@ -369,7 +379,7 @@ fn evaluate(
         let Some(approver) = facts::load(ctx.tx, approval.principal)? else {
             continue;
         };
-        let Ok(devices) = approver.device_set(ctx.now) else {
+        let Ok(devices) = approver.device_set_with_trust(ctx.now, &ctx.inner.trust) else {
             continue;
         };
         let Some(device) = devices

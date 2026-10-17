@@ -77,9 +77,13 @@ pub(crate) fn check_readmission(
         facts::principal_of(ctx.tx, sender).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let target =
         facts::principal_of(ctx.tx, value.target).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    value
-        .consent
-        .verify(&facts::device_key(ctx.tx, ctx.now, target, value.target)?)?;
+    value.consent.verify(&facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        target,
+        value.target,
+    )?)?;
     if value.consent.statement.space != space
         || value.consent.statement.inviter_principal != principal
         || value.consent.statement.expiry <= ctx.now
@@ -153,7 +157,7 @@ pub(crate) fn startup(
         return Ok(StartupState::NotEnrolled);
     };
     let key_status = match facts::load(tx, identity.certificate.statement.principal)? {
-        Some(facts) => match facts.device_set(now) {
+        Some(facts) => match facts.device_set_with_trust(now, trust) {
             Ok(set)
                 if set
                     .device(local.device)

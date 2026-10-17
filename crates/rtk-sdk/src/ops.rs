@@ -1675,7 +1675,7 @@ impl Endpoint {
                 }
                 let devices = crate::facts::load(ctx.tx, principal)?
                     .ok_or(Outcome::NotAdmitted)?
-                    .device_set(ctx.now)?;
+                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                 crate::ceremony::complete(
                     &pending,
                     &confirmation,
@@ -1713,7 +1713,7 @@ impl Endpoint {
                 crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
                 let devices = crate::facts::load(ctx.tx, principal)?
                     .ok_or(Outcome::NotAdmitted)?
-                    .device_set(ctx.now)?;
+                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                 crate::ceremony::complete(
                     &pending,
                     &confirmation,
@@ -1762,7 +1762,7 @@ impl Endpoint {
             let principal = ctx.principal()?;
             let devices = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                .device_set(ctx.now)?;
+                .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
             crate::ceremony::complete(
                 &pending,
                 &confirmation,
@@ -2729,7 +2729,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(reply.space));
     // Redaction markers live in this endpoint's store and were checked above.
     let managed = rtk_retention::derivatives::ManagedQuotes::default();
-    let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+    let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let target_held = receive::message(ctx.tx, target.space, target.seq)?;
     if let Some(held_target) = &target_held {
         if held_target.reference().header_digest != target.header_digest {

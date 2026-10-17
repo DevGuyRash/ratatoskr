@@ -595,7 +595,11 @@ pub(crate) fn receive(
         return Err(Outcome::PolicyDenied.into());
     }
     signed.verify(&crate::facts::device_key(
-        ctx.tx, ctx.now, sender, a.device,
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        a.device,
     )?)?;
     let key = attribution_key(space, a.device, a.message)?;
     if ctx

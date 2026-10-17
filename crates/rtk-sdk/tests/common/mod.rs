@@ -430,9 +430,24 @@ impl Member {
         Self::enroll_mode(pki, seed, kind, feeds, custody, false).await
     }
     pub async fn enroll_org_managed(pki: &Pki, seed: u64) -> Member {
-        Self::enroll_mode(pki, seed, PrincipalKind::Agent, pki.feeds(1), KeyCustody::PrincipalHeld, true).await
+        Self::enroll_mode(
+            pki,
+            seed,
+            PrincipalKind::Agent,
+            pki.feeds(1),
+            KeyCustody::PrincipalHeld,
+            true,
+        )
+        .await
     }
-    async fn enroll_mode(pki: &Pki, seed: u64, kind: PrincipalKind, feeds: Signed<AuthorityFeeds>, custody: KeyCustody, org_managed: bool) -> Member {
+    async fn enroll_mode(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+        org_managed: bool,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
@@ -446,7 +461,11 @@ impl Member {
             TicketIssuer::Org(pki.org),
             pki.org,
             None,
-            if org_managed { EnrollmentMode::OrgManaged } else { EnrollmentMode::AgentTicket },
+            if org_managed {
+                EnrollmentMode::OrgManaged
+            } else {
+                EnrollmentMode::AgentTicket
+            },
             now,
             &mut rng,
         )
@@ -464,9 +483,16 @@ impl Member {
                 Some(claim.device),
             )
             .unwrap();
-        let certificate = if org_managed { Signed::sign(template, &pki.authority).unwrap() }
-            else { endpoint.certify_device(template).await.unwrap() };
-        let certificate_signer = if org_managed { pki.authority.verifying_key() } else { endpoint.device_key() };
+        let certificate = if org_managed {
+            Signed::sign(template, &pki.authority).unwrap()
+        } else {
+            endpoint.certify_device(template).await.unwrap()
+        };
+        let certificate_signer = if org_managed {
+            pki.authority.verifying_key()
+        } else {
+            endpoint.device_key()
+        };
         let credential = Signed::sign(
             PrincipalCredential {
                 principal_id: principal,

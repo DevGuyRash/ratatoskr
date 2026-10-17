@@ -118,7 +118,13 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, value.principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             signed.verify(&ctx.inner.trust.root(facts.credential.statement.org)?.key())?;
-            crate::facts::device_key(ctx.tx, ctx.now, value.principal, value.device)?;
+            crate::facts::device_key(
+                ctx.tx,
+                ctx.now,
+                &ctx.inner.trust,
+                value.principal,
+                value.device,
+            )?;
             if value.at > ctx.now
                 || value.expires <= ctx.now
                 || value.expires <= value.at

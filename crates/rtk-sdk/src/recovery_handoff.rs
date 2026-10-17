@@ -36,7 +36,7 @@ impl Endpoint {
                         },
                         ctx.inner.keys.signing(),
                     )?);
-                    facts.device_set(ctx.now)?;
+                    facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                     ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
                     let sealed = crate::keys::seal_local(
                         ctx.inner.keystore.as_ref(),
@@ -82,7 +82,7 @@ impl Endpoint {
             crate::ceremony::complete(
                 &proposal,
                 &confirmation,
-                &facts.device_set(ctx.now)?,
+                &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
                 crate::ceremony::Separation::Required,
                 ctx.now,
             )?;

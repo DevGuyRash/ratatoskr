@@ -168,7 +168,7 @@ impl Endpoint {
             }
             let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
             if !facts
-                .device_set(ctx.now)?
+                .device_set_with_trust(ctx.now, &ctx.inner.trust)?
                 .active_devices()
                 .any(|id| id == device)
             {
@@ -217,7 +217,7 @@ impl Endpoint {
                     removal,
                     signer: ctx.inner.keys.verifying_key(),
                 });
-                facts.device_set(ctx.now)?;
+                facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                 ctx.tx
                     .put(crate::store::kind::PEER, principal.as_bytes(), &facts)?;
             }
@@ -368,7 +368,7 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if !facts
-                .device_set(ctx.now)?
+                .device_set_with_trust(ctx.now, &ctx.inner.trust)?
                 .active_devices()
                 .any(|id| id == device)
             {
@@ -392,7 +392,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let set = facts.device_set(ctx.now)?;
+            let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
             let active: std::collections::BTreeSet<_> = set.active_devices().collect();
             Ok(facts
                 .chain

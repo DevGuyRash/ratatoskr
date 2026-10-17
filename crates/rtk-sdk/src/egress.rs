@@ -63,17 +63,37 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
             });
         // Cache only verified statements, keyed by every authenticated assurance input.
         // Posture expiration changes `local`, so cached assurance cannot outlive its evidence.
-        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(seq, &signed, &key, &attestation,
-            local.as_ref().map(|(_, _, class, managed, org)| (*class, *managed, **org))))?);
+        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(
+            seq,
+            &signed,
+            &key,
+            &attestation,
+            local
+                .as_ref()
+                .map(|(_, _, class, managed, org)| (*class, *managed, **org)),
+        ))?);
         let cache_key = (space, d.device);
-        let cached = ctx.inner.verified_egress.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&cache_key).filter(|(seen, _)| *seen == digest).map(|(_, value)| value.clone());
+        let cached = ctx
+            .inner
+            .verified_egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .filter(|(seen, _)| *seen == digest)
+            .map(|(_, value)| value.clone());
         let verified = match cached {
             Some(value) => value,
             None => {
-                let value = SequencedDeclaration::verify(signed, &key, seq, local).map_err(error)?;
-                let mut cache = ctx.inner.verified_egress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cache.len() >= 4096 { cache.clear(); }
+                let value =
+                    SequencedDeclaration::verify(signed, &key, seq, local).map_err(error)?;
+                let mut cache = ctx
+                    .inner
+                    .verified_egress
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
                 cache.insert(cache_key, (digest, value.clone()));
                 value
             }
@@ -89,7 +109,7 @@ pub(crate) fn check_publication(
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
     let d = &declaration.statement;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, d.member, d.device)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, d.member, d.device)?;
     let verified =
         SequencedDeclaration::verify(declaration.clone(), &key, Seq(0), None).map_err(error)?;
     if d.space != space || d.policy_generation != record.policy.generation || d.issued_at > ctx.now
@@ -399,7 +419,7 @@ pub(crate) fn apply_reattestation(
     if r.epoch.0 > epoch {
         return Err(Outcome::NotAdmitted.into());
     }
-    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, r.inviter)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, r.inviter)?;
     let storage = [space.as_bytes().as_slice(), r.device.as_bytes()].concat();
     let mut provenance: rtk_labels::inventory::AdmissionProvenance = ctx
         .tx
@@ -507,7 +527,7 @@ pub(crate) fn record_link_declaration(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::facts::device_key(ctx.tx, ctx.now, sender, device)?;
+    crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, device)?;
     let destination = declaration
         .gateway
         .as_ref()

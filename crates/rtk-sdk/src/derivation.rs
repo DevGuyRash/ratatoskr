@@ -666,7 +666,13 @@ pub(crate) fn record(
     if manifest.attachments.len() > 64 || content.payloads.len() > 64 {
         return Err(Outcome::Malformed.into());
     }
-    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, manifest.projector)?;
+    let key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        manifest.projector,
+    )?;
     content.manifest.verify(&key)?;
     if manifest.selection.destination != reference.space
         || manifest.content_digest

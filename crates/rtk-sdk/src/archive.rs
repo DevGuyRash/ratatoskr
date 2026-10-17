@@ -301,6 +301,7 @@ impl Endpoint {
             signed.verify(&crate::facts::device_key(
                 ctx.tx,
                 ctx.now,
+                &ctx.inner.trust,
                 issuer,
                 package.issuer,
             )?)?;
@@ -412,6 +413,7 @@ impl Endpoint {
                 let sender_key = crate::facts::device_key(
                     ctx.tx,
                     ctx.now,
+                    &ctx.inner.trust,
                     sender,
                     entry.header.statement.sender_device,
                 )?;

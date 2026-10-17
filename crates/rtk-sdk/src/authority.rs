@@ -120,7 +120,7 @@ pub(crate) fn verify(
     signed: &Signed<AuthoritySnapshot>,
 ) -> Result<()> {
     let value = &signed.statement;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, creator, value.issuer)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, creator, value.issuer)?;
     signed.verify(&key)?;
     if value.space != space
         || value.at > ctx.now
@@ -196,7 +196,10 @@ fn validate_rules(
         }
         let facts = crate::facts::load(ctx.tx, principal)?
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-        for device in facts.device_set(ctx.now)?.active_devices() {
+        for device in facts
+            .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+            .active_devices()
+        {
             if crate::posture::current(ctx.tx, device, ctx.now)?.is_none() {
                 return Err(Outcome::PolicyInputStale.into());
             }

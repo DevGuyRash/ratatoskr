@@ -124,6 +124,20 @@ impl PrincipalFacts {
 
     /// Rebuild the authenticated device set, verifying every signature in the chain.
     pub(crate) fn device_set(&self, now: Timestamp) -> Result<DeviceSet> {
+        self.rebuild_device_set(now, None)
+    }
+    pub(crate) fn device_set_with_trust(
+        &self,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<DeviceSet> {
+        self.rebuild_device_set(now, Some(trust))
+    }
+    fn rebuild_device_set(
+        &self,
+        now: Timestamp,
+        trust: Option<&TrustAnchors>,
+    ) -> Result<DeviceSet> {
         if self.removals.iter().any(|r| {
             r.after_certificates == 0
                 || r.after_certificates > self.chain.len()
@@ -151,8 +165,26 @@ impl PrincipalFacts {
             }
             _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
         }
-        let mut set =
-            DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?;
+        let mut set = if matches!(
+            first.certificate.statement.admitted_by,
+            rtk_proto::Admitter::OrgEnrollment(_)
+        ) {
+            if first.signer != self.authority.key {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            DeviceSet::from_initial_org(
+                first.certificate.clone(),
+                &self.authority,
+                trust
+                    .ok_or(SdkError::from(Outcome::NotAdmitted))?
+                    .root(self.credential.statement.org)?,
+                now,
+                self.credential.statement.kind,
+                self.recovery_key,
+            )?
+        } else {
+            DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?
+        };
         let mut changes: Vec<_> = self
             .removals
             .iter()
@@ -376,7 +408,7 @@ pub(crate) fn record(
     let root = trust.root(facts.credential.statement.org)?;
     let credential =
         rtk_identity::verify_principal_credential(&facts.credential, &facts.authority, root, now)?;
-    facts.device_set(now)?;
+    facts.device_set_with_trust(now, trust)?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -463,14 +495,14 @@ pub(crate) fn record(
 pub(crate) fn check_certificate(
     tx: &Tx<'_>,
     now: Timestamp,
-    _trust: &TrustAnchors,
+    trust: &TrustAnchors,
     cert: &DeviceCertificate,
 ) -> std::result::Result<(), rtk_mls::Error> {
     let Ok(Some(facts)) = load(tx, cert.principal) else {
         return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
     };
     let set = facts
-        .device_set(now)
+        .device_set_with_trust(now, trust)
         .map_err(|_| rtk_mls::Error::Credential)?;
     match set.device(cert.device) {
         Some(device)
@@ -488,11 +520,12 @@ pub(crate) fn check_certificate(
 pub(crate) fn device_key(
     tx: &Tx<'_>,
     now: Timestamp,
+    trust: &TrustAnchors,
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<VerifyingKey> {
     let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let set = facts.device_set(now)?;
+    let set = facts.device_set_with_trust(now, trust)?;
     set.device(device)
         .filter(|device| device.is_active())
         .map(|device| device.current_key())
@@ -529,7 +562,13 @@ pub(crate) fn record_committer_admission(
     admission: Signed<CommitterAdmission>,
 ) -> Result<()> {
     let claim = &admission.statement;
-    let key = device_key(ctx.tx, ctx.now, claim.committer_principal, claim.committer)?;
+    let key = device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        claim.committer_principal,
+        claim.committer,
+    )?;
     let statement = admission.verify(&key)?;
     let key = admission_key(
         statement.space,
@@ -675,7 +714,7 @@ pub(crate) fn verify_tombstone_with(
         Some(held) => Some(held.sender),
         None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
     };
-    let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+    let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let envelope = record.policy.envelope()?;
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     burners.extend(

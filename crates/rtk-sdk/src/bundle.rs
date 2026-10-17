@@ -217,7 +217,7 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome
     } else {
         let principal =
             facts::principal_of(ctx.tx, exporter).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        facts::device_key(ctx.tx, ctx.now, principal, exporter)?
+        facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, exporter)?
     };
     let bundle = unverified.verify(&key)?;
     let id = rtk_proto::tagged_digest("rtk-sdk.bundle", bundle.manifest())?;

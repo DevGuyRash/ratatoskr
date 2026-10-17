@@ -513,7 +513,13 @@ pub(crate) fn verify_policy(
     if issuer != policy.creator && !policy.holds(issuer, "space:admin") {
         return Err(Outcome::PolicyDenied.into());
     }
-    let key = facts::device_key(ctx.tx, ctx.now, issuer, statement.statement.creator_device)?;
+    let key = facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        issuer,
+        statement.statement.creator_device,
+    )?;
     statement.verify(&key)?;
     for (principal, snapshot) in &policy.authority {
         crate::authority::verify(ctx, space, policy.creator, snapshot)?;
@@ -1084,7 +1090,7 @@ impl Endpoint {
                 };
                 if facts::load(ctx.tx, peer)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set(ctx.now)?
+                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
                     .active_devices()
                     .next()
                     .is_none()
@@ -1378,7 +1384,7 @@ impl Endpoint {
                     };
                     let devices = facts::load(ctx.tx, identity.certificate.statement.principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                        .device_set(ctx.now)?;
+                        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                     label = Some(crate::ceremony::complete(
                         &proposal,
                         &confirmation,
@@ -2010,7 +2016,7 @@ pub(crate) fn invite_requested(
     invitee: PrincipalId,
     intent: Signed<crate::JoinIntent>,
 ) -> Result<Signed<Invitation>> {
-    crate::join::verify_intent(ctx.tx, ctx.now, &intent, space, invitee)?;
+    crate::join::verify_intent(ctx.tx, ctx.now, &ctx.inner.trust, &intent, space, invitee)?;
     invite_with_intent(ctx, space, invitee, Some(intent))
 }
 fn invite_with_intent(
@@ -2119,7 +2125,13 @@ fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<(
 
 fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
     let statement = &invitation.statement;
-    let key = facts::device_key(ctx.tx, ctx.now, statement.inviter, statement.inviter_device)?;
+    let key = facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        statement.inviter,
+        statement.inviter_device,
+    )?;
     invitation.verify(&key)?;
     verify_policy(
         ctx,
@@ -2128,7 +2140,14 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
         &statement.policy_statement,
     )?;
     if let Some(intent) = &statement.join_intent {
-        crate::join::verify_intent(ctx.tx, ctx.now, intent, statement.space, statement.invitee)?;
+        crate::join::verify_intent(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            intent,
+            statement.space,
+            statement.invitee,
+        )?;
     }
     if !statement.policy.holds(statement.inviter, "invite")
         && !(statement.join_intent.is_some() && statement.policy.holds(statement.inviter, "admit"))
@@ -2414,7 +2433,7 @@ fn accept_from_airlock(
     let me = ctx.principal()?;
     let devices = facts::load(ctx.tx, me)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .device_set(ctx.now)?;
+        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
     crate::ceremony::complete(
         &proposal,
         &confirmation,
@@ -2573,14 +2592,14 @@ pub(crate) fn check_admission(
     let request = AdmissionRequest {
         certificate: entry.certificate.clone(),
         certificate_signer: entry.signer,
-        device_set: candidate_facts.device_set(now)?,
+        device_set: candidate_facts.device_set_with_trust(now, trust)?,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
         witness_k: usize::try_from(record.policy.witness_k)
             .map_err(|_| SdkError::Invalid("witness k"))?,
         committer: authorization,
         policy_generation: policy_generation.0,
-        committer_device_set: committer_facts.device_set(now)?,
+        committer_device_set: committer_facts.device_set_with_trust(now, trust)?,
         committer_certificate: committer_entry.certificate.clone(),
         committer_device_key: committer.device_key,
         label: record.policy.label,
@@ -2610,7 +2629,7 @@ pub(crate) fn check_admission(
         "approved-join-intent",
         &rtk_codec::to_vec(&(record.space, key_package_ref))?,
     )? {
-        crate::join::verify_intent(tx, now, &intent, record.space, candidate.principal)?;
+        crate::join::verify_intent(tx, now, trust, &intent, record.space, candidate.principal)?;
         if intent.statement.device != candidate.device {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -2684,6 +2703,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
         crate::join::verify_intent(
             ctx.tx,
             ctx.now,
+            &ctx.inner.trust,
             intent,
             space,
             offer.certificate.statement.principal,
@@ -2870,8 +2890,13 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     // The position the invitee's history starts after: the Add commit's broker-signed
     // annotation over the inviting device's signed membership header (§4.3, §6.3).
     let commit = welcome.commit.verify(&ctx.inner.trust.broker)?.clone();
-    let inviter_key =
-        facts::device_key(ctx.tx, ctx.now, statement.inviter, statement.inviter_device)?;
+    let inviter_key = facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        statement.inviter,
+        statement.inviter_device,
+    )?;
     let commit_header = welcome.commit_header.verify(&inviter_key)?;
     if commit.space != statement.space
         || commit.header_digest != welcome.commit_header.digest()?
@@ -3360,12 +3385,20 @@ pub(crate) fn check_admission_data(
     data.committer.verify(&facts::device_key(
         ctx.tx,
         ctx.now,
+        &ctx.inner.trust,
         claim.committer_principal,
         sender,
     )?)?;
     let held = load(ctx.tx, space)?;
     if let Some(intent) = &data.join_intent {
-        crate::join::verify_intent(ctx.tx, ctx.now, intent, space, certificate.principal)?;
+        crate::join::verify_intent(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            intent,
+            space,
+            certificate.principal,
+        )?;
     }
     if !["invite", "space:admin"]
         .iter()

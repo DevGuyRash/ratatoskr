@@ -502,7 +502,7 @@ pub(crate) fn apply_grant_revocation(
     if value.space != record.space || value.ids.is_empty() || value.ids.len() > 1024 {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, value.issuer)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, value.issuer)?;
     signed.verify(&key)?;
     require_right(record, sender, "grant:issue")?;
     for id in &value.ids {
@@ -610,7 +610,7 @@ pub(crate) fn apply_role_update(
     if update.space != record.space || update.editor != sender {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, update.issuer)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, update.issuer)?;
     signed.verify(&key)?;
     let required = match update.mutation {
         RoleMutation::Create => "role:create",
@@ -689,7 +689,7 @@ fn apply_controller_statement(
         ControllerStatementBody::ControllerChange { .. } => {
             let device_set = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                .device_set(ctx.now)?;
+                .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
             let pending: Vec<PendingChange> = ctx
                 .tx
                 .scan(kind::CONTROLLER_PENDING, &[])?
@@ -925,7 +925,13 @@ pub(crate) fn apply_narrowing(
     bytes: &[u8],
 ) -> Result<()> {
     let projection: rtk_proto::Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
-    projection.verify(&crate::facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    projection.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        device,
+    )?)?;
     let manifest = &projection.statement;
     if manifest.principal != sender || manifest.rules != derivative_rules(manifest, space) {
         return Err(Outcome::PolicyDenied.into());

@@ -273,7 +273,7 @@ pub(crate) fn apply(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, d.device)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, d.device)?;
     signed.verify(&key)?;
     SequencedDeclaration::verify(value.declaration.clone(), &key, seq, None)
         .map_err(|e| SdkError::from(e.outcome()))?;

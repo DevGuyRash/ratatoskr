@@ -77,6 +77,7 @@ impl DelegatedEndpoint {
                 let active = crate::facts::device_key(
                     ctx.tx,
                     ctx.now,
+                    &ctx.inner.trust,
                     declaration.creator,
                     declaration.device,
                 )
@@ -215,6 +216,7 @@ impl DelegatedEndpoint {
                     || crate::facts::device_key(
                         ctx.tx,
                         ctx.now,
+                        &ctx.inner.trust,
                         declaration.creator,
                         declaration.device,
                     )
@@ -611,7 +613,7 @@ impl crate::BrokerClient {
                     .certificate
                     .statement
                     .clone();
-                crate::facts::device_key(ctx.tx, ctx.now, d.creator, d.device)?;
+                crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, d.creator, d.device)?;
                 crate::label_state::record_event(
                     ctx,
                     d.space,
