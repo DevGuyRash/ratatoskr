@@ -663,10 +663,26 @@ impl EndpointRuntime {
         };
         if feeds_ready {
             for space in self.endpoint.spaces().await.map_err(domain)? {
-                self.endpoint
+                let recovered = self
+                    .endpoint
                     .complete_fork_attachments(space, rtk_proto::MAX_BUNDLE_LEN as u64, client)
-                    .await
-                    .map_err(domain)?;
+                    .await;
+                if let Err(error) = recovered {
+                    let outcome = rtk_types::HasOutcome::outcome(&error);
+                    if matches!(
+                        outcome,
+                        Outcome::DeclinedByRecipientPolicy
+                            | Outcome::PolicyDenied
+                            | Outcome::TargetBurned
+                            | Outcome::NotVisible
+                    ) {
+                        // §6.6/§10.1: a refused pending copy stays held. Its source gate must
+                        // not prevent this endpoint from serving unrelated spaces after restart.
+                        eprintln!("rtkd: pending fork remains held: {outcome}");
+                    } else {
+                        return Err(domain(error));
+                    }
+                }
             }
         }
         client.register_endpoint_state().await.map_err(domain)?;

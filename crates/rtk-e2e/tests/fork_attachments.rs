@@ -386,6 +386,41 @@ async fn fork_attachments(backend: Backend) {
         assert!(matches!(&content.payloads[0], Payload::Text(text) if text.text == "fork source"));
         copies.push(copy);
     }
+    // Consent may tighten while a seed is still waiting for attachment transfer. The
+    // source refusal must hold this copy without preventing broker attachment on restart.
+    let refused_fork = runtime
+        .endpoint()
+        .fork_space(
+            vec![original],
+            runtime
+                .release_template(rtk_policy::SpaceTemplate::Team)
+                .unwrap(),
+            rtk_sdk::space_management::CreationOptions {
+                name: "consent withdrawn before upload".into(),
+                policy: None,
+                confidentiality: Confidentiality::Sealed,
+                discoverability: Discoverability::Private,
+                retention: None,
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let narrowed = runtime
+        .endpoint()
+        .publish_derivative_consent(source, rtk_proto::DerivativeValue::Deny)
+        .await
+        .unwrap();
+    runtime
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(narrowed, WAIT)
+        .await
+        .unwrap();
     runtime.sequencer().await.unwrap().stop().await.unwrap();
     drop(runtime);
     keys_released(daemon.state.path()).await;
@@ -398,6 +433,65 @@ async fn fork_attachments(backend: Backend) {
             })
             .await,
     );
+    let refused_copy = completed(
+        daemon
+            .call::<ops::MessageSearch>(&SearchRequest {
+                space: Some(refused_fork),
+                query: "fork source".into(),
+                page: PageRequest {
+                    space: Some(refused_fork),
+                    cursor: None,
+                    limit: 10,
+                },
+            })
+            .await,
+    );
+    assert!(
+        refused_copy.items.is_empty(),
+        "withdrawing consent must keep the pending copy unsent"
+    );
+    let sent = daemon
+        .call::<ops::MessageSend>(
+            &serde_json::from_value(serde_json::json!({
+                "space": source, "text": "ordinary delivery after held fork recovery",
+                "idempotency_key": rtk_types::RequestId::from_bytes([241; 16]),
+            }))
+            .unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            sent.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{sent:?}"
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let delivered = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(source),
+                        query: "ordinary delivery after held fork recovery".into(),
+                        page: PageRequest {
+                            space: Some(source),
+                            cursor: None,
+                            limit: 10,
+                        },
+                    })
+                    .await,
+            );
+            if !delivered.items.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     for copy in copies {
         let message = completed(
             daemon
