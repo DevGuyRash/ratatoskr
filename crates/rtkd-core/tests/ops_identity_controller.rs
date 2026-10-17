@@ -1598,6 +1598,7 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
 /// and the external controller's binding is revoked right after it, both sequenced in one
 /// instant: the binding they authorized stays installed and is published unrevoked. Revoked
 /// first in such an instant, the controller signs nothing more: its next binding is refused.
+/// While live, the external controller also co-authorizes the renewal of its own binding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorized_before() {
     let clock = support::PausableClock::default();
@@ -1743,6 +1744,19 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
     let external = key(91);
     bind(binding(&external, &both, &[], endpoint.now())).await;
     add(&external, 1).await;
+    // A live controller of the set co-authorizes the renewal of its own binding with the
+    // working key (§4.5, §4.11): the binding runs to the renewed expiry.
+    let renewed = endpoint.now();
+    bind(binding(&external, &[&f.working], &[&external], renewed)).await;
+    let installed = endpoint.external_bindings().await.unwrap();
+    let renewed_binding = installed
+        .iter()
+        .find(|binding| binding.key() == &material(&external))
+        .unwrap();
+    assert_eq!(
+        renewed_binding.expiry(),
+        renewed.saturating_add(DurationMs::from_days(1))
+    );
 
     // In one instant: the working key and the external controller bind a target key, then the
     // native keys revoke the external controller's binding.
