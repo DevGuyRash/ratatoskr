@@ -2954,9 +2954,13 @@ pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     store(ctx.tx, &record)?;
     if crate::recovery_evidence::require_ready(ctx).is_ok() {
         with_mls(ctx, |p, _| {
-            // The group may already be gone (removed); the record state governs either way.
-            let _ = Group::from_space(space).mark_contradicted(p);
-            Ok(())
+            // The group may already be gone (removed); the record state governs either way. A
+            // group that cannot be written is this endpoint's fault: the space is not left
+            // contradicted but not blocked.
+            match Group::from_space(space).mark_contradicted(p) {
+                Err(error @ rtk_mls::Error::Storage(_)) => Err(error.into()),
+                _ => Ok(()),
+            }
         })?;
     }
     tracing::warn!(target: "rtk_sdk", "space contradicted; sending and automation stopped");

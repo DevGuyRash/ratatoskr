@@ -1397,6 +1397,64 @@ async fn an_unreadable_outbox_body_does_not_deny_the_accepted_message() {
     assert_eq!(denials_queued(&bob), 0);
 }
 
+/// Evidence that two items were sequenced at one position contradicts the space, and blocks its
+/// group with it. While this endpoint's storage refuses writes to the group, it cannot be blocked:
+/// that is a fault of the endpoint, not a space contradicted but not blocked. The evidence is not
+/// recorded either, and it contradicts the space whole when the storage works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_mls_write_does_not_leave_a_space_contradicted_but_not_blocked() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        pki,
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+    } = pair(141).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    for text in ["one", "two"] {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let items = items_after(&broker, space, cursor).await;
+    bob.endpoint
+        .process_delivery(items[0].clone())
+        .await
+        .unwrap();
+    // A second broker-signed item for the position Bob already holds.
+    let mut annotation = items[1].annotation.statement.clone();
+    annotation.seq = items[0].annotation.statement.seq;
+    let second = Deliver {
+        annotation: rtk_proto::Signed::sign(annotation, &pki.broker).unwrap(),
+        header: items[1].header.clone(),
+        mls: items[1].mls.clone(),
+    };
+
+    let failure = RefuseMlsWrites::on(&bob);
+    assert!(
+        bob.endpoint.process_delivery(second.clone()).await.is_err(),
+        "the delivery reports the endpoint's fault"
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    failure.lift();
+
+    bob.endpoint.process_delivery(second).await.unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Contradicted
+    );
+    a.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tampered_ciphertext_is_refused_without_disturbing_the_ratchet() {
     let _serial = FAILPOINTS.lock().await;
