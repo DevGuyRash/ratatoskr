@@ -97,6 +97,8 @@ tokio-tungstenite.workspace = true
 http-body-util.workspace = true
 # A software ES256 authenticator for passkey assertions in the enrollment tests.
 rcgen.workspace = true
+# An SSH key signing `sshsig` attestations in the identity tests.
+ssh-key.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["ptrace", "uio"] }

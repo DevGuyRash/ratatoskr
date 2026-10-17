@@ -206,6 +206,38 @@ pub const ORIGIN: &str = "https://example.org";
 pub const PRESENT: u8 = 0x01;
 pub const VERIFIED: u8 = 0x04;
 
+/// An SSH Ed25519 key, as `ssh-keygen` makes one, signing statements in the controller
+/// namespace (§4.11).
+pub struct SshKey(ssh_key::PrivateKey);
+
+impl SshKey {
+    pub fn from_seed(seed: u8) -> Self {
+        SshKey(ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]).into())
+    }
+
+    /// Its public key line as key material.
+    pub fn material(&self) -> rtk_proto::KeyMaterial {
+        rtk_proto::KeyMaterial::Ssh(self.0.public_key().to_openssh().unwrap())
+    }
+
+    /// Its armored `sshsig` signature over `value` as a statement of `class`.
+    pub fn sign<T: serde::Serialize>(
+        &self,
+        class: rtk_crypto::StatementClass,
+        value: &T,
+    ) -> String {
+        self.0
+            .sign(
+                rtk_crypto::SSHSIG_CONTROLLER_NAMESPACE,
+                ssh_key::HashAlg::Sha512,
+                &rtk_crypto::signed_bytes(class, value).unwrap(),
+            )
+            .unwrap()
+            .to_pem(ssh_key::LineEnding::LF)
+            .unwrap()
+    }
+}
+
 /// A passkey on a software authenticator: an ES256 key, as a platform authenticator holds it.
 pub struct Passkey {
     pub key: rcgen::KeyPair,

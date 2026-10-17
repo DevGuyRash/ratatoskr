@@ -1277,6 +1277,254 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
         Outcome::DurablyQueued,
     );
     assert_eq!(version().await, 3);
+
+    // The passkey, as a controller, authorizes other keys' role bindings and their renewals with
+    // the working key and, separately, signs the controller direction of their attestations,
+    // whatever the kind of key bound. Every one of its assertions is checked by the installed
+    // verifier (§4.11).
+    let statement_digest = |statement: &rtk_proto::ControllerStatement| {
+        rtk_crypto::sha256(
+            &rtk_crypto::signed_bytes(rtk_proto::Statement::statement_class(statement), statement)
+                .unwrap(),
+        )
+    };
+    // `authorizing`: the flags of the passkey's assertion when it signs the statement with the
+    // working key; otherwise the recovery key does. `attesting`: the flags of its assertion when
+    // it signs the controller direction; otherwise the working key does.
+    let binding_request =
+        |material: &KeyMaterial,
+         external: &dyn Fn(&Attestation) -> rtk_identity::AttestationSignature,
+         from: rtk_types::Timestamp,
+         until: rtk_types::Timestamp,
+         authorizing: Option<u8>,
+         attesting: Option<u8>| {
+            let statement = rtk_proto::ControllerStatement {
+                principal,
+                body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                    role: rtk_proto::BindingRole::Controller,
+                    key: material.clone(),
+                    validity_start: from,
+                    expiry: until,
+                    status_sources: vec![],
+                }),
+                signed_at: from,
+            };
+            let signed = match authorizing {
+                Some(flags) => {
+                    let mut signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+                        statement.clone(),
+                        &[&f.working],
+                    )
+                    .unwrap();
+                    signed.signatures.push((
+                        key_id,
+                        passkey.assert(identity::ORIGIN, &statement_digest(&statement), flags),
+                    ));
+                    signed
+                }
+                None => rtk_proto::SignedControllerStatement::sign_ed25519(
+                    statement,
+                    &[&f.working, &f.recovery],
+                )
+                .unwrap(),
+            };
+            let direction = Attestation {
+                principal,
+                key: material.clone(),
+                validity_start: from,
+                expiry: until,
+                direction: "controller-to-external",
+            };
+            let controller_signature = match attesting {
+                Some(flags) => rtk_identity::AttestationSignature::WebAuthn(passkey.assert(
+                    identity::ORIGIN,
+                    &rtk_crypto::sha256(&rtk_crypto::signed_bytes(class, &direction).unwrap()),
+                    flags,
+                )),
+                None => rtk_identity::AttestationSignature::Ed25519(
+                    f.working.sign(class, &direction).unwrap(),
+                ),
+            };
+            let attestation = rtk_identity::IdentityAttestation::from_signatures(
+                principal,
+                material.clone(),
+                from,
+                until,
+                controller_signature,
+                external(&Attestation {
+                    direction: "external-to-controller",
+                    ..direction.clone()
+                }),
+                None,
+            )
+            .unwrap();
+            KeyBindRequest {
+                statement: Rce::new(&signed).unwrap(),
+                evidence: Rce::new(&attestation.evidence(None, None)).unwrap(),
+            }
+        };
+    let bind = async |request: KeyBindRequest| {
+        confirm(proposed(
+            a.call::<ops::KeyBind>(&request).await,
+            Outcome::CeremonyRequired,
+        ))
+        .await;
+    };
+    let refused = async |request: KeyBindRequest, expected: Outcome| {
+        let proposal = proposed(
+            a.call::<ops::KeyBind>(&request).await,
+            Outcome::CeremonyRequired,
+        );
+        reported(
+            a.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(
+                    confirmation(&a, f.members[0].endpoint(), &f.devices[0], proposal).await,
+                ),
+                proposal,
+            })
+            .await,
+            expected,
+        );
+    };
+    let expiry_of = async |material: &KeyMaterial| {
+        f.members[0]
+            .endpoint()
+            .external_bindings()
+            .await
+            .unwrap()
+            .iter()
+            .find(|binding| binding.key() == material)
+            .map(|binding| binding.expiry())
+    };
+    let verified = identity::PRESENT | identity::VERIFIED;
+    let day = DurationMs::from_days(1);
+
+    // An external Ed25519 key, authorized and attested by the passkey; its renewal authorized by
+    // the passkey and attested by the working key.
+    let other = SigningKey::generate(&mut SeededRng::from_u64(84), KeyClass::Controller);
+    let other_material = KeyMaterial::ExternalEd25519(other.verifying_key());
+    let other_signs = |direction: &Attestation| {
+        rtk_identity::AttestationSignature::Ed25519(other.sign(class, direction).unwrap())
+    };
+    let from = f.members[0].endpoint().now();
+    bind(binding_request(
+        &other_material,
+        &other_signs,
+        from,
+        from.saturating_add(day),
+        Some(verified),
+        Some(verified),
+    ))
+    .await;
+    assert_eq!(
+        expiry_of(&other_material).await,
+        Some(from.saturating_add(day))
+    );
+    let from = f.members[0].endpoint().now();
+    let until = from.saturating_add(DurationMs::from_days(2));
+    bind(binding_request(
+        &other_material,
+        &other_signs,
+        from,
+        until,
+        Some(verified),
+        None,
+    ))
+    .await;
+    assert_eq!(expiry_of(&other_material).await, Some(until));
+
+    // An SSH key, authorized by the native keys and attested by the passkey alone.
+    let ssh = identity::SshKey::from_seed(86);
+    let ssh_material = ssh.material();
+    let ssh_signs = |direction: &Attestation| {
+        rtk_identity::AttestationSignature::Sshsig(ssh.sign(class, direction))
+    };
+    let from = f.members[0].endpoint().now();
+    bind(binding_request(
+        &ssh_material,
+        &ssh_signs,
+        from,
+        from.saturating_add(day),
+        None,
+        Some(verified),
+    ))
+    .await;
+    assert_eq!(
+        expiry_of(&ssh_material).await,
+        Some(from.saturating_add(day))
+    );
+
+    // A second passkey, authorized by the first; its renewal authorized and attested by it.
+    let second = identity::Passkey {
+        credential_id: vec![0x5b; 32],
+        ..identity::Passkey::new()
+    };
+    let second_material = second.material();
+    let second_signs = |direction: &Attestation| {
+        rtk_identity::AttestationSignature::WebAuthn(second.sign(class, direction))
+    };
+    let from = f.members[0].endpoint().now();
+    bind(binding_request(
+        &second_material,
+        &second_signs,
+        from,
+        from.saturating_add(day),
+        Some(verified),
+        None,
+    ))
+    .await;
+    assert_eq!(
+        expiry_of(&second_material).await,
+        Some(from.saturating_add(day))
+    );
+    let from = f.members[0].endpoint().now();
+    let until = from.saturating_add(DurationMs::from_days(2));
+    bind(binding_request(
+        &second_material,
+        &second_signs,
+        from,
+        until,
+        Some(verified),
+        Some(verified),
+    ))
+    .await;
+    assert_eq!(expiry_of(&second_material).await, Some(until));
+
+    // An assertion made without user verification counts for nothing: the working key alone
+    // does not authorize a binding, and an attestation whose controller direction no key of the
+    // set verifiably signed is invalid. Neither binding is installed.
+    let unverified = SigningKey::generate(&mut SeededRng::from_u64(85), KeyClass::Controller);
+    let unverified_material = KeyMaterial::ExternalEd25519(unverified.verifying_key());
+    let unverified_signs = |direction: &Attestation| {
+        rtk_identity::AttestationSignature::Ed25519(unverified.sign(class, direction).unwrap())
+    };
+    let from = f.members[0].endpoint().now();
+    refused(
+        binding_request(
+            &unverified_material,
+            &unverified_signs,
+            from,
+            from.saturating_add(day),
+            Some(identity::PRESENT),
+            None,
+        ),
+        Outcome::PolicyDenied,
+    )
+    .await;
+    refused(
+        binding_request(
+            &unverified_material,
+            &unverified_signs,
+            from,
+            from.saturating_add(day),
+            None,
+            Some(identity::PRESENT),
+        ),
+        Outcome::SignatureInvalid,
+    )
+    .await;
+    assert_eq!(expiry_of(&unverified_material).await, None);
     a.close().await;
     f.close().await;
 }

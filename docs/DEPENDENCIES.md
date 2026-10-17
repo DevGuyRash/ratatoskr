@@ -293,7 +293,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `ssh-key`
 
 - **Version · license:** 0.6.7 · `Apache-2.0 OR MIT`
-- **Why:** SSH keys and `sshsig` signatures (§22.6 A-15) for external-key role bindings and the bound-use SSH adapter; `rtk-custodian`'s signing adapters (feature `adapter-crypto`) produce `sshsig` signatures and git commit signatures with it.
+- **Why:** SSH keys and `sshsig` signatures (§22.6 A-15) for external-key role bindings and the bound-use SSH adapter; `rtk-custodian`'s signing adapters (feature `adapter-crypto`) produce `sshsig` signatures and git commit signatures with it, and `rtkd-core`'s identity tests sign the external direction of an SSH key's attestation with it (dev-dependency).
 - **Alternatives considered:** `osshkeys`/`thrussh-keys` (less maintained); shelling out to `ssh-keygen -Y verify` (a process boundary for every verification).
 - **Attack surface:** privileged position — parses keys and signatures supplied by users and platforms, may hold private keys; unsafe/native — none in its own source; reachable code — OpenSSH key and signature encodings; publishers — 82 crates beneath it (the `ecdsa` default pulls the NIST curves); maintenance — active; ownership — RustCrypto organization.
 - **Features:** `default-features = false`; `alloc`, `ed25519`, `ecdsa`. `ecdsa` only lets an ECDSA key line parse so that `rtk-crypto` refuses it as `UnsupportedAlgorithm` instead of `Malformed`; no ECDSA verification code is enabled (that needs `p256`, `p384` or `p521`). The default `rand_core` and `std` are unused.
