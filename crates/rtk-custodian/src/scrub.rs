@@ -21,19 +21,26 @@ struct Pattern {
 }
 
 impl Pattern {
-    /// Where a match starting at `start` ends: the encoding as written, or URL-encoded, where
+    /// Where matches starting at `start` end: the encoding as written, then URL-encoded, where
     /// any byte may be a `%XX` escape in either case and `+` may stand for a space. Each check
     /// reads at most three bytes per byte of the pattern.
-    fn matches_at(&self, data: &[u8], start: usize) -> Option<usize> {
+    fn ends_at(&self, data: &[u8], start: usize) -> impl Iterator<Item = usize> {
+        self.literal_at(data, start)
+            .into_iter()
+            .chain(self.encoded_at(data, start))
+    }
+
+    fn literal_at(&self, data: &[u8], start: usize) -> Option<usize> {
         let end = start.checked_add(self.bytes.len())?;
-        if data.get(start..end).is_some_and(|window| {
-            window
-                .iter()
-                .zip(self.bytes.iter())
-                .all(|(got, want)| self.same(*got, *want))
-        }) {
-            return Some(end);
-        }
+        data.get(start..end)?
+            .iter()
+            .zip(self.bytes.iter())
+            .all(|(got, want)| self.same(*got, *want))
+            .then_some(end)
+    }
+
+    /// A URL-encoded match holds at least one escape; without one it is the literal match.
+    fn encoded_at(&self, data: &[u8], start: usize) -> Option<usize> {
         let mut at = start;
         let mut escaped = false;
         for &want in self.bytes.iter() {
@@ -71,6 +78,42 @@ impl Pattern {
 fn hex_byte(digits: &[u8]) -> Option<u8> {
     let digit = |b: u8| (b as char).to_digit(16);
     Some((digit(*digits.first()?)? * 16 + digit(*digits.get(1)?)?) as u8)
+}
+
+/// The exact occurrences of a session's placeholder in some bytes. Random and public, it is
+/// never part of the value: a match lying wholly inside one occurrence is no match, and one
+/// crossing an occurrence's edge is a match like any other.
+struct Opaque {
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl Opaque {
+    fn new(data: &[u8], opaque: &[u8]) -> Self {
+        let starts = if opaque.is_empty() {
+            Vec::new()
+        } else {
+            data.windows(opaque.len())
+                .enumerate()
+                .filter(|(_, window)| *window == opaque)
+                .map(|(at, _)| at)
+                .collect()
+        };
+        Self {
+            starts,
+            len: opaque.len(),
+        }
+    }
+
+    /// Whether `start..end` lies wholly inside one occurrence. Occurrences share one length,
+    /// so the last one starting at or before `start` reaches furthest.
+    fn holds(&self, start: usize, end: usize) -> bool {
+        self.starts
+            .partition_point(|at| *at <= start)
+            .checked_sub(1)
+            .and_then(|last| self.starts.get(last))
+            .is_some_and(|at| end <= at + self.len)
+    }
 }
 
 pub(crate) struct Scrubber {
@@ -136,91 +179,148 @@ impl Scrubber {
             .dedup_by(|a, b| a.hex == b.hex && a.bytes.as_slice() == b.bytes.as_slice());
     }
 
-    /// Whether `data` holds the value outside the exact occurrences of `opaque`, a session's
-    /// placeholder: random and public, it is never part of a match.
-    pub(crate) fn found_outside(&self, data: &[u8], opaque: &[u8]) -> bool {
-        outside(data, opaque).any(|part| self.found(part))
+    /// Whether `data` holds the value, or a component, in any encoding.
+    pub(crate) fn found(&self, data: &[u8]) -> bool {
+        self.found_outside(data, &[])
     }
 
-    /// [`Self::scrub`] outside the exact occurrences of `opaque`, which stay as they are.
-    #[cfg(feature = "egress-proxy")]
+    /// Whether `data` holds the value outside the exact occurrences of `opaque`, a session's
+    /// placeholder: only a match lying wholly inside one occurrence is not a match.
+    pub(crate) fn found_outside(&self, data: &[u8], opaque: &[u8]) -> bool {
+        let opaque = Opaque::new(data, opaque);
+        (0..data.len()).any(|start| {
+            self.patterns.iter().any(|pattern| {
+                pattern
+                    .ends_at(data, start)
+                    .any(|end| !opaque.holds(start, end))
+            })
+        })
+    }
+
+    /// Replace every match with `replacement`; `true` when anything matched.
+    pub(crate) fn scrub(&self, data: &[u8], replacement: &[u8]) -> (Vec<u8>, bool) {
+        self.scrub_outside(data, replacement, &[])
+    }
+
+    /// [`Self::scrub`] outside the exact occurrences of `opaque`: a match lying wholly inside
+    /// one stays as it is.
     pub(crate) fn scrub_outside(
         &self,
         data: &[u8],
         replacement: &[u8],
         opaque: &[u8],
     ) -> (Vec<u8>, bool) {
+        let opaque = Opaque::new(data, opaque);
         let mut out = Vec::with_capacity(data.len());
         let mut found = false;
-        for (i, part) in outside(data, opaque).enumerate() {
-            if i > 0 {
-                out.extend_from_slice(opaque);
-            }
-            let (clean, matched) = self.scrub(part, replacement);
-            out.extend_from_slice(&clean);
-            found |= matched;
-        }
-        (out, found)
-    }
-
-    /// Whether `data` holds the value, or a component, in any encoding.
-    pub(crate) fn found(&self, data: &[u8]) -> bool {
-        (0..data.len()).any(|i| {
-            self.patterns
-                .iter()
-                .any(|pattern| pattern.matches_at(data, i).is_some())
-        })
-    }
-
-    /// Replace every match with `replacement`; `true` when anything matched.
-    pub(crate) fn scrub(&self, data: &[u8], replacement: &[u8]) -> (Vec<u8>, bool) {
-        let mut out = Vec::with_capacity(data.len());
-        let mut found = false;
-        let mut i = 0;
-        while i < data.len() {
-            match self
-                .patterns
-                .iter()
-                .find_map(|pattern| pattern.matches_at(data, i))
-            {
+        let mut start = 0;
+        while let Some(&byte) = data.get(start) {
+            let end = self.patterns.iter().find_map(|pattern| {
+                pattern
+                    .ends_at(data, start)
+                    .find(|end| !opaque.holds(start, *end))
+            });
+            match end {
                 Some(end) => {
                     out.extend_from_slice(replacement);
-                    i = end;
+                    start = end;
                     found = true;
                 }
                 None => {
-                    out.push(data[i]);
-                    i += 1;
+                    out.push(byte);
+                    start += 1;
                 }
             }
         }
         (out, found)
     }
-}
-
-/// The parts of `data` between the exact, non-overlapping occurrences of `opaque`; all of
-/// `data` when `opaque` is empty.
-fn outside<'a>(data: &'a [u8], opaque: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
-    let mut rest = Some(data);
-    std::iter::from_fn(move || {
-        let current = rest?;
-        let at = (!opaque.is_empty())
-            .then(|| current.windows(opaque.len()).position(|w| w == opaque))
-            .flatten();
-        match at {
-            Some(at) => {
-                rest = Some(&current[at + opaque.len()..]);
-                Some(&current[..at])
-            }
-            None => {
-                rest = None;
-                Some(current)
-            }
-        }
-    })
 }
 
 /// Whether `haystack` holds `value` in any scrubbed encoding.
 pub(crate) fn contains_encoded(haystack: &[u8], value: &[u8]) -> bool {
     Scrubber::new(value).found(haystack)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A forty-character placeholder spelled as a session's is (lowercase letters and digits):
+    /// `head`, zeros, then `tail`.
+    fn placeholder(head: &str, tail: &str) -> Vec<u8> {
+        let fill = "0".repeat(40 - head.len() - tail.len());
+        [head, fill.as_str(), tail].concat().into_bytes()
+    }
+
+    /// B1 (§7.11 scrubbing: every match is replaced and recorded). The encodings of `zq`
+    /// worked out by hand: raw `zq`, hexadecimal `7a71`, URL-encoded `%7aq` and `z%71`. A match
+    /// lying wholly inside the placeholder is exempt. One crossing either of its edges, raw or
+    /// encoded, is found and replaced from where it starts to where it ends.
+    #[test]
+    fn only_a_match_wholly_inside_the_placeholder_is_exempt() {
+        let scrubber = Scrubber::new(b"zq");
+        for opaque in [placeholder("zq", ""), placeholder("", "7a71")] {
+            let data = [b"--".as_slice(), &opaque, b"--"].concat();
+            assert!(!scrubber.found_outside(&data, &opaque));
+            assert_eq!(scrubber.scrub_outside(&data, b"H", &opaque), (data, false));
+            assert!(
+                scrubber.found(&opaque),
+                "only the placeholder's own occurrence is exempt"
+            );
+        }
+        let starts_q = placeholder("q", "");
+        let starts_1 = placeholder("1", "");
+        let ends_z = placeholder("", "z");
+        let ends_7 = placeholder("", "7");
+        // Before the placeholder, the placeholder, after it; what scrubbing leaves.
+        let cases: [(&str, &[u8], &str, Vec<u8>); 7] = [
+            (
+                "z",
+                &starts_q,
+                "",
+                [b"H".as_slice(), &starts_q[1..]].concat(),
+            ),
+            ("", &ends_z, "q", [&ends_z[..39], b"H".as_slice()].concat()),
+            (
+                "7a7",
+                &starts_1,
+                "",
+                [b"H".as_slice(), &starts_1[1..]].concat(),
+            ),
+            (
+                "",
+                &ends_7,
+                "a71",
+                [&ends_7[..39], b"H".as_slice()].concat(),
+            ),
+            (
+                "%7a",
+                &starts_q,
+                "",
+                [b"H".as_slice(), &starts_q[1..]].concat(),
+            ),
+            (
+                "%7A",
+                &starts_q,
+                "",
+                [b"H".as_slice(), &starts_q[1..]].concat(),
+            ),
+            (
+                "",
+                &ends_z,
+                "%71",
+                [&ends_z[..39], b"H".as_slice()].concat(),
+            ),
+        ];
+        for (before, opaque, after, scrubbed) in cases {
+            let data = [before.as_bytes(), opaque, after.as_bytes()].concat();
+            let shown = String::from_utf8_lossy(&data).into_owned();
+            assert!(scrubber.found_outside(&data, opaque), "{shown}");
+            assert_eq!(
+                scrubber.scrub_outside(&data, b"H", opaque),
+                (scrubbed, true),
+                "{shown}"
+            );
+        }
+    }
 }

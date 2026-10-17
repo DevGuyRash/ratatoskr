@@ -2417,7 +2417,8 @@ async fn a_response_header_named_by_the_value_never_leaves_custody() {
 /// `7`, `c`, `y` and `p`, `7`, `c`, `w`), both use every one of the 36 letters and digits. A
 /// placeholder that by chance contains an encoding of a short Tier L value (`zq`: `zq`, `7a71`,
 /// `en`, `px`, `6c`) is never part of a match: the tool's output carrying it comes back
-/// unchanged.
+/// unchanged. B1: only a match lying wholly inside the placeholder is exempt; one crossing
+/// either of its edges, raw or URL-encoded, is found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_one_byte_value_opens_every_session() {
     let env = Env::new();
@@ -2483,6 +2484,58 @@ async fn a_one_byte_value_opens_every_session() {
     assert_eq!(collected.output, output.into_bytes());
     assert!(collected.echoes.is_empty());
     session.tasks.shutdown().await;
+    // B1: a match crossing either edge of the placeholder is a match like any other, raw (`zu`
+    // ending at its first character, `zr` starting at its last) or URL-encoded (`%7as` for `zs`,
+    // `z%74` for `zt`). Each is its lineage's first match: the tool's output comes back as the
+    // handle, with its echo record.
+    for (value, before, after) in [
+        (b"zu", "z", ""),
+        (b"zr", "", "r"),
+        (b"zs", "%7a", ""),
+        (b"zt", "", "%74"),
+    ] {
+        // The placeholder supplies the rest of the value: its second character first, after
+        // the beginning written before it, or its first character last, before the rest.
+        let fits = |placeholder: &str| {
+            if before.is_empty() {
+                placeholder.ends_with(char::from(value[0]))
+            } else {
+                placeholder.starts_with(char::from(value[1]))
+            }
+        };
+        let (p, clause) =
+            pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+        import(&custodian, &creator, &p, value, env.now()).await;
+        let facts = grant(&creator, &p, &clause, env.now());
+        let mut session = None;
+        for _ in 0..512 {
+            let opened = LiveSession::start(
+                &env,
+                &custodian,
+                1,
+                &p,
+                &clause,
+                Some(facts.clone()),
+                params(&[]),
+            )
+            .await;
+            if fits(&opened.info.placeholder) {
+                session = Some(opened);
+                break;
+            }
+        }
+        let mut session = session.expect("a placeholder with the edge the case needs");
+        assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+        let output = format!("CREDENTIAL={before}{}{after}\n", session.info.placeholder);
+        let collected = session.collector.collect(output.as_bytes()).await.unwrap();
+        assert_eq!(
+            collected.output,
+            p.handle.to_string().into_bytes(),
+            "{output}"
+        );
+        assert_eq!(collected.echoes.len(), 1, "{output}");
+        session.tasks.shutdown().await;
+    }
 }
 
 /// §7.11 scrubbing for a structured credential: an AWS re-signing session's tool output is
