@@ -581,6 +581,93 @@ async fn a_tier_l_failure_to_project_is_decided_with_its_check() {
     assert_eq!(fake.seen().len(), 2);
 }
 
+/// R7-B1 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): a schema adapter's reply is
+/// kept as it arrives, headers and all, before the adapter picks the fields it projects. An
+/// order read under the adapter's ordinary MRA-3 class whose reply carries the value only in a
+/// response header projects nothing of it, yet the use returns the handle as a whole, records
+/// the echo and ends the lineage's comparisons, so the next read is refused before the
+/// destination sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_reply_header_is_checked_with_its_release() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    // Short and human-shaped: estimated at Tier L.
+    let key = "acme_42";
+    let fake = Fake::start(&ca, move |seen| {
+        let trace = if seen.path == "/v1/orders/echo" {
+            key
+        } else {
+            "t1"
+        };
+        Reply::Raw(
+            200,
+            vec![
+                ("content-type", "application/json".to_owned()),
+                ("x-trace", trace.to_owned()),
+            ],
+            json!({"id": "o1", "status": "paid", "total_cents": 4200, "request_id": "r1"})
+                .to_string()
+                .into_bytes(),
+        )
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("acme-http"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "acme-http",
+        "get_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([("order".into(), ParameterRule::Text { max_bytes: 32 })]);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reviewed_not_tested = true;
+    import(&custodian, &creator, &p, key.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let call = |order: &str| {
+        cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &params(&[("order", text(order))]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        )
+    };
+    let clean = custodian.use_secret(call("o1")).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&done(&clean)).unwrap()["id"],
+        "o1"
+    );
+    let answer = custodian.use_secret(call("echo")).await;
+    assert_eq!(done(&answer), p.handle.to_string().into_bytes());
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        refusal(&custodian.use_secret(call("o2")).await).to_string(),
+        n_try_refusal()
+    );
+    assert_eq!(fake.seen().len(), 2);
+}
+
 /// R7-B2 (§7.11 Tier L; H is conditional on everything public about the value): every Tier L
 /// check does the work of one public length bound, `WHOLE_VALUE_BOUND` (256 bytes) per
 /// component, never of the value's own length, so a Tier L value longer than that is never
@@ -4458,6 +4545,212 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
         .await;
     assert!(matches!(answer.result, UseResult::Refused(_)));
     assert_eq!(commands.lock().unwrap().len(), 1);
+    gate.close().await;
+    stop.send(()).unwrap();
+    servers.join_next().await.unwrap().unwrap();
+}
+
+/// R7-B1 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): toward a Tier L release an
+/// SSH use keeps everything it reads as it arrives: stderr, which no projection shows, and the
+/// stdout of a command that then fails. Two Tier L keys (patterned seeds) reach one git host
+/// under the adapter's ordinary MRA-1 class. For the first, the host answers upload-pack
+/// cleanly with the value on stderr; for the second, it sends the value on stdout and closes
+/// without an exit status, which fails the use. Each of those uses returns the handle as a
+/// whole and records the echo, and each key's next use is refused `bound-violated: N_try`
+/// before the host sees it.
+#[cfg(feature = "adapter-ssh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_ssh_use_checks_stderr_and_the_output_of_a_failed_command() {
+    use russh::{
+        ChannelId,
+        server::{Auth, Session},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Peer {
+        clients: [russh::keys::PublicKey; 2],
+        seeds: [[u8; 32]; 2],
+        user: Option<usize>,
+        echo: Arc<AtomicBool>,
+        commands: Arc<AtomicUsize>,
+    }
+    impl russh::server::Handler for Peer {
+        type Error = russh::Error;
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            key: &russh::keys::PublicKey,
+        ) -> Result<Auth, Self::Error> {
+            self.user = self.clients.iter().position(|client| client == key);
+            Ok(if user == "git" && self.user.is_some() {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            })
+        }
+        async fn channel_open_session(
+            &mut self,
+            _: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            _: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.commands.fetch_add(1, Ordering::SeqCst);
+            session.channel_success(channel)?;
+            Ok(())
+        }
+        async fn channel_eof(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            let echo = self.echo.load(Ordering::SeqCst);
+            let user = self.user.unwrap_or_default();
+            let value = self.seeds[user].to_vec();
+            if echo && user == 1 {
+                // The value on stdout, then no exit status: the command fails.
+                session.data(channel, value)?;
+            } else {
+                session.data(channel, b"000eversion 2\n0000".to_vec())?;
+                let stderr = if echo {
+                    value
+                } else {
+                    b"remote: counting objects".to_vec()
+                };
+                session.extended_data(channel, 1, stderr)?;
+                session.exit_status_request(channel, 0)?;
+            }
+            session.eof(channel)?;
+            session.close(channel)?;
+            Ok(())
+        }
+    }
+    fn key(seed: [u8; 32]) -> russh::keys::PrivateKey {
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed).into()
+    }
+    // Patterned seeds: each key is estimated at Tier L.
+    let seeds = [[b'Z'; 32], [b'Y'; 32]];
+    let clients = seeds.map(|seed| key(seed).public_key().clone());
+    let host = key(random32());
+    let pin = rtk_crypto::sha256(&host.public_key().to_bytes().unwrap());
+    let config = Arc::new(russh::server::Config {
+        keys: vec![host],
+        auth_rejection_time: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("ssh://localhost:{}", listener.local_addr().unwrap().port());
+    let echo = Arc::new(AtomicBool::new(false));
+    let commands = Arc::new(AtomicUsize::new(0));
+    let mut servers = tokio::task::JoinSet::new();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    servers.spawn({
+        let (echo, commands) = (echo.clone(), commands.clone());
+        async move {
+            let mut sessions = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    accepted = listener.accept() => {
+                        let (tcp, _) = accepted.unwrap();
+                        let peer = Peer {
+                            clients: clients.clone(),
+                            seeds,
+                            user: None,
+                            echo: echo.clone(),
+                            commands: commands.clone(),
+                        };
+                        let config = config.clone();
+                        sessions.spawn(async move {
+                            if let Ok(session) = russh::server::run_stream(config, tcp, peer).await { let _ = session.await; }
+                        });
+                    }
+                    _ = sessions.join_next(), if !sessions.is_empty() => {}
+                }
+            }
+            sessions.shutdown().await;
+        }
+    });
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("ssh"));
+    let c = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let cell = Cell::register(&c, env.now()).await;
+    let mut clause = bound(
+        "ssh",
+        "git_upload_pack",
+        "ssh",
+        rtk_secrets::policy::Destination::Origin {
+            origin,
+            identity_pin: pin,
+        },
+        MraClass::Mra1,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([
+        ("username".into(), fixed("git")),
+        ("repository".into(), fixed("team/project.git")),
+    ]);
+    content_rule(&mut clause);
+    let gate = Gate::start(&env, c.clone(), &creator).await;
+    let params = content_params(
+        b"0000",
+        &[
+            ("username", text("git")),
+            ("repository", text("team/project.git")),
+        ],
+    );
+    let n_try = Outcome::BoundViolated {
+        parameter: rtk_types::Param::NTry,
+    };
+    for (index, seed) in seeds.into_iter().enumerate() {
+        let policy = policy(
+            &creator,
+            c.identity().custodian_key,
+            SecretKind::SshKey,
+            vec![clause.clone()],
+            None,
+            env.now(),
+        );
+        import(&c, &creator, &policy, &seed, env.now()).await;
+        let call = || {
+            cell.call(
+                &creator,
+                &policy,
+                &clause.name,
+                &params,
+                UseEffect::Internal,
+                Some(b"0000"),
+                env.now(),
+            )
+        };
+        echo.store(false, Ordering::SeqCst);
+        let clean: serde_json::Value =
+            serde_json::from_slice(&done(&gate.call(call()).await)).unwrap();
+        assert_eq!(clean["status"], 0);
+        echo.store(true, Ordering::SeqCst);
+        let echoed = gate.call(call()).await;
+        assert_eq!(done(&echoed), policy.handle.to_string().into_bytes());
+        assert!(matches!(
+            echoed.result,
+            UseResult::Done {
+                echo_detected: true,
+                ..
+            }
+        ));
+        assert_eq!(refusal(&gate.call(call()).await), n_try);
+        assert_eq!(commands.load(Ordering::SeqCst), 2 * (index + 1));
+    }
     gate.close().await;
     stop.send(()).unwrap();
     servers.join_next().await.unwrap().unwrap();
