@@ -91,6 +91,20 @@ impl FrozenEvent {
         data: PingData,
         burn_classed: bool,
     ) -> Result<Self> {
+        Self::ping_with_defaults(id, source, created, data, burn_classed, &Default::default())
+    }
+    /// PRD §25 C1: freeze the complete fixed-schema ping under its deployment cap.
+    pub fn ping_with_defaults(
+        id: EventId,
+        source: &str,
+        created: Timestamp,
+        data: PingData,
+        burn_classed: bool,
+        settings: &rtk_types::OperationalDefaults,
+    ) -> Result<Self> {
+        settings
+            .validate()
+            .map_err(|o| Error::new(o, "operational settings"))?;
         let event = cloudevents::ping_event(id.as_str(), source, created, data, burn_classed)?;
         let bytes = Zeroizing::new(event.to_json()?);
         Self::freeze(
@@ -100,6 +114,7 @@ impl FrozenEvent {
             cloudevents::CONTENT_TYPE,
             None,
             None,
+            settings,
         )
     }
     /// Call through ComputePool in an async host: age internally draws encryption randomness.
@@ -107,6 +122,17 @@ impl FrozenEvent {
         input: Egress<'_>,
         age_recipient: Option<&age::x25519::Recipient>,
     ) -> Result<Self> {
+        Self::egress_with_defaults(input, age_recipient, &Default::default())
+    }
+    /// PRD §25 C1: oversize events are skipped and reported, never truncated.
+    pub fn egress_with_defaults(
+        input: Egress<'_>,
+        age_recipient: Option<&age::x25519::Recipient>,
+        settings: &rtk_types::OperationalDefaults,
+    ) -> Result<Self> {
+        settings
+            .validate()
+            .map_err(|o| Error::new(o, "operational settings"))?;
         if input
             .burn
             .triggers()
@@ -120,7 +146,7 @@ impl FrozenEvent {
         }
         let text = match input.content {
             Content::Text(text) => {
-                if text.len() > defaults::EGRESS_EVENT_MAX_SIZE as usize {
+                if text.len() as u64 > settings.egress_event_max_size {
                     return Err(Error::bound(Param::EgressEventMaxSize)
                         .with_skip(input.id.clone(), Some(input.message)));
                 }
@@ -137,7 +163,7 @@ impl FrozenEvent {
         let event =
             cloudevents::egress_event(input.id.as_str(), input.source, input.created, data)?;
         let mut bytes = Zeroizing::new(event.to_json()?);
-        if bytes.len() > defaults::EGRESS_EVENT_MAX_SIZE as usize {
+        if bytes.len() as u64 > settings.egress_event_max_size {
             return Err(Error::bound(Param::EgressEventMaxSize)
                 .with_skip(input.id.clone(), Some(input.message)));
         }
@@ -168,9 +194,11 @@ impl FrozenEvent {
             content_type,
             Some(input.message),
             Some(input.ledger),
+            settings,
         )
         .map_err(|error| error.with_skip(id, Some(input.message)))
     }
+    #[allow(clippy::too_many_arguments)]
     fn freeze(
         id: EventId,
         bytes: Zeroizing<Vec<u8>>,
@@ -178,10 +206,11 @@ impl FrozenEvent {
         content_type: &'static str,
         message: Option<MessageRef>,
         ledger: Option<LedgerId>,
+        settings: &rtk_types::OperationalDefaults,
     ) -> Result<Self> {
         let (max, param) = match kind {
-            PayloadKind::Ping => (defaults::PING_MAX_SIZE, Param::PingMaxSize),
-            PayloadKind::Egress => (defaults::EGRESS_EVENT_MAX_SIZE, Param::EgressEventMaxSize),
+            PayloadKind::Ping => (settings.ping_max_size, Param::PingMaxSize),
+            PayloadKind::Egress => (settings.egress_event_max_size, Param::EgressEventMaxSize),
         };
         if bytes.len() as u64 > max {
             return Err(Error::bound(param));
@@ -214,10 +243,25 @@ impl FrozenEvent {
     /// Restore exact bytes using the authenticated digest from the saved journal/ledger. Age
     /// encryption is never rerun during restore, so retries keep the original ciphertext too.
     pub fn restore(snapshot: &[u8], expected_digest: [u8; 32]) -> Result<Self> {
+        Self::restore_with_defaults(snapshot, expected_digest, &Default::default())
+    }
+    /// Restore under the same deployment cap without regenerating signed or encrypted bytes.
+    pub fn restore_with_defaults(
+        snapshot: &[u8],
+        expected_digest: [u8; 32],
+        settings: &rtk_types::OperationalDefaults,
+    ) -> Result<Self> {
+        settings
+            .validate()
+            .map_err(|o| Error::new(o, "operational settings"))?;
         let mut record: StoredEvent = rtk_codec::from_slice_with_limits(
             snapshot,
             rtk_codec::Limits {
-                max_size: defaults::EGRESS_EVENT_MAX_SIZE as usize + 16 * 1024,
+                max_size: usize::try_from(
+                    settings.egress_event_max_size.max(settings.ping_max_size),
+                )
+                .map_err(|_| Error::bound(Param::EgressEventMaxSize))?
+                .saturating_add(16 * 1024),
                 max_depth: 16,
                 max_seq_len: 1024,
             },
@@ -247,6 +291,7 @@ impl FrozenEvent {
             },
             record.message,
             record.ledger,
+            settings,
         )
     }
     pub fn id(&self) -> &EventId {

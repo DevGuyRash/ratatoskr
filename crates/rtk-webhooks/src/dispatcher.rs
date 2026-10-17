@@ -13,7 +13,7 @@ use crate::{
 use rtk_crypto::{ComputePool, EffectKey, Rng, SigningKey};
 use rtk_delivery::{
     AuthorizationDecision, EffectChecks, EffectClassification, EffectDeclaration,
-    EgressAuthorization, JournalResult, OutboundKind, OutboundMachine, OutboundState, RetryPolicy,
+    EgressAuthorization, JournalResult, OutboundKind, OutboundMachine, OutboundState,
     SignerBinding, authorize_egress, classify_operation,
 };
 use rtk_env::Clock;
@@ -23,7 +23,7 @@ use rtk_proto::{
 };
 use rtk_types::{
     AttemptId, DeviceId, E3Stance, EffectClass, Generation, Outcome, RegistrationId, RequestId,
-    Seq, Timestamp, defaults,
+    Seq, Timestamp,
 };
 use std::{
     collections::BTreeSet,
@@ -128,6 +128,17 @@ impl DeliveryJob {
         now: Timestamp,
     ) -> Result<Self> {
         let config = registration.config();
+        let settings = registration.operational_defaults();
+        let (limit, parameter) = match event.kind() {
+            PayloadKind::Ping => (settings.ping_max_size, rtk_types::Param::PingMaxSize),
+            PayloadKind::Egress => (
+                settings.egress_event_max_size,
+                rtk_types::Param::EgressEventMaxSize,
+            ),
+        };
+        if event.bytes().len() as u64 > limit {
+            return Err(Error::bound(parameter).with_skip(event.id().clone(), event.message()));
+        }
         let (kind, effect) = match (config.kind, event.kind()) {
             (Kind::Egress, PayloadKind::Egress) => {
                 let message = event
@@ -214,6 +225,13 @@ impl DeliveryJob {
         digest: [u8; 32],
         epochs: &[rtk_delivery::EpochResolution],
     ) -> Result<Self> {
+        let max_event = usize::try_from(
+            registration
+                .operational_defaults()
+                .egress_event_max_size
+                .max(registration.operational_defaults().ping_max_size),
+        )
+        .map_err(|_| Error::bound(rtk_types::Param::EgressEventMaxSize))?;
         let (
             id,
             generation,
@@ -239,14 +257,20 @@ impl DeliveryJob {
         ) = rtk_codec::from_slice_with_limits(
             snapshot,
             rtk_codec::Limits {
-                max_size: 6 * 1024 * 1024,
+                // The outer legacy tuple encodes the private event as a sequence of u8
+                // varints, so a byte can occupy two bytes. Keep old outboxes readable.
+                max_size: max_event.saturating_mul(2).saturating_add(6 * 1024 * 1024),
                 max_depth: 64,
-                max_seq_len: 2 * 1024 * 1024,
+                max_seq_len: max_event.saturating_add(16 * 1024).max(2 * 1024 * 1024),
             },
         )
         .map_err(|_| Error::malformed("job snapshot"))?;
         let bytes = Zeroizing::new(bytes);
-        let event = FrozenEvent::restore(&bytes, digest)?;
+        let event = FrozenEvent::restore_with_defaults(
+            &bytes,
+            digest,
+            registration.operational_defaults(),
+        )?;
         let mut job = Self::new(registration, event, request, signing_generation, queued)?;
         let machine = OutboundMachine::restore_with_epochs(&machine, epochs)?;
         if id != job.registration
@@ -360,9 +384,9 @@ fn classification(registration: &Registration) -> Result<EffectClassification> {
         durable_external_keys: lookup,
         external_lookup: lookup,
         external_retention: retention,
-        retry_horizon: defaults::RETRY_HORIZON,
-        redrive_horizon: defaults::REDRIVE_WINDOW,
-        clock_skew: defaults::SIGNATURE_FRESHNESS,
+        retry_horizon: registration.operational_defaults().retry_horizon,
+        redrive_horizon: registration.operational_defaults().redrive_window,
+        clock_skew: registration.operational_defaults().signature_freshness,
     }))?)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,7 +489,10 @@ impl Dispatcher {
         let mut auth = host.current(registration, &job.event, now).await?;
         self.registration_checks(registration, job, &mut auth, now);
         let decision = self.authorize(&auth.egress, now)?;
-        let destination = crate::registration::https(&registration.config().sink_url)?;
+        let destination = crate::registration::https_with_defaults(
+            &registration.config().sink_url,
+            registration.operational_defaults(),
+        )?;
         let reserved = if matches!(decision, AuthorizationDecision::Authorized) {
             Some(self.workers.acquire(
                 registration.config().id,
@@ -590,9 +617,9 @@ impl Dispatcher {
         self.save_job(job, host).await?;
         let progress = SendProgress::default();
         let limits = if job.event.kind() == PayloadKind::Ping {
-            Limits::ping()
+            Limits::ping_with_defaults(registration.operational_defaults())?
         } else {
-            Limits::webhook()
+            Limits::webhook_with_defaults(registration.operational_defaults())?
         };
         let network_attempt = async {
             let connection = self
@@ -662,7 +689,12 @@ impl Dispatcher {
             .await
         };
         let result: Result<Option<u16>> = tokio::time::timeout(
-            std::time::Duration::from_millis(defaults::WEBHOOK_ATTEMPT_DEADLINE.as_millis()),
+            std::time::Duration::from_millis(
+                registration
+                    .operational_defaults()
+                    .webhook_attempt_deadline
+                    .as_millis(),
+            ),
             network_attempt,
         )
         .await
@@ -773,11 +805,8 @@ impl Dispatcher {
             .await?;
         job.pending_outcome = None;
         if job.machine.state() == OutboundState::Queued {
-            job.machine.schedule_retry(
-                RetryPolicy::webhook(u32::MAX, u32::MAX)?,
-                self.clock.now(),
-                rng,
-            )?;
+            job.machine
+                .schedule_retry(registration.retry_policy(), self.clock.now(), rng)?;
         }
         job.expire(self.clock.now());
         self.save_job(job, host).await?;
@@ -999,11 +1028,8 @@ impl Dispatcher {
             job.pending_outcome = None;
         }
         if job.machine.state() == OutboundState::Queued {
-            job.machine.schedule_retry(
-                RetryPolicy::webhook(u32::MAX, u32::MAX)?,
-                self.clock.now(),
-                rng,
-            )?;
+            job.machine
+                .schedule_retry(registration.retry_policy(), self.clock.now(), rng)?;
         }
         self.save_job(job, host).await?;
         Ok(job.machine.state())
@@ -1021,8 +1047,11 @@ impl Dispatcher {
         let network = self
             .network
             .validate(
-                crate::registration::https(&registration.config().sink_url)?,
-                Limits::webhook(),
+                crate::registration::https_with_defaults(
+                    &registration.config().sink_url,
+                    registration.operational_defaults(),
+                )?,
+                Limits::webhook_with_defaults(registration.operational_defaults())?,
             )
             .await;
         if let Err(error) = network {
@@ -1057,7 +1086,10 @@ impl Dispatcher {
         let Stance::E2 { lookup_url, .. } = &registration.config().stance else {
             return Err(Error::policy("not an E2 registration"));
         };
-        let destination = crate::registration::https(lookup_url)?;
+        let destination = crate::registration::https_with_defaults(
+            lookup_url,
+            registration.operational_defaults(),
+        )?;
         let permit = self.workers.acquire(
             registration.config().id,
             registration.config().registrant,
@@ -1075,7 +1107,11 @@ impl Dispatcher {
         );
         let response = self
             .network
-            .send(request, Limits::webhook(), SendProgress::default())
+            .send(
+                request,
+                Limits::webhook_with_defaults(registration.operational_defaults())?,
+                SendProgress::default(),
+            )
             .await;
         if let Some(healthy) = crate::workers::sink_health(&response) {
             permit.complete(healthy, self.clock.now());
@@ -1121,7 +1157,7 @@ impl Dispatcher {
         }
         if job.machine.state() == OutboundState::Queued {
             job.machine
-                .schedule_retry(RetryPolicy::webhook(u32::MAX, u32::MAX)?, now, rng)?;
+                .schedule_retry(registration.retry_policy(), now, rng)?;
         }
         self.save_job(job, host).await
     }

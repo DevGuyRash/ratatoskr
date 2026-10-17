@@ -611,58 +611,80 @@ fn profile_provenance_placement_and_retention_cannot_be_downgraded() {
 
 #[tokio::test]
 async fn ack_deadline_never_claims_an_unfinished_durable_accept() {
-    rtk_testkit::with_paused_time(async {
-        struct Slow {
-            entered: tokio::sync::Notify,
-            finished: AtomicBool,
-        }
-        impl DurableAccept for Slow {
-            async fn accept(&self, event: VerifiedIngest) -> Result<Acceptance> {
-                self.entered.notify_one();
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                self.finished.store(true, Ordering::SeqCst);
-                Ok(Acceptance {
-                    key: event.dedup_key(),
-                    duplicate: false,
-                })
+    for (custom, expected_millis) in [(false, 3_000), (true, 750)] {
+        rtk_testkit::with_paused_time(async {
+            struct Slow {
+                entered: tokio::sync::Notify,
+                finished: AtomicBool,
             }
-        }
-        let store = Slow {
-            entered: tokio::sync::Notify::new(),
-            finished: AtomicBool::new(false),
-        };
-        let compute = common::driver::compute();
-        let reg = registration(
-            profile(),
-            member(),
-            TrustedKey::Ed25519(common::key().verifying_key()),
-        );
-        let b = body();
-        let headers = signed(&b).await;
-        let started = tokio::time::Instant::now();
-        let receiving = receive(
-            &reg,
-            &headers,
-            Zeroizing::new(b),
-            common::now(),
-            &NoMac,
-            &store,
-            &compute,
-        );
-        tokio::pin!(receiving);
-        tokio::select! {
-            _ = &mut receiving => panic!("receive ended before durable acceptance began"),
-            _ = store.entered.notified() => {}
-        }
-        tokio::time::advance(std::time::Duration::from_millis(2_999)).await;
-        rtk_testkit::assert_pending(&mut receiving).await;
-        tokio::time::advance(std::time::Duration::from_millis(2)).await;
-        let error = receiving.await.unwrap_err();
-        assert_eq!(error.outcome(), Outcome::TimedOut);
-        assert!(!store.finished.load(Ordering::SeqCst));
-        assert_eq!(started.elapsed(), std::time::Duration::from_millis(3_001));
-    })
-    .await;
+            impl DurableAccept for Slow {
+                async fn accept(&self, event: VerifiedIngest) -> Result<Acceptance> {
+                    self.entered.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    self.finished.store(true, Ordering::SeqCst);
+                    Ok(Acceptance {
+                        key: event.dedup_key(),
+                        duplicate: false,
+                    })
+                }
+            }
+            let store = Slow {
+                entered: tokio::sync::Notify::new(),
+                finished: AtomicBool::new(false),
+            };
+            let compute = common::driver::compute();
+            let reg = if custom {
+                IngestRegistration::new_with_defaults(
+                    ingest_config(),
+                    profile(),
+                    member(),
+                    false,
+                    Ok(()),
+                    DurationMs::from_hours(1),
+                    vec![TrustedKey::Ed25519(common::key().verifying_key())],
+                    rtk_types::OperationalDefaults {
+                        ingest_ack_deadline: DurationMs::from_millis(750),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            } else {
+                registration(
+                    profile(),
+                    member(),
+                    TrustedKey::Ed25519(common::key().verifying_key()),
+                )
+            };
+            let b = body();
+            let headers = signed(&b).await;
+            let started = tokio::time::Instant::now();
+            let receiving = receive(
+                &reg,
+                &headers,
+                Zeroizing::new(b),
+                common::now(),
+                &NoMac,
+                &store,
+                &compute,
+            );
+            tokio::pin!(receiving);
+            tokio::select! {
+                _ = &mut receiving => panic!("receive ended before durable acceptance began"),
+                _ = store.entered.notified() => {}
+            }
+            tokio::time::advance(std::time::Duration::from_millis(expected_millis - 1)).await;
+            rtk_testkit::assert_pending(&mut receiving).await;
+            tokio::time::advance(std::time::Duration::from_millis(2)).await;
+            let error = receiving.await.unwrap_err();
+            assert_eq!(error.outcome(), Outcome::TimedOut);
+            assert!(!store.finished.load(Ordering::SeqCst));
+            assert_eq!(
+                started.elapsed(),
+                std::time::Duration::from_millis(expected_millis + 1)
+            );
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -869,4 +891,57 @@ async fn standard_v1_discloses_member_forgeability_and_accepts_declared_large_bo
     assert_eq!(sealed.forgeability, Forgeability::SourceAndMember);
     assert_eq!(sealed.trust, "untrusted");
     assert_eq!(sealed.body, bytes);
+}
+
+#[tokio::test]
+async fn configured_ingest_body_and_signed_attempt_windows_are_enforced_before_acceptance() {
+    let bytes = body();
+    let headers = signed(&bytes).await;
+    let compute = common::compute();
+    for (settings, at, expected) in [
+        (
+            rtk_types::OperationalDefaults {
+                ingest_body_max_size: bytes.len() as u64 - 1,
+                ..Default::default()
+            },
+            common::now(),
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::IngestBodyMaxSize,
+            },
+        ),
+        (
+            rtk_types::OperationalDefaults {
+                signature_freshness: DurationMs::from_secs(1),
+                ..Default::default()
+            },
+            common::now().saturating_add(DurationMs::from_secs(2)),
+            Outcome::SignatureInvalid,
+        ),
+    ] {
+        let reg = IngestRegistration::new_with_defaults(
+            ingest_config(),
+            profile(),
+            member(),
+            false,
+            Ok(()),
+            DurationMs::from_hours(1),
+            vec![TrustedKey::Ed25519(common::key().verifying_key())],
+            settings,
+        )
+        .unwrap();
+        assert_eq!(
+            reg.verify(
+                &headers,
+                Zeroizing::new(bytes.clone()),
+                at,
+                &NoMac,
+                &compute
+            )
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+            expected
+        );
+    }
 }
