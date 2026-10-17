@@ -75,7 +75,7 @@ pub async fn refresh(
         )]
     };
     let network = rtk_net::Network::https(
-        &[config.endpoint.clone()],
+        std::slice::from_ref(&config.endpoint),
         &config.ca,
         &internal,
         clock.clone(),
