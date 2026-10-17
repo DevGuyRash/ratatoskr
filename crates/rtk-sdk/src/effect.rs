@@ -102,13 +102,19 @@ pub enum CallResult {
 }
 
 impl CallResult {
-    /// Local export adapters persist their result under ext_key. An uncertain transaction
-    /// cannot become a definite refusal; the E2 runner must look up that same key.
+    /// Local export adapters persist their result under ext_key in one transaction. An uncertain
+    /// transaction cannot become a definite refusal; the E2 runner must look up that same key. A
+    /// transaction that failed and rolled back because of this endpoint's own storage or runtime
+    /// did nothing and says nothing about the export, so it is not a refusal either (which
+    /// would fail the request for good): the attempt was not sent, and the next run makes it
+    /// again under the same key.
     pub(crate) fn local_error(error: SdkError) -> Self {
         let outcome = rtk_types::HasOutcome::outcome(&error);
         let body = outcome.to_string().into_bytes();
         if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
             Self::Ambiguous(ExternalResponse { status: None, body })
+        } else if !crate::receive::item_error(&error) {
+            Self::NotSent
         } else {
             Self::Refused(ExternalResponse {
                 status: Some(403),
@@ -2281,4 +2287,45 @@ pub(crate) fn receive_disclosure(
         intent.statement.actor,
     )?)?;
     record_disclosure(ctx.tx, &intent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a local export adapter answers for a transaction that failed: a refusal only for a
+    /// verdict, never for a fault of this endpoint, which was not sent; and an uncertain commit
+    /// stays ambiguous.
+    #[test]
+    fn a_failed_adapter_transaction_is_refused_only_for_a_verdict() {
+        let not_sent = [
+            SdkError::Store(rtk_store::StoreError::Backend("medium".into())),
+            SdkError::Store(rtk_store::StoreError::Invalid(
+                "stored message record does not decode".into(),
+            )),
+            SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Unavailable)),
+            SdkError::Failpoint("endpoint.apply_delivery".into()),
+        ];
+        for error in not_sent {
+            assert_eq!(CallResult::local_error(error), CallResult::NotSent);
+        }
+        for error in [
+            SdkError::Store(rtk_store::StoreError::CommitUnknown),
+            SdkError::Store(rtk_store::StoreError::CommittedCheckpointPending),
+        ] {
+            assert!(matches!(
+                CallResult::local_error(error),
+                CallResult::Ambiguous(_)
+            ));
+        }
+        for error in [
+            SdkError::Outcome(Outcome::PolicyDenied),
+            SdkError::Outcome(Outcome::TargetBurned),
+        ] {
+            assert!(matches!(
+                CallResult::local_error(error),
+                CallResult::Refused(_)
+            ));
+        }
+    }
 }
