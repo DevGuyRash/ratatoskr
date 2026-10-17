@@ -5,11 +5,16 @@ use rtk_store::*;
 use rtk_types::{Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
+struct ApplyFailure {
+    scope: Scope,
+    observed: tokio::sync::oneshot::Sender<()>,
+}
+
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
-    apply_failure: Arc<Mutex<Option<(Scope, tokio::sync::oneshot::Sender<()>)>>>,
+    apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
 }
 
 impl<S> Counting<S> {
@@ -27,7 +32,10 @@ impl<S> Counting<S> {
 
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
         let (sent, observed) = tokio::sync::oneshot::channel();
-        *self.apply_failure.lock().unwrap() = Some((scope, sent));
+        *self.apply_failure.lock().unwrap() = Some(ApplyFailure {
+            scope,
+            observed: sent,
+        });
         observed
     }
 }
@@ -123,14 +131,14 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
     ) -> StoreResult<Self::ApplyTxn> {
         let failed = {
             let mut failure = self.apply_failure.lock().unwrap();
-            if failure.as_ref().is_some_and(|(target, _)| *target == scope) {
+            if failure.as_ref().is_some_and(|target| target.scope == scope) {
                 failure.take()
             } else {
                 None
             }
         };
-        if let Some((_, observed)) = failed {
-            let _ = observed.send(());
+        if let Some(failed) = failed {
+            let _ = failed.observed.send(());
             return Err(StoreError::Refused(Outcome::JournalUnavailable));
         }
         self.inner.begin_apply(kind, scope, lease).await
