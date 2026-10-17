@@ -619,6 +619,15 @@ enum Gate {
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
 fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Result<Gate> {
+    if !explicit {
+        if !crate::handling::dispatch_ready(ctx, entry.message)? {
+            return Ok(Gate::Settled(InboxState::Pending));
+        }
+        if !crate::handling::ready(ctx, entry.message)? {
+            return Ok(Gate::Settled(crate::handling::terminal_outcome(ctx, entry.message)?.map(InboxState::Held).unwrap_or(InboxState::Pending)));
+        }
+    }
+    let handling_retry = crate::handling::retrying(ctx, entry.message)?;
     match crate::coordination::wait_gate(ctx, entry.message) {
         Ok(true) => {}
         Ok(false) => return Ok(Gate::Settled(InboxState::Pending)),
@@ -780,6 +789,25 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         // A wake-loop participant is quarantined (§11.5): its wakes stop, and the message stays
         // readable without one.
         DispatchDecision::Held { .. } => WakeLevel::None,
+        DispatchDecision::Duplicate
+            if handling_retry
+                && !cycles.is_quarantined(entry.sender)
+                && !cycles.is_quarantined(me) =>
+        {
+            rtk_wake::minimum_dispatch_level(
+                if request.wake_targets().contains(&me) {
+                    request.wake_requested()
+                } else {
+                    WakeLevel::None
+                },
+                Some(annotation.wake_granted),
+                consent_ceiling,
+                LOCAL_WAKE_CEILING,
+                &rights,
+                me,
+                Some(message.seq),
+            )
+        }
         DispatchDecision::Duplicate | DispatchDecision::InboxOnly { .. } => WakeLevel::None,
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
@@ -982,6 +1010,7 @@ enum Pass {
 /// the entries of a space whose automation is paused, the whole space at once.
 fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
     crate::recovery_evidence::require_ready(ctx)?;
+    crate::handling::flush_closures(ctx)?;
     let mut gated = 0;
     loop {
         let page: Vec<(Vec<u8>, ())> =
@@ -1015,7 +1044,25 @@ fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
                 after = Some(skip);
                 continue;
             }
-            match gate(ctx, &entry, false, 0)? {
+            ctx.tx.raw().execute_batch("SAVEPOINT dispatch_item")?;
+            let result = match gate(ctx, &entry, false, 0) {
+                Ok(gated) => {
+                    ctx.tx.raw().execute_batch("RELEASE dispatch_item")?;
+                    gated
+                }
+                Err(error) => {
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO dispatch_item; RELEASE dispatch_item")?;
+                    tracing::warn!(message = %entry.message.seq.0, outcome = %error.outcome(), "stored dispatch copy failed");
+                    Gate::Settled(crate::handling::dispatch_failed(
+                        ctx,
+                        entry.message,
+                        error.outcome(),
+                    )?)
+                }
+            };
+            match result {
                 Gate::Dispatch(dispatched) => {
                     entry.state = InboxState::Dispatched(dispatched.level);
                     store_entry(ctx.tx, &entry)?;

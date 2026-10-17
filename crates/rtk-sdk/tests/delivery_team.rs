@@ -659,3 +659,228 @@ async fn bystanders_cannot_force_request_workflow_or_monetary_transitions() {
     drop(db);
     team.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executor() {
+    let mut team = Team::new(7730).await;
+    let space = team.space;
+    team.bob
+        .endpoint
+        .handling_policy(rtk_delivery::RetryPolicy::webhook(4, 2).unwrap())
+        .await
+        .unwrap();
+    let request = team.submit().await;
+    let message = team
+        .alice
+        .endpoint
+        .request_trace_message(request)
+        .await
+        .unwrap();
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        team.bob
+            .endpoint
+            .next_dispatch()
+            .await
+            .unwrap()
+            .unwrap()
+            .message,
+        message
+    );
+    assert_eq!(
+        team.bob
+            .endpoint
+            .report_handling(space, request, Generation(1), Some(Outcome::Failed))
+            .await
+            .unwrap()
+            .state(),
+        rtk_delivery::DeliveryState::RetryPending
+    );
+    team.clock.advance(DurationMs::from_secs(5));
+    assert_eq!(
+        team.bob
+            .endpoint
+            .next_dispatch()
+            .await
+            .unwrap()
+            .unwrap()
+            .message,
+        message
+    );
+    // A crash after begin is itself the second failed handling attempt.
+    team.b.close().await;
+    team.bob.reopen(&team.pki).await;
+    let row = team
+        .bob
+        .endpoint
+        .request_delivery(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.state(), row.failed_attempts()),
+        (rtk_delivery::DeliveryState::Quarantined, 2)
+    );
+    team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
+    team.b.connected(WAIT).await.unwrap();
+    let id = team
+        .bob
+        .endpoint
+        .redrive_request(space, request)
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        team.bob
+            .endpoint
+            .next_dispatch()
+            .await
+            .unwrap()
+            .unwrap()
+            .message,
+        message
+    );
+    assert_eq!(
+        team.bob
+            .endpoint
+            .report_handling(space, request, Generation(1), Some(Outcome::Failed))
+            .await
+            .unwrap()
+            .state(),
+        rtk_delivery::DeliveryState::Quarantined
+    );
+    eventually(&team.alice.endpoint, || async {
+        team.alice
+            .endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            == RequestState::OperationallyClosed
+    })
+    .await;
+    assert_eq!(
+        team.alice
+            .endpoint
+            .redrive_request(space, request)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = team
+        .bob
+        .endpoint
+        .redrive_request(space, request)
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        team.bob
+            .endpoint
+            .next_dispatch()
+            .await
+            .unwrap()
+            .unwrap()
+            .message,
+        message
+    );
+    team.bob
+        .endpoint
+        .report_handling(space, request, Generation(1), None)
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(&team.bob.db).unwrap();
+    assert_eq!(
+        db.query_row::<u32, _, _>(
+            "SELECT count(*) FROM sdk_records WHERE kind='delivery-handling'",
+            [],
+            |row| row.get(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row::<u32, _, _>(
+            "SELECT count(*) FROM sdk_records WHERE kind='delivery-handling-retired'",
+            [],
+            |row| row.get(0)
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_stored_copy_is_quarantined_without_blocking_a_later_message() {
+    let team = Team::new(7740).await;
+    let space = team.space;
+    team.bob
+        .endpoint
+        .handling_policy(rtk_delivery::RetryPolicy::webhook(4, 2).unwrap())
+        .await
+        .unwrap();
+    let bad = team.submit().await;
+    let good = team.submit().await;
+    let bad = team
+        .alice
+        .endpoint
+        .request_trace_message(bad)
+        .await
+        .unwrap();
+    let good = team
+        .alice
+        .endpoint
+        .request_trace_message(good)
+        .await
+        .unwrap();
+    let key = [space.as_bytes().as_slice(), &bad.seq.0.to_be_bytes()].concat();
+    let db = rusqlite::Connection::open(&team.bob.db).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO sdk_records(kind,key,value) VALUES('copy',?1,?2)",
+        rusqlite::params![key, vec![255u8]],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(
+        team.bob
+            .endpoint
+            .next_dispatch()
+            .await
+            .unwrap()
+            .unwrap()
+            .message,
+        good
+    );
+    assert_eq!(
+        team.bob
+            .endpoint
+            .inbox_entry(bad)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_sdk::InboxState::Pending
+    );
+    team.clock.advance(DurationMs::from_secs(5));
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    assert_eq!(
+        team.bob
+            .endpoint
+            .inbox_entry(bad)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_sdk::InboxState::Held(Outcome::Failed)
+    );
+    team.close().await;
+}

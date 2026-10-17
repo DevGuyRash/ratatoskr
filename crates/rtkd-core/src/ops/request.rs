@@ -652,9 +652,15 @@ pub async fn dispatch(
                 .refresh_authority()
                 .await
                 .map_err(domain)?;
-            endpoint
+            let outbox = endpoint
                 .endpoint()
                 .redrive_request(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, BROKER_WAIT)
                 .await
                 .map_err(domain)?;
             let snapshot = endpoint
