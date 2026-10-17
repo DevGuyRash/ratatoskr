@@ -907,6 +907,189 @@ async fn a_resumed_use_never_compares_a_tier_l_value_longer_than_the_bound() {
     assert!(fake.seen().is_empty());
 }
 
+/// A destination that signals each request as it arrives and answers it with `reply` only when
+/// released.
+async fn held_back(
+    ca: &rtk_testkit::TestCa,
+    reply: impl Fn() -> Reply + Send + Sync + 'static,
+) -> (Fake, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fake = Fake::start(ca, {
+        let (entered, release) = (entered.clone(), release.clone());
+        move |_| {
+            entered.notify_one();
+            Reply::Wait(release.clone(), Box::new(reply()))
+        }
+    })
+    .await;
+    (fake, entered, release)
+}
+
+/// R8-B4 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): a delivery into the cell that
+/// fails after the reply arrived is decided with the release's check. A Tier L order read under
+/// the adapter's ordinary MRA-3 class reaches the destination, and its cell is destroyed while
+/// the reply, which holds the value, is held back. The read is refused as a failed delivery is
+/// (`secret-use-denied`), with the echo in its signed use record, and the lineage's comparisons
+/// end: the next read, from a new cell, is refused `bound-violated: N_try` before the
+/// destination sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_reply_is_checked_when_its_cell_is_destroyed_in_flight() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    // Short and human-shaped: estimated at Tier L.
+    let key = "acme_42";
+    let (fake, entered, release) = held_back(&ca, move || {
+        Reply::Json(
+            200,
+            json!({"id": "o1", "status": "paid", "total_cents": 4200, "request_id": key}),
+        )
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
+    config
+        .reviewed_adapters
+        .insert(common::reviewed("acme-http"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let clause = get_order(fake.destination(), MraClass::Mra3, None);
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    import(&custodian, &creator, &p, key.as_bytes(), env.now()).await;
+    let read = |cell: &Cell| {
+        cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        )
+    };
+    let cell = Cell::register(&custodian, env.now()).await;
+    let running = tokio::spawn({
+        let (custodian, call) = (custodian.clone(), read(&cell));
+        async move { custodian.use_secret(call).await }
+    });
+    // Bounded waits are hang guards only.
+    tokio::time::timeout(Duration::from_secs(120), entered.notified())
+        .await
+        .expect("the read reaches the destination");
+    custodian.destroy_cell(cell.id).await.unwrap();
+    release.notify_one();
+    let answer = tokio::time::timeout(Duration::from_secs(120), running)
+        .await
+        .expect("the read finishes")
+        .unwrap();
+    assert_eq!(refusal(&answer), Outcome::SecretUseDenied { reason: None });
+    assert!(answer.ledger.unwrap().statement.echo_detected);
+    let fresh = Cell::register(&custodian, env.now()).await;
+    assert_eq!(
+        refusal(&custodian.use_secret(read(&fresh)).await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    assert_eq!(fake.seen().len(), 1);
+}
+
+/// R8-B4, a resumed use: killed after admission, a Tier L E3 order is sent when it is retried,
+/// and its cell is destroyed while the destination holds back a reply holding the value. The
+/// retry is refused `outcome-unknown`, as a resumed use's failed delivery is, with the echo in
+/// its signed use record, and the next order, from a new cell, is refused `bound-violated:
+/// N_try` before the destination sees it.
+#[tokio::test]
+async fn a_resumed_tier_l_reply_is_checked_when_its_cell_is_destroyed_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let key = "acme_42";
+    let (fake, entered, release) = held_back(&ca, move || {
+        Reply::Json(201, json!({"outcome": "created", "id": key}))
+    })
+    .await;
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(START));
+    let open = || async {
+        let mut config = child_config(dir.path(), clock.clone());
+        config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let creator = Creator::new(1);
+    let custodian = open().await;
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![create_order(fake.destination())],
+        Some(10),
+        START,
+    );
+    import(&custodian, &creator, &policy, key.as_bytes(), START).await;
+    let cell = Cell::register(&custodian, START).await;
+    drop(custodian);
+    let place = |cell: &Cell, effect| {
+        cell.call(
+            &creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            effect,
+            None,
+            START,
+        )
+    };
+    let effect = journaled();
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &ChildCall::Use(Box::new(place(&cell, effect))),
+        "custodian.use.after_admit",
+    )
+    .await;
+    assert!(fake.seen().is_empty());
+    let custodian = open().await;
+    let running = tokio::spawn({
+        let (custodian, call) = (custodian.clone(), place(&cell, effect));
+        async move { custodian.use_secret(call).await }
+    });
+    // Bounded waits are hang guards only.
+    tokio::time::timeout(Duration::from_secs(120), entered.notified())
+        .await
+        .expect("the retry reaches the destination");
+    custodian.destroy_cell(cell.id).await.unwrap();
+    release.notify_one();
+    let answer = tokio::time::timeout(Duration::from_secs(120), running)
+        .await
+        .expect("the retry finishes")
+        .unwrap();
+    assert!(
+        matches!(
+            answer.result,
+            UseResult::Refused(Outcome::OutcomeUnknown { .. })
+        ),
+        "{:?}",
+        answer.result
+    );
+    assert!(answer.ledger.unwrap().statement.echo_detected);
+    let fresh = Cell::register(&custodian, START).await;
+    assert_eq!(
+        refusal(&custodian.use_secret(place(&fresh, journaled())).await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    assert_eq!(fake.seen().len(), 1);
+}
+
 /// The child process of the crash tests in this file.
 #[tokio::test]
 async fn crash_child() {

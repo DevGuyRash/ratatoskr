@@ -1138,13 +1138,17 @@ impl Custodian {
                         whole,
                     )
                     .await?;
-                self.deliver_into_cell(
-                    cell_id,
-                    record,
-                    rtk_secrets::release::Provenance::UncertifiedMediated,
-                )
-                .await
-                .map_err(|error| Error::unknown(error.reason))?;
+                let release = match self
+                    .deliver_into_cell(
+                        cell_id,
+                        record,
+                        rtk_secrets::release::Provenance::UncertifiedMediated,
+                    )
+                    .await
+                {
+                    Ok(()) => release,
+                    Err(error) => release.refused(Error::unknown(error.reason)),
+                };
                 self.finish_use(record, request, &prepared, &admitted, attempt, release, now)
                     .await
                     .map_err(|error| Error::unknown(error.reason))
@@ -1346,10 +1350,11 @@ impl Custodian {
                     &received,
                 )
                 .await;
+            let mut delivered = Ok(());
             let output = match projection {
                 Ok(projection) => {
                     let provenance = output_provenance(class, admitted.charged());
-                    self.deliver_into_cell(cell_id, record, provenance).await?;
+                    delivered = self.deliver_into_cell(cell_id, record, provenance).await;
                     // Fields a persistent twin mismatch dropped for this secret never leave,
                     // including through the MRA-3 fallback the quarantine leaves the read at.
                     let dropped = self
@@ -1365,7 +1370,12 @@ impl Custodian {
                 }
                 Err(e) => Err(e),
             };
-            released_projection(scrubber, output, received, request.handle)
+            released_projection(scrubber, output, received, request.handle).map(|release| {
+                match delivered {
+                    Ok(()) => release,
+                    Err(error) => release.refused(error),
+                }
+            })
         };
         match result {
             Ok(release) => {
@@ -1750,16 +1760,19 @@ impl Custodian {
             released_projection(scrubber, output, received, request.handle)
         };
         let release = match run.await {
-            Ok(release) => {
-                self.deliver_into_cell(
-                    cell,
-                    record,
-                    output_provenance(prepared.clause.class, binding.release.is_some()),
-                )
-                .await
-                .map_err(|error| Error::unknown(error.reason))?;
-                Ok(release)
-            }
+            Ok(release) => Ok(
+                match self
+                    .deliver_into_cell(
+                        cell,
+                        record,
+                        output_provenance(prepared.clause.class, binding.release.is_some()),
+                    )
+                    .await
+                {
+                    Ok(()) => release,
+                    Err(error) => release.refused(Error::unknown(error.reason)),
+                },
+            ),
             Err(e) => Err(e),
         };
         let (signed, output, echo) = self
@@ -1856,6 +1869,11 @@ pub(crate) enum Release {
     /// A Tier L reveal-equivalent release, checked once and as a whole in the transaction that
     /// releases it (§7.11 Tier L).
     Whole(WholeRelease),
+    /// A release refused by a failure after what it came from was received, such as a delivery
+    /// into the cell that failed: it is still decided, so a match is recorded and, toward a
+    /// Tier L value, ends the comparisons, but the use is refused with the failure whatever its
+    /// check finds.
+    Refused(Box<Release>, Error),
 }
 
 /// A Tier L release before its check. Its check, already admitted against N_try with its use,
@@ -1877,6 +1895,11 @@ pub(crate) struct WholeRelease {
 }
 
 impl Release {
+    /// This release, refused by `error`, a failure after what it came from was received.
+    pub(crate) fn refused(self, error: Error) -> Self {
+        Self::Refused(Box::new(self), error)
+    }
+
     /// What is released and whether it held the value, or the failure that refuses it, decided
     /// inside the transaction that records the release. Once the lineage's comparisons ended,
     /// a Tier L release is withheld, and a failure refuses, uncompared. Otherwise everything
@@ -1891,6 +1914,10 @@ impl Release {
         let whole = match self {
             Self::Ready(output, echo) => return (Ok(output.clone()), *echo),
             Self::Whole(whole) => whole,
+            Self::Refused(release, error) => {
+                let (_, echo) = release.decide(txn, lineage);
+                return (Err(error.clone()), echo);
+            }
         };
         if comparisons_ended(txn, lineage) {
             let withheld = whole.released.as_ref().map(|_| whole.withheld.clone());

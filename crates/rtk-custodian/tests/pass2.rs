@@ -790,6 +790,91 @@ async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
     assert!(fake.seen().is_empty());
 }
 
+/// R8-B4 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): a contained use's delivery
+/// into the cell that fails after the reply arrived is decided with the release's check. A Tier
+/// L pass-through request reaches the destination, and its cell is destroyed while the reply,
+/// which holds the value, is held back. The use is refused `outcome-unknown`, as a contained
+/// use's failed delivery is, with the echo in its signed use record, and the next use, from a
+/// new cell, is refused `bound-violated: N_try` before the destination sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_contained_reply_is_checked_when_its_cell_is_destroyed_in_flight() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fake = Fake::start(&ca, {
+        let (entered, release) = (entered.clone(), release.clone());
+        move |_| {
+            entered.notify_one();
+            Reply::Wait(
+                release.clone(),
+                Box::new(Reply::Raw(200, vec![], b"code 4271".to_vec())),
+            )
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    import(&custodian, &creator, &p, b"4271", env.now()).await;
+    let placeholder = "placeholder-for-the-cell-test";
+    let content = rtk_custodian::sidecar::HttpUse {
+        origin: fake.origin.clone(),
+        method: "GET".into(),
+        path: "/resource".into(),
+        headers: vec![("authorization".into(), placeholder.into())],
+        body: vec![],
+        placeholder: placeholder.into(),
+    }
+    .encode()
+    .unwrap();
+    let request = |cell: &Cell| {
+        let mut call = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &content_params(&content, &[]),
+            effect(),
+            Some(&content),
+            env.now(),
+        );
+        call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
+        call
+    };
+    let cell = Cell::register(&custodian, env.now()).await;
+    let running = tokio::spawn({
+        let (custodian, call) = (custodian.clone(), request(&cell));
+        async move { custodian.use_secret(call).await }
+    });
+    // Bounded waits are hang guards only.
+    tokio::time::timeout(std::time::Duration::from_secs(120), entered.notified())
+        .await
+        .expect("the request reaches the destination");
+    custodian.destroy_cell(cell.id).await.unwrap();
+    release.notify_one();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(120), running)
+        .await
+        .expect("the use finishes")
+        .unwrap();
+    assert!(
+        matches!(
+            answer.result,
+            UseResult::Refused(Outcome::OutcomeUnknown { .. })
+        ),
+        "{:?}",
+        answer.result
+    );
+    assert!(answer.ledger.unwrap().statement.echo_detected);
+    let fresh = Cell::register(&custodian, env.now()).await;
+    assert_eq!(
+        refusal(&custodian.use_secret(request(&fresh)).await).to_string(),
+        n_try_refusal()
+    );
+    assert_eq!(fake.seen().len(), 1);
+}
+
 /// SEC-14.3-CREDENTIAL-PROXY: both wire formats, actual provider usage settlement and
 /// an output cap smaller than the agent requested. The fake checks the placed credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
