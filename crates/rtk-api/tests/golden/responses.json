@@ -714,7 +714,8 @@
         "required_capabilities": [
           "template.team"
         ],
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "label_text": ""
       },
       "status": "completed"
     },
@@ -8387,7 +8388,8 @@
         "required_capabilities": [
           "template.team"
         ],
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "label_text": ""
       },
       "status": "completed"
     },
@@ -8405,7 +8407,8 @@
         "required_capabilities": [
           "template.team"
         ],
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "label_text": ""
       },
       "status": "completed"
     },
@@ -8423,7 +8426,8 @@
         "required_capabilities": [
           "template.team"
         ],
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "label_text": ""
       },
       "status": "completed"
     },
@@ -8475,7 +8479,8 @@
             "required_capabilities": [
               "template.team"
             ],
-            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "label_text": ""
           }
         ],
         "next_cursor": "page-2"
@@ -8518,7 +8523,8 @@
         "required_capabilities": [
           "template.team"
         ],
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "label_text": ""
       },
       "status": "completed"
     },
@@ -8614,7 +8620,8 @@
         "required_capabilities": [
           "template.team"
         ],
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "label_text": ""
       },
       "status": "completed"
     },
@@ -8725,7 +8732,8 @@
           "required_capabilities": [
             "template.team"
           ],
-          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "label_text": ""
         }
       },
       "status": "completed"
@@ -8853,5 +8861,95 @@
       "status": "completed"
     },
     "schema": "cli.json.webhook.verify/2"
+  },
+  "admission.reattest": {
+    "operation": "admission.reattest",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.admission.reattest/1"
+  },
+  "disclosure.detail": {
+    "operation": "disclosure.detail",
+    "reply": {
+      "result": {
+        "detail": "B1JlZHVjZWQ="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.disclosure.detail/1"
+  },
+  "egress.acknowledge": {
+    "operation": "egress.acknowledge",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.acknowledge/1"
+  },
+  "egress.prepare_join": {
+    "operation": "egress.prepare_join",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.prepare_join/1"
+  },
+  "egress.publish": {
+    "operation": "egress.publish",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.publish/1"
+  },
+  "egress.refresh": {
+    "operation": "egress.refresh",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.refresh/1"
+  },
+  "space.inventory": {
+    "operation": "space.inventory",
+    "reply": {
+      "result": {
+        "declarations": [],
+        "declared_destinations": "No member declaration in this fixture.",
+        "egress_changes": [],
+        "egress_declarations": [],
+        "exported_objects": "No disclosures in this fixture.",
+        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
+        "operator_statements": [],
+        "reductions": [],
+        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.inventory/1"
+  },
+  "space.labels.set": {
+    "operation": "space.labels.set",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.labels.set/1"
   }
 }

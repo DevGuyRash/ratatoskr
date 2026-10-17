@@ -238,6 +238,9 @@ impl OperationSpec {
                     F::DecryptFailed,
                 ]);
             }
+            SpaceInventory | DisclosureDetail | Evidence | Explain => {
+                result.extend([F::SignatureInvalid, F::DecryptFailed])
+            }
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
             HandleResolve => result.push(F::HandleRetired),
             _ => {}
@@ -557,6 +560,14 @@ pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError
 // Each line is one user-facing operation, including commands that remain build-gated.
 // Adding a row updates dispatch, typed client bindings and both generated documents.
 catalogue! {
+    SpaceInventory: "space.inventory", 1, SpaceRequest => SpaceInventoryResult, Read, false, "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.";
+    SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
+    EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
+    EgressPublish: "egress.publish", 1, EgressPublishRequest => Committed, Write, false, "Sign and sequence the local member's complete plaintext declaration before using new destinations.";
+    EgressRefresh: "egress.refresh", 1, SpaceRequest => Committed, Write, false, "Refresh the member declaration at the current time and policy generation.";
+    EgressAcknowledge: "egress.acknowledge", 1, SpaceRequest => ProposalView, Identity, false, "Prepare the exact sequenced destination growth for a separated confirmation.";
+    AdmissionReattest: "admission.reattest", 1, AdmissionReattestRequest => Committed, Identity, false, "Record an inviter's signed out-of-band re-attestation; historical ranges remain immutable.";
+    DisclosureDetail: "disclosure.detail", 1, DisclosureDetailRequest => DisclosureDetailResult, Read, false, "Read authorized sink detail while its per-entry data key remains live.";
     ConfigGet: "config.get", 1, Empty => ConfigResult, Read, false, "Read the persisted handle-only daemon configuration as canonical TOML.";
     ConfigSet: "config.set", 1, ConfigDocument => ConfigResult, Identity, false, "Validate and atomically replace handle-only daemon configuration; changed process settings require restart.";
     Evidence: "evidence", 3, Empty => EvidenceResult, Read, false, "Read the exact build and configuration evidence manifest, including uncovered combinations.";

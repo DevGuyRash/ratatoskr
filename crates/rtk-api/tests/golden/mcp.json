@@ -1,5 +1,449 @@
 [
   {
+    "name": "space_inventory",
+    "description": "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.",
+    "inputSchema": {
+      "$defs": {
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.inventory/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "space_labels_set",
+    "description": "Sequence admission and approved-destination policy before it affects labels or admissions.",
+    "inputSchema": {
+      "$defs": {
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "LabelPolicyRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "if_generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "policy": {
+              "$ref": "#/$defs/Rce"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "if_generation",
+            "policy"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.labels.set/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "if_generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "policy": {
+          "$ref": "#/$defs/Rce"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "if_generation",
+        "policy"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "egress_prepare_join",
+    "description": "Prepare the member declaration carried by a signed join offer, before approved-destination admission.",
+    "inputSchema": {
+      "$defs": {
+        "EgressPublishRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "declaration": {
+              "$ref": "#/$defs/Rce"
+            },
+            "org_attestation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "declaration"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.egress.prepare_join/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "declaration": {
+          "$ref": "#/$defs/Rce"
+        },
+        "org_attestation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "declaration"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "egress_publish",
+    "description": "Sign and sequence the local member's complete plaintext declaration before using new destinations.",
+    "inputSchema": {
+      "$defs": {
+        "EgressPublishRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "declaration": {
+              "$ref": "#/$defs/Rce"
+            },
+            "org_attestation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "declaration"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.egress.publish/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "declaration": {
+          "$ref": "#/$defs/Rce"
+        },
+        "org_attestation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "declaration"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "egress_refresh",
+    "description": "Refresh the member declaration at the current time and policy generation.",
+    "inputSchema": {
+      "$defs": {
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.egress.refresh/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "egress_acknowledge",
+    "description": "Prepare the exact sequenced destination growth for a separated confirmation.",
+    "inputSchema": {
+      "$defs": {
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.egress.acknowledge/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "admission_reattest",
+    "description": "Record an inviter's signed out-of-band re-attestation; historical ranges remain immutable.",
+    "inputSchema": {
+      "$defs": {
+        "AdmissionReattestRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "device": {
+              "$ref": "#/$defs/DeviceId"
+            },
+            "out_of_band_verified": {
+              "type": "boolean"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "device",
+            "out_of_band_verified"
+          ],
+          "type": "object"
+        },
+        "DeviceId": {
+          "pattern": "^device:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.admission.reattest/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "out_of_band_verified": {
+          "type": "boolean"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "device",
+        "out_of_band_verified"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "disclosure_detail",
+    "description": "Read authorized sink detail while its per-entry data key remains live.",
+    "inputSchema": {
+      "$defs": {
+        "DisclosureDetailRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "ledger": {
+              "$ref": "#/$defs/LedgerId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "ledger"
+          ],
+          "type": "object"
+        },
+        "LedgerId": {
+          "description": "Lowercase hexadecimal text for the protocol's 16-byte LedgerId.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.disclosure.detail/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "ledger": {
+          "$ref": "#/$defs/LedgerId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "ledger"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
     "name": "config_get",
     "description": "Read the persisted handle-only daemon configuration as canonical TOML.",
     "inputSchema": {
