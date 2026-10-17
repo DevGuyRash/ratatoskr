@@ -341,7 +341,9 @@ const NONE: usize = usize::MAX;
 /// pattern's own length (shift-and matching).
 struct Padded {
     /// `256 × words` masks, byte value major. Hexadecimal patterns take either letter case.
-    masks: Vec<u64>,
+    /// The row holding each position's bit spells the component out, so they are as secret as
+    /// the value and zeroized with it (§22.8).
+    masks: Zeroizing<Vec<u64>>,
     /// Mask words: the encoding's public extent.
     words: usize,
     /// The encoding's own length; zero for an absent component or one that encodes to nothing.
@@ -352,7 +354,7 @@ impl Padded {
     /// `encoding` (exactly `extent` bytes, the pattern below `len` and padding above it).
     fn new(encoding: &[u8], len: usize, extent: usize, hex: bool) -> Self {
         let words = extent.div_ceil(64);
-        let mut masks = vec![0u64; 256 * words];
+        let mut masks = Zeroizing::new(vec![0u64; 256 * words]);
         for (at, &byte) in encoding.iter().enumerate().take(extent) {
             let bit = u64::from(at < len) << (at % 64);
             masks[usize::from(byte) * words + at / 64] |= bit;
