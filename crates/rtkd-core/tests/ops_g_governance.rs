@@ -1016,7 +1016,15 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
         .await,
         Outcome::DurablyQueued,
     );
-    until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    // The queued decision reaches requester and inviter through independent async paths.
+    until(async || {
+        for viewer in [&a, &c] {
+            if !matches!(viewer.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted)) {
+                return false;
+            }
+        }
+        true
+    }).await;
     for viewer in [&a, &c] {
         let result = api::completed(
             viewer
