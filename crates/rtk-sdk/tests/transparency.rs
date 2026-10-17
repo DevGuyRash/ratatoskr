@@ -363,6 +363,11 @@ async fn monitoring_retains_the_best_cosigned_prefix_and_does_not_pin_an_unwitne
         .statement;
     let prefix = pki.kt(certificate.clone());
     let broker = pki.kt(certificate);
+    alice
+        .endpoint
+        .expect_kt_entry(prefix.lookup.entry.clone())
+        .await
+        .unwrap();
     let log_key =
         TransparencySigningKey::from_seed("sdk-kt-log", NoteRole::Log, &[101; 32]).unwrap();
     let uncosigned = CheckpointNote::sign(broker.checkpoint.head().clone(), &log_key).unwrap();
