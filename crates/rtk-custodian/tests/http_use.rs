@@ -29,6 +29,10 @@ struct Acme {
     oversize: bool,
     hangup: bool,
     delay_ms: u64,
+    /// While set, orders meet in flight: the first one's answer waits on it until the next
+    /// order arrives, which releases it.
+    meet: Option<Arc<tokio::sync::Notify>>,
+    meeting: bool,
     orders: u64,
     twin_scope: Option<String>,
     omit_subject: bool,
@@ -97,7 +101,15 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
                 .echo
                 .clone()
                 .unwrap_or_else(|| format!("ord-{}", s.orders));
-            Reply::Json(201, json!({"outcome": "created", "id": id}))
+            let reply = Reply::Json(201, json!({"outcome": "created", "id": id}));
+            if let Some(meet) = s.meet.clone() {
+                s.meeting = !s.meeting;
+                if s.meeting {
+                    return Reply::Wait(meet, Box::new(reply));
+                }
+                meet.notify_one();
+            }
+            reply
         } else if let Some(prefix) = seen.path.strip_prefix("/v1/keys/verify-prefix/") {
             Reply::Json(200, json!({"match": key.starts_with(prefix)}))
         } else {
@@ -1119,28 +1131,21 @@ async fn uses_of_different_handles_run_in_parallel_and_one_slice_never_over_decr
             world.env.now(),
         )
     };
-    // The destination answers after one second. Commits are serialized by design, so the
-    // baseline is one use alone, storage cost included: two uses of different handles in
-    // parallel take about one destination delay more than their commits, and run one after the
-    // other they would take two.
-    let delay = Duration::from_millis(1000);
-    world.acme.lock().unwrap().delay_ms = delay.as_millis() as u64;
-    let started = Instant::now();
-    done(&world.custodian.use_secret(call(&second)).await);
-    let alone = started.elapsed();
-    let started = Instant::now();
-    let (a, b) = tokio::join!(
-        world.custodian.use_secret(call(&first)),
-        world.custodian.use_secret(call(&second))
-    );
-    let elapsed = started.elapsed();
+    // Uses of different handles are in flight at the destination together: the first order's
+    // answer waits there until the second order arrives. Run one after the other, neither would
+    // ever be answered; the bounded wait only guards against that hang.
+    world.acme.lock().unwrap().meet = Some(Arc::new(tokio::sync::Notify::new()));
+    let (a, b) = tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(
+            world.custodian.use_secret(call(&first)),
+            world.custodian.use_secret(call(&second))
+        )
+    })
+    .await
+    .expect("uses of different handles ran one after the other");
     done(&a);
     done(&b);
-    assert!(
-        elapsed < alone * 2 - delay / 2,
-        "uses of different handles ran one after the other: {elapsed:?} against {alone:?} alone"
-    );
-    world.acme.lock().unwrap().delay_ms = 0;
+    world.acme.lock().unwrap().meet = None;
 
     // Four uses left on the first slice; twelve contend for them.
     let calls: Vec<UseCall> = (0..12).map(|_| call(&first)).collect();
@@ -1159,7 +1164,7 @@ async fn uses_of_different_handles_run_in_parallel_and_one_slice_never_over_decr
         }
     }
     assert_eq!((performed, exhausted), (4, 8));
-    assert_eq!(world.orders_sent(), 3 + 4);
+    assert_eq!(world.orders_sent(), 2 + 4);
 }
 
 /// SEC-7.11-SCRUB, SEC-7.11-REVOKE-BURN (advice): the value echoed raw, base64, hex or
@@ -2914,32 +2919,35 @@ async fn destroying_a_cell_after_commit_does_not_block_reopen() {
         )
     };
 
+    // The pause after the commit holds the use before its emission while the cell is destroyed:
+    // long enough for the destruction to begin first even under load. The bounded waits below
+    // are hang guards only.
     rtk_env::failpoints::set(
         "custodian.release.after_commit",
-        rtk_env::failpoints::Action::Sleep(500),
+        rtk_env::failpoints::Action::Sleep(3000),
     );
     let service = custodian.clone();
     let call = make();
     let running = tokio::spawn(async move { service.use_secret(call).await });
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+    tokio::time::timeout(Duration::from_secs(120), entered.notified())
         .await
         .expect("charged use reaches the destination");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             if custodian.explain(policy.handle).await.unwrap().spent_bits >= 1.0 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("the release commits");
     assert!(!running.is_finished(), "destroy before emission finishes");
     custodian.destroy_cell(cell.id).await.unwrap();
     clock.advance(rtk_types::DurationMs::from_secs(1));
-    let answer = tokio::time::timeout(Duration::from_secs(5), running)
+    let answer = tokio::time::timeout(Duration::from_secs(120), running)
         .await
-        .unwrap()
+        .expect("the use finishes")
         .unwrap();
     rtk_env::failpoints::remove("custodian.release.after_commit");
     assert_eq!(

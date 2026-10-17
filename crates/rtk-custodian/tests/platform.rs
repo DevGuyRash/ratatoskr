@@ -812,8 +812,11 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                     "revoking the socket credential closes it"
                 );
             } else {
+                // A long heartbeat interval: the bridge sends one heartbeat at once, and the
+                // gateway asks for the next when it wants it (op 1), so no heartbeat waits on
+                // the wall clock.
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                    json!({"op":10,"d":{"heartbeat_interval":100}})
+                    json!({"op":10,"d":{"heartbeat_interval":120000}})
                         .to_string()
                         .into(),
                 ))
@@ -843,6 +846,11 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 .unwrap();
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"message-1","content":"hello"}}).to_string().into())).await.unwrap();
                 delivered.notified().await;
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"op":1,"d":null}).to_string().into(),
+                ))
+                .await
+                .unwrap();
                 let next = ws.next().await.unwrap().unwrap();
                 let next: serde_json::Value = serde_json::from_slice(&next.into_data()).unwrap();
                 assert_eq!(next["op"], 1);
@@ -1012,11 +1020,12 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 .await;
             assert!(matches!(answer.result, UseResult::Refused(_)));
         };
-        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        // A hang guard only: the quiet Slack poll alone waits out its fifteen seconds.
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
             tokio::join!(server, client);
         })
         .await
-        .unwrap();
+        .expect("the socket sessions finish");
         gate.close().await;
     }
 }
