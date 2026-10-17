@@ -1751,3 +1751,41 @@ async fn hold_before_automatic_expiry(env: Env) {
     client.close().await;
     broker.stop().await;
 }
+
+#[tokio::test]
+async fn retention_ticks_do_not_extend_an_unwatched_actors_idle_deadline() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    send_text(&mut owner, space, 0, b"no retention deadline").await;
+    owner.close().await;
+    let https = Https::new(broker.addr, &env.ca);
+    // Advance one tick at a time with a real I/O barrier: a single 301-second jump would
+    // make both old timers ready and could conceal the idle-timer reset regression.
+    rtk_testkit::with_paused_time(async {
+        for _ in 0..302 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+    })
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while broker.running.tasks() > baseline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unwatched actor and fanout must release their tasks");
+    // Reloading still serves the retained log after the actor and its lease were released.
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let sent = send_text(&mut owner, space, 0, b"after idle stop").await;
+    assert!(sent.annotation.statement.generation > rtk_types::Generation(1));
+    owner.close().await;
+    broker.stop().await;
+}

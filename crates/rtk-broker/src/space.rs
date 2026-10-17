@@ -311,6 +311,7 @@ where
     let period = std::time::Duration::from_secs(1);
     let mut retention = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_request = tokio::time::Instant::now();
     loop {
         let idle = if actor.exists() { IDLE } else { PHANTOM_IDLE };
         let command = match pending.take() {
@@ -318,10 +319,13 @@ where
             None => tokio::select! {
                 command = rx.recv() => command,
                 _ = retention.tick(), if actor.exists() => Some(Command::RetentionTick),
-                () = tokio::time::sleep(idle), if actor.idle() => None,
+                () = tokio::time::sleep_until(last_request + idle), if actor.idle() => None,
             },
         };
         let Some(command) = command else { break };
+        if !matches!(command, Command::RetentionTick) {
+            last_request = tokio::time::Instant::now();
+        }
         // Group concurrent handoffs under one fence and one durable primary commit.
         // A non-delivery command is an ordering barrier, especially a burn.
         if let Command::Deliver {
@@ -552,6 +556,8 @@ struct Actor<P, J> {
     deposed: bool,
     /// The burns decided here, which no queued frame of a burned item gets past.
     burns: Arc<crate::hub::Burns>,
+    retention_next: Option<Timestamp>,
+    retention_policy: Option<(Generation, rtk_types::RetentionClass)>,
 }
 
 impl<P, J> Actor<P, J>
@@ -624,6 +630,8 @@ where
             cycles: WakeCycleDetector::default(),
             deposed: false,
             burns: Arc::default(),
+            retention_next: Some(Timestamp::from_millis(0)),
+            retention_policy: None,
             shared,
         };
         if actor.exists() && actor.shared.journals.mode() != crate::journal::ServingMode::FailClosed
@@ -652,6 +660,7 @@ where
     /// Repair the space's authority scope and reload what derives from it: the policy, the
     /// space state and roster, the notices of what was applied, and the directory entry.
     async fn refresh(&mut self) -> BrokerResult<()> {
+        self.retention_next = Some(self.now());
         let shared = self.shared.clone();
         let scope = Scope::Space(self.space);
         shared.journals.repair(scope).await?;
@@ -1339,6 +1348,7 @@ where
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
         let now = self.now();
+        self.schedule_retention(&header, now)?;
         let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
@@ -2584,6 +2594,10 @@ where
             )
             .await?;
         self.policy = policy;
+        if let Some(retention) = retention {
+            self.retention_policy = Some((self.policy.generation, retention));
+            self.retention_next = Some(now);
+        }
         self.state.policy_generation = self.policy.generation;
         shared.directory.set(
             rtk_proto::CardSubject::Space(self.space),

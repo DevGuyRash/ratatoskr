@@ -10,6 +10,39 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    fn retention_envelope(&self, header: &rtk_proto::PublicHeader) -> BrokerResult<Envelope> {
+        Ok(match self.retention_policy {
+            Some((generation, retention)) => Envelope {
+                retention: rtk_retention::policy::live_retention(retention, header.retention_class)
+                    .map_err(|e| BrokerError::from_outcome(&e))?,
+                generation,
+            },
+            None => Envelope {
+                retention: header.retention_class,
+                generation: header.policy_generation,
+            },
+        })
+    }
+
+    pub(super) fn schedule_retention(
+        &mut self,
+        header: &rtk_proto::PublicHeader,
+        sequenced_at: Timestamp,
+    ) -> BrokerResult<()> {
+        if let Some(at) = rtk_retention::policy::next_deadline(
+            &self.retention_envelope(header)?,
+            &header.burn_class,
+            sequenced_at,
+            None,
+            None,
+        )
+        .map_err(|e| BrokerError::from_outcome(&e))?
+        {
+            self.retention_next = Some(self.retention_next.map_or(at, |old| old.min(at)));
+        }
+        Ok(())
+    }
+
     /// A handoff checks only its requested rows; maintenance visits the full retained log.
     /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
     pub(super) async fn expire_content(
@@ -21,12 +54,17 @@ where
         }
         let shared = self.shared.clone();
         let now = self.now();
-        let current = shared
+        let full_scan = targets.is_none();
+        if full_scan && self.retention_next.is_none_or(|at| at > now) {
+            return Ok(());
+        }
+        self.retention_policy = shared
             .journals
             .authority_state(Scope::Space(self.space), crate::retention_policy::key())
             .await?
             .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
             .transpose()?;
+        let mut next_deadline = None;
 
         let mut from = Seq(1);
         let mut requested = targets.map(BTreeSet::into_iter);
@@ -74,20 +112,7 @@ where
                     seq: item.seq,
                     header_digest: message.header.digest()?,
                 };
-                let envelope = match current {
-                    Some((generation, retention)) => Envelope {
-                        retention: rtk_retention::policy::live_retention(
-                            retention,
-                            header.retention_class,
-                        )
-                        .map_err(|e| BrokerError::from_outcome(&e))?,
-                        generation,
-                    },
-                    None => Envelope {
-                        retention: header.retention_class,
-                        generation: header.policy_generation,
-                    },
-                };
+                let envelope = self.retention_envelope(header)?;
                 let mut copy = RecipientCopy::new(
                     target,
                     self.roster
@@ -110,7 +135,21 @@ where
                         sequenced_at: record.accepted_at(),
                         fired_at: now,
                     },
-                    _ => continue,
+                    _ => {
+                        if let Some(at) = rtk_retention::policy::next_deadline(
+                            &envelope,
+                            &header.burn_class,
+                            record.accepted_at(),
+                            None,
+                            None,
+                        )
+                        .map_err(|e| BrokerError::from_outcome(&e))?
+                        {
+                            next_deadline =
+                                Some(next_deadline.map_or(at, |old: Timestamp| old.min(at)));
+                        }
+                        continue;
+                    }
                 };
                 let lease = self.writable().await?;
                 let tombstone = Signed::sign(
@@ -166,6 +205,9 @@ where
                     .await?;
                 self.burns.burn(item.seq);
             }
+        }
+        if full_scan {
+            self.retention_next = next_deadline;
         }
         self.publish_notices().await
     }
