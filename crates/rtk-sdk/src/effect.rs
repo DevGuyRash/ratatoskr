@@ -891,6 +891,18 @@ impl EffectRunner {
         request: RequestId,
         system: &S,
     ) -> Result<EffectOutcome> {
+        // The runner composes a generic adapter's crypto/storage futures. Keep that large
+        // state off each caller's poll stack instead of requiring a larger runtime stack.
+        Box::pin(self.execute(client, space, request, system)).await
+    }
+
+    async fn execute<S: ExternalSystem>(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+        system: &S,
+    ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
         if self.endpoint.broker_regressed() {
             return Err(SdkError::Outcome(Outcome::BrokerRecordRegressed));
