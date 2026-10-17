@@ -150,6 +150,19 @@ where
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
         .await
         .unwrap();
+    let authorized = member
+        .endpoint
+        .publish_authority(
+            sealed,
+            member.principal,
+            rtk_sdk::AuthorityRules {
+                host_exports: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(authorized, WAIT).await.unwrap();
     let declaration = member
         .endpoint
         .publish_gateway_inventory(sealed, vec![host_destination], host_parties.clone())
