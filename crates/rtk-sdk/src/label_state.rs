@@ -549,17 +549,26 @@ pub(crate) fn record_event(ctx: &Ctx<'_>, space: SpaceId, event: &EvidenceEvent)
 }
 pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInventories> {
     let record = space::load(ctx.tx, space)?;
-    let snapshot = with_mls_read(
-        ctx,
-        |p, v| Ok(rtk_mls::Group::from_space(space).info(p, v)?),
-    )?;
-    let input = inputs(
-        ctx,
-        space,
-        &record.policy,
-        &snapshot.members,
-        snapshot.epoch,
-    )?;
+    let snapshot = with_mls_read(ctx, |p, v| {
+        match rtk_mls::Group::from_space(space).info(p, v) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(rtk_mls::Error::GroupNotFound)
+                if matches!(
+                    record.state,
+                    crate::SpaceState::Removed | crate::SpaceState::Rejoining
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    })?;
+    // Safe rejoin deliberately erases the old MLS group. Keep its immutable history readable
+    // without presenting the erased roster as current membership or swallowing storage faults.
+    let (epoch, members) = snapshot
+        .map(|snapshot| (snapshot.epoch, snapshot.members))
+        .unwrap_or_else(|| (0, Vec::new()));
+    let input = inputs(ctx, space, &record.policy, &members, epoch)?;
     let declarations = crate::egress::declarations(ctx, space)?;
     let generations = input
         .roster
@@ -596,10 +605,7 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         operator_statements: input.operator.statements.clone(),
         declarations: signed_declarations,
         egress_changes,
-        roster: CryptographicMembershipInventory::new(
-            rtk_labels::Epoch(snapshot.epoch),
-            input.roster,
-        ),
+        roster: CryptographicMembershipInventory::new(rtk_labels::Epoch(epoch), input.roster),
         plaintext,
         history,
         exported: ledger.exported_objects(ctx.now),
