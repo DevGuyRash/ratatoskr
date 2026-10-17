@@ -259,6 +259,24 @@ fn daemon_status_names_what_the_broker_client_holds() {
             false,
         ),
         (json!({"kind":"queue","outcome":"failed"}), false),
+        (
+            json!({"kind":"session","step":"start","outcome":"failed"}),
+            true,
+        ),
+        (
+            json!({"kind":"session","step":"resume","outcome":"failed"}),
+            true,
+        ),
+        (
+            json!({"kind":"session","step":"reports","outcome":"failed"}),
+            true,
+        ),
+        (json!({"kind":"session","outcome":"failed"}), false),
+        (
+            json!({"kind":"session","step":"flush","outcome":"failed"}),
+            false,
+        ),
+        (json!({"kind":"session","step":"start"}), false),
     ];
     for (held, valid) in forms {
         let mut response = corpus["daemon.status"].clone();

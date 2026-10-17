@@ -195,9 +195,10 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         if endpoint.sequencer().await.is_ok() {
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
-        // A broker client that stopped at an item it could not handle, a delivery it could not
-        // apply or a queued message it could not prepare, is the operator's to see (PRD P8,
-        // §21.3): the retry is bounded, and the bound ends in this report, not in silence.
+        // A broker client that stopped at something it could not handle, a delivery it could not
+        // apply, a queued message it could not prepare or a step of its session it could not take,
+        // is the operator's to see (PRD P8, §21.3): the retry is bounded, and the bound ends in
+        // this report, not in silence.
         held = match endpoint.broker_status().await {
             Some(rtk_sdk::ClientStatus::DeliveryHeld {
                 space,
@@ -217,6 +218,16 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 entry: entry.map(|entry| rtk_api::dto::OutboxId(entry.0)),
                 outcome,
             }),
+            Some(rtk_sdk::ClientStatus::SessionHeld { step, outcome }) => {
+                Some(rtk_api::dto::Held::Session {
+                    step: match step {
+                        rtk_sdk::SessionStep::Start => rtk_api::dto::SessionStep::Start,
+                        rtk_sdk::SessionStep::Resume => rtk_api::dto::SessionStep::Resume,
+                        rtk_sdk::SessionStep::Reports => rtk_api::dto::SessionStep::Reports,
+                    },
+                    outcome,
+                })
+            }
             _ => None,
         };
     }

@@ -75,7 +75,7 @@ pub struct DaemonStatus {
 /// storage or runtime in every one of the client's bounded attempts (§10.1), or its MLS state or
 /// a record it stored is corrupt, so the client stopped reconnecting. A failure to handle an
 /// item is never silent (P8, §21.3: no message is lost silently). Nothing is denied, failed or
-/// skipped, and a broker client started again resumes and tries the item again.
+/// skipped, and a broker client started again resumes and tries again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Held {
@@ -108,6 +108,28 @@ pub enum Held {
         #[schemars(with = "Via<Outcome>")]
         outcome: Outcome,
     },
+    /// A step of the broker session the endpoint could not take. Nothing is lost: the receipts
+    /// and denials queued for the broker, the queued messages and the cursors are as they were,
+    /// and everything goes on when the client is started again and the endpoint can take the step.
+    Session {
+        /// The step that failed.
+        step: SessionStep,
+        /// The typed outcome of the last failed attempt.
+        #[schemars(with = "Via<Outcome>")]
+        outcome: Outcome,
+    },
+}
+
+/// A step of a broker session that only the endpoint's own storage or runtime can fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionStep {
+    /// Opening the session: reading the identity and the spaces.
+    Start,
+    /// Resuming the spaces: reading their cursors.
+    Resume,
+    /// Reporting the receipts and typed denials queued for the broker.
+    Reports,
 }
 
 /// Inspect a registered, capability-identified space template.

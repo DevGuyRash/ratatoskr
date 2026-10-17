@@ -3477,7 +3477,7 @@
         "type": "string"
       },
       "Held": {
-        "description": "What the endpoint's broker client stopped at. Handling it failed in the endpoint's own\nstorage or runtime in every one of the client's bounded attempts (§10.1), or its MLS state or\na record it stored is corrupt, so the client stopped reconnecting. A failure to handle an\nitem is never silent (P8, §21.3: no message is lost silently). Nothing is denied, failed or\nskipped, and a broker client started again resumes and tries the item again.",
+        "description": "What the endpoint's broker client stopped at. Handling it failed in the endpoint's own\nstorage or runtime in every one of the client's bounded attempts (§10.1), or its MLS state or\na record it stored is corrupt, so the client stopped reconnecting. A failure to handle an\nitem is never silent (P8, §21.3: no message is lost silently). Nothing is denied, failed or\nskipped, and a broker client started again resumes and tries again.",
         "oneOf": [
           {
             "description": "A sequenced item the endpoint could not apply. The cursor stays before it: neither it nor\nanything after it in the space is applied, and a mandatory control such as an andon is\nnever skipped.",
@@ -3542,6 +3542,29 @@
             },
             "required": [
               "kind",
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A step of the broker session the endpoint could not take. Nothing is lost: the receipts\nand denials queued for the broker, the queued messages and the cursors are as they were,\nand everything goes on when the client is started again and the endpoint can take the step.",
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome",
+                "description": "The typed outcome of the last failed attempt."
+              },
+              "step": {
+                "$ref": "#/components/schemas/SessionStep",
+                "description": "The step that failed."
+              }
+            },
+            "required": [
+              "kind",
+              "step",
               "outcome"
             ],
             "type": "object"
@@ -13700,6 +13723,26 @@
         "maximum": 18446744073709551615,
         "minimum": 0,
         "type": "integer"
+      },
+      "SessionStep": {
+        "description": "A step of a broker session that only the endpoint's own storage or runtime can fail.",
+        "oneOf": [
+          {
+            "const": "start",
+            "description": "Opening the session: reading the identity and the spaces.",
+            "type": "string"
+          },
+          {
+            "const": "resume",
+            "description": "Resuming the spaces: reading their cursors.",
+            "type": "string"
+          },
+          {
+            "const": "reports",
+            "description": "Reporting the receipts and typed denials queued for the broker.",
+            "type": "string"
+          }
+        ]
       },
       "ShortenerInput": {
         "additionalProperties": false,

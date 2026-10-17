@@ -721,3 +721,60 @@ async fn daemon_status_reports_the_message_its_broker_client_cannot_prepare() {
     drop((alice, bob));
     fixture.close().await;
 }
+
+/// A record queued for the broker that no longer decodes in the endpoint database of a daemon (a
+/// medium that returns the wrong bytes), which no retry mends.
+fn corrupt_queued_reports(state: &std::path::Path) {
+    rtk_store::EndpointStore::open(state.join("endpoint.db"))
+        .expect("the endpoint database")
+        .with_txn(|tx| {
+            tx.execute_batch(
+                "INSERT INTO sdk_records(kind, key, value) VALUES ('receipt-out', x'00', x'ffff')",
+            )
+            .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
+        })
+        .expect("corrupt the queued reports");
+}
+
+/// The steps of the session itself are bounded too (§10.1): the broker client of an endpoint that
+/// cannot take one, here reading the receipts and denials it owes the broker, stops, and the
+/// daemon status says which step and why, only for the member that holds it. Nothing is lost: what
+/// the endpoint owes the broker stays queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_status_reports_the_session_step_its_broker_client_cannot_take() {
+    let fixture = governance::Fixture::new().await;
+    let (alice, bob) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let a = Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let b = Api::start(fixture.dirs[1].path(), bob.clone()).await;
+    assert_eq!(held(&a).await, None);
+    assert_eq!(held(&b).await, None);
+
+    // One of the reports Bob's endpoint owes the broker stops decoding, and the client reads them
+    // all together.
+    corrupt_queued_reports(fixture.dirs[1].path());
+
+    let reported = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            if let Some(reported) = held(&b).await {
+                break reported;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the daemon status reports the held step");
+    assert_eq!(
+        reported,
+        Held::Session {
+            step: SessionStep::Reports,
+            outcome: Outcome::Failed,
+        }
+    );
+    // It stays reported, and only Bob's status carries it.
+    assert_eq!(held(&b).await, Some(reported));
+    assert_eq!(held(&a).await, None);
+    a.close().await;
+    b.close().await;
+    drop((alice, bob));
+    fixture.close().await;
+}
