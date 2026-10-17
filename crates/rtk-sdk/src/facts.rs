@@ -686,17 +686,20 @@ pub(crate) fn verify_tombstone_with(
         Some(held) => Some(held.sender),
         None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
     };
-    let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
     // Explicit/time authorizations do not carry a policy generation. Keep only a reference
     // to the authenticated history used at first verification; later holds cannot invalidate
     // an already committed burn (PRD §8.3, §8.6).
     let proof_digest = rtk_proto::tagged_digest("ratatoskr.sdk.burn-policy-generation", tombstone)?;
+    let verified_generation: Option<rtk_types::Generation> =
+        ctx.tx.get("burn-policy-generation", &proof_digest)?;
+    let roster = if verified_generation.is_some() {
+        historical_burn_roster(ctx.tx, statement)?
+    } else {
+        crate::dispatch::roster(ctx.tx, ctx.now)?
+    };
     let generation = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::Ceiling { policy_generation } => policy_generation,
-        _ => ctx
-            .tx
-            .get("burn-policy-generation", &proof_digest)?
-            .unwrap_or(record.policy.generation),
+        _ => verified_generation.unwrap_or(record.policy.generation),
     };
     let mut envelope = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::Ceiling { .. } => {
@@ -741,6 +744,13 @@ pub(crate) fn verify_tombstone_with(
             .filter(|principal| record.policy.holds(**principal, "burn"))
             .copied(),
     );
+    if verified_generation.is_some()
+        && let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
+        && let Some(requester) = roster.get(&request.statement.requester)
+    {
+        // The exact proof was already authorized, before any later rights withdrawal.
+        burners.insert(requester.principal);
+    }
     let context = rtk_retention::integrity::BurnVerification {
         broker_key: &ctx.inner.trust.broker,
         devices: &roster,
@@ -763,6 +773,55 @@ pub(crate) fn verify_tombstone_with(
         &envelope.generation,
     )?;
     Ok(Some(verified))
+}
+
+/// Re-resolve public signer keys from authenticated identity history only for an exact proof
+/// already verified in this trusted store (PRD §8.6). New proofs still need active devices.
+fn historical_burn_roster(
+    tx: &Tx<'_>,
+    tombstone: &Tombstone,
+) -> Result<rtk_retention::integrity::DeviceRoster> {
+    let sender = tombstone.signed_header.statement.sender_device;
+    let request = match &tombstone.burn_authorization {
+        rtk_proto::BurnAuthorization::Explicit(request) => Some(request),
+        _ => None,
+    };
+    let mut needed = BTreeSet::from([sender]);
+    if let Some(request) = request {
+        needed.insert(request.statement.requester);
+    }
+    let mut roster = rtk_retention::integrity::DeviceRoster::new();
+    for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        for entry in &facts.chain {
+            let certificate = &entry.certificate.statement;
+            if !needed.contains(&certificate.device)
+                || (certificate.device == sender
+                    && tombstone
+                        .signed_header
+                        .verify(&certificate.device_key)
+                        .is_err())
+                || request.is_some_and(|request| {
+                    request.statement.requester == certificate.device
+                        && request.verify(&certificate.device_key).is_err()
+                })
+            {
+                continue;
+            }
+            roster.insert(
+                certificate.device,
+                rtk_retention::integrity::DeviceAuthority {
+                    principal: facts.principal(),
+                    key: certificate.device_key,
+                },
+            );
+        }
+    }
+    if roster.len() != needed.len() {
+        return Err(
+            rtk_retention::Error::Unverifiable("historical burn signer unavailable").into(),
+        );
+    }
+    Ok(roster)
 }
 
 fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
