@@ -61,7 +61,24 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
                     &org,
                 )
             });
-        result.push(SequencedDeclaration::verify(signed, &key, seq, local).map_err(error)?);
+        // Cache only verified statements, keyed by every authenticated assurance input.
+        // Posture expiration changes `local`, so cached assurance cannot outlive its evidence.
+        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(seq, &signed, &key, &attestation,
+            local.as_ref().map(|(_, _, class, managed, org)| (*class, *managed, **org))))?);
+        let cache_key = (space, d.device);
+        let cached = ctx.inner.verified_egress.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key).filter(|(seen, _)| *seen == digest).map(|(_, value)| value.clone());
+        let verified = match cached {
+            Some(value) => value,
+            None => {
+                let value = SequencedDeclaration::verify(signed, &key, seq, local).map_err(error)?;
+                let mut cache = ctx.inner.verified_egress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache.len() >= 4096 { cache.clear(); }
+                cache.insert(cache_key, (digest, value.clone()));
+                value
+            }
+        };
+        result.push(verified);
     }
     Ok(result)
 }

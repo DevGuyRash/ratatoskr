@@ -812,20 +812,40 @@ struct HostSinkProbe {
 }
 impl ExternalSystem for HostSinkProbe {
     fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
-        rtk_sdk::ExternalDeclaration { durable_external_keys: false, external_lookup: false,
-            external_retention: DurationMs::ZERO, duplicate_tolerant: false }
+        rtk_sdk::ExternalDeclaration {
+            durable_external_keys: false,
+            external_lookup: false,
+            external_retention: DurationMs::ZERO,
+            duplicate_tolerant: false,
+        }
     }
-    fn target(&self) -> &str { &self.target }
+    fn target(&self) -> &str {
+        &self.target
+    }
     fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
-        Some(rtk_sdk::Disclosure { object: DisclosedObject::Space, path: DisclosurePath::Webhook,
-            recipient_class: RecipientClass::NamedSink, host_operated: true, expiry: None })
+        Some(rtk_sdk::Disclosure {
+            object: DisclosedObject::Space,
+            path: DisclosurePath::Webhook,
+            recipient_class: RecipientClass::NamedSink,
+            host_operated: true,
+            expiry: None,
+        })
     }
     async fn call(&self, permit: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
         self.calls.lock().unwrap().push(*permit);
-        let response = rtk_sdk::ExternalResponse { status: None, body: vec![] };
-        if self.ambiguous { rtk_sdk::CallResult::Ambiguous(response) } else { rtk_sdk::CallResult::Done(response) }
+        let response = rtk_sdk::ExternalResponse {
+            status: None,
+            body: vec![],
+        };
+        if self.ambiguous {
+            rtk_sdk::CallResult::Ambiguous(response)
+        } else {
+            rtk_sdk::CallResult::Done(response)
+        }
     }
-    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer { rtk_sdk::LookupAnswer::Unknown }
+    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::Unknown
+    }
 }
 async fn host_sink_probe(target: String, unauthorized_retraction: bool) {
     let _serial = SERIAL.lock().await;
@@ -838,55 +858,146 @@ async fn host_sink_probe(target: String, unauthorized_retraction: bool) {
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let space = alice.endpoint.create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
     common::join(&pki, &alice, &a, &bob, space).await;
-    let id = alice.endpoint.publish_authority(space, bob.principal, rtk_sdk::AuthorityRules {
-        host_exports: true, ..Default::default()
-    }).await.unwrap();
+    let id = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            rtk_sdk::AuthorityRules {
+                host_exports: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let seq = a.wait_accepted(id, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async { bob.endpoint.space_info(space).await.unwrap().cursor >= seq }).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
     let info = alice.endpoint.space_info(space).await.unwrap();
-    let capability = alice.endpoint.grant_capability(space, alice.endpoint.device_key(),
-        BTreeSet::from([Right::new(common::NOTIFY_E3).unwrap()]), DurationMs::from_mins(30)).await.unwrap();
-    let (id, request) = alice.endpoint.request(RequestSpec {
-        space, thread: info.main_thread, op: common::NOTIFY_E3.into(), args: rtk_codec::to_vec(&7u32).unwrap(),
-        capability, deadline: pki.now().saturating_add(DurationMs::from_hours(1)), parent: None,
-        audience: Audience::ThreadSubscribers, wake: WakeLevel::Normal, wake_targets: BTreeSet::from([bob.principal]),
-    }).await.unwrap();
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(common::NOTIFY_E3).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, request) = alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread: info.main_thread,
+            op: common::NOTIFY_E3.into(),
+            args: rtk_codec::to_vec(&7u32).unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([bob.principal]),
+        })
+        .await
+        .unwrap();
     let seq = a.wait_accepted(id, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async { bob.endpoint.inbox().await.unwrap().iter().any(|m| m.message.seq == seq) }).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .inbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.message.seq == seq)
+    })
+    .await;
     let runner = EffectRunner::new(bob.endpoint.clone());
-    runner.claim(&b, space, request, Generation(1)).await.unwrap();
-    let system = HostSinkProbe { target, ambiguous: unauthorized_retraction, calls: Mutex::new(vec![]) };
+    runner
+        .claim(&b, space, request, Generation(1))
+        .await
+        .unwrap();
+    let system = HostSinkProbe {
+        target,
+        ambiguous: unauthorized_retraction,
+        calls: Mutex::new(vec![]),
+    };
     let result = runner.run(&b, space, request, &system).await.unwrap();
     assert_eq!(system.calls.lock().unwrap().len(), 1);
     let permit = system.calls.lock().unwrap()[0];
     if unauthorized_retraction {
-        assert!(matches!(result, rtk_sdk::EffectOutcome::OutcomeUnknown { .. }));
+        assert!(matches!(
+            result,
+            rtk_sdk::EffectOutcome::OutcomeUnknown { .. }
+        ));
         let before = bob.endpoint.space_inventories(space).await.unwrap();
         assert_eq!(before.exported.host_readable_disclosures, 1);
-        let record = Signed::sign(rtk_proto::ReconciliationRecord {
-            attempt_id: permit.attempt, effect_id: permit.effect, request_id: request,
-            resolution: rtk_proto::Resolution::ConfirmedNotDone, reconciler: bob.device,
-            time: pki.now(), next_attempt_epoch: Some(1),
-        }, &bob.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap()).unwrap();
+        let record = Signed::sign(
+            rtk_proto::ReconciliationRecord {
+                attempt_id: permit.attempt,
+                effect_id: permit.effect,
+                request_id: request,
+                resolution: rtk_proto::Resolution::ConfirmedNotDone,
+                reconciler: bob.device,
+                time: pki.now(),
+                next_attempt_epoch: Some(1),
+            },
+            &bob.keystore
+                .signing_key(rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let event = rtk_proto::EvidenceEvent::Reconciliation(record);
         let mut entries = broker.evidence_entries(space).await;
         let previous = entries.last().unwrap().head();
-        entries.push(rtk_proto::JournalEntry::after(&previous, previous.generation,
-            event.dedup_key().unwrap(), rtk_codec::to_vec(&event).unwrap()).unwrap());
+        entries.push(
+            rtk_proto::JournalEntry::after(
+                &previous,
+                previous.generation,
+                event.dedup_key().unwrap(),
+                rtk_codec::to_vec(&event).unwrap(),
+            )
+            .unwrap(),
+        );
         let nonce = bob.endpoint.begin_evidence_replay(space).await.unwrap();
         let head = bob.endpoint.replay_evidence(space, entries).await.unwrap();
-        bob.endpoint.finish_evidence_replay(Signed::sign(rtk_sdk::EvidenceHead {
-            space, nonce, head, at: pki.now(), claims: [(request, Generation(1))].into(),
-        }, &pki.broker).unwrap(), None).await.unwrap();
+        bob.endpoint
+            .finish_evidence_replay(
+                Signed::sign(
+                    rtk_sdk::EvidenceHead {
+                        space,
+                        nonce,
+                        head,
+                        at: pki.now(),
+                        claims: [(request, Generation(1))].into(),
+                    },
+                    &pki.broker,
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
         let after = bob.endpoint.space_inventories(space).await.unwrap();
         assert_eq!(after.exported.host_readable_disclosures, 1);
         assert_eq!(after.history.exposures(), before.history.exposures());
     } else {
         assert!(matches!(result, rtk_sdk::EffectOutcome::Done { .. }));
-        let detail = bob.endpoint.disclosure_detail(space, permit.disclosure.unwrap()).await.unwrap();
-        let rtk_labels::ledger::DetailView::Full(detail) = detail else { panic!("sink detail must be retained") };
+        let detail = bob
+            .endpoint
+            .disclosure_detail(space, permit.disclosure.unwrap())
+            .await
+            .unwrap();
+        let rtk_labels::ledger::DetailView::Full(detail) = detail else {
+            panic!("sink detail must be retained")
+        };
         assert_eq!(detail.identity, "https://sink.example");
         assert_eq!(detail.url, system.target);
     }
@@ -914,36 +1025,113 @@ async fn org_managed_admission_conservatively_records_the_enrollment_path() {
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap(); b.connected(WAIT).await.unwrap();
-    let space = alice.endpoint.create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group).await.unwrap();
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
+        .await
+        .unwrap();
     common::join(&pki, &alice, &a, &bob, space).await;
     let view = alice.endpoint.space_inventories(space).await.unwrap();
-    let member = view.roster.members.iter().find(|m| m.certificate.device == bob.device).unwrap();
+    let member = view
+        .roster
+        .members
+        .iter()
+        .find(|m| m.certificate.device == bob.device)
+        .unwrap();
     assert!(member.admission.enrollment_host_operated);
-    assert_ne!(alice.endpoint.space_info(space).await.unwrap().label, rtk_types::ConfidentialityLabel::HostConfidential);
-    assert!(view.history.ranges().last().unwrap().decision.open_paths.iter().any(|p| p.path == Some(rtk_labels::labels::DisclosurePath::FraudulentDevice)));
-    a.close().await; b.close().await;
+    assert_ne!(
+        alice.endpoint.space_info(space).await.unwrap().label,
+        rtk_types::ConfidentialityLabel::HostConfidential
+    );
+    assert!(
+        view.history
+            .ranges()
+            .last()
+            .unwrap()
+            .decision
+            .open_paths
+            .iter()
+            .any(|p| p.path == Some(rtk_labels::labels::DisclosurePath::FraudulentDevice))
+    );
+    a.close().await;
+    b.close().await;
 }
 
 /// PRD §7.5: a member's own SC-1 claim cannot replace an expired org-signed posture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unsigned_custodian_class_cannot_suppress_the_sc3_reduction() {
-    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_800_000_000_000,
+    )));
     let pki = Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 10923, PrincipalKind::Human).await;
-    let space = alice.endpoint.create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo).await.unwrap();
-    let mut posture = alice.endpoint.posture(alice.device).await.unwrap().unwrap().statement;
-    posture.generation = Generation(2); posture.expires = pki.now().saturating_add(DurationMs::from_secs(1));
-    alice.endpoint.record_posture(Signed::sign(posture, &pki.root).unwrap()).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let mut posture = alice
+        .endpoint
+        .posture(alice.device)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    posture.generation = Generation(2);
+    posture.expires = pki.now().saturating_add(DurationMs::from_secs(1));
+    alice
+        .endpoint
+        .record_posture(Signed::sign(posture, &pki.root).unwrap())
+        .await
+        .unwrap();
     let mut custodian = destination("self-declared custodian");
-    custodian.kind = DestinationKind::SecretCustodian { class: rtk_types::CustodianClass::Sc1 };
+    custodian.kind = DestinationKind::SecretCustodian {
+        class: rtk_types::CustodianClass::Sc1,
+    };
     custodian.id = custodian.expected_id().unwrap();
-    let id = alice.endpoint.publish_egress_declaration(declaration(&alice, space, vec![custodian]).await, None).await.unwrap();
+    let id = alice
+        .endpoint
+        .publish_egress_declaration(declaration(&alice, space, vec![custodian]).await, None)
+        .await
+        .unwrap();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap(); a.wait_accepted(id, WAIT).await.unwrap();
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
     clock.advance(DurationMs::from_secs(2));
     let inventory = alice.endpoint.space_inventories(space).await.unwrap();
-    assert_eq!(inventory.roster.members[0].custodian_class, rtk_types::CustodianClass::Sc3);
+    assert_eq!(
+        inventory.roster.members[0].custodian_class,
+        rtk_types::CustodianClass::Sc3
+    );
+    a.close().await;
+}
+
+/// PRD §3.5/§15.3: ordinary content advances the cursor without copying immutable ranges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_messages_do_not_append_full_label_history_snapshots() {
+    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let pki = Pki::new(clock);
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10931, PrincipalKind::Human).await;
+    let space = alice.endpoint.create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo).await.unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    let rows = || rusqlite::Connection::open(&alice.db).unwrap()
+        .query_row("SELECT COUNT(*) FROM label_history WHERE space_id=?1", [space.as_bytes()], |r| r.get::<_, u64>(0)).unwrap();
+    let before = rows();
+    let ranges = alice.endpoint.space_inventories(space).await.unwrap().history.ranges().to_vec();
+    let mut last = info.cursor;
+    for i in 0..60 {
+        let id = alice.endpoint.send_text(space, info.main_thread, format!("ordinary content {i}")).await.unwrap();
+        last = a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let history = alice.endpoint.space_inventories(space).await.unwrap().history;
+    assert_eq!(history.current_position().unwrap().seq, last);
+    assert_eq!(history.ranges(), ranges);
+    assert_eq!(rows(), before, "only changes to ranges or barriers need immutable rows");
     a.close().await;
 }

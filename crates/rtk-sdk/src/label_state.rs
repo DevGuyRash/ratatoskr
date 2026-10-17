@@ -10,7 +10,7 @@ use crate::{
 use rtk_labels::{
     LabelHistory,
     inventory::{
-        AdmissionProvenance, CryptographicMembershipInventory, DestinationKind, Member,
+        AdmissionProvenance, CryptographicMembershipInventory, Member,
         PlaintextInventory,
     },
     labels::{AdmissionPolicy, LabelInputs, Position},
@@ -86,7 +86,10 @@ fn provenance(
     path: &str,
     admitted_at: rtk_types::Timestamp,
 ) -> Result<AdmissionProvenance> {
-    let enrollment_host = matches!(certificate.admitted_by, rtk_proto::Admitter::OrgEnrollment(_));
+    let enrollment_host = matches!(
+        certificate.admitted_by,
+        rtk_proto::Admitter::OrgEnrollment(_)
+    );
     let independent = admission_policy(policy) == AdmissionPolicy::HostIndependent
         && !ctx
             .tx
@@ -161,12 +164,8 @@ pub(crate) fn inputs(
     let mut roster = Vec::new();
     let planned = !ctx.tx.exists(crate::store::kind::SPACE, space.as_bytes())?;
     for certificate in certificates {
-        let declaration = inventories
-            .iter()
-            .find(|i| i.declaration().device == certificate.device);
         let class = crate::posture::current(ctx.tx, certificate.device, ctx.now)?
-            .map(|p| p.declaration.custodian)
-;
+            .map(|p| p.declaration.custodian);
         let admission = match ctx
             .tx
             .get(ADMISSION, &admission_key(space, certificate.device))?
@@ -273,6 +272,7 @@ fn append<T: Serialize>(
     Ok(())
 }
 pub(crate) fn history(tx: &Tx<'_>, space: SpaceId) -> Result<LabelHistory> {
+    if let Some(current) = tx.get("label-current-history", space.as_bytes())? { return Ok(current); }
     let bytes: Option<Vec<u8>> = tx
         .raw()
         .query_row(
@@ -348,6 +348,7 @@ pub(crate) fn accept_snapshot(
     if imported.current().is_some() {
         let key = rtk_crypto::sha256(&rtk_codec::to_vec(snapshot)?);
         append(ctx.tx, "label_history", space, &key, &imported)?;
+        ctx.tx.put("label-current-history", space.as_bytes(), &imported)?;
     }
     for (seq, d) in &snapshot.declarations {
         let record = space::load(ctx.tx, space)?;
@@ -454,6 +455,7 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         ctx.now,
     );
     let facts = crate::runtime_facts::facts(ctx, record.space, &record.policy, &input, &inventory)?;
+    let previous = history.clone();
     history
         .advance_with_combinations(
             Position {
@@ -466,13 +468,13 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             ctx.now,
         )
         .map_err(refused)?;
-    append(
-        ctx.tx,
-        "label_history",
-        space,
-        &record.cursor.0.to_be_bytes(),
-        &history,
-    )?;
+    if previous.ranges() != history.ranges()
+        || previous.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch)) != history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
+    {
+        append(ctx.tx, "label_history", space, &record.cursor.0.to_be_bytes(), &history)?;
+    }
+    // The per-item cursor is mutable; immutable storage grows only with actual transitions.
+    ctx.tx.put("label-current-history", space.as_bytes(), &history)?;
     if history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
         && rtk_labels::labels::evaluate(&input, ctx.now).label
             == rtk_types::ConfidentialityLabel::HostConfidential
