@@ -176,15 +176,22 @@ fn ci() -> Step {
         std::env::consts::ARCH,
         std::env::consts::OS
     );
-    let env = [(results::RESULTS_ENV, results.as_os_str())];
-    let mut test_result = cargo_with(&["test", "--locked", "--workspace"], &env);
+    let mut test_result = evidence::run_tests(
+        &["test", "--locked", "--workspace"],
+        &results,
+        "default-features",
+    );
     for package in ALL_FEATURES_PACKAGES {
         if test_result.is_err() {
             break;
         }
-        test_result = cargo_with(&["test", "--locked", "-p", package, "--all-features"], &env);
+        test_result = evidence::run_tests(
+            &["test", "--locked", "-p", package, "--all-features"],
+            &results,
+            "all-features",
+        );
     }
-    // The suite has no capability-bound collector yet; manifests remain unproven.
+    // Only the capability-bound cases actually run can contribute implementation evidence.
     // Publish backend gaps even after failed tests, preserving the primary test error.
     evidence::publish_builds(&binaries, &configuration, &results, test_result)?;
     let unproven = results::unproven(&results)?;
