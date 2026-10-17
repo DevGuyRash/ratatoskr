@@ -695,7 +695,20 @@ pub(crate) fn verify_tombstone_with(
     let roster = if verified_generation.is_some() {
         historical_burn_roster(ctx.tx, statement)?
     } else {
-        crate::dispatch::roster(ctx.tx, ctx.now)?
+        let mut roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+        if held.is_some()
+            && !roster.contains_key(&statement.signed_header.statement.sender_device)
+            && matches!(
+                statement.burn_authorization,
+                rtk_proto::BurnAuthorization::Ceiling { .. }
+                    | rtk_proto::BurnAuthorization::TimeBased { .. }
+            )
+        {
+            // The held header was authenticated before retirement. Automatic expiry needs
+            // its historical signature, not a currently active sender (PRD §8.5–§8.6).
+            roster.extend(historical_burn_roster(ctx.tx, statement)?);
+        }
+        roster
     };
     let generation = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::Ceiling { policy_generation } => policy_generation,
@@ -775,8 +788,8 @@ pub(crate) fn verify_tombstone_with(
     Ok(Some(verified))
 }
 
-/// Re-resolve public signer keys from authenticated identity history only for an exact proof
-/// already verified in this trusted store (PRD §8.6). New proofs still need active devices.
+/// Resolve authenticated historical keys for an already verified proof or the held header
+/// of an automatic expiry (PRD §8.6). New explicit proofs still need active devices.
 fn historical_burn_roster(
     tx: &Tx<'_>,
     tombstone: &Tombstone,
@@ -892,8 +905,12 @@ pub(crate) fn apply_burn_feed(
         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
     for item in entries {
         let verified = match &item.tombstone {
-            Some(tombstone) => verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?,
-            None => None,
+            Some(tombstone)
+                if crate::receive::message(ctx.tx, space, tombstone.statement.seq)?.is_some() =>
+            {
+                verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?
+            }
+            _ => None,
         };
         if let Some(effects) = feed.apply(&item.entry, verified.as_ref(), true)? {
             let target = effects.target;

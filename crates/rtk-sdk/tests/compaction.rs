@@ -568,6 +568,264 @@ async fn a_verified_burn_survives_later_withdrawal_of_the_requesters_burn_right(
     verified_burn_after_authority_change(false).await;
 }
 
+/// Offline automatic burns use the authenticated sender history; an explicit request still
+/// needs active authority. Targets from before the receiver joined are notice-only (§8.5–§8.6).
+#[tokio::test]
+async fn first_seen_automatic_burns_survive_sender_retirement_and_prejoin_targets_do_not_block() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{AuthorityEvent, BurnAuthorization, JournalEntry, JournalHead, Scope, Signed};
+    use rtk_retention::feed::BurnFeedHead;
+    use rtk_types::{BurnClass, BurnTrigger, DurationMs, RetentionClass};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19109, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 19110, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = bob
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let (change, generation) = bob
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1))),
+                retention_options: Some(rtk_sdk::space_management::RetentionOptions {
+                    allowed_triggers: [rtk_sdk::space_management::TriggerKind::AfterDuration]
+                        .into(),
+                    compact_tombstones: false,
+                    force_mls_update: false,
+                    reporting: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    b.wait_accepted(change, WAIT).await.unwrap();
+    assert_eq!(generation, Generation(2));
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut targets = Vec::new();
+    for (index, text) in ["before join", "ceiling", "time trigger", "still live"]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 1 {
+            common::join(&pki, &bob, &b, &alice, space).await;
+        }
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        if index < 2 {
+            compose.retention =
+                RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(60)));
+        } else if index == 2 {
+            compose.burn = Some(rtk_proto::HeaderBurnClass {
+                triggers: BurnClass::new([BurnTrigger::AfterDuration {
+                    after: DurationMs::from_secs(60),
+                }]),
+                hide_until_floor: false,
+            });
+        }
+        let id = bob.endpoint.send(compose).await.unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+        let target = bob.endpoint.sent_ref(id).await.unwrap();
+        if index != 0 {
+            common::eventually(&alice.endpoint, || async {
+                alice
+                    .endpoint
+                    .history_entry(target)
+                    .await
+                    .unwrap()
+                    .is_some()
+            })
+            .await;
+        }
+        targets.push(target);
+    }
+    assert!(
+        alice
+            .endpoint
+            .history_entry(targets[0])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let log = broker.log(space).await;
+    a.close().await;
+    b.close().await;
+    clock.advance(DurationMs::from_secs(60));
+    let sender_key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    alice
+        .endpoint
+        .record_device_removal(
+            Signed::sign(
+                rtk_identity::DeviceSetRemoval {
+                    principal: bob.principal,
+                    device: bob.device,
+                    removed_at: pki.now(),
+                },
+                &sender_key,
+            )
+            .unwrap(),
+            sender_key.verifying_key(),
+        )
+        .await
+        .unwrap();
+    let mut journal = JournalHead::genesis(Scope::Space(space));
+    let mut entries = Vec::new();
+    for (index, target) in targets.iter().take(3).enumerate() {
+        let delivered = log
+            .iter()
+            .find(|item| item.annotation.statement.message_ref() == *target)
+            .unwrap();
+        let authorization = if index == 2 {
+            BurnAuthorization::TimeBased {
+                sequenced_at: delivered.annotation.statement.delivered_at,
+                fired_at: pki.now(),
+            }
+        } else {
+            BurnAuthorization::Ceiling {
+                policy_generation: generation,
+            }
+        };
+        let tombstone = Signed::sign(
+            rtk_proto::Tombstone {
+                seq: target.seq,
+                signed_header: delivered.header.clone(),
+                burn_authorization: authorization,
+                time: pki.now(),
+            },
+            &pki.broker,
+        )
+        .unwrap();
+        let event = AuthorityEvent::Burn(tombstone.statement.notice().unwrap());
+        let entry = JournalEntry::after(
+            &journal,
+            Generation(1),
+            event.dedup_key().unwrap(),
+            rtk_codec::to_vec(&event).unwrap(),
+        )
+        .unwrap();
+        journal = entry.head();
+        entries.push(rtk_sdk::BurnFeedEntry {
+            entry,
+            tombstone: Some(tombstone),
+            annotation: Some(delivered.annotation.clone()),
+        });
+    }
+    let head = Signed::sign(
+        BurnFeedHead {
+            space,
+            journal: rtk_proto::FeedHead {
+                position: journal.position,
+                hash: journal.hash.0,
+            },
+            through: targets[3].seq,
+            at: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    alice
+        .endpoint
+        .apply_burn_feed(space, entries, head.clone())
+        .await
+        .unwrap();
+    for target in targets.iter().skip(1).take(2) {
+        assert_eq!(
+            alice.endpoint.body(*target).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+    }
+    let delivered = log
+        .iter()
+        .find(|item| item.annotation.statement.message_ref() == targets[3])
+        .unwrap();
+    let request = Signed::sign(
+        rtk_proto::BurnRequest {
+            target: targets[3],
+            requester: bob.device,
+            requested_at: pki.now(),
+        },
+        &sender_key,
+    )
+    .unwrap();
+    let tombstone = Signed::sign(
+        rtk_proto::Tombstone {
+            seq: targets[3].seq,
+            signed_header: delivered.header.clone(),
+            burn_authorization: BurnAuthorization::Explicit(request),
+            time: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let event = AuthorityEvent::Burn(tombstone.statement.notice().unwrap());
+    let entry = JournalEntry::after(
+        &journal,
+        Generation(1),
+        event.dedup_key().unwrap(),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    let rejected_head = Signed::sign(
+        BurnFeedHead {
+            journal: rtk_proto::FeedHead {
+                position: entry.position(),
+                hash: entry.hash().0,
+            },
+            ..head.statement.clone()
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert!(
+        alice
+            .endpoint
+            .apply_burn_feed(
+                space,
+                vec![rtk_sdk::BurnFeedEntry {
+                    entry,
+                    tombstone: Some(tombstone),
+                    annotation: Some(delivered.annotation.clone()),
+                }],
+                rejected_head
+            )
+            .await
+            .is_err()
+    );
+    assert!(alice.endpoint.body(targets[3]).await.is_ok());
+    alice
+        .endpoint
+        .apply_burn_feed(space, Vec::new(), head)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+}
+
 #[tokio::test]
 async fn a_verified_burn_survives_retirement_of_its_original_signing_device() {
     verified_burn_after_authority_change(true).await;
