@@ -191,9 +191,10 @@ async fn floor_changes(env: Env) {
             .await,
     )
     .unwrap();
-    let again =
-        open_or_refusal::<FloorStatus>(&owner.call(&FloorChange { space, action }).await).unwrap();
-    assert_eq!(again, granted);
+    assert_eq!(
+        refused(&owner.call(&FloorChange { space, action }).await),
+        Outcome::PolicyDenied
+    );
     let yielded = open_or_refusal::<FloorStatus>(
         &member
             .call(&FloorChange {
