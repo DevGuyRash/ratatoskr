@@ -96,7 +96,7 @@ pub(crate) const IDENTITY: &[u8] = b"identity";
 // startup distinguish an unpublished key from a lost database belonging to a live device.
 const CREATING_KEY: &str = "rtk-sdk.creating-device";
 
-/// Verified §7.5 declarations, keyed by member and their authenticated input digest.
+/// Verified §7.5 declarations and authenticated input digests, keyed by space and device.
 type VerifiedEgressCache =
     BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>;
 

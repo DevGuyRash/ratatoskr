@@ -191,7 +191,7 @@ async fn legacy_policy_and_signed_admission_layouts_get_a_typed_version_refusal(
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     let legacy = Signed {
         statement: LegacyInvitation::from(&invitation.statement),
-        signature: invitation.signature.clone(),
+        signature: invitation.signature,
     };
     let bytes = fixture("ca52d187-invitation.rce", &legacy);
     assert_eq!(
