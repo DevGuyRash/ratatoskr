@@ -104,6 +104,102 @@ async fn witness(
     (state, supervisor, record, address)
 }
 
+// A deliberately nonconforming HTTPS witness exercises isolated parse/key failures.
+async fn faulty_witness(
+    ca: &rtk_testkit::TestCa,
+    origin: &str,
+) -> (
+    WitnessRecord,
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicU8>,
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let certificate = ca.issue_localhost();
+    let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
+        certificate.chain(),
+        zeroize::Zeroizing::new(certificate.key_der().secret_der().to_vec()),
+    )
+    .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(
+        rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let selected = mode.clone();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    let wrong =
+        rtk_kt::TransparencySigningKey::from_seed("squatted-log", rtk_kt::NoteRole::Log, &[73; 32])
+            .unwrap();
+    let wrong = rtk_kt::CheckpointNote::sign(rtk_kt::LogHead::empty(origin).unwrap(), &wrong)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let task = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted.unwrap();
+                    let tls = tls.clone(); let mode = selected.clone(); let wrong = wrong.clone();
+                    tasks.spawn(async move {
+                        let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await else { return };
+                        let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                            let mode = mode.load(std::sync::atomic::Ordering::SeqCst); let wrong = wrong.clone();
+                            async move {
+                                use http_body_util::BodyExt;
+                                let get = request.method() == http::Method::GET;
+                                let _ = request.into_body().collect().await;
+                                let (status, body) = match (mode, get) {
+                                    (1, true) => (http::StatusCode::OK, wrong),
+                                    (2, true) => (http::StatusCode::NOT_FOUND, Vec::new()),
+                                    _ => (http::StatusCode::OK, b"not a checkpoint or cosignature".to_vec()),
+                                };
+                                Ok::<_, std::convert::Infallible>(hyper::Response::builder().status(status).body(http_body_util::Full::new(bytes::Bytes::from(body))).unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
+                    });
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+        tasks.shutdown().await;
+    });
+    let signer = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed([74; 32]),
+        rtk_crypto::KeyClass::Witness,
+    );
+    let record = WitnessRecord {
+        name: "faulty-witness".into(),
+        public_key: rtk_kt::TransparencySigningKey::from_seed(
+            "faulty-witness",
+            rtk_kt::NoteRole::Witness,
+            &[74; 32],
+        )
+        .unwrap()
+        .public_key(),
+        declared_operator: "faulty-operator".into(),
+        declared_infrastructure: "faulty-infra".into(),
+        cosigning_endpoint: format!("https://{address}/witness"),
+        independence: IndependenceStatement {
+            controlling_entity: "faulty-operator".into(),
+            administrators: vec!["faulty-admin".into()],
+            hosting_account: "faulty-account".into(),
+            state_backend: "faulty-state".into(),
+            infrastructure: vec!["faulty-infra".into()],
+        },
+        declaration_key: signer.verifying_key(),
+        declaration_signature: None,
+    }
+    .sign_declaration(&signer)
+    .unwrap();
+    (record, address, mode, cancel, task)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consumes_retained_heads() {
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
@@ -120,6 +216,8 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     };
     let (_one, s1, w1, a1) = witness(&binary, 71, registration.clone(), &env.ca).await;
     let (_two, s2, w2, a2) = witness(&binary, 72, registration.clone(), &env.ca).await;
+    let (bad, bad_address, bad_mode, bad_stop, bad_task) =
+        faulty_witness(&env.ca, &registration.origin).await;
     let excluded = IndependenceStatement {
         controlling_entity: "broker".into(),
         administrators: vec!["broker-admin".into()],
@@ -128,12 +226,13 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         infrastructure: vec!["broker-infra".into()],
     };
     let configuration = rtk_broker::witnessing::JournalWitnessing {
-        policy: WitnessPolicy::new(2, vec![w1, w2], excluded).unwrap(),
+        policy: WitnessPolicy::new(2, vec![bad, w1, w2], excluded).unwrap(),
         origin: registration.origin.clone(),
         retained_heads: independent.path().join("heads.rce"),
         network: rtk_broker::witnessing::WitnessNetwork {
             ca: vec![env.ca.cert_der().as_ref().to_vec()],
             internal_destinations: vec![
+                (format!("https://{bad_address}"), vec![bad_address.ip()]),
                 (format!("https://{a1}"), vec![a1.ip()]),
                 (format!("https://{a2}"), vec![a2.ip()]),
             ],
@@ -186,10 +285,81 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         now(),
     )
     .unwrap();
+    let log_path = configuration.retained_heads.with_extension("log.db");
+    let leaves = || {
+        rusqlite::Connection::open(&log_path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM kt_leaf", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let before = leaves();
+    let unchanged = std::fs::read(&configuration.retained_heads).unwrap();
+    for mode in 0..=2 {
+        bad_mode.store(mode, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .running
+            .checkpoint_journals()
+            .await
+            .expect("two independent good witnesses suffice despite a faulty third");
+        assert_eq!(
+            leaves(),
+            before,
+            "unchanged heads must not append log leaves"
+        );
+        assert_eq!(
+            std::fs::read(&configuration.retained_heads).unwrap(),
+            unchanged,
+            "unchanged snapshots are not republished"
+        );
+    }
     broker.stop().await;
     let restarted = env.start(start()).await;
     assert_eq!(restarted.mode, rtk_broker::ServingMode::Serving);
     restarted.stop().await;
+    // A record-log rollback fails before serving even when the primary journals are intact.
+    let db = rusqlite::Connection::open(&log_path).unwrap();
+    let rows = db
+        .prepare("SELECT origin,position,leaf FROM kt_leaf ORDER BY origin,position")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    db.execute(
+        "DELETE FROM kt_leaf WHERE position=(SELECT max(position) FROM kt_leaf)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert!(
+        env.try_start(start()).await.is_err(),
+        "a log behind its retained anchor must refuse startup"
+    );
+    let db = rusqlite::Connection::open(&log_path).unwrap();
+    for (origin, position, leaf) in rows {
+        db.execute(
+            "INSERT OR IGNORE INTO kt_leaf(origin,position,leaf) VALUES(?1,?2,?3)",
+            rusqlite::params![origin, position, leaf],
+        )
+        .unwrap();
+    }
+    drop(db);
+    // Exercise the upgrade from the legacy primary-state log using the real restart path.
+    let legacy = env.path("state/journal-log.db");
+    std::fs::rename(&log_path, &legacy).unwrap();
+    let migrated = env.start(start()).await;
+    migrated.running.checkpoint_journals().await.unwrap();
+    migrated.stop().await;
+    assert!(log_path.exists());
+    assert_eq!(leaves(), before);
     let retained = std::fs::read(&configuration.retained_heads).unwrap();
     let audit_anchor =
         std::fs::read(configuration.retained_heads.with_extension("audit.rce")).unwrap();
@@ -251,6 +421,8 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         retained,
         "a failed restore must never replace the independent rollback anchor"
     );
+    bad_stop.cancel();
+    bad_task.await.unwrap();
     s1.shutdown().await.unwrap();
     s2.shutdown().await.unwrap();
 }
@@ -355,3 +527,4 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     }
     receiver.stop().await;
 }
+

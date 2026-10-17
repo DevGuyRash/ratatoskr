@@ -305,8 +305,13 @@ where
         let publisher = self
             .witnessing
             .map(|config| {
-                crate::witnessing::Publisher::open(config, &self.state_dir, self.clock.clone())
-                    .map(Arc::new)
+                crate::witnessing::Publisher::open(
+                    config,
+                    &self.state_dir,
+                    self.clock.clone(),
+                    self.keys.transparency_key(),
+                )
+                .map(Arc::new)
             })
             .transpose()?;
         let statement: SignedOperatorStatement =

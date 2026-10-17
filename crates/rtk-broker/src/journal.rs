@@ -192,6 +192,50 @@ pub struct WitnessedHeads {
 }
 
 impl WitnessedHeads {
+    /// Authenticate a snapshot and its extension of an already retained snapshot (PRD §19).
+    pub(crate) fn check_extension(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
+        if let Some(old) = old
+            && (old.origin != self.origin
+                || old.log_key != self.log_key
+                || old.policy != self.policy)
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        for (current, previous) in [
+            (&self.authority, old.map(|old| &old.authority)),
+            (&self.evidence, old.map(|old| &old.evidence)),
+        ] {
+            let mut by_scope = std::collections::BTreeMap::new();
+            for head in current {
+                if by_scope.insert(head.journal_head.scope, head).is_some() {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                rtk_kt::check_journal_mirror(
+                    head,
+                    &head.journal_head,
+                    &self.policy,
+                    &self.origin,
+                    &self.log_key,
+                    now,
+                )?;
+            }
+            for prior in previous.into_iter().flatten() {
+                let next = by_scope
+                    .get(&prior.journal_head.scope)
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
+                rtk_kt::check_journal_mirror(
+                    prior,
+                    &next.journal_head,
+                    &self.policy,
+                    &self.origin,
+                    &self.log_key,
+                    now,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The heads of `kind`'s journal by scope: verified (the checkpoint signed by the log key,
     /// co-signed by enough independent witnesses, and including the head), or not.
     fn verified(

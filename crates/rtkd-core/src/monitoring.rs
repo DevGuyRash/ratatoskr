@@ -52,15 +52,6 @@ impl Monitor {
         config: MonitoringConfiguration,
     ) -> Result<Self> {
         config.kt.witnesses.validate().map_err(domain)?;
-        let broker = rtk_net::Destination::parse(&config.broker).map_err(domain)?;
-        if broker.protocol() != rtk_net::Protocol::Https
-            || config.ca.len() > 8
-            || config.internal_destinations.len() > 128
-        {
-            return Err(Error::malformed("monitoring destinations"));
-        }
-        let clock = Arc::new(rtk_env::SystemClock);
-        let mut policy = rtk_net::NetworkPolicy::default();
         let mut endpoints = vec![config.broker.clone()];
         endpoints.extend(
             config
@@ -73,36 +64,18 @@ impl Monitor {
         if let Some((_, endpoint)) = &config.release {
             endpoints.push(endpoint.clone());
         }
-        for endpoint in endpoints {
-            let dest = rtk_net::Destination::parse(&endpoint).map_err(domain)?;
-            if dest.protocol() != rtk_net::Protocol::Https {
-                return Err(Error::malformed("monitoring HTTPS"));
-            }
-            policy
-                .allowed_ports
-                .insert((rtk_net::Protocol::Https, dest.port()));
-        }
-        for destination in config.internal_destinations {
-            if destination.addresses.len() > 16 {
-                return Err(Error::malformed("monitoring address allowlist"));
-            }
-            policy
-                .internal_destinations
-                .push(rtk_net::InternalDestination {
-                    origin: rtk_net::Origin::parse(&destination.origin).map_err(domain)?,
-                    addresses: destination.addresses.into_iter().collect(),
-                });
-        }
-        let roots = if config.ca.is_empty() {
-            rtk_net::tls::TrustRoots::Public
-        } else {
-            rtk_net::tls::TrustRoots::Private(config.ca.into_iter().map(Into::into).collect())
-        };
-        let network = rtk_net::Network::new(
-            policy,
-            Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
-            rtk_net::tls::ClientTls::new(roots, None, None, clock).map_err(domain)?,
-        );
+        let internal = config
+            .internal_destinations
+            .iter()
+            .map(|destination| (destination.origin.clone(), destination.addresses.clone()))
+            .collect::<Vec<_>>();
+        let network = rtk_net::Network::https(
+            &endpoints,
+            &config.ca,
+            &internal,
+            Arc::new(rtk_env::SystemClock),
+        )
+        .map_err(domain)?;
         let (stop, mut stopped) = watch::channel(false);
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {

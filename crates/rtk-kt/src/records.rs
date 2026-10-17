@@ -79,3 +79,14 @@ impl<S: LogStore> RecordLog<S> {
         Ok(proof)
     }
 }
+
+impl RecordLog<crate::SqliteStore> {
+    /// Reuse an existing publication of unchanged journal metadata (PRD §19), including
+    /// after a failed cosignature cycle or restart. The store indexes exact leaf bytes.
+    pub fn append_once(&mut self, leaf: Vec<u8>) -> Result<u64, KtError> {
+        if let Some(index) = self.storage.find_leaf(&self.origin, &leaf)? {
+            return Ok(index);
+        }
+        self.append(leaf)
+    }
+}

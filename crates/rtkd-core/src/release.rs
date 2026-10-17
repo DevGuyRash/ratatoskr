@@ -67,29 +67,21 @@ pub async fn refresh(
         return Err(Error::malformed("release HTTPS channel"));
     }
     let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
-    let mut policy = rtk_net::NetworkPolicy::default();
-    policy
-        .allowed_ports
-        .insert((rtk_net::Protocol::Https, destination_url.port()));
-    if !config.addresses.is_empty() {
-        policy
-            .internal_destinations
-            .push(rtk_net::InternalDestination {
-                origin: destination_url.origin().clone(),
-                addresses: config.addresses.iter().copied().collect(),
-            });
-    }
-    let network = rtk_net::Network::new(
-        policy,
-        Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
-        rtk_net::tls::ClientTls::new(
-            rtk_net::tls::TrustRoots::Private(config.ca.into_iter().map(Into::into).collect()),
-            None,
-            None,
-            clock.clone(),
-        )
-        .map_err(domain)?,
-    );
+    let internal = if config.addresses.is_empty() {
+        Vec::new()
+    } else {
+        vec![(
+            destination_url.origin().as_str().to_owned(),
+            config.addresses.clone(),
+        )]
+    };
+    let network = rtk_net::Network::https(
+        &[config.endpoint.clone()],
+        &config.ca,
+        &internal,
+        clock.clone(),
+    )
+    .map_err(domain)?;
     let response = network
         .send(
             rtk_net::HttpRequest::new(

@@ -1795,49 +1795,14 @@ where
             ));
             // Await this bounded storage job; an arbitrary peer cannot create detached tasks.
             let result = crate::space::run_compute(shared, move || {
-                for witnessed in snapshot.authority.iter().chain(&snapshot.evidence) {
-                    rtk_kt::check_journal_mirror(
-                        witnessed,
-                        &witnessed.journal_head,
-                        &snapshot.policy,
-                        &snapshot.origin,
-                        &snapshot.log_key,
-                        now,
-                    )?;
-                }
-                if path.exists() {
-                    let old: crate::WitnessedHeads = crate::wire::decode(
+                let old = if path.exists() {
+                    Some(crate::wire::decode::<crate::WitnessedHeads>(
                         &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
-                    )?;
-                    // A different log origin has its own witness history. Reusing the same
-                    // signing key there cannot reset the retained journal's trust anchor.
-                    if snapshot.origin != old.origin
-                        || snapshot.log_key != old.log_key
-                        || snapshot.policy != old.policy
-                    {
-                        return Err(BrokerError::refused(Outcome::PolicyDenied));
-                    }
-                    for (prior, next) in [
-                        (&old.authority, &snapshot.authority),
-                        (&old.evidence, &snapshot.evidence),
-                    ] {
-                        for previous in prior {
-                            let Some(current) = next.iter().find(|head| {
-                                head.journal_head.scope == previous.journal_head.scope
-                            }) else {
-                                return Err(BrokerError::refused(Outcome::PolicyDenied));
-                            };
-                            rtk_kt::check_journal_mirror(
-                                previous,
-                                &current.journal_head,
-                                &old.policy,
-                                &old.origin,
-                                &old.log_key,
-                                now,
-                            )?;
-                        }
-                    }
-                }
+                    )?)
+                } else {
+                    None
+                };
+                snapshot.check_extension(old.as_ref(), now)?;
                 crate::witnessing::persist(&path, &rtk_codec::to_vec(&snapshot)?)
             })
             .await;

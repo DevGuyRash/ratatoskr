@@ -16,8 +16,74 @@ fn sql(error: impl std::fmt::Display) -> StoreError {
 impl AuditStore {
     pub fn open(path: impl AsRef<std::path::Path>) -> BrokerResult<Self> {
         let db = EndpointStore::open(path)?;
+        db.with_txn(|tx| {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS audit_collection(scope BLOB PRIMARY KEY, authority INTEGER NOT NULL DEFAULT 1, messages INTEGER NOT NULL DEFAULT 1);").map_err(sql)?;
+            Ok(())
+        })?;
         db.with_txn(|tx| { tx.execute_batch("CREATE TABLE IF NOT EXISTS audit_heads(scope BLOB PRIMARY KEY, value BLOB NOT NULL); CREATE TABLE IF NOT EXISTS audit_records(scope BLOB NOT NULL, position INTEGER NOT NULL, source BLOB UNIQUE NOT NULL, record BLOB NOT NULL, PRIMARY KEY(scope,position));").map_err(sql)?; Ok(()) })?;
         Ok(Self { db })
+    }
+
+    pub(crate) fn collection_cursor(&self, scope: Scope, messages: bool) -> BrokerResult<u64> {
+        Ok(self.db.with_txn(|tx| {
+            let column = if messages { "messages" } else { "authority" };
+            let cursor: Option<i64> = tx
+                .query_row(
+                    &format!("SELECT {column} FROM audit_collection WHERE scope=?1"),
+                    [rtk_codec::to_vec(&scope).map_err(sql)?],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql)?;
+            u64::try_from(cursor.unwrap_or(1)).map_err(sql)
+        })?)
+    }
+
+    pub(crate) fn collected_through(
+        &self,
+        scope: Scope,
+        messages: bool,
+        next: u64,
+    ) -> BrokerResult<()> {
+        self.db.with_txn(|tx| {
+            let column = if messages { "messages" } else { "authority" };
+            tx.execute(&format!("INSERT INTO audit_collection(scope,{column}) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET {column}=MAX({column},excluded.{column})"),
+                rusqlite::params![rtk_codec::to_vec(&scope).map_err(sql)?, i64::try_from(next).map_err(sql)?]).map_err(sql)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Startup verifies complete chains. During publication, append validates every new
+    /// link; recheck retained anchors by indexed position instead of replaying history.
+    pub(crate) fn verify_anchors(
+        &self,
+        broker: &rtk_crypto::VerifyingKey,
+        anchors: &[JournalHead],
+    ) -> BrokerResult<()> {
+        let heads = self
+            .read_heads(Some(broker))?
+            .into_iter()
+            .map(|head| (head.scope, head))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for anchor in anchors {
+            let current = heads
+                .get(&anchor.scope)
+                .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+            if current.position < anchor.position || current.generation < anchor.generation {
+                return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
+            }
+            if anchor.position != 0 {
+                let records = self.read(anchor.scope, anchor.position, 1)?;
+                let record = records
+                    .first()
+                    .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+                if record.verify(broker)?.entry.head() != *anchor {
+                    return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
+                }
+            }
+        }
+        Ok(())
     }
     /// Retry sources are stable source journal/message identities, distinct from the audit
     /// chain's own dedup key. One source can never append twice after a lost acknowledgment.
@@ -43,6 +109,13 @@ impl AuditStore {
         Ok(())
     }
     pub fn heads(&self) -> BrokerResult<Vec<JournalHead>> {
+        self.read_heads(None)
+    }
+
+    fn read_heads(
+        &self,
+        broker: Option<&rtk_crypto::VerifyingKey>,
+    ) -> BrokerResult<Vec<JournalHead>> {
         Ok(self.db.with_txn(|tx| {
             let mut query = tx
                 .prepare("SELECT value FROM audit_heads ORDER BY scope")
@@ -52,6 +125,9 @@ impl AuditStore {
             while let Some(row) = rows.next().map_err(sql)? {
                 let bytes: Vec<u8> = row.get(0).map_err(sql)?;
                 let signed: Signed<AuditHead> = rtk_codec::from_slice(&bytes).map_err(sql)?;
+                if let Some(broker) = broker {
+                    signed.verify(broker).map_err(sql)?;
+                }
                 heads.push(signed.statement.head);
             }
             Ok(heads)
@@ -180,7 +256,10 @@ where
 {
     use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
     for scope in shared.journals.authority.scopes().await? {
-        let mut from = 1;
+        let audit = shared.audit.clone();
+        let mut from =
+            crate::space::run_compute(shared, move || audit.collection_cursor(scope, false))
+                .await?;
         loop {
             let entries = shared
                 .journals
@@ -312,9 +391,16 @@ where
                 )
                 .await?;
             }
+            let audit = shared.audit.clone();
+            crate::space::run_compute(shared, move || audit.collected_through(scope, false, from))
+                .await?;
         }
         if let Scope::Space(space) = scope {
-            let mut from = rtk_types::Seq(1);
+            let audit = shared.audit.clone();
+            let mut from = rtk_types::Seq(
+                crate::space::run_compute(shared, move || audit.collection_cursor(scope, true))
+                    .await?,
+            );
             loop {
                 let page = shared
                     .journals
@@ -352,6 +438,11 @@ where
                         .await?;
                     }
                 }
+                let audit = shared.audit.clone();
+                crate::space::run_compute(shared, move || {
+                    audit.collected_through(scope, true, from.0)
+                })
+                .await?;
             }
         }
     }

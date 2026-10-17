@@ -33,6 +33,14 @@ pub(crate) fn verify_audit(
     log_key: rtk_kt::TransparencyPublicKey,
     now: rtk_types::Timestamp,
 ) -> BrokerResult<()> {
+    audit.verify(&broker, &audit_anchors(configuration, log_key, now)?)
+}
+
+fn audit_anchors(
+    configuration: Option<&JournalWitnessing>,
+    log_key: rtk_kt::TransparencyPublicKey,
+    now: rtk_types::Timestamp,
+) -> BrokerResult<Vec<rtk_proto::JournalHead>> {
     let mut heads = Vec::new();
     if let Some(configuration) = configuration {
         let path = configuration.retained_heads.with_extension("audit.rce");
@@ -57,7 +65,7 @@ pub(crate) fn verify_audit(
             Err(_) => return Err(BrokerError::refused(Outcome::JournalUnavailable)),
         }
     }
-    audit.verify(&broker, &heads)
+    Ok(heads)
 }
 
 pub(crate) struct Publisher {
@@ -72,43 +80,8 @@ pub(crate) fn network(
     endpoints: &[String],
     clock: Arc<dyn rtk_env::Clock>,
 ) -> BrokerResult<rtk_net::Network> {
-    if config.ca.len() > 8 || config.internal_destinations.len() > 128 {
-        return Err(BrokerError::refused(Outcome::Malformed));
-    }
-    let mut policy = rtk_net::NetworkPolicy::default();
-    for endpoint in endpoints {
-        let destination =
-            rtk_net::Destination::parse(endpoint).map_err(|e| BrokerError::refused(e.outcome()))?;
-        if destination.protocol() != rtk_net::Protocol::Https {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        policy
-            .allowed_ports
-            .insert((rtk_net::Protocol::Https, destination.port()));
-    }
-    for (origin, addresses) in &config.internal_destinations {
-        if addresses.len() > 16 {
-            return Err(BrokerError::refused(Outcome::Malformed));
-        }
-        policy
-            .internal_destinations
-            .push(rtk_net::InternalDestination {
-                origin: rtk_net::Origin::parse(origin)
-                    .map_err(|e| BrokerError::refused(e.outcome()))?,
-                addresses: addresses.iter().copied().collect(),
-            });
-    }
-    let roots = if config.ca.is_empty() {
-        rtk_net::tls::TrustRoots::Public
-    } else {
-        rtk_net::tls::TrustRoots::Private(config.ca.iter().cloned().map(Into::into).collect())
-    };
-    Ok(rtk_net::Network::new(
-        policy,
-        Arc::new(rtk_net::SystemDns::new().map_err(|e| BrokerError::refused(e.outcome()))?),
-        rtk_net::tls::ClientTls::new(roots, None, None, clock)
-            .map_err(|e| BrokerError::refused(e.outcome()))?,
-    ))
+    rtk_net::Network::https(endpoints, &config.ca, &config.internal_destinations, clock)
+        .map_err(|error| BrokerError::refused(error.outcome()))
 }
 
 impl Publisher {
@@ -116,6 +89,7 @@ impl Publisher {
         config: JournalWitnessing,
         state: &std::path::Path,
         clock: Arc<dyn rtk_env::Clock>,
+        log_key: rtk_kt::TransparencyPublicKey,
     ) -> BrokerResult<Self> {
         config.policy.validate()?;
         let state = state
@@ -134,6 +108,7 @@ impl Publisher {
                 "witnessed heads must be retained outside primary state and backups".into(),
             ));
         }
+        let now = clock.now();
         let network = network(
             &config.network,
             &config
@@ -144,10 +119,56 @@ impl Publisher {
                 .collect::<Vec<_>>(),
             clock,
         )?;
-        let log = RecordLog::open(
-            config.origin.clone(),
-            SqliteStore::open(state.join("journal-log.db"))?,
-        )?;
+        let path = config.retained_heads.with_extension("log.db");
+        let legacy = state.join("journal-log.db");
+        if !path.exists() && legacy.exists() {
+            let pending = tempfile::NamedTempFile::new_in(&parent)
+                .map_err(|e| BrokerError::Config(e.to_string()))?;
+            SqliteStore::open(&legacy)?.copy_to(pending.path())?;
+            pending
+                .as_file()
+                .sync_all()
+                .map_err(|e| BrokerError::Config(e.to_string()))?;
+            pending
+                .persist_noclobber(&path)
+                .map_err(|e| BrokerError::Config(e.to_string()))?;
+            std::fs::File::open(&parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|e| BrokerError::Config(e.to_string()))?;
+        }
+        let log = RecordLog::open(config.origin.clone(), SqliteStore::open(&path)?)?;
+        let mut anchors = Vec::new();
+        if config.retained_heads.exists() {
+            let old: crate::WitnessedHeads = crate::wire::decode(
+                &std::fs::read(&config.retained_heads)
+                    .map_err(|e| BrokerError::Config(e.to_string()))?,
+            )?;
+            anchors.extend(old.authority);
+            anchors.extend(old.evidence);
+        }
+        let audit_path = config.retained_heads.with_extension("audit.rce");
+        if audit_path.exists() {
+            let old: Vec<WitnessedJournalHead> = crate::wire::decode(
+                &std::fs::read(audit_path).map_err(|e| BrokerError::Config(e.to_string()))?,
+            )?;
+            anchors.extend(old);
+        }
+        for anchor in anchors {
+            rtk_kt::check_journal_mirror(
+                &anchor,
+                &anchor.journal_head,
+                &config.policy,
+                &config.origin,
+                &log_key,
+                now,
+            )?;
+            log.consistency(anchor.checkpoint.head()).map_err(|_| {
+                BrokerError::Config(
+                    "retained record log is behind or inconsistent with its witnessed anchor"
+                        .into(),
+                )
+            })?;
+        }
         Ok(Self {
             config,
             network,
@@ -176,11 +197,16 @@ impl Publisher {
                 .await;
             let old = match old {
                 Ok(response) if response.status == http::StatusCode::OK => {
-                    let note = CheckpointNote::from_note(response.body.to_vec())?;
-                    if note.head().origin != checkpoint.head().origin {
+                    let Ok(note) = CheckpointNote::from_note(response.body.to_vec()) else {
+                        continue;
+                    };
+                    if note.head().origin != checkpoint.head().origin
+                        || note
+                            .verify_log_signature(&shared.keys.kt_log().public_key())
+                            .is_err()
+                    {
                         continue;
                     }
-                    note.verify_log_signature(&shared.keys.kt_log().public_key())?;
                     note.head().clone()
                 }
                 Ok(response) if response.status == http::StatusCode::NOT_FOUND => {
@@ -218,14 +244,14 @@ impl Publisher {
                     .map_err(|_| BrokerError::refused(Outcome::Failed))?
                     .consistency(&old_head)?)
             })
-            .await?;
-            let mut request = format!("old {}\n", old.size).into_bytes();
-            for node in proof.as_chunks::<32>().0 {
-                request.extend_from_slice(data_encoding::BASE64.encode(node).as_bytes());
-                request.push(b'\n');
+            .await;
+            let Ok(proof) = proof else { continue };
+            let request = rtk_kt::AddCheckpointRequest {
+                old_size: old.size,
+                consistency_proof: proof,
+                checkpoint: checkpoint.as_bytes().to_vec(),
             }
-            request.push(b'\n');
-            request.extend_from_slice(checkpoint.as_bytes());
+            .to_bytes()?;
             let response = match self
                 .request(&format!("{endpoint}/add-checkpoint"), request)
                 .await
@@ -238,7 +264,9 @@ impl Publisher {
             }
             let mut bytes = checkpoint.as_bytes().to_vec();
             bytes.extend_from_slice(&response.body);
-            let observed = CheckpointNote::from_note(bytes)?;
+            let Ok(observed) = CheckpointNote::from_note(bytes) else {
+                continue;
+            };
             for signature in observed.signatures() {
                 if let Ok(cosignature) = rtk_kt::Cosignature::from_note_signature(signature)
                     && cosignature.verify(observed.text(), &witness.public_key)
@@ -301,12 +329,9 @@ impl Publisher {
         let keys = shared.keys.clone();
         let now = shared.now();
         crate::space::run_compute(shared, move || {
-            verify_audit(
-                &audit,
-                Some(&configuration),
-                keys.verifying_key(),
-                keys.transparency_key(),
-                now,
+            audit.verify_anchors(
+                &keys.verifying_key(),
+                &audit_anchors(Some(&configuration), keys.transparency_key(), now)?,
             )
         })
         .await?;
@@ -336,12 +361,12 @@ impl Publisher {
                 .map_err(|_| BrokerError::refused(Outcome::Failed))?;
             let mut indexed = Vec::new();
             for (kind, head) in inputs.iter().copied() {
-                let index = log.append(rtk_kt::encode_journal_head(&head)?)?;
+                let index = log.append_once(rtk_kt::encode_journal_head(&head)?)?;
                 indexed.push((kind, head, index));
             }
             let mut audit_proofs = Vec::new();
             for head in audit.heads()? {
-                let index = log.append(rtk_kt::encode_journal_head(&head)?)?;
+                let index = log.append_once(rtk_kt::encode_journal_head(&head)?)?;
                 audit_proofs.push((head, index));
             }
             let note = log.checkpoint(keys.kt_log())?;
@@ -399,44 +424,42 @@ impl Publisher {
         let audit_bytes = rtk_codec::to_vec(&audit_proofs)?;
         let candidate = retained.clone();
         let now = shared.now();
-        crate::space::run_compute(shared, move || {
+        let changed = crate::space::run_compute(shared, move || {
             if path.exists() {
                 let old: crate::WitnessedHeads = crate::wire::decode(
                     &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
                 )?;
-                if old.origin != candidate.origin
-                    || old.log_key != candidate.log_key
-                    || old.policy != candidate.policy
+                candidate.check_extension(Some(&old), now)?;
+                let same_journals = [&old.authority, &old.evidence]
+                    .into_iter()
+                    .zip([&candidate.authority, &candidate.evidence])
+                    .all(|(old, new)| {
+                        old.iter()
+                            .map(|h| h.journal_head)
+                            .eq(new.iter().map(|h| h.journal_head))
+                    });
+                let old_audit: Vec<WitnessedJournalHead> = crate::wire::decode(
+                    &std::fs::read(&audit_path).map_err(|e| BrokerError::Config(e.to_string()))?,
+                )?;
+                if same_journals
+                    && old_audit
+                        .iter()
+                        .map(|h| h.journal_head)
+                        .eq(audit_proofs.iter().map(|h| h.journal_head))
                 {
-                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                    return Ok(false);
                 }
-                for (previous, current) in [
-                    (&old.authority, &candidate.authority),
-                    (&old.evidence, &candidate.evidence),
-                ] {
-                    for prior in previous {
-                        let next = current
-                            .iter()
-                            .find(|head| head.journal_head.scope == prior.journal_head.scope)
-                            .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-                        rtk_kt::check_journal_mirror(
-                            prior,
-                            &next.journal_head,
-                            &old.policy,
-                            &old.origin,
-                            &old.log_key,
-                            now,
-                        )?;
-                    }
-                }
+            } else {
+                candidate.check_extension(None, now)?;
             }
             // Publish the audit anchor first: a crash may leave it newer than the journal
             // anchor, but can never make a published journal snapshot lose its audit anchor.
             persist(&audit_path, &audit_bytes)?;
-            persist(&path, &bytes)
+            persist(&path, &bytes)?;
+            Ok(true)
         })
         .await?;
-        if let Some(federation) = &shared.federation {
+        if changed && let Some(federation) = &shared.federation {
             federation.mirror_heads(&retained);
         }
         let kt = shared.kt.clone();
