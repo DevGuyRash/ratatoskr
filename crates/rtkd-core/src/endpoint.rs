@@ -638,9 +638,26 @@ impl EndpointRuntime {
         self.ensure_solo().await?;
         self.publish_broker_spaces(client).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
-        // Finish startup replay before accepting new claims (§4.6). Resync may advance the
-        // local counter, so register its resulting state after it completes.
-        client.refresh_authority().await.map_err(domain)?;
+        // Try startup replay before accepting new effects (§4.6). A broker with stale feeds
+        // must remain connected for catch-up and cursor reads; the SDK keeps execution
+        // fenced by resync_pending until authenticated replay completes. Resync may advance
+        // the local counter, so register its resulting state after the attempt.
+        let needs_feeds = match self.endpoint.require_fresh_authority().await {
+            Ok(()) => false,
+            Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale)) => true,
+            Err(error) => return Err(domain(error)),
+        };
+        if needs_feeds {
+            match client.refresh_authority().await {
+                Ok(()) => {}
+                Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale)) => {
+                    eprintln!(
+                        "rtkd: startup authority feeds are stale; execution remains suspended"
+                    );
+                }
+                Err(error) => return Err(domain(error)),
+            }
+        }
         client.register_endpoint_state().await.map_err(domain)?;
         Ok(())
     }
