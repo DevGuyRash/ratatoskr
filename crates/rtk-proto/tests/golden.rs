@@ -560,6 +560,49 @@ fn all_vectors() -> Vectors {
     v
 }
 
+/// Bytes pinned at ca52d187: restore must open every original sealed payload (§19).
+#[test]
+fn original_sealed_bodies_remain_readable() {
+    for line in include_str!("golden/sealed-v1.txt").lines() {
+        let (name, hex) = line.split_once(' ').unwrap();
+        let bytes: Vec<u8> = hex
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let mut framed = Vec::new();
+        if name == "sealed-body-plaintext" {
+            framed = bytes;
+        } else {
+            rtk_codec::write_bytes(&mut framed, &bytes);
+        }
+        let body = SealedBody::from_plaintext(&framed).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(body.lineage.derived_from.is_empty(), "{name}");
+        assert_eq!(
+            body.lineage.trust_floor,
+            if matches!(body.payload, Payload::External(_)) {
+                TrustFloor::External
+            } else {
+                TrustFloor::MemberVerified
+            },
+            "{name}"
+        );
+        let (_, current) = body.to_plaintext(&[]).unwrap();
+        let back = SealedBody::from_plaintext(&current).unwrap();
+        assert_eq!(
+            body.encode().unwrap().as_slice(),
+            back.encode().unwrap().as_slice(),
+            "{name}"
+        );
+        if name == "sealed-body-plaintext" {
+            assert_eq!(
+                body.encode().unwrap().as_slice(),
+                full_body().encode().unwrap().as_slice()
+            );
+        }
+    }
+}
+
 fn other_request() -> rtk_types::RequestId {
     rtk_types::RequestId::from_bytes([99; 16])
 }

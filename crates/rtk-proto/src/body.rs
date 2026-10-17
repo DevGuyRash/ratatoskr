@@ -128,8 +128,14 @@ impl SealedBody {
         if rest.iter().any(|byte| *byte != 0) {
             return Err(ProtoError::Invalid("sealed body: non-zero padding"));
         }
-        let wire: WireBody = rtk_codec::from_slice(encoded)?;
-        Ok(wire.into_body())
+        match rtk_codec::from_slice::<WireBody>(encoded) {
+            Ok(wire) => Ok(wire.into_body()),
+            Err(rtk_codec::Error::FieldCount {
+                expected: 11,
+                found: 10,
+            }) => Ok(rtk_codec::from_slice::<WireBodyV1>(encoded)?.into_body()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -710,6 +716,49 @@ struct WireBody {
     franking_key: KeyBytes,
     derivative_policy: DerivativePolicy,
     effect_key: Option<KeyBytes>,
+}
+
+// The original ten-field plaintext (§6.3, §19). Keep this layout exact: persisted
+// histories, outboxes, archives and backups predate authenticated lineage.
+#[derive(Serialize, Deserialize)]
+struct WireBodyV1 {
+    payload: Payload,
+    reply_to: Option<MessageRef>,
+    quote: Option<Quote>,
+    reply_depth: u32,
+    mentions: Vec<Mention>,
+    refs: Vec<Locator>,
+    attachments: Vec<WireAttachment>,
+    franking_key: KeyBytes,
+    derivative_policy: DerivativePolicy,
+    effect_key: Option<KeyBytes>,
+}
+
+impl WireBodyV1 {
+    fn into_body(self) -> SealedBody {
+        let trust_floor = if matches!(self.payload, Payload::External(_)) {
+            TrustFloor::External
+        } else {
+            TrustFloor::MemberVerified
+        };
+        WireBody {
+            lineage: MessageLineage {
+                derived_from: Default::default(),
+                trust_floor,
+            },
+            payload: self.payload,
+            reply_to: self.reply_to,
+            quote: self.quote,
+            reply_depth: self.reply_depth,
+            mentions: self.mentions,
+            refs: self.refs,
+            attachments: self.attachments,
+            franking_key: self.franking_key,
+            derivative_policy: self.derivative_policy,
+            effect_key: self.effect_key,
+        }
+        .into_body()
+    }
 }
 
 impl WireBody {
