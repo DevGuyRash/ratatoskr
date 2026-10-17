@@ -25,7 +25,9 @@
 //! session in the same way, and is bounded in the same way: after [`MAX_APPLY_ATTEMPTS`] failed
 //! preparations of it, or at once when a record it needs is corrupt, the client stops with
 //! [`ClientStatus::SendHeld`]. The message stays queued and durable, so a client started again
-//! prepares and sends it.
+//! prepares and sends it. So does a message whose refusal by the broker the endpoint fails to
+//! record: it stays queued, is sent again with the next session and refused again, until the
+//! bound is spent.
 //!
 //! The steps of a session that only this endpoint's own storage or runtime can fail are bounded
 //! in the same way: opening the session (reading the identity and the spaces), resuming the
@@ -148,11 +150,12 @@ pub enum ClientStatus {
         /// The typed outcome of the last failure.
         outcome: Outcome,
     },
-    /// The endpoint could not prepare a queued message for sending in [`MAX_APPLY_ATTEMPTS`]
-    /// sessions, or found its MLS state or a record it stored corrupt, and the client stopped
-    /// reconnecting. The message stays queued and durable, and so does everything queued behind
-    /// it in its space (sends in a space go in order); nothing is failed or told to anyone. A
-    /// client started again prepares it again and sends it.
+    /// The endpoint could not prepare a queued message for sending, or record the broker's
+    /// refusal of it, in [`MAX_APPLY_ATTEMPTS`] sessions, or found its MLS state or a record it
+    /// stored corrupt, and the client stopped reconnecting. The message stays queued and durable,
+    /// and so does everything queued behind it in its space (sends in a space go in order);
+    /// nothing is failed or told to anyone. A client started again prepares it again and sends
+    /// it, and records the refusal if the broker refuses it again.
     SendHeld {
         /// The space of the message, when the failure was tied to one.
         space: Option<SpaceId>,
@@ -692,23 +695,48 @@ impl ApplyAttempts {
 /// it was not tied to a space either, the outbox as a whole.
 type Blame = (Option<SpaceId>, Option<OutboxId>);
 
-/// Failed preparations of queued messages, kept across sessions: the bound on the automatic
-/// recovery from a failed preparation, which is to end the session and prepare again after the
-/// reconnect backoff.
+/// Failed preparations of queued messages, and failures to record the broker's refusal of one,
+/// kept across sessions: the bound on the automatic recovery from either, which is to end the
+/// session and try again after the reconnect backoff.
 #[derive(Default)]
-struct SendAttempts(BTreeMap<Blame, u32>);
+struct SendAttempts {
+    prepare: BTreeMap<Blame, u32>,
+    settle: BTreeMap<OutboxId, u32>,
+}
 
 impl SendAttempts {
     /// A pass over the outbox prepared what it had to, and sent it: whatever failed before did not
     /// fail for good, and the next failure is a first one.
     fn prepared(&mut self) {
-        self.0.clear();
+        self.prepare.clear();
+    }
+
+    /// The broker's refusal of the message was recorded.
+    fn settled(&mut self, id: OutboxId) {
+        self.settle.remove(&id);
+    }
+
+    /// Recording the broker's refusal of the message failed with `error`, which ends the session:
+    /// the message stays queued, goes again with the next session, and is refused again. Until the
+    /// bound is spent, then the client holds.
+    fn unsettled(&mut self, id: OutboxId, error: SdkError) -> Result<Option<SessionEnd>> {
+        let attempts = count(&mut self.settle, id);
+        if !spent(attempts, &error) {
+            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a refusal was not recorded; ending the session to send the message again");
+            return Err(error);
+        }
+        tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a refusal cannot be recorded; holding the client with the message still queued");
+        Ok(Some(SessionEnd::SendHeld {
+            space: None,
+            entry: Some(id),
+            outcome: error.outcome(),
+        }))
     }
 
     /// Preparing for `blame` failed with `error`, which ends the session so that the next one
     /// prepares again: until the bound is spent, then the client holds. The message stays queued.
     fn failed(&mut self, blame: Blame, error: SdkError) -> Result<Option<SessionEnd>> {
-        let attempts = count(&mut self.0, blame);
+        let attempts = count(&mut self.prepare, blame);
         if !spent(attempts, &error) {
             tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a queued message was not prepared; ending the session to prepare it again");
             return Err(error);
@@ -1153,7 +1181,7 @@ async fn run_session<T: FrameTransport>(
                     }
                 };
                 if let Some(end) =
-                    handle_frame(endpoint, &mut inflight, status, attempts, frame).await?
+                    handle_frame(endpoint, &mut inflight, status, attempts, sends, frame).await?
                 {
                     fail_evidence(&mut inflight);
                     return Ok(end);
@@ -1436,6 +1464,7 @@ async fn handle_frame(
     inflight: &mut Inflight,
     status: &watch::Sender<ClientStatus>,
     attempts: &mut ApplyAttempts,
+    sends: &mut SendAttempts,
     frame: Frame,
 ) -> Result<Option<SessionEnd>> {
     if let Some(reply) = inflight
@@ -1516,7 +1545,10 @@ async fn handle_frame(
     } else if frame.is::<Refused>() {
         let refused: Refused = frame.open()?;
         if let Some(id) = inflight.sends.remove(&frame.corr) {
-            refuse(endpoint, inflight, id, refused.outcome).await?;
+            match refuse(endpoint, inflight, id, refused.outcome).await {
+                Ok(()) => sends.settled(id),
+                Err(error) => return sends.unsettled(id, error),
+            }
         } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
             let _ = reply.send(Err(SdkError::Outcome(refused.outcome)));
         }
@@ -1770,6 +1802,48 @@ mod tests {
         let corrupt = SdkError::Store(rtk_store::StoreError::Invalid("does not decode".into()));
         assert!(matches!(
             SendAttempts::default().failed(blame(3), corrupt).unwrap(),
+            Some(SessionEnd::SendHeld { .. })
+        ));
+    }
+
+    /// Failures to record the broker's refusal of a message are counted for each message across
+    /// sessions, and a pass that prepares everything does not mend them: the message is sent and
+    /// refused again in every session, and the preparation of it works each time. Only recording
+    /// the refusal starts the count over.
+    #[test]
+    fn failed_settlements_are_counted_for_each_message_until_one_is_recorded() {
+        let storage = || SdkError::Store(rtk_store::StoreError::Backend("medium".into()));
+        let (first, second) = (OutboxId([1; 16]), OutboxId([2; 16]));
+        let mut sends = SendAttempts::default();
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(sends.unsettled(first, storage()).is_err());
+            // Every session prepares again what it sends again.
+            sends.prepared();
+        }
+        // The other message is not charged for it, and a recorded refusal starts its own count
+        // over.
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(sends.unsettled(second, storage()).is_err());
+        }
+        sends.settled(second);
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(sends.unsettled(second, storage()).is_err());
+        }
+        match sends.unsettled(first, storage()).unwrap() {
+            Some(SessionEnd::SendHeld {
+                space: None,
+                entry: Some(held),
+                outcome,
+            }) => {
+                assert_eq!(held, first);
+                assert_eq!(outcome, Outcome::Failed);
+            }
+            _ => panic!("the bound is spent"),
+        }
+        // Corrupt state does not mend: the first failure holds.
+        let corrupt = SdkError::Store(rtk_store::StoreError::Invalid("does not decode".into()));
+        assert!(matches!(
+            SendAttempts::default().unsettled(first, corrupt).unwrap(),
             Some(SessionEnd::SendHeld { .. })
         ));
     }

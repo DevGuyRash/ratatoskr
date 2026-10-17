@@ -19,10 +19,11 @@
 //! restored endpoint that cannot read its own facts does not conclude that it was revoked.
 //! Nothing here is told to a sender.
 //!
-//! The bound covers the client's own steps as well: a queued message that cannot be prepared, the
-//! spaces that cannot be read to open a session, a resume that fails, and the receipts and
-//! denials that cannot be read to be reported each hold the client after the bound, with nothing
-//! lost and the hold named; a connection that fails is no fault of the endpoint and holds nothing.
+//! The bound covers the client's own steps as well: a queued message that cannot be prepared, a
+//! refusal by the broker that cannot be recorded, the spaces that cannot be read to open a
+//! session, a resume that fails, and the receipts and denials that cannot be read to be reported
+//! each hold the client after the bound, with nothing lost and the hold named; a connection that
+//! fails is no fault of the endpoint and holds nothing.
 //!
 //! Failpoints are process-wide, so the tests in this binary take one lock.
 
@@ -1507,6 +1508,153 @@ async fn connections_that_keep_failing_do_not_hold_the_client() {
         },
     );
     b.connected(Duration::from_secs(60)).await.unwrap();
+    b.close().await;
+}
+
+/// A transport on which the broker refuses every message sent over it, with `outcome`: the sends
+/// never reach the broker, and each is answered with the refusal.
+struct Refusing<T> {
+    inner: T,
+    answers: std::collections::VecDeque<rtk_proto::Frame>,
+    outcome: Outcome,
+}
+impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Refusing<T> {
+    fn max_frame_len(&self) -> usize {
+        self.inner.max_frame_len()
+    }
+
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        if rtk_sdk::SessionBatch::is(&frame) {
+            let batch = rtk_sdk::SessionBatch::open(&frame).unwrap();
+            let sends: Vec<u64> = batch
+                .statement
+                .frames
+                .iter()
+                .filter(|frame| frame.is::<rtk_proto::SendMessage>())
+                .map(|frame| frame.corr)
+                .collect();
+            if !sends.is_empty() {
+                for corr in sends {
+                    let refusal = rtk_proto::Refused {
+                        outcome: self.outcome.clone(),
+                    };
+                    self.answers
+                        .push_back(rtk_proto::Frame::wrap(corr, &refusal).unwrap());
+                }
+                return Ok(());
+            }
+        }
+        self.inner.send(frame).await
+    }
+
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        if let Some(answer) = self.answers.pop_front() {
+            return Ok(answer);
+        }
+        self.inner.recv().await
+    }
+}
+
+/// Connections over which the broker refuses every message with an outcome.
+struct RefusingBroker<C>(C, Outcome);
+impl<C: Connector> Connector for RefusingBroker<C> {
+    type Transport = Refusing<C::Transport>;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (inner, exporter) = self.0.connect().await?;
+        let transport = Refusing {
+            inner,
+            answers: Default::default(),
+            outcome: self.1.clone(),
+        };
+        Ok((transport, exporter))
+    }
+}
+
+/// Make the write that settles a refused message fail inside a member's database, as a failing
+/// medium would, until the returned handle lifts it: the message leaves the open outbox.
+struct RefuseOutboxClose(rusqlite::Connection);
+impl RefuseOutboxClose {
+    fn on(member: &Member) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database.busy_timeout(Duration::from_secs(5)).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER refuse_outbox_close BEFORE DELETE ON sdk_records
+                    WHEN OLD.kind = 'outbox-open'
+                    BEGIN SELECT RAISE(ABORT, 'medium failure'); END;",
+            )
+            .unwrap();
+        Self(database)
+    }
+    fn lift(self) {
+        self.0
+            .execute_batch("DROP TRIGGER refuse_outbox_close;")
+            .unwrap();
+    }
+}
+
+/// A message the broker refuses is failed with the broker's verdict, and recording that is a
+/// write to the endpoint's own storage. When the write keeps failing the message is not sent and
+/// refused again for ever (§10.1: retries are bounded): after the bound the client holds and says
+/// which message, the message stays queued (it is not failed, nor is anyone told), and a client
+/// started again records the refusal once the medium works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_cannot_be_recorded_holds_the_client_after_the_bound() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        a,
+        space,
+        ..
+    } = pair(201).await;
+    a.close().await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "refused by the broker".into())
+        .await
+        .unwrap();
+
+    let failure = RefuseOutboxClose::on(&alice);
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let a = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(
+            RefusingBroker(broker.connector(), Outcome::PolicyDenied),
+            sessions.clone(),
+        ),
+    );
+    assert_eq!(
+        held(&a, &sessions).await,
+        ClientStatus::SendHeld {
+            space: None,
+            entry: Some(id),
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize,
+        "one session for each attempt, and no more"
+    );
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    failure.lift();
+    let b = BrokerClient::start(
+        alice.endpoint.clone(),
+        RefusingBroker(broker.connector(), Outcome::PolicyDenied),
+    );
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.outbox_status(id).await.unwrap()
+            == OutboxStatus::Failed(Outcome::PolicyDenied)
+    })
+    .await;
+    a.close().await;
     b.close().await;
 }
 
