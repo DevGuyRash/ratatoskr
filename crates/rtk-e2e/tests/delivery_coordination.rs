@@ -309,3 +309,365 @@ fn outcome<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
     };
     assert_eq!(outcome, expected);
 }
+
+async fn safety(daemon: &Daemon, space: rtk_types::SpaceId, command: rtk_delivery::SafetyCommand) {
+    completed(
+        daemon
+            .call::<ops::SafetyApply>(&SafetyRequest {
+                space,
+                command: Rce::new(&command).unwrap(),
+            })
+            .await,
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_reports_are_fenced_and_force_close_retains_undone_cleanup() {
+    use rtk_delivery::{CancellationState, CleanupStep, SafetyCommand, SafetyView};
+    let mut daemon = Daemon::start().await;
+    let space = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    )
+    .solo
+    .space;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                cursor: None,
+                limit: 10,
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    let submitted = request(&daemon, space, thread, 221).await;
+    let reference = RequestRef {
+        space,
+        request: submitted.request,
+    };
+    completed(
+        daemon
+            .call::<ops::Claim>(&ClaimRequest {
+                space,
+                request: submitted.request,
+                generation: Some(Generation(1)),
+                lease: rtk_sdk::CLAIM_LEASE,
+            })
+            .await,
+    );
+    let cleanup = RequestId::from_bytes([223; 16]);
+    safety(
+        &daemon,
+        space,
+        SafetyCommand::Cancel {
+            request: submitted.request,
+            cleanup: vec![CleanupStep {
+                request: cleanup,
+                deadline: submitted.deadline,
+                completed_at: None,
+            }],
+            reason: "stop work".into(),
+        },
+    )
+    .await;
+    let current: SafetyView = completed(
+        daemon
+            .call::<ops::SafetyGet>(&SafetyGetRequest {
+                space,
+                request: Some(submitted.request),
+                interrupt: None,
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    let SafetyView::Cancellation(current) = current else {
+        panic!("cancellation")
+    };
+    assert_eq!(current.state(), CancellationState::Requested);
+    outcome(
+        daemon
+            .call::<ops::SafetyApply>(&SafetyRequest {
+                space,
+                command: Rce::new(&SafetyCommand::AcknowledgeCancellation {
+                    request: submitted.request,
+                    generation: Generation(2),
+                })
+                .unwrap(),
+            })
+            .await,
+        Outcome::Fenced,
+    );
+    for command in [
+        SafetyCommand::AcknowledgeCancellation {
+            request: submitted.request,
+            generation: Generation(1),
+        },
+        SafetyCommand::Stopped {
+            request: submitted.request,
+            generation: Generation(1),
+        },
+    ] {
+        safety(&daemon, space, command).await;
+    }
+    outcome(
+        daemon
+            .call::<ops::SafetyApply>(&SafetyRequest {
+                space,
+                command: Rce::new(&SafetyCommand::CleanedUp {
+                    request: submitted.request,
+                    generation: Generation(1),
+                })
+                .unwrap(),
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
+    let report: rtk_delivery::ForceCloseRecord =
+        completed(daemon.call::<ops::RequestForceClose>(&reference).await)
+            .decode()
+            .unwrap();
+    assert_eq!(report.outstanding_cleanup, vec![cleanup]);
+    daemon.restart().await;
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    assert_eq!(
+        completed(daemon.call::<ops::RequestForceCloseGet>(&reference).await)
+            .decode()
+            .unwrap(),
+        report
+    );
+    assert_eq!(
+        completed(daemon.call::<ops::RequestGet>(&reference).await).state,
+        RequestStateView::OperationallyClosed
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finite_bound() {
+    use rtk_delivery::{BudgetCommand as C, BudgetId, BudgetMode, BudgetView, CredentialControl};
+    let mut daemon = Daemon::start().await;
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    let parent = BudgetId([231; 16]);
+    let child = BudgetId([232; 16]);
+    for command in [
+        C::Create {
+            ledger: parent,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 1000,
+            concurrency: 2,
+        },
+        C::Delegate {
+            parent,
+            child,
+            amount: 600,
+            concurrency: 1,
+        },
+    ] {
+        completed(
+            daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        );
+    }
+    let parent_view: BudgetView = completed(
+        daemon
+            .call::<ops::BudgetGet>(&BudgetGetRequest {
+                ledger: Rce::new(&parent).unwrap(),
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    assert_eq!(parent_view.headroom, 400);
+    outcome(
+        daemon
+            .call::<ops::BudgetApply>(&BudgetRequest {
+                command: Rce::new(&C::Rebalance {
+                    parent,
+                    child,
+                    amount: 1001,
+                })
+                .unwrap(),
+            })
+            .await,
+        Outcome::BudgetDenied,
+    );
+    daemon.restart().await;
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    assert_eq!(
+        completed(
+            daemon
+                .call::<ops::BudgetGet>(&BudgetGetRequest {
+                    ledger: Rce::new(&parent).unwrap()
+                })
+                .await
+        )
+        .decode()
+        .unwrap()
+        .headroom,
+        400
+    );
+    let advisory = BudgetId([233; 16]);
+    for command in [
+        C::Create {
+            ledger: advisory,
+            mode: BudgetMode::Advisory,
+            control: CredentialControl::Uncontrolled,
+            ceiling: 1,
+            concurrency: 1,
+        },
+        C::SelfReport {
+            ledger: advisory,
+            amount: 500,
+        },
+    ] {
+        completed(
+            daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        );
+    }
+    let view: BudgetView = completed(
+        daemon
+            .call::<ops::BudgetGet>(&BudgetGetRequest {
+                ledger: Rce::new(&advisory).unwrap(),
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    assert!(view.advisory);
+    assert_eq!(view.finite_overshoot_bound, None);
+    assert_eq!(view.self_reported_unverified, 500);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_execution_preserves_the_daemons_default_consent_after_restart() {
+    use rtk_delivery::{WorkflowStep, WorkflowStepState};
+    let mut daemon = Daemon::start().await;
+    let solo = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    )
+    .solo;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(solo.space),
+                cursor: None,
+                limit: 10,
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    let first = request(&daemon, solo.space, thread, 211).await.request;
+    let second = request(&daemon, solo.space, thread, 213).await.request;
+    let workflow = RequestId::from_bytes([215; 16]);
+    let command = |command| CoordinationRequest {
+        space: solo.space,
+        command: Rce::new(&command).unwrap(),
+    };
+    completed(
+        daemon
+            .call::<ops::CoordinationApply>(&command(CoordinationCommand::CreateWorkflow {
+                workflow,
+                steps: vec![
+                    WorkflowStep {
+                        request: first,
+                        effect_class: rtk_types::EffectClass::E1,
+                        compensation: None,
+                        dependencies: Default::default(),
+                    },
+                    WorkflowStep {
+                        request: second,
+                        effect_class: rtk_types::EffectClass::E1,
+                        compensation: None,
+                        dependencies: [first].into(),
+                    },
+                ],
+            }))
+            .await,
+    );
+    for request in [first, second] {
+        completed(
+            daemon
+                .call::<ops::Claim>(&ClaimRequest {
+                    space: solo.space,
+                    request,
+                    generation: Some(Generation(1)),
+                    lease: rtk_sdk::CLAIM_LEASE,
+                })
+                .await,
+        );
+    }
+    let begin = |request| {
+        command(CoordinationCommand::BeginStep {
+            workflow,
+            request,
+            generation: Generation(1),
+            resume: false,
+        })
+    };
+    outcome(
+        daemon.call::<ops::CoordinationApply>(&begin(second)).await,
+        Outcome::DeclinedByRecipientPolicy,
+    );
+    // A default daemon is an agent without an affirmative dispatch manifest (§12.9).
+    outcome(
+        daemon.call::<ops::CoordinationApply>(&begin(first)).await,
+        Outcome::DeclinedByRecipientPolicy,
+    );
+    daemon.restart().await;
+    let state: CoordinationView = completed(
+        daemon
+            .call::<ops::CoordinationGet>(&CoordinationGetRequest {
+                space: solo.space,
+                id: workflow,
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    let CoordinationView::Workflow(state) = state else {
+        panic!("workflow view")
+    };
+    assert_eq!(state.state(first), Some(WorkflowStepState::Pending));
+    assert!(state.ready(first));
+    assert!(!state.ready(second));
+}
