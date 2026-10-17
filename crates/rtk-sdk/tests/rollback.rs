@@ -6,12 +6,18 @@
 //!
 //! A failed write to the endpoint's own storage is a fault of this endpoint, not a verdict on the
 //! message it was applying; so is a failed read, and so is a record it stored that no longer
-//! decodes, whichever check meets it (a quote's target, an andon row, the sender's facts): the
-//! delivery rolls back whole, nothing is denied or contradicted, and the item processes cleanly
-//! when it comes again. A client does not make it come again for ever
+//! decodes, whichever check meets it (a quote's target, an andon row, the sender's facts, the
+//! body it kept of a message, a role, a delegate's record): the delivery rolls back whole,
+//! nothing is denied, declared void or contradicted, and the item processes cleanly when it comes
+//! again. A client does not make it come again for ever
 //! (§10.1: retries are bounded, a message is quarantined after N failed handling attempts): after
 //! the bound it holds, with the cursor still before the item, and a client started again applies
 //! the item once the medium works.
+//!
+//! The same holds away from the receive path. A dispatch that meets a held copy it cannot open
+//! leaves the message pending; a queued message whose gate cannot be checked stays queued; a
+//! restored endpoint that cannot read its own facts does not conclude that it was revoked.
+//! Nothing here is told to a sender.
 //!
 //! Failpoints are process-wide, so the tests in this binary take one lock.
 
