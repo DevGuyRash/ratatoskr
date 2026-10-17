@@ -66,7 +66,7 @@ impl<'de> Deserialize<'de> for RevocationRecord {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct BindingRecord {
     authorization: SignedControllerStatement,
     evidence: BindingEvidence,
@@ -79,17 +79,101 @@ struct BindingRecord {
     /// Renewals that re-signed both directions before the binding expired (§4.5, §4.11).
     renewals: Vec<Renewal>,
     revocations: Vec<RevocationRecord>,
+    /// Where the principal's journal holds the authorization: its controllers count through
+    /// the bindings live there (§4.11). A record stored without one keeps the shape stored
+    /// before points were kept (`rtk_broker::wire::compat`) and is decided at `installed_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorized: Option<rtk_identity::JournalPoint>,
+    /// Where the journal put the binding in force, when later than `authorized`: at the end
+    /// of its objection window (§12.9).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    granted: Option<rtk_identity::JournalPoint>,
+}
+
+impl<'de> Deserialize<'de> for BindingRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            authorization: SignedControllerStatement,
+            evidence: BindingEvidence,
+            set: ControllerSet,
+            installed_at: Timestamp,
+            kt_head_at: Timestamp,
+            renewals: Vec<Renewal>,
+            revocations: Vec<RevocationRecord>,
+            #[serde(default)]
+            authorized: compat::Newer<Option<rtk_identity::JournalPoint>>,
+            #[serde(default)]
+            granted: compat::Newer<Option<rtk_identity::JournalPoint>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(BindingRecord {
+            authorization: fields.authorization,
+            evidence: fields.evidence,
+            set: fields.set,
+            installed_at: fields.installed_at,
+            kt_head_at: fields.kt_head_at,
+            renewals: fields.renewals,
+            revocations: fields.revocations,
+            authorized: fields.authorized.0,
+            granted: fields.granted.0,
+        })
+    }
+}
+
+impl BindingRecord {
+    /// Where its authorization is decided: where the journal holds it, or, for a record stored
+    /// without that, after everything the journal sequenced at its installation.
+    fn authorized(&self) -> rtk_identity::JournalPoint {
+        self.authorized.unwrap_or(self.installed_at.into())
+    }
 }
 
 /// A renewal of an installed binding: its `RoleBinding` statement, the re-signed attestation
 /// and the inputs it was verified with when it took effect.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Renewal {
     authorization: SignedControllerStatement,
     evidence: BindingEvidence,
     set: ControllerSet,
     at: Timestamp,
     kt_head_at: Timestamp,
+    /// Where the principal's journal holds the renewal's authorization, as for
+    /// [`BindingRecord`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorized: Option<rtk_identity::JournalPoint>,
+}
+
+impl<'de> Deserialize<'de> for Renewal {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            authorization: SignedControllerStatement,
+            evidence: BindingEvidence,
+            set: ControllerSet,
+            at: Timestamp,
+            kt_head_at: Timestamp,
+            #[serde(default)]
+            authorized: compat::Newer<Option<rtk_identity::JournalPoint>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(Renewal {
+            authorization: fields.authorization,
+            evidence: fields.evidence,
+            set: fields.set,
+            at: fields.at,
+            kt_head_at: fields.kt_head_at,
+            authorized: fields.authorized.0,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,10 +225,14 @@ fn openpgp_certificate(evidence: &BindingEvidence) -> Result<Option<rtk_identity
 }
 
 /// The binding `record` holds, rebuilt through the identity crate's constructors from its
-/// evidence and inputs, with its recorded revocations applied. Every passkey signature among
-/// them, of the key bound or of a controller authorizing it or its renewals, is verified with
-/// the adopted WebAuthn `verifier`; without one a passkey binding is refused as
-/// `capability-absent`, and a passkey controller's signature counts for nothing.
+/// evidence and inputs, with its recorded revocations applied. Its authorization and each
+/// renewal's are decided where the principal's journal holds them: the controllers that sign
+/// them count only through bindings of `earlier` live there, which a later grant does not
+/// reach back to and a later revocation does not undo, and the binding is in force only after
+/// its own grant (§4.11). Every passkey signature among them, of the key bound or of a
+/// controller authorizing it or its renewals, is verified with the adopted WebAuthn `verifier`;
+/// without one a passkey binding is refused as `capability-absent`, and a passkey controller's
+/// signature counts for nothing.
 fn rebuild(
     principal: PrincipalId,
     record: &BindingRecord,
@@ -164,7 +252,7 @@ fn rebuild(
             &record.authorization,
             key,
             record.installed_at,
-            None,
+            Some(record.authorized()),
             record.kt_head_at,
             staleness,
             evidence.external_key_expiry,
@@ -187,7 +275,7 @@ fn rebuild(
                 &record.authorization,
                 openpgp,
                 record.installed_at,
-                None,
+                Some(record.authorized()),
                 record.kt_head_at,
                 staleness,
                 evidence.external_key_expiry,
@@ -205,13 +293,16 @@ fn rebuild(
             &record.authorization,
             verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
             record.installed_at,
-            None,
+            Some(record.authorized()),
             record.kt_head_at,
             staleness,
         )?,
         // Native keys are controller keys directly and are never bound.
         KeyMaterial::Ed25519(_) => return Err(Outcome::PolicyDenied.into()),
     };
+    if let Some(granted) = record.granted {
+        built = built.effective_from(granted);
+    }
     // Renewals took effect before any revocation: a revoked binding renews no more.
     for renewal in &record.renewals {
         let (next, attestation) =
@@ -224,7 +315,7 @@ fn rebuild(
                 &renewal.authorization,
                 verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
                 renewal.at,
-                None,
+                Some(renewal.authorized.unwrap_or(renewal.at.into())),
                 renewal.kt_head_at,
                 staleness,
             )?;
@@ -246,7 +337,7 @@ fn rebuild(
             &renewal.authorization,
             openpgp,
             renewal.at,
-            None,
+            Some(renewal.authorized.unwrap_or(renewal.at.into())),
             renewal.kt_head_at,
             staleness,
             renewal.evidence.external_key_expiry,
@@ -278,22 +369,33 @@ fn store_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<(&'static str, Vec<
 }
 
 /// The bindings of `principal` stored here that still verify, with their IDs and records, in
-/// the order they were installed. Each is verified against all the others that verify,
-/// whichever was stored first: a binding authorized through a controller key's own binding
-/// needs that binding, and two installed in one settle share their installation time.
+/// the order they were installed.
 fn verified(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
 ) -> Result<Vec<([u8; 32], BindingRecord, ExternalRoleBinding)>> {
     let (store, prefix) = store_of(ctx, principal)?;
-    let mut waiting = Vec::new();
+    let mut records = Vec::new();
     for (key, record) in ctx.tx.scan::<BindingRecord>(store, &prefix)? {
         let id: [u8; 32] = key
             .get(prefix.len()..)
             .and_then(|id| id.try_into().ok())
             .ok_or(SdkError::Invalid("binding id"))?;
-        waiting.push((id, record));
+        records.push((id, record));
     }
+    Ok(verify_records(principal, records, ctx.inner.webauthn()))
+}
+
+/// The stored binding `records` of `principal` that verify, in the order they were installed.
+/// Each is verified against all the others that verify, whichever was stored first: a binding
+/// authorized through a controller key's own binding needs that binding, and two installed in
+/// one settle share their installation time. Each supporting binding counts only where the
+/// journal had it in force, so one granted later never authorizes an earlier record (§4.11).
+fn verify_records(
+    principal: PrincipalId,
+    mut waiting: Vec<([u8; 32], BindingRecord)>,
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
+) -> Vec<([u8; 32], BindingRecord, ExternalRoleBinding)> {
     waiting.sort_by_key(|(id, record)| (record.installed_at, *id));
     let mut verified = Vec::new();
     let mut bindings = Vec::new();
@@ -302,7 +404,7 @@ fn verified(
         let before = verified.len();
         let mut refused = Vec::new();
         for (id, record) in std::mem::take(&mut waiting) {
-            match rebuild(principal, &record, &bindings, ctx.inner.webauthn()) {
+            match rebuild(principal, &record, &bindings, verifier) {
                 Ok(binding) => {
                     bindings.push(binding.clone());
                     verified.push((id, record, binding));
@@ -322,7 +424,7 @@ fn verified(
             .collect();
     }
     verified.sort_by_key(|(id, record, _)| (record.installed_at, *id));
-    Ok(verified)
+    verified
 }
 
 /// The role bindings of `principal` this endpoint can verify: its own principal's installed
@@ -504,7 +606,10 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
 /// installed binding in the same role, when it takes effect at `at` under `set`: verified
 /// through the identity crate's constructors (both attestation directions, the controller set
 /// at its change threshold) or its renewal rules (re-signed before expiry, keeping the
-/// binding's ID, history and revocations).
+/// binding's ID, history and revocations). `authorized` is where the principal's journal holds
+/// the statement and `granted` where it put the binding in force, when it took effect from
+/// the journal.
+#[allow(clippy::too_many_arguments)]
 fn binding_record(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
@@ -512,6 +617,8 @@ fn binding_record(
     evidence: BindingEvidence,
     set: ControllerSet,
     at: Timestamp,
+    authorized: Option<rtk_identity::JournalPoint>,
+    granted: Option<rtk_identity::JournalPoint>,
 ) -> Result<([u8; 32], BindingRecord)> {
     // A binding is live only at a fresh KT head; without one it is not installed (§4.11).
     let kt_head_at = crate::facts::marks(ctx.tx)?
@@ -529,6 +636,7 @@ fn binding_record(
             set,
             at,
             kt_head_at,
+            authorized,
         });
         let earlier: Vec<_> = live(ctx, principal)?
             .into_iter()
@@ -545,6 +653,8 @@ fn binding_record(
         kt_head_at,
         renewals: Vec::new(),
         revocations: Vec::new(),
+        authorized,
+        granted: granted.filter(|granted| Some(*granted) != authorized),
     };
     let binding = rebuild(
         principal,
@@ -588,20 +698,33 @@ pub(crate) fn install_authorized(
             .ok_or(SdkError::Outcome(Outcome::NotFound))?,
     };
     let state = crate::identity_journal::state_of(ctx, principal)?;
-    let applied_at = state
+    let (authorized, applied_at) = state
         .statements
         .iter()
         .find_map(|record| match record.state {
-            StatementState::Applied { at } if record.digest == digest => Some(at),
+            StatementState::Applied { at } if record.digest == digest => Some((
+                rtk_identity::JournalPoint {
+                    at: record.sequenced_at,
+                    position: record.position,
+                },
+                at,
+            )),
             _ => None,
         })
         .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-    // Verify against the set in force when the authorization was sequenced.
+    // Applied at once, the binding is decided and in force where the journal holds the
+    // statement; after an objection window, from the window's end (§12.9).
+    let decided = if applied_at > authorized.at {
+        rtk_identity::JournalPoint::first_at(applied_at)
+    } else {
+        authorized
+    };
+    // Verify against the set in force there, ties of time decided by journal position.
     let set = state
         .history
         .iter()
-        .filter(|version| version.sequenced_at <= applied_at)
-        .max_by_key(|version| version.sequenced_at)
+        .filter(|version| version.point <= decided)
+        .max_by_key(|version| version.point)
         .map(|version| version.set.clone())
         .or(state.controller_set)
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -612,6 +735,8 @@ pub(crate) fn install_authorized(
         evidence,
         set,
         ctx.now.max(applied_at),
+        Some(authorized),
+        Some(decided),
     )?;
     let (store, prefix) = store_of(ctx, principal)?;
     ctx.tx
@@ -729,7 +854,16 @@ impl Endpoint {
                 // Both directions and the controller set's authorization must verify now: a
                 // binding signed in one direction is never journaled, so never shown as bound.
                 let set = crate::identity_journal::current_controller_set(ctx)?;
-                binding_record(ctx, ctx.principal()?, &held, evidence.clone(), set, ctx.now)?;
+                binding_record(
+                    ctx,
+                    ctx.principal()?,
+                    &held,
+                    evidence.clone(),
+                    set,
+                    ctx.now,
+                    None,
+                    None,
+                )?;
                 ctx.tx.put(kind::BINDING_EVIDENCE, &digest, &evidence)?;
                 Ok(rtk_identity::IdentityRecord::BindingEvidence {
                     principal: held.statement.principal,
@@ -883,87 +1017,247 @@ impl Endpoint {
 mod tests {
     use super::*;
     use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+    use rtk_identity::JournalPoint;
 
-    #[test]
-    fn a_stored_revocation_holds_from_its_journal_position_or_from_the_first_point_of_its_time() {
-        let principal = PrincipalId::from_bytes([7; 16]);
-        let working = SigningKey::generate(&mut SeededRng::from_u64(1), KeyClass::Controller);
-        let external = SigningKey::generate(&mut SeededRng::from_u64(2), KeyClass::Controller);
+    const PRINCIPAL: PrincipalId = PrincipalId::from_bytes([7; 16]);
+    const HOUR: u64 = 3_600_000;
+
+    fn at(ms: u64) -> Timestamp {
+        Timestamp::from_millis(1_000_000 + ms)
+    }
+
+    fn point(ms: u64, position: u64) -> JournalPoint {
+        JournalPoint {
+            at: at(ms),
+            position,
+        }
+    }
+
+    fn controller(seed: u64) -> SigningKey {
+        SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Controller)
+    }
+
+    fn set(version: u64, keys: &[&SigningKey]) -> ControllerSet {
+        ControllerSet::new(
+            version,
+            keys.iter()
+                .map(|key| KeyMaterial::Ed25519(key.verifying_key()))
+                .collect(),
+            1,
+            keys.len().min(2) as u8,
+        )
+        .unwrap()
+    }
+
+    /// The stored record of `external`'s controller binding, valid for hours 0 to 48, authorized by
+    /// `signers` under `set` where the journal holds it at `authorized`, with the controller
+    /// direction of its attestation signed by `attester`; installed when it took effect.
+    fn record(
+        external: &SigningKey,
+        set: &ControllerSet,
+        signers: &[&SigningKey],
+        attester: &SigningKey,
+        authorized: JournalPoint,
+    ) -> BindingRecord {
         let key = KeyMaterial::ExternalEd25519(external.verifying_key());
-        let at = |ms: u64| Timestamp::from_millis(1_000_000 + ms);
-        let set = ControllerSet::new(1, vec![KeyMaterial::Ed25519(working.verifying_key())], 1, 1)
-            .unwrap();
         let authorization = SignedControllerStatement::sign_ed25519(
             rtk_proto::ControllerStatement {
-                principal,
-                signed_at: at(1),
+                principal: PRINCIPAL,
+                signed_at: at(0),
                 body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
                     role: rtk_proto::BindingRole::Controller,
                     key: key.clone(),
-                    validity_start: at(1),
-                    expiry: at(1_000),
+                    validity_start: at(0),
+                    expiry: at(48 * HOUR),
                     status_sources: vec![],
                 }),
             },
-            &[&working],
+            signers,
         )
         .unwrap();
         let evidence = IdentityAttestation::sign_ed25519(
-            principal,
+            PRINCIPAL,
             key,
-            at(1),
-            at(1_000),
-            &working,
-            &external,
+            at(0),
+            at(48 * HOUR),
+            attester,
+            external,
             None,
         )
         .unwrap()
         .evidence(None, None);
-        let installed = rebuild(
-            principal,
-            &BindingRecord {
-                authorization: authorization.clone(),
-                evidence: evidence.clone(),
-                set: set.clone(),
-                installed_at: at(2),
-                kt_head_at: at(2),
-                renewals: Vec::new(),
-                revocations: Vec::new(),
-            },
-            &[],
+        BindingRecord {
+            authorization,
+            evidence,
+            set: set.clone(),
+            installed_at: authorized.at,
+            kt_head_at: authorized.at,
+            renewals: Vec::new(),
+            revocations: Vec::new(),
+            authorized: Some(authorized),
+            granted: None,
+        }
+    }
+
+    /// The keys of the bindings `records` hold that verify together.
+    fn verifying(records: &[&BindingRecord]) -> Vec<KeyMaterial> {
+        verify_records(
+            PRINCIPAL,
+            records
+                .iter()
+                .enumerate()
+                .map(|(index, record)| ([index as u8; 32], (*record).clone()))
+                .collect(),
             None,
         )
-        .unwrap();
-        let statement = installed.revocation_statement(None).unwrap();
-        let record = |position: Option<u64>| BindingRecord {
-            authorization: authorization.clone(),
-            evidence: evidence.clone(),
-            set: set.clone(),
-            installed_at: at(2),
-            kt_head_at: at(2),
-            renewals: Vec::new(),
-            revocations: vec![RevocationRecord {
-                proof: BindingRevocationProof::Controllers {
-                    statement: statement.clone(),
-                    signatures: Vec::new(),
-                },
+        .into_iter()
+        .map(|(_, _, binding)| binding.key().clone())
+        .collect()
+    }
+
+    /// `record` with a revocation the journal holds at `revoked`.
+    fn revoked(record: &BindingRecord, revoked: JournalPoint) -> BindingRecord {
+        let binding = rebuild(PRINCIPAL, record, &[], None).unwrap();
+        let statement = binding.revocation_statement(None).unwrap();
+        let mut record = record.clone();
+        record.revocations.push(RevocationRecord {
+            proof: BindingRevocationProof::Controllers {
                 statement: statement.clone(),
-                at: at(10),
-                position,
-            }],
+                signatures: Vec::new(),
+            },
+            statement,
+            at: revoked.at,
+            position: Some(revoked.position),
+        });
+        record
+    }
+
+    #[test]
+    fn a_binding_granted_later_authorizes_no_earlier_record() {
+        let (working, offline) = (controller(1), controller(2));
+        let (external, target) = (controller(3), controller(4));
+        let natives = set(1, &[&working, &offline]);
+        let with_external = ControllerSet::new(
+            2,
+            vec![
+                KeyMaterial::Ed25519(working.verifying_key()),
+                KeyMaterial::Ed25519(offline.verifying_key()),
+                KeyMaterial::ExternalEd25519(external.verifying_key()),
+            ],
+            1,
+            2,
+        )
+        .unwrap();
+        let external_key = KeyMaterial::ExternalEd25519(external.verifying_key());
+        let target_key = KeyMaterial::ExternalEd25519(target.verifying_key());
+        // The native keys grant the external key its binding at hour 20, though its signed
+        // validity starts at hour 0; a record says the working key and the external key
+        // authorized the target's binding at hour 10, before that grant.
+        let grant = record(
+            &external,
+            &natives,
+            &[&working, &offline],
+            &working,
+            point(20 * HOUR, 3),
+        );
+        let early = record(
+            &target,
+            &with_external,
+            &[&working, &external],
+            &working,
+            point(10 * HOUR, 2),
+        );
+        assert_eq!(verifying(&[&early]), Vec::<KeyMaterial>::new());
+        assert_eq!(verifying(&[&early, &grant]), vec![external_key.clone()]);
+        assert_eq!(verifying(&[&grant, &early]), vec![external_key.clone()]);
+        // Authorized after the grant, in either order of the records, both stand.
+        let late = record(
+            &target,
+            &with_external,
+            &[&working, &external],
+            &working,
+            point(30 * HOUR, 4),
+        );
+        for records in [[&late, &grant], [&grant, &late]] {
+            assert_eq!(
+                verifying(&records),
+                vec![external_key.clone(), target_key.clone()]
+            );
+        }
+        // Nor does a grant reach the statement that makes it.
+        let same = record(
+            &target,
+            &with_external,
+            &[&working, &external],
+            &working,
+            point(20 * HOUR, 3),
+        );
+        assert_eq!(verifying(&[&same, &grant]), vec![external_key]);
+    }
+
+    #[test]
+    fn a_controller_revoked_in_the_same_instant_keeps_what_it_authorized_before() {
+        let (working, offline) = (controller(1), controller(2));
+        let (external, target) = (controller(3), controller(4));
+        let natives = set(1, &[&working, &offline]);
+        let with_external = ControllerSet::new(
+            2,
+            vec![
+                KeyMaterial::Ed25519(working.verifying_key()),
+                KeyMaterial::Ed25519(offline.verifying_key()),
+                KeyMaterial::ExternalEd25519(external.verifying_key()),
+            ],
+            1,
+            2,
+        )
+        .unwrap();
+        let external_key = KeyMaterial::ExternalEd25519(external.verifying_key());
+        let target_key = KeyMaterial::ExternalEd25519(target.verifying_key());
+        let grant = record(
+            &external,
+            &natives,
+            &[&working, &offline],
+            &working,
+            point(10, 1),
+        );
+        // The working key and the external key authorize the target's binding at position 5,
+        // all in one millisecond with the external key's revocation.
+        let target_record = record(
+            &target,
+            &with_external,
+            &[&working, &external],
+            &working,
+            point(20, 5),
+        );
+        let after = revoked(&grant, point(20, 6));
+        assert_eq!(
+            verifying(&[&after, &target_record]),
+            vec![external_key.clone(), target_key]
+        );
+        let before = revoked(&grant, point(20, 4));
+        assert_eq!(verifying(&[&before, &target_record]), vec![external_key]);
+    }
+
+    #[test]
+    fn a_stored_revocation_holds_from_its_journal_position_or_from_the_first_point_of_its_time() {
+        let working = controller(1);
+        let external = controller(2);
+        let natives = set(1, &[&working]);
+        let granted = record(&external, &natives, &[&working], &working, point(2, 1));
+        let record = |position: Option<u64>| {
+            let mut record = revoked(&granted, point(10, 5));
+            record.revocations[0].position = position;
+            record
         };
         // Whether the binding still held for a statement journaled at `position`, in the instant
         // the revocation was journaled.
         let holds = |record: &BindingRecord, position: u64| {
-            let binding = rebuild(principal, record, &[], None).unwrap();
+            let binding = rebuild(PRINCIPAL, record, &[], None).unwrap();
             binding
                 .state(
                     at(20),
                     rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
-                    rtk_identity::JournalPoint {
-                        at: at(10),
-                        position,
-                    },
+                    point(10, position),
                     at(20),
                     rtk_types::defaults::KT_MAX_STALENESS,
                 )
@@ -974,8 +1268,9 @@ mod tests {
         assert!(holds(&journaled, 4));
         assert!(!holds(&journaled, 6));
         // A record stored before positions were kept reads back unchanged and holds from the
-        // first point of its time.
+        // first point of its time; so does one stored before authorization points were kept.
         let mut older = record(None);
+        older.authorized = None;
         let stored = crate::store::encode(&older).unwrap();
         assert_eq!(
             crate::store::decode::<BindingRecord>(&stored).unwrap(),
@@ -983,6 +1278,7 @@ mod tests {
         );
         assert!(!holds(&older, 4));
         older.revocations[0].position = Some(5);
+        older.authorized = Some(point(2, 1));
         assert_ne!(crate::store::encode(&older).unwrap(), stored);
     }
 }
