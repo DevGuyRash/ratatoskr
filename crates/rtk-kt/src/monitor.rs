@@ -142,6 +142,7 @@ pub fn encode_journal_head(head: &JournalHead) -> Result<Vec<u8>, KtError> {
 }
 
 /// Authenticate the historical high-water mark, then compare both position and generation.
+/// A fence can advance before any append; an unchanged position must retain its hash (PRD §19, C3).
 /// Journal replay/chain verification and the peer transport are rtk-store/rtk-broker's.
 pub fn check_journal_mirror(
     last: &WitnessedJournalHead,
@@ -171,9 +172,7 @@ pub fn check_journal_mirror(
     if current.scope != previous.scope
         || current.position < previous.position
         || current.generation < previous.generation
-        || (current.position == previous.position
-            && (current.hash != previous.hash
-                || (current.position != 0 && current.generation != previous.generation)))
+        || (current.position == previous.position && current.hash != previous.hash)
     {
         return Err(KtError::EvidenceGap);
     }
