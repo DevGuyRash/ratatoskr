@@ -9,7 +9,7 @@
 //! lineage, carries the `complete` transition at the current claim generation, and comes from
 //! the device holding that claim (PRD §6.7 point 4, §10.4, §14.2).
 
-use rtk_delivery::{CloseReason, LifecycleEvent, RequestLifecycle, RequestState};
+use rtk_delivery::{CloseReason, LifecycleEvent, RequestState};
 use rtk_proto::{
     PublicHeader, RequestPayload, ResultPayload, ResultStatus, SignedAnnotation, SignedHeader,
     StateChange,
@@ -113,6 +113,7 @@ pub(crate) fn record(
         if existing.message() != message {
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
+        crate::request_lifecycle::ensure(tx, &existing)?;
         return Ok(());
     }
     let record = RequestRecord {
@@ -231,9 +232,7 @@ pub(crate) fn close(
         return Ok(());
     }
     let lifecycle_key = key(held.space, held.request_id());
-    let mut lifecycle: RequestLifecycle = tx
-        .get("request-lifecycle", &lifecycle_key)?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let mut lifecycle = crate::request_lifecycle::ensure(tx, &held)?;
     let submitted_at = held.annotation.statement.delivered_at;
     // The fenced claim check above is the authority for this sequenced lifecycle write.
     let state = lifecycle.apply(

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, Endpoint};
 use crate::outbox::{self, Compose, OutboxId};
-use crate::{Result, SdkError};
+use crate::Result;
 
 pub(crate) const CONTROL: &str = "rtk-sdk.request-lifecycle";
 const LIFECYCLE: &str = "request-lifecycle";
@@ -33,13 +33,49 @@ pub(crate) fn load(
     ctx: &Ctx<'_>,
     held: &crate::request::RequestRecord,
 ) -> Result<RequestLifecycle> {
-    ctx.tx
-        .get(
-            LIFECYCLE,
-            &crate::request::key(held.space, held.request_id()),
-        )?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+    ensure(ctx.tx, held)
 }
+
+/// Backfill requests held across an upgrade from their sequenced request/result (§6.5, §19).
+pub(crate) fn ensure(
+    tx: &crate::store::Tx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<RequestLifecycle> {
+    let key = crate::request::key(held.space, held.request_id());
+    if let Some(lifecycle) = tx.get(LIFECYCLE, &key)? {
+        return Ok(lifecycle);
+    }
+    let at = held.annotation.statement.delivered_at;
+    let mut lifecycle = RequestLifecycle::submit(
+        held.request_id(),
+        Generation(1),
+        at,
+        held.deadline
+            .max(at.saturating_add(rtk_types::DurationMs::from_millis(1))),
+    )?;
+    if let Some((status, result)) = &held.result {
+        let closed_at = crate::receive::message(tx, result.space, result.seq)?
+            .filter(|message| message.reference() == *result)
+            .ok_or(Outcome::PolicyInputStale)?
+            .annotation
+            .statement
+            .delivered_at;
+        lifecycle.apply(
+            LifecycleEvent::OperationalClose {
+                reason: rtk_delivery::CloseReason::Completed,
+                at: closed_at,
+            },
+            Ok(()),
+        )?;
+        lifecycle.record_outcome(match status {
+            rtk_proto::ResultStatus::Completed => Outcome::DurablyQueued,
+            rtk_proto::ResultStatus::Failed(outcome) => outcome.clone(),
+        })?;
+    }
+    tx.put(LIFECYCLE, &key, &lifecycle)?;
+    Ok(lifecycle)
+}
+
 pub(crate) fn store(ctx: &Ctx<'_>, space: SpaceId, lifecycle: &RequestLifecycle) -> Result<()> {
     ctx.tx.put(
         LIFECYCLE,

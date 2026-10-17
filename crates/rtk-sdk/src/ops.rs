@@ -276,6 +276,30 @@ struct RegisterLog {
     writes: Vec<(Seq, RegisterWrite, bool)>,
 }
 
+// Original logs included void CAS writes. Migrate once, recording accepted writes
+// before applying present-day burns; later replay must never re-evaluate their CAS (§6.13).
+fn register_log(tx: &Tx<'_>, key: &[u8]) -> Result<RegisterLog> {
+    let mut log: RegisterLog = tx.get(kind::REGISTER, key)?.unwrap_or_default();
+    if tx.get::<bool>("register-log-accepted-v1", key)? != Some(true) {
+        let mut latest = None;
+        log.writes.retain(|(seq, write, _)| {
+            if seq.0 == 0
+                || latest.is_some_and(|last| *seq <= last)
+                || write
+                    .if_seq
+                    .is_some_and(|expected| latest != Some(expected))
+            {
+                return false;
+            }
+            latest = Some(*seq);
+            true
+        });
+        tx.put(kind::REGISTER, key, &log)?;
+        tx.put("register-log-accepted-v1", key, &true)?;
+    }
+    Ok(log)
+}
+
 fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(name.as_bytes());
@@ -286,9 +310,7 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
 /// register falls back to its previous valid write, or unset (§6.13).
 pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: Seq) -> Result<()> {
     let key = register_key(space, name);
-    let Some(mut log) = tx.get::<RegisterLog>(kind::REGISTER, &key)? else {
-        return Ok(());
-    };
+    let mut log = register_log(tx, &key)?;
     for (at, write, burned) in &mut log.writes {
         if *at == seq {
             *burned = true;
@@ -592,7 +614,7 @@ pub(crate) fn apply_sequenced(
         }
         Payload::State(write) => {
             let key = register_key(record.space, &write.register);
-            let mut log: RegisterLog = ctx.tx.get(kind::REGISTER, &key)?.unwrap_or_default();
+            let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
             let entitled = record.policy.holds(sender, "send");
             let result = register.apply(
@@ -1587,7 +1609,7 @@ impl Endpoint {
             // The current write's retention decision now: a write whose trigger elapsed burns
             // here, and the register falls back to the write before it.
             loop {
-                let log: RegisterLog = ctx.tx.get(kind::REGISTER, &key)?.unwrap_or_default();
+                let log = register_log(ctx.tx, &key)?;
                 let Some(current) = register_state(&log, &register).current().cloned() else {
                     return Ok(Ok(None));
                 };
