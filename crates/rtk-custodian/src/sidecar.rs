@@ -263,20 +263,20 @@ fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<V
     Ok(result)
 }
 
-/// The response a contained use releases toward the agent (§7.11 step 7, scrubbing), with
-/// whether it held the value: its header names, header values and body are all checked, never
-/// the session's placeholder in them. Against
-/// a Tier L value (`whole`) the check is one comparison whose result shows only as a whole: a
-/// response holding the value or an encoding of it anywhere is replaced by the handle as a whole,
-/// keeping only its status, so where it matched, and which candidate, never shows (§7.11 Tier
-/// L). Otherwise a header named by it is dropped and every other match is replaced by the handle.
+/// The response a contained use releases toward the agent (§7.11 step 7, scrubbing): its
+/// header names, header values and body are all checked, never the session's placeholder in
+/// them. Against a Tier L value (`whole`) the check is one comparison, made when the response is
+/// released ([`crate::usepath::Release::Whole`]), whose result shows only as a whole: a response
+/// holding the value or an encoding of it anywhere is replaced as a whole by the handle, keeping
+/// only its status, so where it matched, and which candidate, never shows (§7.11 Tier L).
+/// Otherwise a header named by it is dropped and every other match is replaced by the handle.
 fn released(
-    scrubber: &crate::scrub::Scrubber,
+    scrubber: crate::scrub::Scrubber,
     whole: bool,
     handle: rtk_types::SecretHandleId,
     placeholder: &str,
     response: &rtk_net::HttpResponse,
-) -> Result<(HttpOutput, bool)> {
+) -> Result<crate::usepath::Release> {
     let handle = handle.to_string();
     let opaque = placeholder.as_bytes();
     let status = response.status.as_u16();
@@ -295,37 +295,34 @@ fn released(
         })
         .collect();
     if whole {
-        let found = scrubber.found_outside(&response.body, opaque)
-            || headers.iter().any(|(name, value)| {
-                scrubber.found_outside(name.as_str().as_bytes(), opaque)
-                    || scrubber.found_outside(value.as_bytes(), opaque)
-            });
-        if found {
-            return Ok((
-                HttpOutput {
-                    status,
-                    headers: Vec::new(),
-                    body: handle.into_bytes(),
-                },
-                true,
+        let mut checked = vec![response.body.to_vec()];
+        let mut kept = Vec::with_capacity(headers.len());
+        for (name, value) in headers {
+            checked.extend([name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec()]);
+            kept.push((
+                name.to_string(),
+                value.to_str().map_err(|_| outside())?.to_owned(),
             ));
         }
-        let headers = headers
-            .into_iter()
-            .map(|(name, value)| {
-                Ok((
-                    name.to_string(),
-                    value.to_str().map_err(|_| outside())?.to_owned(),
-                ))
-            })
-            .collect::<Result<_>>()?;
-        return Ok((
-            HttpOutput {
-                status,
-                headers,
-                body: response.body.to_vec(),
+        let released = HttpOutput {
+            status,
+            headers: kept,
+            body: response.body.to_vec(),
+        };
+        let withheld = HttpOutput {
+            status,
+            headers: Vec::new(),
+            body: handle.into_bytes(),
+        };
+        return Ok(crate::usepath::Release::Whole(
+            crate::usepath::WholeRelease {
+                scrubber,
+                opaque: opaque.to_vec(),
+                checked,
+                adapter_echo: false,
+                released: rtk_codec::to_vec(&released)?,
+                withheld: rtk_codec::to_vec(&withheld)?,
             },
-            false,
         ));
     }
     let mut echo = false;
@@ -348,7 +345,10 @@ fn released(
     }
     let (body, found) = scrubber.scrub_outside(&response.body, handle.as_bytes(), opaque);
     output.body = body;
-    Ok((output, echo || found))
+    Ok(crate::usepath::Release::Ready(
+        rtk_codec::to_vec(&output)?,
+        echo || found,
+    ))
 }
 
 impl Custodian {
@@ -362,7 +362,7 @@ impl Custodian {
         value: &SecretValue,
         handle: rtk_types::SecretHandleId,
         whole: bool,
-    ) -> Result<(Vec<u8>, bool)> {
+    ) -> Result<crate::usepath::Release> {
         let Destination::Origin { identity_pin, .. } = destination else {
             return Err(outside());
         };
@@ -374,14 +374,14 @@ impl Custodian {
         let mut current = plan.request.path.clone();
         let mut method =
             Method::from_bytes(plan.request.method.as_bytes()).map_err(|_| outside())?;
-        let scrubber = crate::scrub::Scrubber::for_kind(
+        let mut scrubber = Some(crate::scrub::Scrubber::for_kind(
             value.expose(),
             if plan.form == ContainedForm::HttpBasic {
                 rtk_types::SecretKind::Login
             } else {
                 rtk_types::SecretKind::Token
             },
-        );
+        ));
         let mut sent = false;
         let result = async {
             for hop in 0..=MAX_REDIRECTS {
@@ -457,14 +457,14 @@ impl Custodian {
                     }
                 }
                 // Only the response the use releases is checked against the value.
-                let (output, echo) = released(
-                    &scrubber,
+                let scrubber = scrubber.take().ok_or_else(outside)?;
+                return released(
+                    scrubber,
                     whole,
                     handle,
                     &plan.request.placeholder,
                     &response,
-                )?;
-                return Ok((rtk_codec::to_vec(&output)?, echo));
+                );
             }
             Err(Error::unknown("redirect limit"))
         }

@@ -105,12 +105,9 @@ struct Session {
     /// The uses a typed session's tool may name: every reveal-equivalent operation of the
     /// mounted adapter the policy allows (§7.11 bound uses). Other sessions name their own.
     uses: std::collections::BTreeSet<String>,
-    /// An admitted comparison found the value, a component or an encoding in a request the
-    /// tool sent: recorded as an echo.
-    echoed: std::sync::atomic::AtomicBool,
-    /// A release of this Tier L session matched, which ended the lineage's comparisons: the
-    /// tool's output is withheld as a whole, uncompared.
-    withheld: std::sync::atomic::AtomicBool,
+    /// `secret-echo-detected` records of what the tool sent, each committed when its check
+    /// matched; the tool's output reports them.
+    echoes: Mutex<Vec<rtk_proto::Signed<crate::UseLedgerEntry>>>,
     /// Credential uses the custodian admitted and performed in this session. The tool's output
     /// is returned only as part of such a use (§7.11 step 7).
     admitted: std::sync::atomic::AtomicU64,
@@ -120,20 +117,20 @@ struct Session {
     authorize: mpsc::Sender<PendingUse>,
 }
 /// A confined tool's stdout and stderr after its session scrubbed them, and the use-ledger
-/// record of `secret-echo-detected` when the value or a common encoding of it was there.
+/// records of `secret-echo-detected` of its session: what it sent, and the output itself.
 pub struct ToolOutput {
     pub output: Vec<u8>,
-    pub echo: Option<rtk_proto::Signed<crate::UseLedgerEntry>>,
+    pub echoes: Vec<rtk_proto::Signed<crate::UseLedgerEntry>>,
 }
 
 /// Collects a confined tool's stdout and stderr inside its custodian-owned session (§7.11
 /// scrubbing, §17.5: the endpoint never receives a value). The output is returned, scrubbed, only
 /// as part of a credential use the custodian admitted in this session, under its live
 /// reveal-equivalent clause. Against a Tier L value checking it is one comparison counted against
-/// N_try and the rate, whose result shows only as a whole: output holding the value anywhere is
-/// replaced by the handle as a whole and ends the lineage's comparisons, so the collector is no
-/// comparison service. An echo record for empty output reports only what an admitted request
-/// comparison already found.
+/// N_try and the rate and made in the transaction that releases the output, whose result shows
+/// only as a whole: output holding the value anywhere is replaced by the handle as a whole and
+/// ends the lineage's comparisons, and once they ended the output is withheld uncompared. So the
+/// collector is no comparison service.
 #[derive(Clone)]
 pub struct OutputCollector(Arc<Session>);
 impl OutputCollector {
@@ -161,19 +158,19 @@ impl OutputCollector {
             captured.extend_from_slice(&buffer[..count]);
         }
         let session = &self.0;
+        // The records of what the tool sent, committed when their checks matched.
+        let reported = || {
+            std::mem::take(
+                &mut *session
+                    .echoes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        };
         if captured.is_empty() {
             return Ok(ToolOutput {
                 output: Vec::new(),
-                echo: if session.echoed.load(std::sync::atomic::Ordering::SeqCst) {
-                    Some(
-                        session
-                            .custodian
-                            .record_output_echo(session.handle, &session.use_name)
-                            .await?,
-                    )
-                } else {
-                    None
-                },
+                echoes: reported(),
             });
         }
         if session.admitted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -182,128 +179,109 @@ impl OutputCollector {
                 "tool output without an admitted use",
             ));
         }
-        if session.tier_l {
-            let handle = session.handle.to_string().into_bytes();
-            // After a match the lineage compares nothing more; the output is withheld whole.
-            if session.withheld.load(std::sync::atomic::Ordering::SeqCst) {
-                let echo = if session.echoed.load(std::sync::atomic::Ordering::SeqCst) {
-                    Some(
-                        session
-                            .custodian
-                            .record_output_echo(session.handle, &session.use_name)
-                            .await?,
-                    )
-                } else {
-                    None
-                };
-                return Ok(ToolOutput {
-                    output: handle,
-                    echo,
-                });
-            }
-            session
-                .custodian
-                .admit_comparison(session.handle, &session.use_name)
-                .await?;
-            if session
-                .output_scrubber
-                .found_outside(&captured, session.placeholder.as_bytes())
-            {
-                session
-                    .withheld
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                let echo = session
-                    .custodian
-                    .record_output_echo(session.handle, &session.use_name)
-                    .await?;
-                return Ok(ToolOutput {
-                    output: handle,
-                    echo: Some(echo),
-                });
-            }
-            return Ok(ToolOutput {
-                output: captured.to_vec(),
-                echo: None,
-            });
-        }
-        session
+        let placeholder = session.placeholder.as_bytes();
+        let checked = session
             .custodian
-            .admit_comparison(session.handle, &session.use_name)
+            .check_value(
+                session.handle,
+                &session.use_name,
+                "tool output",
+                session.tier_l,
+                || {
+                    session
+                        .output_scrubber
+                        .found_outside(&captured, placeholder)
+                },
+            )
             .await?;
-        let (output, echo) = session.output_scrubber.scrub_outside(
-            &captured,
-            session.handle.to_string().as_bytes(),
-            session.placeholder.as_bytes(),
-        );
+        let handle = session.handle.to_string();
+        let mut echoes = reported();
+        let output = match checked {
+            Checked::Clean => captured.to_vec(),
+            // Withheld whole, uncompared, once a Tier L lineage's comparisons ended.
+            Checked::Ended => handle.into_bytes(),
+            Checked::Found(record) => {
+                echoes.push(*record);
+                if session.tier_l {
+                    handle.into_bytes()
+                } else {
+                    let (output, _) = session.output_scrubber.scrub_outside(
+                        &captured,
+                        handle.as_bytes(),
+                        placeholder,
+                    );
+                    output
+                }
+            }
+        };
         if output.len() > 2 * limit {
             return Err(Error::new(Outcome::Overloaded, "scrubbed output bounds"));
         }
-        let echo = if echo || session.echoed.load(std::sync::atomic::Ordering::SeqCst) {
-            Some(
-                session
-                    .custodian
-                    .record_output_echo(session.handle, &session.use_name)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        Ok(ToolOutput { output, echo })
+        Ok(ToolOutput { output, echoes })
     }
 }
 
+/// The result of one check of agent-supplied bytes against a session's value.
+enum Checked {
+    /// Nothing matched; the bytes are released as they are.
+    Clean,
+    /// The value was there: recorded as `secret-echo-detected`.
+    Found(Box<rtk_proto::Signed<crate::UseLedgerEntry>>),
+    /// The Tier L lineage's comparisons had ended: nothing was compared.
+    Ended,
+}
+
 impl Custodian {
-    /// Admit one comparison of agent-supplied bytes with a session's value before any result of
-    /// it can show: rtk-secrets decides it for a live reveal-equivalent clause, charging a Tier
-    /// L value one attempt against N_try and the rate. Nothing is written for a free admission.
-    async fn admit_comparison(&self, handle: SecretHandleId, use_name: &str) -> Result<()> {
+    /// One check of agent-supplied bytes against a session's value, in one transaction (§7.11):
+    /// admitted first by rtk-secrets for the live reveal-equivalent clause (free at Tier H and
+    /// M; at Tier L one attempt against N_try and the rate, refused once they are spent), then
+    /// made with `found`. A match is recorded as `secret-echo-detected`, with the handle's echo
+    /// state, and ends a Tier L lineage's comparisons, all before anything of it can show. Once
+    /// a Tier L lineage's comparisons ended, a release (`releasing`) is withheld uncompared and
+    /// any other check is refused.
+    async fn check_value(
+        &self,
+        handle: SecretHandleId,
+        use_name: &str,
+        destination: &str,
+        releasing: bool,
+        found: impl Fn() -> bool,
+    ) -> Result<Checked> {
         let now = self.now();
         let me = self.inner.keys.custodian_id();
+        let keys = &self.inner.keys;
         self.transact(|txn, _| {
             let mut record = txn
                 .handle(&handle)
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let lineage = record.lineage;
+            if releasing && crate::usepath::comparisons_ended(txn, lineage) {
+                return Ok(Checked::Ended);
+            }
             let mut ledger = txn
                 .registry()
                 .ledgers()
-                .get(&record.lineage)
+                .get(&lineage)
                 .cloned()
                 .ok_or_else(|| Error::denied("lineage ledger missing"))?;
             let policy = record.bundle.policy.clone();
-            let counted = ledger.tier() == rtk_secrets::ledger::Tier::L;
             record
                 .state
                 .admit_comparison(&policy, me, use_name, now, &mut ledger)?;
-            if counted {
-                txn.registry_mut()
-                    .ledgers_mut()
-                    .insert(record.lineage, ledger);
-                txn.put_handle(handle, record);
+            if ledger.tier() == rtk_secrets::ledger::Tier::L {
+                txn.registry_mut().ledgers_mut().insert(lineage, ledger);
+                txn.put_handle(handle, record.clone());
             }
-            Ok(())
-        })
-        .await
-    }
-
-    /// Record `secret-echo-detected` for a tool output that held the value or a common
-    /// encoding of it: the secret is then to be rotated at its source (§7.11), and a Tier L
-    /// lineage compares nothing more.
-    async fn record_output_echo(
-        &self,
-        handle: SecretHandleId,
-        use_name: &str,
-    ) -> Result<rtk_proto::Signed<crate::UseLedgerEntry>> {
-        let now = self.now();
-        let keys = &self.inner.keys;
-        self.transact(|txn, _| {
+            if !found() {
+                return Ok(Checked::Clean);
+            }
             if let Some(record) = txn.handle_mut(&handle) {
                 record.state.record_echo();
                 record.echoes += 1;
-                let lineage = record.lineage;
-                crate::usepath::end_comparisons(txn, lineage);
             }
-            txn.record(
+            crate::usepath::end_comparisons(txn, lineage);
+            Ok(Checked::Found(Box::new(txn.record(
                 keys,
                 crate::UseLedgerEntry {
                     seq: 0,
@@ -311,7 +289,7 @@ impl Custodian {
                     handle,
                     event: crate::LedgerEvent::Echo,
                     use_name: use_name.to_owned(),
-                    destination: "tool output".to_owned(),
+                    destination: destination.to_owned(),
                     stamp: None,
                     at: now,
                     outcome: None,
@@ -319,19 +297,7 @@ impl Custodian {
                     echo_detected: true,
                     attempt: None,
                 },
-            )
-        })
-        .await
-    }
-
-    /// A check of what a tool sent found a Tier L value: its lineage compares nothing more
-    /// (§7.11 Tier L), before the refusal shows.
-    async fn end_comparisons(&self, handle: SecretHandleId) -> Result<()> {
-        self.transact(|txn, _| {
-            if let Some(lineage) = txn.handle(&handle).map(|record| record.lineage) {
-                crate::usepath::end_comparisons(txn, lineage);
-            }
-            Ok(())
+            )?)))
         })
         .await
     }
@@ -556,8 +522,7 @@ impl EgressProxy {
                 output_scrubber,
                 tier_l,
                 uses,
-                echoed: std::sync::atomic::AtomicBool::new(false),
-                withheld: std::sync::atomic::AtomicBool::new(false),
+                echoes: Mutex::new(Vec::new()),
                 admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
                 placeholder,
@@ -878,51 +843,51 @@ async fn request_use(
         .body(Full::new(Bytes::from(output.body)))
         .map_err(|_| Error::malformed("proxy output headers"))
 }
-/// A use the custodian performed in this session: count it, and when its Tier L release
-/// matched, withhold the tool's output whole from then on.
+/// Count a use the custodian performed in this session.
 fn admitted(session: &Session, answer: &UseAnswer) {
-    if let UseResult::Done { echo_detected, .. } = &answer.result {
+    if matches!(answer.result, UseResult::Done { .. }) {
         session
             .admitted
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if *echo_detected && session.tier_l {
-            session
-                .withheld
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
     }
 }
 
 /// Refuse what the tool sent if any of `fields` carries the value, a component of it or an
-/// encoding of either, outside the session's placeholder, recording the echo. The check is admitted before it is made (§7.11 Tier
-/// L: one attempt against N_try and the rate for all of `fields`), so its result shows only
-/// within N_try and the rate, and only as a whole: a Tier L match ends the lineage's comparisons
+/// encoding of either, outside the session's placeholder. The check is admitted before it is
+/// made (§7.11 Tier L: one attempt against N_try and the rate for all of `fields`), so its result
+/// shows only within N_try and the rate, and only as a whole; a match is recorded as
+/// `secret-echo-detected` and ends a Tier L lineage's comparisons in the same transaction,
 /// before the refusal shows.
 async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> Result<()> {
-    session
-        .custodian
-        .admit_comparison(session.handle, use_name)
-        .await?;
     let placeholder = session.placeholder.as_bytes();
-    if fields
-        .iter()
-        .any(|field| session.output_scrubber.found_outside(field, placeholder))
-    {
-        session
-            .echoed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if session.tier_l {
+    let checked = session
+        .custodian
+        .check_value(session.handle, use_name, "tool request", false, || {
+            fields
+                .iter()
+                .any(|field| session.output_scrubber.found_outside(field, placeholder))
+        })
+        .await?;
+    match checked {
+        Checked::Clean => Ok(()),
+        Checked::Ended => Err(Error::new(
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::NTry,
+            },
+            "comparisons ended",
+        )),
+        Checked::Found(record) => {
             session
-                .withheld
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            session.custodian.end_comparisons(session.handle).await?;
+                .echoes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(*record);
+            Err(Error::new(
+                Outcome::SecretUseDenied { reason: None },
+                "the request carries the secret value",
+            ))
         }
-        return Err(Error::new(
-            Outcome::SecretUseDenied { reason: None },
-            "the request carries the secret value",
-        ));
     }
-    Ok(())
 }
 
 /// A request body, at most [`MAX_HTTP_BYTES`].

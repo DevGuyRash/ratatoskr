@@ -298,9 +298,10 @@ impl UseState {
     /// nothing (a use's own admission charges its rate). Against a Tier L value the comparison
     /// counts one attempt against N_try and one against the rate (§7.11 Tier L), however many
     /// candidates the bytes hold: its result shows only as a whole, whether anything matched,
-    /// and the first match ends the lineage's comparisons
-    /// ([`LeakageLedger::end_candidate_comparisons`]). A refusal changes nothing. It is never
-    /// available for a revoked, burned or expired handle, or for a use with any opacity.
+    /// the first match ends the lineage's comparisons
+    /// ([`LeakageLedger::end_candidate_comparisons`]), and at most N_try − 1 are admitted. A
+    /// refusal changes nothing. It is never available for a revoked, burned or expired handle, or
+    /// for a use with any opacity.
     pub fn admit_comparison(
         &mut self,
         policy: &UsePolicy,

@@ -138,7 +138,6 @@ impl Scrubber {
 
     /// Whether `data` holds the value outside the exact occurrences of `opaque`, a session's
     /// placeholder: random and public, it is never part of a match.
-    #[cfg(feature = "egress-proxy")]
     pub(crate) fn found_outside(&self, data: &[u8], opaque: &[u8]) -> bool {
         outside(data, opaque).any(|part| self.found(part))
     }
@@ -201,7 +200,6 @@ impl Scrubber {
 
 /// The parts of `data` between the exact, non-overlapping occurrences of `opaque`; all of
 /// `data` when `opaque` is empty.
-#[cfg(feature = "egress-proxy")]
 fn outside<'a>(data: &'a [u8], opaque: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
     let mut rest = Some(data);
     std::iter::from_fn(move || {

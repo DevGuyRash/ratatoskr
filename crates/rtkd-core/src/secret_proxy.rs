@@ -37,13 +37,13 @@ pub(crate) struct ProxyUse {
     pub parameters: Option<rtk_custodian::adapter::ParamMap>,
     pub credential_required: bool,
 }
-/// The tool's stdout and stderr as its session scrubbed them, and the use-ledger record of an
-/// echo of the value.
+/// The tool's stdout and stderr as its session scrubbed them, and the use-ledger records of the
+/// value's echoes: in what the tool sent, and in the output itself.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ScrubbedOutput {
     #[serde(with = "serde_bytes")]
     pub output: Vec<u8>,
-    pub echo: Option<Signed<UseLedgerEntry>>,
+    pub echoes: Vec<Signed<UseLedgerEntry>>,
 }
 /// What the custodian's session tells the gate: a request needing its one decision, or, once
 /// the tool's output ended, that output scrubbed (or why it is withheld). The session then ends.
@@ -240,7 +240,7 @@ impl ProxyServer {
                             collected
                                 .map(|collected| ScrubbedOutput {
                                     output: collected.output,
-                                    echo: collected.echo,
+                                    echoes: collected.echoes,
                                 })
                                 .map_err(|error| error.outcome),
                         ));

@@ -967,7 +967,7 @@ mod implementation {
                         }
                         ProxyEvent::Output(scrubbed) => {
                             let scrubbed = (*scrubbed).map_err(|outcome| Error::refused(outcome, "tool output"))?;
-                            if let Some(ledger) = scrubbed.echo { binding.ledger(ledger, &client).await?; }
+                            for ledger in scrubbed.echoes { binding.ledger(ledger, &client).await?; }
                             break scrubbed.output;
                         }
                     },

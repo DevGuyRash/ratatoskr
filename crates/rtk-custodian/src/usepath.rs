@@ -15,6 +15,7 @@ use crate::adapter::{
     BoundAdapter, Finish, Plan, PlanInput, Projection, StepResult, schema::outside,
 };
 use crate::cells::{channel, charge_sources, release_id};
+use crate::commit::Txn;
 use crate::custodian::Custodian;
 use crate::envelope;
 use crate::error::{Error, Result};
@@ -1107,8 +1108,7 @@ impl Custodian {
                     &prepared,
                     &admitted,
                     attempt,
-                    observable.to_vec(),
-                    false,
+                    Release::Ready(observable.to_vec(), false),
                     now,
                 )
                 .await;
@@ -1118,7 +1118,7 @@ impl Custodian {
             let whole = self.whole_release(record, prepared.clause.class).await?;
             self.mark_calling(attempt.as_ref()).await?;
             let result = async {
-                let (output, echo) = self
+                let release = self
                     .execute_contained(
                         plan,
                         &prepared.clause.destination,
@@ -1134,11 +1134,9 @@ impl Custodian {
                 )
                 .await
                 .map_err(|error| Error::unknown(error.reason))?;
-                self.finish_use(
-                    record, request, &prepared, &admitted, attempt, output, echo, now,
-                )
-                .await
-                .map_err(|error| Error::unknown(error.reason))
+                self.finish_use(record, request, &prepared, &admitted, attempt, release, now)
+                    .await
+                    .map_err(|error| Error::unknown(error.reason))
             }
             .await;
             return match result {
@@ -1207,8 +1205,7 @@ impl Custodian {
                     &prepared,
                     &admitted,
                     attempt,
-                    observable.to_vec(),
-                    false,
+                    Release::Ready(observable.to_vec(), false),
                     now,
                 )
                 .await;
@@ -1245,8 +1242,7 @@ impl Custodian {
                     &prepared,
                     &admitted,
                     attempt,
-                    observable.to_vec(),
-                    false,
+                    Release::Ready(observable.to_vec(), false),
                     now,
                 )
                 .await;
@@ -1281,8 +1277,7 @@ impl Custodian {
                     &prepared,
                     &admitted,
                     attempt,
-                    observable.to_vec(),
-                    false,
+                    Release::Ready(observable.to_vec(), false),
                     now,
                 )
                 .await;
@@ -1291,6 +1286,7 @@ impl Custodian {
         let result = if twin_gated {
             self.twin_read(record, request, &prepared, &admitted, value, now)
                 .await
+                .map(|(output, echo)| Release::Ready(output, echo))
         } else {
             let whole = self.whole_release(record, prepared.clause.class).await?;
             self.mark_calling(attempt.as_ref()).await?;
@@ -1316,7 +1312,7 @@ impl Custodian {
                         .await?;
                     let output = projection.release(|name| !dropped.contains(name));
                     Ok(released_projection(
-                        &scrubber,
+                        scrubber,
                         output,
                         projection.echo_detected(),
                         whole,
@@ -1327,11 +1323,9 @@ impl Custodian {
             }
         };
         match result {
-            Ok((output, echo)) => {
-                self.finish_use(
-                    record, request, &prepared, &admitted, attempt, output, echo, now,
-                )
-                .await
+            Ok(release) => {
+                self.finish_use(record, request, &prepared, &admitted, attempt, release, now)
+                    .await
             }
             Err(e) => {
                 self.fail_use(request, &prepared, &admitted, attempt, e, now)
@@ -1543,15 +1537,15 @@ impl Custodian {
         prepared: &Prepared,
         admitted: &AdmittedUse,
         attempt: Option<Bound>,
-        output: Vec<u8>,
-        echo: bool,
+        release: Release,
         now: Timestamp,
     ) -> Result<UseAnswer> {
         rtk_env::failpoint!("custodian.use.after_call")?;
         let keys = &self.inner.keys;
         let stamp = admitted.count();
-        let signed = self
+        let (signed, output, echo) = self
             .transact(|txn, _| {
+                let (output, echo) = release.decide(txn, record.lineage);
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
@@ -1564,10 +1558,7 @@ impl Custodian {
                     r.state.record_echo();
                     r.echoes += 1;
                 }
-                if echo && prepared.clause.class == UseClass::Mediated(MraClass::Mra4) {
-                    end_comparisons(txn, record.lineage);
-                }
-                txn.record(
+                let signed = txn.record(
                     keys,
                     UseLedgerEntry {
                         seq: 0,
@@ -1583,7 +1574,8 @@ impl Custodian {
                         echo_detected: echo,
                         attempt: attempt.map(|a| a.attempt),
                     },
-                )
+                )?;
+                Ok((signed, output, echo))
             })
             .await?;
         Ok(UseAnswer {
@@ -1684,15 +1676,15 @@ impl Custodian {
                 .await?;
             let scrubber = Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
             Ok::<_, Error>(released_projection(
-                &scrubber,
+                scrubber,
                 projection.release(|_| true),
                 projection.echo_detected(),
                 whole,
                 request.handle,
             ))
         };
-        let (stage, outcome, output) = match run.await {
-            Ok((output, echo)) => {
+        let (release, outcome) = match run.await {
+            Ok(release) => {
                 self.deliver_into_cell(
                     cell,
                     record,
@@ -1700,35 +1692,36 @@ impl Custodian {
                 )
                 .await
                 .map_err(|error| Error::unknown(error.reason))?;
-                (
-                    AttemptStage::Done {
-                        output: output.clone(),
-                        echo_detected: echo,
-                    },
-                    None,
-                    Some((output, echo)),
-                )
+                (Some(release), None)
             }
-            Err(e) => (
-                AttemptStage::after(crate::net::external_result(&e), e.outcome.clone()),
-                Some(e.outcome),
-                None,
-            ),
+            Err(e) => {
+                let stage = AttemptStage::after(crate::net::external_result(&e), e.outcome.clone());
+                (None, Some((stage, e.outcome)))
+            }
         };
-        let echoed = output.as_ref().is_some_and(|(_, echo)| *echo);
-        let signed = self
+        let (signed, output) = self
             .transact(|txn, _| {
+                // The release is decided here, in the transaction that records it.
+                let output = release
+                    .as_ref()
+                    .map(|release| release.decide(txn, record.lineage));
+                let stage = match (&output, &outcome) {
+                    (Some((output, echo)), _) => AttemptStage::Done {
+                        output: output.clone(),
+                        echo_detected: *echo,
+                    },
+                    (None, Some((stage, _))) => stage.clone(),
+                    (None, None) => AttemptStage::OutcomeUnknown,
+                };
                 if let Some(b) = txn.attempt_mut(&bound.key) {
-                    b.stage = stage.clone();
+                    b.stage = stage;
                 }
+                let echoed = output.as_ref().is_some_and(|(_, echo)| *echo);
                 if echoed && let Some(r) = txn.handle_mut(&request.handle) {
                     r.state.record_echo();
                     r.echoes += 1;
                 }
-                if echoed && prepared.clause.class == UseClass::Mediated(MraClass::Mra4) {
-                    end_comparisons(txn, record.lineage);
-                }
-                txn.record(
+                let signed = txn.record(
                     keys,
                     UseLedgerEntry {
                         seq: 0,
@@ -1739,13 +1732,14 @@ impl Custodian {
                         destination: destination_label(&prepared.clause.destination),
                         stamp: Some(binding.stamp),
                         at: now,
-                        outcome: outcome.clone(),
+                        outcome: outcome.as_ref().map(|(_, outcome)| outcome.clone()),
                         reveal_equivalent: prepared.clause.class
                             == UseClass::Mediated(MraClass::Mra4),
                         echo_detected: echoed,
                         attempt: Some(bound.attempt),
                     },
-                )
+                )?;
+                Ok((signed, output))
             })
             .await?;
         Ok(match (output, outcome) {
@@ -1758,7 +1752,10 @@ impl Custodian {
                 ledger: Some(signed),
                 reserve: None,
             },
-            (None, outcome) => refused(outcome.unwrap_or(Outcome::Failed), Some(signed)),
+            (None, outcome) => refused(
+                outcome.map_or(Outcome::Failed, |(_, outcome)| outcome),
+                Some(signed),
+            ),
         })
     }
 
@@ -1794,34 +1791,102 @@ impl Custodian {
     }
 }
 
-/// An adapter's projection as its use releases it (§7.11 step 7, scrubbing), with whether it
-/// held the value. Matches of the value are replaced by the handle; checked as a whole (`whole`,
-/// Tier L), the projection is replaced by the handle as a whole when it, or the adapter's own
-/// scrubbing, found the value anywhere, so where it matched never shows.
+/// What a use releases (§7.11 step 7).
+pub(crate) enum Release {
+    /// Bytes released as they are, and whether scrubbing found the value in them.
+    Ready(Vec<u8>, bool),
+    /// A Tier L reveal-equivalent release, checked once and as a whole in the transaction that
+    /// releases it (§7.11 Tier L).
+    Whole(WholeRelease),
+}
+
+/// A Tier L release before its check. Its check, already admitted against N_try with its use,
+/// is made only when it is released, in the transaction that records it: one release at a time
+/// per deployment, so the first match ends the lineage's comparisons before any other result
+/// shows, and every release after it is withheld without being compared.
+pub(crate) struct WholeRelease {
+    pub(crate) scrubber: Scrubber,
+    /// The session's placeholder, which is never part of a match.
+    pub(crate) opaque: Vec<u8>,
+    /// What is checked: a response's header names and values and its body, or a projection.
+    pub(crate) checked: Vec<Vec<u8>>,
+    /// The adapter's own scrubbing found the value.
+    pub(crate) adapter_echo: bool,
+    /// Released when nothing matched.
+    pub(crate) released: Vec<u8>,
+    /// Released instead, as a whole: the handle in place of the release.
+    pub(crate) withheld: Vec<u8>,
+}
+
+impl Release {
+    /// What is released and whether it held the value, decided inside the transaction that
+    /// records the release. Once the lineage's comparisons ended, a Tier L release is withheld
+    /// uncompared; otherwise it is checked, and a match ends them in this same transaction.
+    pub(crate) fn decide(
+        &self,
+        txn: &mut Txn<'_>,
+        lineage: rtk_types::LineageId,
+    ) -> (Vec<u8>, bool) {
+        let whole = match self {
+            Self::Ready(output, echo) => return (output.clone(), *echo),
+            Self::Whole(whole) => whole,
+        };
+        if comparisons_ended(txn, lineage) {
+            return (whole.withheld.clone(), false);
+        }
+        let found = whole.adapter_echo
+            || whole
+                .checked
+                .iter()
+                .any(|part| whole.scrubber.found_outside(part, &whole.opaque));
+        if found {
+            end_comparisons(txn, lineage);
+            (whole.withheld.clone(), true)
+        } else {
+            (whole.released.clone(), false)
+        }
+    }
+}
+
+/// An adapter's projection as its use releases it (§7.11 step 7, scrubbing): with matches of
+/// the value replaced by the handle, or, for a Tier L value (`whole`), checked as a whole when it
+/// is released.
 fn released_projection(
-    scrubber: &Scrubber,
+    scrubber: Scrubber,
     output: Vec<u8>,
     adapter_echo: bool,
     whole: bool,
     handle: rtk_types::SecretHandleId,
-) -> (Vec<u8>, bool) {
+) -> Release {
     let handle = handle.to_string();
     if whole {
-        return if adapter_echo || scrubber.found(&output) {
-            (handle.into_bytes(), true)
-        } else {
-            (output, false)
-        };
+        return Release::Whole(WholeRelease {
+            scrubber,
+            opaque: Vec::new(),
+            checked: vec![output.clone()],
+            adapter_echo,
+            released: output,
+            withheld: handle.into_bytes(),
+        });
     }
     let (output, echo) = scrubber.scrub(&output, handle.as_bytes());
-    (output, echo || adapter_echo)
+    Release::Ready(output, echo || adapter_echo)
 }
 
-/// A release of a Tier L value matched: the lineage admits no further comparison, in that
-/// release's own transaction, before the match shows (§7.11 Tier L, N_try).
-pub(crate) fn end_comparisons(txn: &mut crate::commit::Txn<'_>, lineage: rtk_types::LineageId) {
+/// Whether a Tier L lineage's comparisons ended.
+pub(crate) fn comparisons_ended(txn: &Txn<'_>, lineage: rtk_types::LineageId) -> bool {
+    txn.registry()
+        .ledgers()
+        .get(&lineage)
+        .is_some_and(|ledger| ledger.candidate_comparisons_ended())
+}
+
+/// End a Tier L lineage's comparisons in the transaction that shows why (§7.11 Tier L, N_try):
+/// a release that matched, or a detected restore.
+pub(crate) fn end_comparisons(txn: &mut Txn<'_>, lineage: rtk_types::LineageId) {
     if let Some(mut ledger) = txn.registry().ledgers().get(&lineage).cloned()
         && ledger.tier() == rtk_secrets::ledger::Tier::L
+        && !ledger.candidate_comparisons_ended()
     {
         ledger.end_candidate_comparisons();
         txn.registry_mut().ledgers_mut().insert(lineage, ledger);

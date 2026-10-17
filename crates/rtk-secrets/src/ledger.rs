@@ -447,27 +447,35 @@ impl LeakageLedger {
         self.n_try = n;
         Ok(())
     }
-    /// Counts whole-value comparisons for a Tier-L lineage across rotations and relays.
-    /// The use path must independently debit the per-custodian rate.
+    /// Counts whole-value comparisons for a Tier-L lineage across rotations and relays. At most
+    /// N_try − 1 are admitted in the lineage's lifetime: with the comparisons ending at the first
+    /// match ([`Self::end_candidate_comparisons`]), their results can only show which one matched
+    /// first, or that none did, and one unit stays for the final unassisted guess, so recovery
+    /// stays within the stated N_try · 2^−H (§7.11 Tier L; bounds table). The use path must
+    /// independently debit the per-custodian rate.
     pub fn candidate_comparison(&mut self) -> Result<()> {
         self.ensure_active()?;
         if self.tier() != Tier::L {
             return Ok(());
         }
-        if self.candidate_attempts >= self.n_try {
+        if self.candidate_attempts.saturating_add(1) >= self.n_try {
             return Err(Error::bound(Param::NTry));
         }
         self.candidate_attempts += 1;
         Ok(())
     }
-    /// A comparison found the value: no further one is admitted for this Tier-L lineage. One
-    /// admitted comparison may check many candidates at once and show only whether any matched;
-    /// ending the comparisons at the first match keeps the recovery bound N_try · 2^−H, since
-    /// the whole transcript is then fixed by which comparison matched first.
+    /// No further comparison of this Tier-L lineage shows a result: a comparison found the
+    /// value, or a detected restore left the lineage's count unknown. Comparisons already
+    /// admitted are released without being made, and none is admitted again. Recorded as
+    /// N_try attempts, which admitted comparisons alone never reach.
     pub fn end_candidate_comparisons(&mut self) {
         if self.tier() == Tier::L {
             self.candidate_attempts = self.candidate_attempts.max(self.n_try);
         }
+    }
+    /// Whether this Tier-L lineage's comparisons ended ([`Self::end_candidate_comparisons`]).
+    pub fn candidate_comparisons_ended(&self) -> bool {
+        self.tier() == Tier::L && self.candidate_attempts >= self.n_try
     }
     pub fn candidate_recovery_probability(&self) -> f64 {
         (self.n_try as f64 * 2f64.powf(-(self.h as f64))).min(1.0)

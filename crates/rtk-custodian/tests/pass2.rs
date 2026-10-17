@@ -1079,7 +1079,10 @@ impl LiveSession {
                     .authorize
                     .send(Ok(ProxyPermit::Credential(Box::new(call))));
                 if let Ok(answer) = job.completed.await {
-                    answered.lock().unwrap().push(answer);
+                    answered
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(answer);
                 }
             }
         });
@@ -1103,22 +1106,33 @@ impl LiveSession {
         let mut client = proxy_client(&self.info, origin, &mut self.tasks).await;
         proxy_get(&mut client, origin, path, &self.info.placeholder).await
     }
-    /// The response the endpoint's gate received with the last use it permitted.
-    fn released(&self) -> (rtk_custodian::sidecar::HttpOutput, bool) {
-        let answers = self.answers.lock().unwrap();
-        let Some(UseAnswer {
-            result:
-                UseResult::Done {
-                    output,
-                    echo_detected,
-                    ..
-                },
+    /// The response the endpoint's gate received with the `nth` use it permitted, once it has:
+    /// the tool may see the response before the gate's copy arrives.
+    async fn released(&self, nth: usize) -> (rtk_custodian::sidecar::HttpOutput, bool) {
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(answer) = self
+                    .answers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(nth)
+                {
+                    break answer.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the gate received the use's answer");
+        let UseResult::Done {
+            output,
+            echo_detected,
             ..
-        }) = answers.last()
+        } = answer.result
         else {
-            panic!("the gate received no performed use");
+            panic!("the use was not performed: {:?}", answer.result);
         };
-        (rtk_codec::from_slice(output).unwrap(), *echo_detected)
+        (rtk_codec::from_slice(&output).unwrap(), echo_detected)
     }
     /// One typed `secret.use` the tool sends to its session's own address: the status and body
     /// the tool saw.
@@ -1265,8 +1279,9 @@ async fn tool_output_leaves_custody_only_with_an_admitted_use_charged_once() {
         collected.output,
         format!("token={handle} hex={handle}\n").into_bytes()
     );
-    let echo = collected
-        .echo
+    let echo = &collected
+        .echoes
+        .first()
         .expect("the echo is in the use ledger")
         .statement;
     assert!(echo.echo_detected);
@@ -1439,7 +1454,7 @@ async fn a_typed_session_performs_typed_uses_and_keeps_the_value_in_custody() {
     // The output of the admitted use leaves custody; the leaked request was an echo.
     let collected = session.collector.collect(token.as_bytes()).await.unwrap();
     assert_eq!(collected.output, token.as_bytes());
-    assert!(collected.echo.is_some());
+    assert!(!collected.echoes.is_empty());
 }
 
 /// A4 (§7.11 bound uses): a typed session reaches every operation of its adapter the policy
@@ -1555,8 +1570,9 @@ async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
 /// R4 for typed uses (§7.11 Tier L, "Using a secret"): a typed use of a Tier L credential is
 /// checked three times, one attempt each whatever the length: its parameters before the gate
 /// sees them, its projection, admitted with the use, and the tool's output. The projection and
-/// the output come back unchanged. A second typed use is admitted (attempts four and five); a
-/// third is refused `bound-violated: N_try` at its parameters, before the gate sees it. In another
+/// the output come back unchanged. Of N_try − 1 = 4 checks, a second typed use passes its
+/// parameters (the fourth) and is refused `bound-violated: N_try` at its use, before the
+/// destination; a third is refused at its parameters, before the gate sees it. In another
 /// lineage, a typed use naming the value is refused in custody and ends its comparisons: the next
 /// typed use is refused at its parameters too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1635,8 +1651,18 @@ async fn a_tier_l_typed_use_returns_its_projection_and_output() {
             );
             let collected = session.collector.collect(&b"paid\n"[..]).await.unwrap();
             assert_eq!(collected.output, b"paid\n");
-            assert!(collected.echo.is_none());
-            assert_eq!(session.typed(&typed("o2")).await.0, 200);
+            assert!(collected.echoes.is_empty());
+            let emitted = session.emitted.load(std::sync::atomic::Ordering::SeqCst);
+            let (status, body) = session.typed(&typed("o2")).await;
+            assert_eq!(
+                (status, String::from_utf8(body).unwrap()),
+                (403, n_try_refusal())
+            );
+            assert_eq!(
+                session.emitted.load(std::sync::atomic::Ordering::SeqCst),
+                emitted + 1,
+                "refused at its use, after its parameters"
+            );
         }
         let emitted = session.emitted.load(std::sync::atomic::Ordering::SeqCst);
         let (status, body) = session.typed(&typed("o3")).await;
@@ -1650,7 +1676,7 @@ async fn a_tier_l_typed_use_returns_its_projection_and_output() {
             "refused before the gate"
         );
     }
-    assert_eq!(fake.seen().len(), 2);
+    assert_eq!(fake.seen().len(), 1);
 }
 
 /// A short value that is also the pinned origin's port, or that a placeholder could contain,
@@ -1695,7 +1721,7 @@ async fn a_short_value_refuses_only_requests_that_carry_it() {
 /// four-digit value, with a gate refusing every request, twelve wrong candidates and the right
 /// one, sent to the pinned origin and to another one, all reach the gate as an origin and a
 /// digest and come back alike; no echo is reported and no use or destination call happens. N_try
-/// is untouched: once the gate permits, all five uses of the budget are admitted.
+/// is untouched: once the gate permits, all four checks it admits (N_try − 1) are left for uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn candidate_requests_show_nothing_before_an_admitted_comparison() {
     let env = Env::new();
@@ -1736,15 +1762,20 @@ async fn candidate_requests_show_nothing_before_an_admitted_comparison() {
         assert_eq!(emitted, 13, "{origin}");
     }
     let collected = session.collector.collect(&b""[..]).await.unwrap();
-    assert!(collected.echo.is_none(), "no comparison result shows");
+    assert!(collected.echoes.is_empty(), "no comparison result shows");
     assert_eq!(fake.seen().len() + other.seen().len(), 0);
     session
         .refusing
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..5 {
+    for _ in 0..4 {
         assert_eq!(session.request(&fake.origin, "/resource").await, 200);
     }
-    assert_eq!(fake.seen().len(), 5);
+    let (status, body) = session.request_full(&fake.origin, "/resource").await;
+    assert_eq!(
+        (status, String::from_utf8(body).unwrap()),
+        (403, n_try_refusal())
+    );
+    assert_eq!(fake.seen().len(), 4);
     session.tasks.shutdown().await;
 }
 
@@ -1811,7 +1842,7 @@ async fn every_spelling_of_hex_and_url_encoding_is_recognized() {
         String::from_utf8(collected.output).unwrap(),
         format!("{handle} {handle} {handle}\n")
     );
-    assert!(collected.echo.is_some());
+    assert!(!collected.echoes.is_empty());
     session.tasks.shutdown().await;
 }
 
@@ -1844,7 +1875,8 @@ async fn a_tier_l_value_is_compared_with_tool_output_only_as_a_whole() {
     assert_eq!(collected.output, p.handle.to_string().into_bytes());
     assert!(
         collected
-            .echo
+            .echoes
+            .first()
             .expect("recorded as an echo")
             .statement
             .echo_detected
@@ -1878,11 +1910,13 @@ fn n_try_refusal() -> String {
 
 /// R4 (§7.11 Tier L; bounds table: N_try at most 10): an ordinary use of a Tier L value releases
 /// its response and the tool's output, each checked once: holding no encoding of the value, they
-/// come back unchanged, headers and all, to the gate and the tool. A check is counted from public
-/// facts alone, one attempt whatever the release's length: after one use and its output, three
-/// more uses are admitted (N_try = 5), and the next is refused `bound-violated: N_try` before the
-/// destination sees it. Output can then no longer be checked and is refused alike, whether or not
-/// it holds the value.
+/// come back unchanged, headers and all, to the gate and the tool.
+/// A check is counted from public facts alone, one attempt whatever the release's length. B1: at
+/// most N_try − 1 checks are admitted, one unit staying for the final unassisted guess, so the
+/// recovery bound stays N_try · 2^−H: after one use and its output, two more uses are admitted
+/// (N_try = 5), and the next is refused `bound-violated: N_try` before the destination sees it.
+/// Output can then no longer be checked and is refused alike, whether or not it holds the
+/// value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tier_l_use_releases_ordinary_output_one_check_at_a_time() {
     let env = Env::new();
@@ -1906,23 +1940,21 @@ async fn a_tier_l_use_releases_ordinary_output_one_check_at_a_time() {
         LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), params(&[])).await;
     let (status, headers, body) = session.respond(&fake.origin, "/resource").await;
     assert_eq!((status, body.as_slice()), (200, &b"{\"orders\":3}"[..]));
-    assert!(headers.contains(&("x-order".to_owned(), "o-17".to_owned())));
-    let (released, echo) = session.released();
+    let (released, echo) = session.released(0).await;
     assert!(!echo);
     assert_eq!(released.body, b"{\"orders\":3}");
-    assert!(
-        released
-            .headers
-            .contains(&("x-order".to_owned(), "o-17".to_owned()))
-    );
+    let header = ("x-order".to_owned(), "o-17".to_owned());
+    assert!(headers.contains(&header));
+    assert!(released.headers.contains(&header));
     let collected = session
         .collector
         .collect(&b"orders: 3\n"[..])
         .await
         .unwrap();
     assert_eq!(collected.output, b"orders: 3\n");
-    assert!(collected.echo.is_none());
-    for _ in 0..3 {
+    assert!(collected.echoes.is_empty());
+    // The last two of the four admitted checks, then the first refused one.
+    for _ in 0..2 {
         assert_eq!(session.request(&fake.origin, "/resource").await, 200);
     }
     let (status, body) = session.request_full(&fake.origin, "/resource").await;
@@ -1930,7 +1962,7 @@ async fn a_tier_l_use_releases_ordinary_output_one_check_at_a_time() {
         (status, String::from_utf8(body).unwrap()),
         (403, n_try_refusal())
     );
-    assert_eq!(fake.seen().len(), 4);
+    assert_eq!(fake.seen().len(), 3);
     for output in [&b"orders: 3\n"[..], b"pin 4271\n"] {
         assert_eq!(
             session
@@ -2013,7 +2045,7 @@ async fn reflected_candidates_leave_a_tier_l_response_only_as_a_whole() {
         let (status, headers, body) = session
             .respond(&fake.origin, &format!("/resource?c={list}"))
             .await;
-        let (released, echo) = session.released();
+        let (released, echo) = session.released(0).await;
         assert_eq!((status, released.status, echo), (200, 200, matched));
         if matched {
             let handle = p.handle.to_string().into_bytes();
@@ -2051,6 +2083,271 @@ async fn reflected_candidates_leave_a_tier_l_response_only_as_a_whole() {
     }
 }
 
+/// B2 (§7.11 Tier L): checks admitted together are released one at a time. Three sessions of one
+/// Tier L value each send a guess list to a pinned reflector that holds its answers, so all
+/// three uses are admitted and sent before any response returns. The first response released
+/// holds the value: it reaches the gate and the tool as the handle and ends the lineage's
+/// comparisons. The two released after it, one without the value and one with it, come back as
+/// the handle too, uncompared and with no echo, so neither shows whether it matched; and no
+/// further use is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrently_admitted_tier_l_checks_are_released_one_at_a_time() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let held: Arc<[Arc<tokio::sync::Notify>; 3]> =
+        Arc::new(std::array::from_fn(
+            |_| Arc::new(tokio::sync::Notify::new()),
+        ));
+    let fake = Fake::start(&ca, {
+        let held = held.clone();
+        move |seen| {
+            let (path, list) = seen.path.split_once("?c=").unwrap_or((&seen.path, ""));
+            let reply = Reply::Raw(200, vec![], list.as_bytes().to_vec());
+            match path
+                .strip_prefix("/resource/")
+                .and_then(|k| k.parse::<usize>().ok())
+            {
+                Some(k) if k < 3 => Reply::Wait(held[k].clone(), Box::new(reply)),
+                _ => reply,
+            }
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    import(&custodian, &creator, &p, b"4271", env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut sessions = Vec::new();
+    for _ in 0..3 {
+        sessions.push(
+            LiveSession::start(
+                &env,
+                &custodian,
+                1,
+                &p,
+                &clause,
+                Some(facts.clone()),
+                params(&[]),
+            )
+            .await,
+        );
+    }
+    let lists = ["1000,1001,4271", "1002,1003,4271", "1004,1005,1006"];
+    let mut pending = Vec::new();
+    for (k, session) in sessions.iter_mut().enumerate() {
+        let mut client = proxy_client(&session.info, &fake.origin, &mut session.tasks).await;
+        let (origin, placeholder) = (fake.origin.clone(), session.info.placeholder.clone());
+        let path = format!("/resource/{k}?c={}", lists[k]);
+        pending.push(tokio::spawn(async move {
+            proxy_get(&mut client, &origin, &path, &placeholder).await
+        }));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while fake.seen().len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all three uses admitted and sent before any response");
+    let handle = p.handle.to_string().into_bytes();
+    // The match first, then the list without the value, then the other match.
+    for (k, echo) in [(0, true), (2, false), (1, false)] {
+        held[k].notify_one();
+        let (status, _, body) = (&mut pending[k]).await.unwrap();
+        assert_eq!((status, &body), (200, &handle), "response {k}");
+        let (released, echoed) = sessions[k].released(0).await;
+        assert_eq!((&released.body, echoed), (&handle, echo), "response {k}");
+    }
+    let (status, body) = sessions[0].request_full(&fake.origin, "/resource").await;
+    assert_eq!(
+        (status, String::from_utf8(body).unwrap()),
+        (403, n_try_refusal())
+    );
+    assert_eq!(fake.seen().len(), 3);
+    for mut session in sessions {
+        session.tasks.shutdown().await;
+    }
+}
+
+/// One request through a fresh live session of `clause`, which then ends: the status and body
+/// the tool saw.
+#[allow(clippy::too_many_arguments)]
+async fn one_request(
+    env: &Env,
+    custodian: &Custodian,
+    p: &UsePolicy,
+    clause: &UseClause,
+    facts: &GrantFacts,
+    origin: &str,
+    path: &str,
+) -> (u16, Vec<u8>) {
+    let mut session = LiveSession::start(
+        env,
+        custodian,
+        1,
+        p,
+        clause,
+        Some(facts.clone()),
+        params(&[]),
+    )
+    .await;
+    let answer = session.request_full(origin, path).await;
+    session.tasks.shutdown().await;
+    answer
+}
+
+/// B5 (§7.11 Tier L; bounds table: N_try per lineage lifetime; §7.11 rollback protection): a
+/// detected restore ends every Tier L lineage's comparisons. With no use count to stop it, a
+/// snapshot taken after one check, before a match, is restored after the match: its count would
+/// still admit checks, but the restored custodian admits none, and the next use is refused
+/// `bound-violated: N_try` before the destination sees it, after an ordinary restart too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detected_restore_ends_tier_l_comparisons() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = reflecting(&ca).await;
+    let open = || async {
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let custodian = open().await;
+    let creator = Creator::new(1);
+    let (mut p, clause) =
+        pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    p.budget = rtk_secrets::budget::BudgetPolicy {
+        carry: None,
+        mode: rtk_secrets::budget::BudgetMode::None,
+        count: None,
+        slices: Vec::new(),
+    };
+    import(&custodian, &creator, &p, b"4271", env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let request = |custodian: Custodian, path: &'static str| {
+        let (env, p, clause, facts, origin) = (&env, &p, &clause, &facts, fake.origin.clone());
+        async move { one_request(env, &custodian, p, clause, facts, &origin, path).await }
+    };
+    assert_eq!(
+        request(custodian, "/resource?c=1000").await,
+        (200, b"1000".to_vec())
+    );
+    let before_match = env.snapshot().await;
+    let handle = p.handle.to_string().into_bytes();
+    assert_eq!(
+        request(open().await, "/resource?c=4271").await,
+        (200, handle)
+    );
+    env.restore(&before_match).await;
+    let refused = (403, n_try_refusal().into_bytes());
+    assert_eq!(request(open().await, "/resource?c=1000").await, refused);
+    env.closed().await;
+    assert_eq!(request(open().await, "/resource?c=1000").await, refused);
+    assert_eq!(fake.seen().len(), 2);
+}
+
+/// B4 (§7.11 scrubbing: every match is recorded as `secret-echo-detected`): a typed use whose
+/// parameter names a Tier L value is refused, and its echo record, the handle's echo state and
+/// the end of the lineage's comparisons are committed together before the refusal shows. With
+/// the session ended and custody restarted, and no output ever collected, the use ledger holds
+/// that echo, the handle advises rotation at the source, and the next typed use is refused at its
+/// parameters, before the gate sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typed_match_is_recorded_before_its_refusal_shows() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let key = "acme_42";
+    let fake = Fake::start(&ca, |_| {
+        Reply::Json(200, json!({"id": "o1", "status": "paid"}))
+    })
+    .await;
+    let open = || async {
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let custodian = open().await;
+    let creator = Creator::new(1);
+    let mut get_order = bound(
+        "acme-http",
+        "get_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E1,
+    );
+    get_order.parameters =
+        BTreeMap::from([("order".into(), ParameterRule::Text { max_bytes: 32 })]);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![get_order.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    import(&custodian, &creator, &p, key.as_bytes(), env.now()).await;
+    let facts = grant(&creator, &p, &get_order, env.now());
+    let typed =
+        |order: &str| json!({"use": get_order.name, "parameters": {"order": order}}).to_string();
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &get_order,
+        Some(facts.clone()),
+        params(&[]),
+    )
+    .await;
+    let (status, body) = session.typed(&typed(key)).await;
+    assert_eq!(
+        (status, String::from_utf8(body).unwrap()),
+        (403, "secret-use-denied".to_owned())
+    );
+    session.tasks.shutdown().await;
+    drop((session, custodian));
+    env.closed().await;
+    let custodian = open().await;
+    let explained = custodian.explain(p.handle).await.unwrap();
+    assert!(
+        explained.ledger.iter().any(|entry| {
+            let entry = &entry.statement;
+            entry.echo_detected
+                && matches!(entry.event, rtk_custodian::LedgerEvent::Echo)
+                && entry.destination == "tool request"
+        }),
+        "the echo is in the use ledger"
+    );
+    assert!(
+        explained
+            .advice
+            .iter()
+            .any(|advice| advice.starts_with(rtk_custodian::lifecycle::ROTATE_AT_SOURCE))
+    );
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &get_order,
+        Some(facts),
+        params(&[]),
+    )
+    .await;
+    let (status, body) = session.typed(&typed("o1")).await;
+    assert_eq!(
+        (status, String::from_utf8(body).unwrap()),
+        (403, n_try_refusal())
+    );
+    assert_eq!(session.emitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(fake.seen().len(), 0);
+    session.tasks.shutdown().await;
+}
+
 /// R5 (§17.5: the endpoint never receives a secret value; §7.11: responses are scanned for the
 /// value and its common encodings): a destination returns the credential as a response header
 /// name. The header is dropped before the response leaves custody and the echo is recorded; the
@@ -2084,7 +2381,7 @@ async fn a_response_header_named_by_the_value_never_leaves_custody() {
     assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
     assert!(headers.contains(&("x-kept".to_owned(), "yes".to_owned())));
     assert!(!headers.iter().any(|(name, _)| name.contains(&value)));
-    let (released, echo) = session.released();
+    let (released, echo) = session.released(0).await;
     assert!(echo, "recorded as an echo");
     assert!(
         released
@@ -2174,7 +2471,7 @@ async fn a_one_byte_value_opens_every_session() {
     let output = format!("CREDENTIAL={}\n", session.info.placeholder);
     let collected = session.collector.collect(output.as_bytes()).await.unwrap();
     assert_eq!(collected.output, output.into_bytes());
-    assert!(collected.echo.is_none());
+    assert!(collected.echoes.is_empty());
     session.tasks.shutdown().await;
 }
 
@@ -2250,7 +2547,8 @@ async fn an_aws_session_scrubs_each_credential_component_from_tool_output() {
     assert_eq!(output.matches(&p.handle.to_string()).count(), 3, "{output}");
     assert!(
         collected
-            .echo
+            .echoes
+            .first()
             .expect("an echo record")
             .statement
             .echo_detected
