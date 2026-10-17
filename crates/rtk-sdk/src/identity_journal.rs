@@ -29,8 +29,8 @@
 //! endpoint takes from the peer directory its own broker signs (§18.1).
 
 use rtk_broker::wire::{
-    AuthorityAccess, IdentityLogRead, IdentityReceipt, IdentitySequenced, IdentitySubmit,
-    PeerDirectory, PeerDirectoryRead, PeerDirectoryResult,
+    AuthorityAccess, IdentityLog, IdentityLogProgress, IdentityLogRead, IdentityReceipt,
+    IdentitySequenced, IdentitySubmit, PeerDirectory, PeerDirectoryRead, PeerDirectoryResult,
 };
 use rtk_identity::{
     DeviceControllerVeto, DeviceSetChange, IdentityContext, IdentityEvent, IdentityRecord,
@@ -139,6 +139,46 @@ fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
         return Err(Outcome::SignatureInvalid.into());
     }
     Ok(event)
+}
+
+/// The position a page of `principal`'s journal, read after `after`, lets this endpoint read on
+/// from (§4.6): the page's progress must verify with the key this endpoint expects for that
+/// principal's journal, name the principal, the position read after and the page's last
+/// position, and cover exactly the page's receipts, each of them inside the range. Any other
+/// page is refused (`signature-invalid`), and the position held stays where it was: no broker
+/// that forwards a page moves a reader on through it, nor holds back an entry it covers.
+fn page_through(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    after: u64,
+    page: &IdentityLog,
+) -> Result<u64> {
+    let invalid = || SdkError::Outcome(Outcome::SignatureInvalid);
+    let progress = page
+        .progress
+        .as_ref()
+        .ok_or_else(invalid)?
+        .verify(&journal_key(ctx, principal)?)?;
+    if progress.principal != principal
+        || progress.after != after
+        || progress.through != page.through
+        || progress.receipts != IdentityLogProgress::receipts(&page.entries)?
+    {
+        return Err(invalid());
+    }
+    let mut last = after;
+    for entry in &page.entries {
+        let position = entry.receipt.statement.position;
+        if position <= last || position > progress.through {
+            return Err(invalid());
+        }
+        last = position;
+    }
+    // A journal behind the position held here.
+    if progress.through < after {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(progress.through)
 }
 
 fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
@@ -749,13 +789,16 @@ pub(crate) fn receive(
 }
 
 /// Record a page of `principal`'s identity journal, another principal than this endpoint's own,
-/// read from its sequencer: each entry authenticated by its receipt and about that principal,
-/// recorded as its broadcast notice would be, and the position read through.
+/// read after `after` from its sequencer: its progress verified ([`page_through`]), each entry
+/// authenticated by its receipt and about that principal, recorded as its broadcast notice
+/// would be, and the position read through. Returns that position.
 fn record_read(
     ctx: &mut Ctx<'_>,
     principal: PrincipalId,
-    page: rtk_broker::wire::IdentityLog,
-) -> Result<()> {
+    after: u64,
+    page: IdentityLog,
+) -> Result<u64> {
+    let through = page_through(ctx, principal, after, &page)?;
     for entry in page.entries {
         let notice = IdentityNotice {
             receipt: entry.receipt,
@@ -770,7 +813,8 @@ fn record_read(
         }
     }
     ctx.tx
-        .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &page.through)
+        .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
+    Ok(through)
 }
 
 /// The digest of a pending statement or open recovery event shown under `proposal`.
@@ -1107,7 +1151,7 @@ impl Endpoint {
             let after = self
                 .run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
                 .await?;
-            let page: rtk_broker::wire::IdentityLog = client
+            let page: IdentityLog = client
                 .request(
                     &IdentityLogRead {
                         principal,
@@ -1119,23 +1163,23 @@ impl Endpoint {
                     SUBMIT_TIMEOUT,
                 )
                 .await?;
-            if page.through < after {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            let done = page.entries.is_empty() && page.through == after;
-            self.run_changed(move |ctx| {
-                for entry in page.entries {
-                    accept_own(
-                        ctx,
-                        &IdentityNotice {
-                            receipt: entry.receipt,
-                            event: entry.event,
-                        },
-                    )?;
-                }
-                ctx.tx.put(kind::SINGLETON, CURSOR, &page.through)
-            })
-            .await?;
+            let done = self
+                .run_changed(move |ctx| {
+                    let through = page_through(ctx, principal, after, &page)?;
+                    let done = page.entries.is_empty() && through == after;
+                    for entry in page.entries {
+                        accept_own(
+                            ctx,
+                            &IdentityNotice {
+                                receipt: entry.receipt,
+                                event: entry.event,
+                            },
+                        )?;
+                    }
+                    ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
+                    Ok(done)
+                })
+                .await?;
             if done {
                 break;
             }
@@ -1202,7 +1246,7 @@ impl Endpoint {
                         .unwrap_or(0))
                 })
                 .await?;
-            let page: rtk_broker::wire::IdentityLog = client
+            let page: IdentityLog = client
                 .request(
                     &IdentityLogRead {
                         principal,
@@ -1214,16 +1258,11 @@ impl Endpoint {
                     SUBMIT_TIMEOUT,
                 )
                 .await?;
-            if page.through < after {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            let (done, through) = (
-                page.entries.is_empty() && page.through == after,
-                page.through,
-            );
-            self.run_changed(move |ctx| record_read(ctx, principal, page))
+            let empty = page.entries.is_empty();
+            let through = self
+                .run_changed(move |ctx| record_read(ctx, principal, after, page))
                 .await?;
-            if done {
+            if empty && through == after {
                 return Ok(through);
             }
         }
@@ -1320,7 +1359,7 @@ impl Endpoint {
                 ))
             })
             .await?;
-        let page: rtk_broker::wire::IdentityLog = client
+        let page: IdentityLog = client
             .request(
                 &IdentityLogRead {
                     principal,
@@ -1332,11 +1371,8 @@ impl Endpoint {
                 SUBMIT_TIMEOUT,
             )
             .await?;
-        if page.through < after {
-            return Err(Outcome::PolicyInputStale.into());
-        }
         let more = !page.entries.is_empty();
-        self.run_changed(move |ctx| record_read(ctx, principal, page))
+        self.run_changed(move |ctx| record_read(ctx, principal, after, page))
             .await?;
         Ok(more)
     }

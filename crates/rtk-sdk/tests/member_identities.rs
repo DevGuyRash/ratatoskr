@@ -1,10 +1,11 @@
 //! Member reads of the identity journals of the other principals of an endpoint's spaces (§4.6,
 //! §12.9, §18.1): one bound per maintenance round for all of them together, taken in turn from
-//! where the last round stopped, and receipts verified with the key of the broker that homes
-//! each principal.
+//! where the last round stopped, receipts verified with the key of the broker that homes each
+//! principal, and each position moved on only through a page that broker signed.
 
 mod common;
 
+use common::broker::JournalPage;
 use common::*;
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_proto::PrincipalKind;
@@ -44,7 +45,7 @@ async fn a_round_reads_at_most_64_member_pages_in_turn_and_the_next_resumes_afte
         .unwrap();
     let first = broker.take_identity_reads();
     assert_eq!(first.len(), 64);
-    for (index, (principal, org)) in first.iter().enumerate() {
+    for (index, (principal, org, _)) in first.iter().enumerate() {
         assert_eq!(*principal, principals[index % 3]);
         // Each read names the member's org, for a sequencer that does not home it (§18.1).
         assert_eq!(*org, Some(pki.org));
@@ -62,7 +63,7 @@ async fn a_round_reads_at_most_64_member_pages_in_turn_and_the_next_resumes_afte
         .unwrap();
     let second = broker.take_identity_reads();
     assert_eq!(second.len(), 64);
-    for (index, (principal, _)) in second.iter().enumerate() {
+    for (index, (principal, ..)) in second.iter().enumerate() {
         assert_eq!(*principal, principals[(64 + index) % 3]);
     }
 }
@@ -121,4 +122,57 @@ async fn a_peer_homed_members_receipts_verify_with_the_key_the_broker_names_for_
         .await
         .unwrap();
     assert_eq!(pages().await, 128);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_moves_a_members_position_on_only_through_progress_its_journal_broker_signed() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let (reader, client, others) = members(&pki, &broker).await;
+    let held = async || {
+        let mut held = 0;
+        for other in &others {
+            held += reader
+                .endpoint
+                .identity_events(other.principal)
+                .await
+                .unwrap()
+                .statements
+                .len();
+        }
+        held
+    };
+    // A broker on the way that does not hold the journals answers with pages their broker did
+    // not sign as they stand: empty, claiming to cover through position 9000; the genuine entry
+    // claiming 9000 under its genuine progress; and under progress for 9000 signed with a key
+    // nobody names. Each is refused: nothing is recorded, and every member's position stays
+    // where it was, so the next read of each starts after position 0 again.
+    for pages in [
+        JournalPage::EmptyUnsigned { through: 9000 },
+        JournalPage::Inflated { through: 9000 },
+        JournalPage::Forged { through: 9000 },
+    ] {
+        broker.serve_journal_pages(pages);
+        reader
+            .endpoint
+            .sync_member_identities(&client)
+            .await
+            .unwrap();
+        let reads = broker.take_identity_reads();
+        assert_eq!(reads.len(), 3, "{pages:?}: one refused page of each member");
+        assert!(reads.iter().all(|(.., after)| *after == 0), "{pages:?}");
+        assert_eq!(held().await, 0, "{pages:?}");
+    }
+    // The pages as their broker signs them move each position on, one entry at a time.
+    broker.serve_journal_pages(JournalPage::Genuine);
+    reader
+        .endpoint
+        .sync_member_identities(&client)
+        .await
+        .unwrap();
+    let reads = broker.take_identity_reads();
+    assert_eq!(reads.len(), 64);
+    assert!(reads[..3].iter().all(|(.., after)| *after == 0));
+    assert!(reads[3..6].iter().all(|(.., after)| *after == 1));
+    assert_eq!(held().await, 64);
 }

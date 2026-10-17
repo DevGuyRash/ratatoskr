@@ -103,12 +103,31 @@ struct Inner<P, J> {
     accepted: AtomicU64,
     receipts: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
-    /// The principals whose identity journals were read, in order, with the org each read named.
-    identity_reads: StdMutex<Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>)>>,
-    /// The key that signs identity-journal receipts, when not this broker's.
+    /// The principals whose identity journals were read, in order, with the org each read named
+    /// and the position it read after.
+    identity_reads: StdMutex<Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>, u64)>>,
+    /// The key that signs identity-journal receipts and pages, when not this broker's.
     identity_signer: StdMutex<Option<SigningKey>>,
+    /// The identity-journal pages this broker answers with.
+    journal_pages: StdMutex<JournalPage>,
     /// The peers in the directory this broker signs.
     peers: StdMutex<Vec<rtk_broker::wire::PeerKey>>,
+}
+
+/// The identity-journal pages the in-test broker answers with: each read gets one genuine entry
+/// after the position it reads after, in a page as the broker holding the journal signs it, or
+/// as a broker on the way that does not hold the journal could change it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalPage {
+    /// The page, its progress signed.
+    Genuine,
+    /// No entries and no progress, claiming to cover through `through`.
+    EmptyUnsigned { through: u64 },
+    /// The page claiming to cover through `through`, under its own signed progress.
+    Inflated { through: u64 },
+    /// The page claiming to cover through `through`, under progress for that signed with a key
+    /// nobody names.
+    Forged { through: u64 },
 }
 
 /// The in-test broker.
@@ -160,6 +179,7 @@ where
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
                 identity_signer: StdMutex::new(None),
+                journal_pages: StdMutex::new(JournalPage::Genuine),
                 peers: StdMutex::new(Vec::new()),
             }),
         }
@@ -202,9 +222,16 @@ where
     }
 
     /// The principals whose identity journals were read since the last call, in order, with
-    /// the org each read named.
-    pub fn take_identity_reads(&self) -> Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>)> {
+    /// the org each read named and the position it read after.
+    pub fn take_identity_reads(
+        &self,
+    ) -> Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>, u64)> {
         std::mem::take(&mut *self.inner.identity_reads.lock().unwrap())
+    }
+
+    /// Answer identity-journal reads with `pages` from now on.
+    pub fn serve_journal_pages(&self, pages: JournalPage) {
+        *self.inner.journal_pages.lock().unwrap() = pages;
     }
 
     /// Sign identity-journal receipts with `key` from now on, as a peer homing the principals
@@ -702,7 +729,7 @@ where
                 .identity_reads
                 .lock()
                 .unwrap()
-                .push((read.principal, read.org));
+                .push((read.principal, read.org, read.after));
             let position = read.after + 1;
             let at = rtk_types::Timestamp::from_millis(position);
             let event = rtk_proto::AuthorityEvent::ControllerSetChange(
@@ -739,9 +766,47 @@ where
                 &signer,
             )
             .ok()?;
-            let log = rtk_broker::wire::IdentityLog {
-                entries: vec![rtk_broker::wire::IdentityLogEntry { receipt, event }],
-                through: position,
+            let entries = vec![rtk_broker::wire::IdentityLogEntry { receipt, event }];
+            let progress = |through: u64, signer: &SigningKey| {
+                Signed::sign(
+                    rtk_broker::wire::IdentityLogProgress {
+                        principal: read.principal,
+                        after: read.after,
+                        through,
+                        receipts: rtk_broker::wire::IdentityLogProgress::receipts(&entries).ok()?,
+                    },
+                    signer,
+                )
+                .ok()
+            };
+            let pages = *self.inner.journal_pages.lock().unwrap();
+            let log = match pages {
+                JournalPage::Genuine => rtk_broker::wire::IdentityLog {
+                    progress: Some(progress(position, &signer)?),
+                    entries,
+                    through: position,
+                },
+                JournalPage::EmptyUnsigned { through } => rtk_broker::wire::IdentityLog {
+                    entries: Vec::new(),
+                    through,
+                    progress: None,
+                },
+                JournalPage::Inflated { through } => rtk_broker::wire::IdentityLog {
+                    progress: Some(progress(position, &signer)?),
+                    entries,
+                    through,
+                },
+                JournalPage::Forged { through } => {
+                    let forger = SigningKey::generate(
+                        &mut rtk_crypto::SeededRng::from_u64(4242),
+                        rtk_crypto::KeyClass::Broker,
+                    );
+                    rtk_broker::wire::IdentityLog {
+                        progress: Some(progress(through, &forger)?),
+                        entries,
+                        through,
+                    }
+                }
             };
             return Some(vec![Frame::wrap(frame.corr, &log).ok()?]);
         }
