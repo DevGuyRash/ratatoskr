@@ -151,7 +151,10 @@ impl SqliteStore {
             params![origin, leaf], |row| row.get(0),
         ).optional()?;
         position
-            .map(|position| u64::try_from(position - 1).map_err(|_| KtError::Storage))
+            .map(|position| {
+                let index = position.checked_sub(1).ok_or(KtError::Storage)?;
+                u64::try_from(index).map_err(|_| KtError::Storage)
+            })
             .transpose()
     }
 }
