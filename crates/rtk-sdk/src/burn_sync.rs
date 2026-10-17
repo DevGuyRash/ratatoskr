@@ -151,7 +151,15 @@ impl BrokerClient {
                                     space,
                                     tombstone.statement.seq,
                                 )?
-                                .is_some() =>
+                                .is_some()
+                                    && ctx
+                                        .tx
+                                        .get::<rtk_proto::Signed<rtk_proto::Tombstone>>(
+                                            "burn-tombstone",
+                                            &seq_key(space, tombstone.statement.seq),
+                                        )?
+                                        .as_ref()
+                                        != Some(tombstone) =>
                             {
                                 match crate::facts::verify_tombstone_with(
                                     ctx,
@@ -177,6 +185,8 @@ impl BrokerClient {
                                     Err(error) => return Err(error),
                                 }
                             }
+                            // An identical stored proof already committed its erasure.
+                            // Old stores need no new authorization to replay it (§8.6).
                             _ => None,
                         };
                         if let Some(effects) = match feed.apply_record(

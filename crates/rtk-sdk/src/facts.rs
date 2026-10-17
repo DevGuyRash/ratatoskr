@@ -693,17 +693,6 @@ pub(crate) fn verify_tombstone_with(
 ) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
     let statement = tombstone.verify(&ctx.inner.trust.broker)?;
     let space = statement.signed_header.statement.space;
-    if ctx
-        .tx
-        .get::<Signed<Tombstone>>("burn-tombstone", &seq_key(space, statement.seq))?
-        .as_ref()
-        == Some(tombstone)
-    {
-        // The trusted store already committed this exact proof and its erasure (§8.6).
-        // Pre-upgrade proofs have no policy-generation reference; replay advances the
-        // feed without reauthorizing an irreversible burn under today's rights or roster.
-        return Ok(None);
-    }
     let Some(record) = crate::space::find(ctx.tx, space)? else {
         return Ok(None);
     };
@@ -940,10 +929,20 @@ pub(crate) fn apply_burn_feed(
     for item in entries {
         let verified = match &item.tombstone {
             Some(tombstone)
-                if crate::receive::message(ctx.tx, space, tombstone.statement.seq)?.is_some() =>
+                if crate::receive::message(ctx.tx, space, tombstone.statement.seq)?.is_some()
+                    && ctx
+                        .tx
+                        .get::<Signed<Tombstone>>(
+                            "burn-tombstone",
+                            &seq_key(space, tombstone.statement.seq),
+                        )?
+                        .as_ref()
+                        != Some(tombstone) =>
             {
                 verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?
             }
+            // A trusted, identical tombstone has already committed its erasure, including
+            // in pre-upgrade stores without policy-generation references (PRD §8.6).
             _ => None,
         };
         if let Some(effects) = feed.apply(&item.entry, verified.as_ref(), true)? {
