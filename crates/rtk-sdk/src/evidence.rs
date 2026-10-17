@@ -304,7 +304,6 @@ fn apply_event(
     event: EvidenceEvent,
     position: rtk_types::Seq,
 ) -> Result<()> {
-    crate::label_state::record_event(ctx, space, &event)?;
     match event {
         EvidenceEvent::Attempt(event) => {
             let record = event.record();
@@ -321,6 +320,7 @@ fn apply_event(
                 intent.verify(&historical_key(ctx, record.statement.executor)?)?;
                 crate::effect::record_disclosure(ctx, intent)?;
             }
+            crate::label_state::record_event(ctx, space, &EvidenceEvent::Attempt(event.clone()))?;
             crate::effect::record_attempt(ctx, ATTEMPT, record)?;
             ctx.tx.put(
                 "attempt-position",
@@ -342,6 +342,7 @@ fn apply_event(
             {
                 return Err(gap());
             }
+            crate::label_state::record_event(ctx, space, &EvidenceEvent::Outcome(outcome.clone()))?;
             ctx.tx.put(
                 OUTCOME,
                 &outcome_key(space, outcome.statement.attempt_id),

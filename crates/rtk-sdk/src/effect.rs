@@ -1777,6 +1777,23 @@ impl<S: ExternalSystem> Run<'_, S> {
                 .await?;
         }
 
+        // Prepare bounded encrypted detail before PB1: no local validation can strand an
+        // acknowledged at-most-once attempt between the journal and its call (§10.3).
+        if let Some(intent) = &log.disclosure {
+            self.endpoint()
+                .retain_disclosure_detail(
+                    log.space,
+                    intent.statement.ledger_id,
+                    rtk_labels::ledger::SinkDetail {
+                        identity: rtk_net::Destination::parse_with_defaults(self.system.target(), &self.endpoint().operational_defaults().await?)
+                            .map(|destination| destination.origin().as_str().to_owned())
+                            .unwrap_or_else(|_| self.system.target().to_owned()),
+                        url: self.system.target().to_owned(),
+                    },
+                )
+                .await?;
+        }
+
         let record = log
             .record
             .clone()
@@ -1800,18 +1817,6 @@ impl<S: ExternalSystem> Run<'_, S> {
                 Ok(saved.revision)
             })
             .await?;
-        if let Some(intent) = &log.disclosure {
-            self.endpoint()
-                .retain_disclosure_detail(
-                    log.space,
-                    intent.statement.ledger_id,
-                    rtk_labels::ledger::SinkDetail {
-                        identity: self.system.target().to_owned(),
-                        url: self.system.target().to_owned(),
-                    },
-                )
-                .await?;
-        }
         self.emit_attempt_copy(&log, record).await?;
         rtk_env::failpoint!("executor.pb2")?;
         self.call(log, machine).await

@@ -60,7 +60,7 @@ pub(crate) fn seal(
     detail: &SinkDetail,
 ) -> Result<()> {
     if detail.identity.len() > 1024
-        || detail.url.len() > 8192
+        || detail.url.len() as u64 > ctx.operational()?.sink_url_max_length
         || detail
             .identity
             .chars()
