@@ -80,12 +80,22 @@ impl std::fmt::Debug for Destination {
 }
 
 impl Destination {
+    /// Apply the deployment's C1 URL limit before the ordinary canonical parser.
+    pub fn parse_with_defaults(
+        input: &str,
+        settings: &rtk_types::OperationalDefaults,
+    ) -> Result<Self> {
+        Self::parse_bounded(input, settings.sink_url_max_length)
+    }
     /// Parse *before* a URL library can erase numeric-IP, userinfo, case, or dot tricks.
     /// DNS names must already be lowercase IDNA A-labels. Unicode UI inputs may use
     /// `idna::domain_to_ascii_strict` before asking the operator to authorize the origin.
     pub fn parse(input: &str) -> Result<Self> {
-        if input.len() > defaults::SINK_URL_MAX_LENGTH as usize * 4
-            || input.chars().count() > defaults::SINK_URL_MAX_LENGTH as usize
+        Self::parse_bounded(input, defaults::SINK_URL_MAX_LENGTH)
+    }
+    fn parse_bounded(input: &str, max_characters: u64) -> Result<Self> {
+        if input.len() as u64 > max_characters.saturating_mul(4)
+            || input.chars().count() as u64 > max_characters
         {
             return Err(Error::bound(
                 ErrorKind::InvalidDestination,
@@ -202,7 +212,7 @@ impl Destination {
             host.clone()
         }))
         .map_err(|_| Error::new(ErrorKind::InvalidDestination))?;
-        if url.as_str().chars().count() > defaults::SINK_URL_MAX_LENGTH as usize {
+        if url.as_str().chars().count() as u64 > max_characters {
             return Err(Error::bound(
                 ErrorKind::InvalidDestination,
                 Param::SinkUrlMaxLength,

@@ -1131,3 +1131,86 @@ async fn websocket_session_operations_outlive_the_upgrade_budget_but_have_an_idl
     stop_tx.send(()).unwrap();
     joined(server).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn configured_c1_limits_reach_the_actual_connector_and_preserve_typed_caps() {
+    let ca = Ca::new();
+    let net = Network::new(
+        NetworkPolicy::default(),
+        Arc::new(StalledDns),
+        ca.client(None),
+    );
+    let settings = rtk_types::OperationalDefaults {
+        webhook_connect_deadline: DurationMs::from_millis(321),
+        webhook_attempt_deadline: DurationMs::from_secs(2),
+        egress_event_max_size: 6,
+        ping_max_size: 5,
+        ..Default::default()
+    };
+    for (limits, parameter) in [
+        (
+            Limits::webhook_with_defaults(&settings).unwrap(),
+            rtk_types::Param::EgressEventMaxSize,
+        ),
+        (
+            Limits::ping_with_defaults(&settings).unwrap(),
+            rtk_types::Param::PingMaxSize,
+        ),
+    ] {
+        let error = net
+            .send(
+                request(Destination::parse("https://sink.test/").unwrap()),
+                limits,
+                SendProgress::default(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.outcome(), Outcome::BoundViolated { parameter });
+        assert!(error.is_pre_send());
+    }
+    let start = tokio::time::Instant::now();
+    let mut req = request(Destination::parse("https://sink.test/").unwrap());
+    req.body.clear();
+    let error = net
+        .send(
+            req,
+            Limits::webhook_with_defaults(&settings).unwrap(),
+            SendProgress::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(321));
+    assert_eq!(error.kind, ErrorKind::Deadline);
+    assert!(error.is_pre_send());
+}
+
+#[test]
+fn configured_url_limits_can_be_tightened_or_raised_without_bypassing_canonical_checks() {
+    let long = format!("https://sink.test/{}", "a".repeat(2100));
+    assert!(Destination::parse(&long).is_err());
+    let mut settings = rtk_types::OperationalDefaults {
+        sink_url_max_length: 2200,
+        ..Default::default()
+    };
+    assert!(Destination::parse_with_defaults(&long, &settings).is_ok());
+    settings.sink_url_max_length = 20;
+    assert_eq!(
+        Destination::parse_with_defaults("https://sink.test/long", &settings)
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::SinkUrlMaxLength
+        }
+    );
+    settings.sink_url_max_length = 2200;
+    assert!(Destination::parse_with_defaults("https://sink.test/#credential", &settings).is_err());
+    assert!(
+        Destination::parse_with_defaults(
+            &["https://user", ":password", "@sink.test/"].concat(),
+            &settings
+        )
+        .is_err()
+    );
+}
