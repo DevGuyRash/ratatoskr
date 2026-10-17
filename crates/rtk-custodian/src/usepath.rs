@@ -1126,7 +1126,7 @@ impl Custodian {
         }
         #[cfg(feature = "egress-proxy")]
         if let Some(plan) = &prepared.contained {
-            let whole = self.whole_release(record, prepared.clause.class).await?;
+            let whole = self.release_check(record, &prepared).await? == Check::Whole;
             self.mark_calling(attempt.as_ref()).await?;
             let result = async {
                 let release = self
@@ -1231,7 +1231,7 @@ impl Custodian {
                 predicate.delay_ms,
             )?;
             let deadline = predicate.delay_ms.saturating_sub(50);
-            let received = Received::new(false);
+            let received = Received::new(Check::Scrub);
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
                     let run = self.execute(
@@ -1275,7 +1275,7 @@ impl Custodian {
                 now,
                 20_000,
             )?;
-            let received = Received::new(false);
+            let received = Received::new(Check::Scrub);
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
                     if self.mark_calling(attempt.as_ref()).await.is_err() {
@@ -1315,14 +1315,14 @@ impl Custodian {
                 .await
                 .map(|(output, echo)| Release::Ready(output, echo))
         } else {
-            let whole = self.whole_release(record, prepared.clause.class).await?;
+            let check = self.release_check(record, &prepared).await?;
             let scrubber = release_scrubber(
                 &value,
                 record.bundle.policy.evidence.kind,
                 prepared.plan.as_ref(),
             )?;
             self.mark_calling(attempt.as_ref()).await?;
-            let received = Received::new(whole);
+            let received = Received::new(check);
             let projection = self
                 .execute(
                     adapter.as_ref(),
@@ -1694,7 +1694,7 @@ impl Custodian {
         let value = self
             .open_envelope(envelope, record.bundle.policy.clone())
             .await?;
-        let whole = self.whole_release(record, prepared.clause.class).await?;
+        let check = self.release_check(record, &prepared).await?;
         let scrubber = release_scrubber(
             &value,
             record.bundle.policy.evidence.kind,
@@ -1711,7 +1711,7 @@ impl Custodian {
                         &prepared.clause.destination,
                         &value,
                         request.handle,
-                        whole,
+                        check == Check::Whole,
                     )
                     .await;
             }
@@ -1719,7 +1719,7 @@ impl Custodian {
                 .adapter
                 .as_ref()
                 .ok_or_else(|| Error::denied("adapter absent"))?;
-            let received = Received::new(whole);
+            let received = Received::new(check);
             let output = self
                 .execute(
                     adapter.as_ref(),
@@ -1796,21 +1796,27 @@ impl Custodian {
         })
     }
 
-    /// Whether a use's release is checked against the value as a whole: a reveal-equivalent
-    /// use of a Tier L value (§7.11 Tier L), whose admission counted that check against N_try.
-    async fn whole_release(&self, record: &HandleRecord, class: UseClass) -> Result<bool> {
-        if class != UseClass::Mediated(MraClass::Mra4) {
-            return Ok(false);
-        }
+    /// How a use's release is checked against the value (§7.11 scrubbing, Tier L): against a
+    /// Tier L value as a whole whatever the clause's class, unless the release comes from a
+    /// public alphabet and carries no candidate; scrubbed otherwise. Admission counted the whole
+    /// check against N_try and the rate (`rtk_secrets::machine`, the same rule).
+    async fn release_check(&self, record: &HandleRecord, prepared: &Prepared) -> Result<Check> {
         let lineage = record.lineage;
-        self.read(move |state, _| {
-            Ok(state
-                .registry
-                .ledgers()
-                .get(&lineage)
-                .is_some_and(|ledger| ledger.tier() == rtk_secrets::ledger::Tier::L))
+        let tier_l = self
+            .read(move |state, _| {
+                Ok(state
+                    .registry
+                    .ledgers()
+                    .get(&lineage)
+                    .is_some_and(|ledger| ledger.tier() == rtk_secrets::ledger::Tier::L))
+            })
+            .await?;
+        let closed = prepared.operation.is_some_and(|op| op.closed_release());
+        Ok(match (tier_l, closed) {
+            (false, _) => Check::Scrub,
+            (true, false) => Check::Whole,
+            (true, true) => Check::Unchecked,
         })
-        .await
     }
 
     /// Whether the policy's origin passes the operator's network policy now.
@@ -1898,28 +1904,43 @@ fn stage(output: &Result<Vec<u8>>, echo: bool) -> AttemptStage {
     }
 }
 
+/// How a use's release is checked against the value (§7.11 scrubbing, Tier L).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// Tier H and M: every match is scrubbed as it is received, and from the release.
+    Scrub,
+    /// Tier L, a release that can carry a candidate: what is received is kept as it is for the
+    /// release's one whole check ([`WholeRelease`]).
+    Whole,
+    /// Tier L, a release from a public alphabet: it carries no candidate, and nothing is
+    /// compared with the value.
+    Unchecked,
+}
+
 /// What a use's adapter receives from its destination (§7.11 step 7). Ordinarily it is
-/// scrubbed as it arrives, and any match noted. For a Tier L release ([`WholeRelease`]) nothing
-/// is scrubbed: it is kept as received for the release's one check, so nothing shows of the
-/// value before that check, neither in a release nor in a failure.
+/// scrubbed as it arrives, and any match noted. Toward a Tier L release ([`Check::Whole`])
+/// nothing is scrubbed: it is kept as received for the release's one check, so nothing shows
+/// of the value before that check, neither in a release nor in a failure.
 pub(crate) struct Received {
-    kept: Option<std::sync::Mutex<Vec<Zeroizing<Vec<u8>>>>>,
+    check: Check,
+    kept: std::sync::Mutex<Vec<Zeroizing<Vec<u8>>>>,
     echo: std::sync::atomic::AtomicBool,
 }
 
 impl Received {
-    /// What an adapter receives toward a Tier L release (`whole`), or toward any other.
-    pub(crate) fn new(whole: bool) -> Self {
+    /// What an adapter receives toward a release checked as `check` says.
+    pub(crate) fn new(check: Check) -> Self {
         Self {
-            kept: whole.then(Default::default),
+            check,
+            kept: Default::default(),
             echo: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// `data` with every match of `scrubber` replaced by `replacement`, any match noted; toward
-    /// a Tier L release, `data` as received, kept for its check.
+    /// a Tier L release, `data` as received, kept for its check if it has one.
     pub(crate) fn scrub(&self, scrubber: &Scrubber, data: &[u8], replacement: &[u8]) -> Vec<u8> {
-        if self.kept.is_some() {
+        if self.check != Check::Scrub {
             self.keep(data);
             return data.to_vec();
         }
@@ -1929,10 +1950,11 @@ impl Received {
         clean
     }
 
-    /// Keep `data` as received for a Tier L release's check; otherwise nothing.
+    /// Keep `data` as received for a Tier L release's whole check; otherwise nothing.
     pub(crate) fn keep(&self, data: &[u8]) {
-        if let Some(kept) = &self.kept {
-            kept.lock()
+        if self.check == Check::Whole {
+            self.kept
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Zeroizing::new(data.to_vec()));
         }
@@ -1965,9 +1987,10 @@ fn release_scrubber(
 }
 
 /// An adapter's result as its use releases it (§7.11 step 7, scrubbing). Toward a Tier L value
-/// (`received` kept what the destination returned) it is checked as a whole when it is
-/// released, with everything received, and a failure is decided there too. Otherwise every
-/// match of the value is replaced by the handle, and a failure releases nothing.
+/// ([`Check::Whole`]) it is checked as a whole when it is released, with everything received,
+/// and a failure is decided there too. A Tier L release from a public alphabet is released as it
+/// is. Otherwise every match of the value is replaced by the handle, and a failure releases
+/// nothing.
 fn released_projection(
     scrubber: Scrubber,
     output: Result<Vec<u8>>,
@@ -1975,12 +1998,17 @@ fn released_projection(
     handle: rtk_types::SecretHandleId,
 ) -> Result<Release> {
     let handle = handle.to_string();
-    let Some(kept) = received.kept else {
-        let output = received.scrub(&scrubber, &output?, handle.as_bytes());
-        let echo = received.echo.load(std::sync::atomic::Ordering::SeqCst);
-        return Ok(Release::Ready(output, echo));
-    };
-    let mut checked = kept
+    match received.check {
+        Check::Scrub => {
+            let output = received.scrub(&scrubber, &output?, handle.as_bytes());
+            let echo = received.echo.load(std::sync::atomic::Ordering::SeqCst);
+            return Ok(Release::Ready(output, echo));
+        }
+        Check::Unchecked => return Ok(Release::Ready(output?, false)),
+        Check::Whole => {}
+    }
+    let mut checked = received
+        .kept
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Ok(output) = &output {

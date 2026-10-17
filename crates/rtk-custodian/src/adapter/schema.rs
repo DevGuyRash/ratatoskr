@@ -280,6 +280,14 @@ impl AdapterManifest {
 }
 
 impl OperationManifest {
+    /// Every field the operation releases is a boolean or one of its enumerated values: its
+    /// release comes from a public alphabet whatever the destination answers, so it can carry
+    /// no candidate value (§7.11 Tier L).
+    pub(crate) fn closed_release(&self) -> bool {
+        self.projection
+            .iter()
+            .all(|field| matches!(field.ty, FieldType::Boolean | FieldType::Enum(_)))
+    }
     /// The schema's entire response alphabet, including sealed and error symbols, with one
     /// fixed timing bucket. A projection too large for Q_L cannot be made a charged channel.
     /// Appendix G's explicitly declared boolean predicate uses its specified two symbols.

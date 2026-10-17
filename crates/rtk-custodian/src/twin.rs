@@ -14,7 +14,7 @@ use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::scrub::Scrubber;
 use crate::state::HandleRecord;
-use crate::usepath::{Prepared, Received};
+use crate::usepath::{Check, Prepared, Received};
 use crate::value::SecretValue;
 use rtk_proto::UseRequest;
 use rtk_secrets::ledger::Charge;
@@ -194,7 +194,7 @@ impl Custodian {
                 // Random order, independent connections, no role metadata.
                 let primary_first = self.random::<1>()[0] & 1 == 0;
                 let (primary_received, twin_received) =
-                    (Received::new(false), Received::new(false));
+                    (Received::new(Check::Scrub), Received::new(Check::Scrub));
                 let run_primary = self.execute(
                     adapter.as_ref(),
                     prepared,

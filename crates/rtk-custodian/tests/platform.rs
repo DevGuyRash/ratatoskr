@@ -1252,13 +1252,16 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
         let request = Request::Download {
             url: format!("{}{forbidden}", fake.origin),
         };
+        // High-entropy: refused uses spend nothing of it (a Tier L credential's admitted uses
+        // each spend one of N_try, refused or not).
+        let credential = format!("dl_{}", data_encoding::HEXLOWER.encode(&random16()));
         let (creator, cell, policy) = install(
             &custodian,
             &env,
             &profile,
             fake.destination(),
             &request,
-            b"test-download-credential",
+            credential.as_bytes(),
         )
         .await;
         for path in [
@@ -1320,7 +1323,7 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
                 ))
                 .await;
             assert_eq!(
-                output(&answer, b"test-download-credential").1.as_slice(),
+                output(&answer, credential.as_bytes()).1.as_slice(),
                 b"downloaded file"
             );
             assert_eq!(fake.seen().len(), 1);
@@ -1445,6 +1448,129 @@ async fn a_tier_l_receive_is_checked_as_it_was_received() {
         }
     );
     assert_eq!(fake.seen().len(), 2);
+}
+
+/// R7-B4 (§7.11 Tier L: any operation that compares an agent-supplied candidate with the whole
+/// value counts against N_try and the rate; the bounds table's N_try per lineage lifetime): a
+/// Tier L release is checked as a whole whatever its clause's class. A reviewed `receive` under
+/// the adapter's ordinary MRA-3 class, from a Matrix sync returning the public dictionary 1007,
+/// 1017, …, 3557: without the value the dictionary comes back unchanged; with it, the use
+/// returns the handle as a whole, records `secret-echo-detected` and ends the lineage's
+/// comparisons, so the next receive is refused `bound-violated: N_try` before the platform sees
+/// it. Restoring a snapshot taken before the match changes nothing: the restored custodian
+/// compares nothing more either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_tier_l_receive_is_checked_as_a_whole() {
+    fn dictionary(without: Option<&str>) -> Vec<u8> {
+        (0..256)
+            .map(|k| (1007 + 10 * k).to_string())
+            .filter(|entry| Some(entry.as_str()) != without)
+            .collect::<Vec<_>>()
+            .join(",")
+            .into_bytes()
+    }
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, move |seen| {
+        let without = seen.path.ends_with("since=s1").then_some(value);
+        Reply::Raw(200, vec![], dictionary(without))
+    })
+    .await;
+    let open = || async {
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        Custodian::open(config).await.unwrap()
+    };
+    let custodian = open().await;
+    let profile = Profile {
+        platform: "matrix".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let poll = |cursor: Option<&str>| Request::Poll {
+        cursor: cursor.map(Into::into),
+    };
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "bridge-platform",
+        "receive",
+        "bridge-platform",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    for (name, parameter) in profile.parameters(&poll(None)).unwrap() {
+        let Parameter::Text(value) = parameter else {
+            panic!("text parameter");
+        };
+        clause.parameters.insert(
+            name.clone(),
+            if name == "content_sha256" {
+                ParameterRule::Text { max_bytes: 64 }
+            } else {
+                fixed(&value)
+            },
+        );
+    }
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reviewed_not_tested = true;
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let receive = |custodian: Custodian, cursor: Option<&'static str>| {
+        let (env, creator, p, profile) = (&env, &creator, &p, &profile);
+        async move {
+            let cell = Cell::register(&custodian, env.now()).await;
+            let call = call(
+                creator,
+                &cell,
+                p,
+                profile,
+                &poll(cursor),
+                UseEffect::Internal,
+                env,
+            );
+            let answer = custodian.use_secret(call).await;
+            (custodian, answer)
+        }
+    };
+    let (custodian, clean) = receive(custodian, Some("s1")).await;
+    let (status, body) = Output::decode(&done(&clean)).unwrap();
+    assert_eq!((status, body.to_vec()), (200, dictionary(Some(value))));
+    drop(custodian);
+    let before_match = env.snapshot().await;
+    let (custodian, matched) = receive(open().await, None).await;
+    assert_eq!(done(&matched), p.handle.to_string().into_bytes());
+    assert!(matches!(
+        matched.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert!(matched.ledger.unwrap().statement.echo_detected);
+    let n_try = Outcome::BoundViolated {
+        parameter: rtk_types::Param::NTry,
+    };
+    let (custodian, after) = receive(custodian, Some("s2")).await;
+    assert_eq!(refusal(&after), n_try);
+    drop(custodian);
+    env.restore(&before_match).await;
+    let (_, restored) = receive(open().await, Some("s3")).await;
+    assert_eq!(refusal(&restored), n_try);
+    assert_eq!(
+        fake.seen().len(),
+        2,
+        "the platform saw the clean and the matching receive"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

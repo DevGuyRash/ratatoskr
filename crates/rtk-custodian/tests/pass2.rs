@@ -4273,7 +4273,9 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
     let password = data_encoding::HEXLOWER.encode(&random32());
     // PgCluster::stop uses immediate shutdown; persist the role before that restart,
     // even though standalone test clusters default to asynchronous commits.
-    pg.connect("postgres").await.batch_execute(&format!("SET synchronous_commit=on; SET password_encryption='scram-sha-256'; CREATE ROLE custodian_test LOGIN PASSWORD '{password}';")).await.unwrap();
+    // A human-shaped password, estimated at Tier L.
+    let short = "pg4271";
+    pg.connect("postgres").await.batch_execute(&format!("SET synchronous_commit=on; SET password_encryption='scram-sha-256'; CREATE ROLE custodian_test LOGIN PASSWORD '{password}'; CREATE ROLE custodian_short LOGIN PASSWORD '{short}';")).await.unwrap();
     let ca = rtk_testkit::TestCa::new();
     let cert = ca.issue_localhost();
     let pin = rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
@@ -4295,7 +4297,7 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
     std::fs::write(
         &hba,
         format!(
-            "hostssl all custodian_test 127.0.0.1/32 scram-sha-256\n{}",
+            "hostssl all custodian_test,custodian_short 127.0.0.1/32 scram-sha-256\n{}",
             std::fs::read_to_string(&hba).unwrap()
         ),
     )
@@ -4334,6 +4336,20 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
         env.now(),
     );
     import(&c, &creator, &policy, password.as_bytes(), env.now()).await;
+    let mut short_clause = clause.clone();
+    short_clause.parameters = BTreeMap::from([
+        ("username".into(), fixed("custodian_short")),
+        ("database".into(), fixed("postgres")),
+    ]);
+    let short_policy = common::policy(
+        &creator,
+        c.identity().custodian_key,
+        SecretKind::Password,
+        vec![short_clause.clone()],
+        None,
+        env.now(),
+    );
+    import(&c, &creator, &short_policy, short.as_bytes(), env.now()).await;
     let gate = Gate::start(&env, c, &creator).await;
     let params = params(&[
         ("username", text("custodian_test")),
@@ -4355,6 +4371,32 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
         json!({"authenticated": true})
     );
     no_value(&answer, password.as_bytes());
+    // R7-B4 (§7.11 Tier L: database-handshake adapters qualify, and only an operation that
+    // compares an agent-supplied candidate with the whole value counts against N_try): the
+    // handshake's release is a boolean, a public alphabet that carries no candidate, so a Tier L
+    // password's release is compared with nothing and each use spends no attempt. Six uses, more
+    // than N_try − 1, all authenticate.
+    let short_params = common::params(&[
+        ("username", text("custodian_short")),
+        ("database", text("postgres")),
+    ]);
+    for _ in 0..6 {
+        let answer = gate
+            .call(cell.call(
+                &creator,
+                &short_policy,
+                &short_clause.name,
+                &short_params,
+                UseEffect::Internal,
+                None,
+                env.now(),
+            ))
+            .await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&done(&answer)).unwrap(),
+            json!({"authenticated": true})
+        );
+    }
     gate.close().await;
 }
 
