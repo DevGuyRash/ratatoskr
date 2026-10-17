@@ -15,7 +15,8 @@
 //!
 //! The principal's identity events are broadcast to every space it belongs to (§4.6, §12.9),
 //! also when it has no device left to broadcast them: a member of one of its spaces reads its
-//! journal through that space, which the space's roster here must show both belong to.
+//! journal through that space, whose roster here must record both: the reader with its own
+//! principal and admitted key, and a device of the principal.
 //!
 //! KT publications come from the principal's org identity authority: a KT entry signed by an
 //! identity-authority key the pinned org root certifies, replacing exactly the entry it names
@@ -273,8 +274,14 @@ where
         .await?
         .ok_or_else(BrokerError::not_found)?;
     let roster: crate::wire::Roster = decode(&bytes)?;
-    if !roster.members.contains_key(&caller.device) || roster.devices_of(principal).next().is_none()
-    {
+    // The caller is the member its roster entry records: that principal, with the key its
+    // admitting commit named. A device ID alone is not; another principal may present the same
+    // ID with its own key, and a key a commit has not admitted is no member's (§4.1, §4.9).
+    let member = roster
+        .members
+        .get(&caller.device)
+        .is_some_and(|entry| entry.principal == caller.principal && entry.key() == caller.key);
+    if !member || roster.devices_of(principal).next().is_none() {
         return Err(BrokerError::not_found());
     }
     Ok(())

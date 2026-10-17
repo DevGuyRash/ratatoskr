@@ -12,10 +12,10 @@ use rtk_broker::wire::{
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_proto::{
-    AuthorityEvent, ControllerSetChange, ControllerStatement, ControllerStatementBody, Signed,
-    SignedControllerStatement,
+    AuthorityEvent, ControllerSetChange, ControllerStatement, ControllerStatementBody,
+    PrincipalKind, SendAccepted, Signed, SignedControllerStatement,
 };
-use rtk_types::{DurationMs, Outcome};
+use rtk_types::{ClientClass, DurationMs, Generation, Outcome, PrincipalId};
 
 on_both! {
     identity_events_are_journaled_at_the_sequencers_time_for_the_principals_devices => identity_journal;
@@ -169,6 +169,67 @@ async fn identity_journal(env: Env) {
         refused(&eve.call(&through(Some(shared))).await),
         Outcome::NotFound
     );
+    // A member a commit removed reads it no more.
+    let reader_id = env.org.identity();
+    let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
+    let (removal, _) = space_with(&mut eve, &mut [&mut phone, &mut reader]).await;
+    let read: IdentityLog = open_or_refusal(&reader.call(&through(Some(removal))).await).unwrap();
+    assert_eq!(read, log);
+    open_or_refusal::<SendAccepted>(
+        &eve.call(&commit(
+            &eve.id,
+            removal,
+            1,
+            Generation(1),
+            &[],
+            &[reader_id.device],
+        ))
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(&reader.call(&through(Some(removal))).await),
+        Outcome::NotFound
+    );
+    // The reader's device ID proves nothing on its own (§4.1, §4.9): another principal's device
+    // certified under the same ID with its own key, and the reader's own principal with a key no
+    // commit admitted, are not that member.
+    let member = mallory.id.clone();
+    mallory.close().await;
+    let other = PrincipalId::from_bytes(random16());
+    let other_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let rekeyed_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let impostors = [
+        Identity {
+            principal: other,
+            device: member.device,
+            certificate: env
+                .org
+                .enrolled(other, member.device, &other_key, ClientClass::Native),
+            key: other_key,
+            credential: env.org.credential(other, PrincipalKind::Agent),
+        },
+        Identity {
+            principal: member.principal,
+            device: member.device,
+            certificate: env.org.enrolled(
+                member.principal,
+                member.device,
+                &rekeyed_key,
+                ClientClass::Native,
+            ),
+            key: rekeyed_key,
+            credential: member.credential.clone(),
+        },
+    ];
+    for impostor in &impostors {
+        let mut client = Client::connect(broker.addr, &env.ca, impostor).await;
+        assert_eq!(
+            refused(&client.call(&through(Some(shared))).await),
+            Outcome::NotFound
+        );
+        client.close().await;
+    }
     broker.stop().await;
 }
 
