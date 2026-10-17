@@ -1661,6 +1661,92 @@ async fn a_tier_l_upload_checks_the_replies_it_discards() {
     assert_eq!(fake.seen().len(), 2);
 }
 
+/// R7-B1, a multi-step download: a Telegram file read asks `getFile` for the file's path, keeps
+/// only that path from the reply, then downloads the file. With the value only in a field of the
+/// `getFile` reply that the adapter discards, the use still returns the handle as a whole,
+/// records the echo and ends the lineage's comparisons, so the next download is refused
+/// `bound-violated: N_try` before the platform sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_download_checks_the_metadata_it_discards() {
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, move |seen| {
+        if seen.path.contains("/getFile?file_id=") {
+            let unique = if seen.path.ends_with("file_id=echo") {
+                value
+            } else {
+                "u1"
+            };
+            Reply::Json(
+                200,
+                json!({"ok": true, "result": {
+                    "file_id": "f1", "file_unique_id": unique, "file_path": "docs/note.txt"
+                }}),
+            )
+        } else {
+            Reply::Raw(200, vec![], b"public notes".to_vec())
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "telegram".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let download = |file_id: &str| Request::TelegramFile {
+        file_id: file_id.into(),
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        fake.destination(),
+        &download("clean"),
+        value.as_bytes(),
+    )
+    .await;
+    let use_once = |file_id: &str| {
+        custodian.use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &download(file_id),
+            UseEffect::Internal,
+            &env,
+        ))
+    };
+    let clean = use_once("clean").await;
+    let (status, body) = Output::decode(&done(&clean)).unwrap();
+    assert_eq!((status, body.to_vec()), (200, b"public notes".to_vec()));
+    let echoed = use_once("echo").await;
+    assert_eq!(done(&echoed), policy.handle.to_string().into_bytes());
+    assert!(matches!(
+        echoed.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        refusal(&use_once("later").await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    assert_eq!(
+        fake.seen().len(),
+        4,
+        "two downloads of two requests each reached the platform"
+    );
+}
+
 /// R7-B1, a failure: toward a Tier L release a reply that fails the use is kept before the
 /// adapter judges it. A Slack post answered `{"ok": false}` fails `failed`; when that error body
 /// also carries the value, the use returns the handle instead, records the echo and ends the
