@@ -640,7 +640,12 @@ async fn proxy_get(
     let headers = response
         .headers()
         .iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                String::from_utf8(v.as_bytes().to_vec()).unwrap(),
+            )
+        })
         .collect();
     let body = response
         .into_body()
@@ -1910,7 +1915,7 @@ fn n_try_refusal() -> String {
 
 /// R4 (§7.11 Tier L; bounds table: N_try at most 10): an ordinary use of a Tier L value releases
 /// its response and the tool's output, each checked once: holding no encoding of the value, they
-/// come back unchanged, headers and all, to the gate and the tool.
+/// come back unchanged, headers and all (B6: a UTF-8 header value too), to the gate and the tool.
 /// A check is counted from public facts alone, one attempt whatever the release's length. B1: at
 /// most N_try − 1 checks are admitted, one unit staying for the final unassisted guess, so the
 /// recovery bound stays N_try · 2^−H: after one use and its output, two more uses are admitted
@@ -1924,7 +1929,10 @@ async fn a_tier_l_use_releases_ordinary_output_one_check_at_a_time() {
     let fake = Fake::start(&ca, |_| {
         Reply::Raw(
             200,
-            vec![("x-order", "o-17".to_owned())],
+            vec![
+                ("x-order", "o-17".to_owned()),
+                ("x-note", "café".to_owned()),
+            ],
             b"{\"orders\":3}".to_vec(),
         )
     })
@@ -1943,9 +1951,11 @@ async fn a_tier_l_use_releases_ordinary_output_one_check_at_a_time() {
     let (released, echo) = session.released(0).await;
     assert!(!echo);
     assert_eq!(released.body, b"{\"orders\":3}");
-    let header = ("x-order".to_owned(), "o-17".to_owned());
-    assert!(headers.contains(&header));
-    assert!(released.headers.contains(&header));
+    for header in [("x-order", "o-17"), ("x-note", "café")] {
+        let header = (header.0.to_owned(), header.1.to_owned());
+        assert!(headers.contains(&header), "{header:?}");
+        assert!(released.headers.contains(&header), "{header:?}");
+    }
     let collected = session
         .collector
         .collect(&b"orders: 3\n"[..])

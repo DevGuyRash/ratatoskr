@@ -301,7 +301,9 @@ fn released(
             checked.extend([name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec()]);
             kept.push((
                 name.to_string(),
-                value.to_str().map_err(|_| outside())?.to_owned(),
+                std::str::from_utf8(value.as_bytes())
+                    .map_err(|_| outside())?
+                    .to_owned(),
             ));
         }
         let released = HttpOutput {
