@@ -658,22 +658,11 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
     Ok(())
 }
 
-/// Public verification inputs saved only after the required tombstone verifier succeeds.
-/// They preserve the policy and certified keys at the burn, rather than applying a later
-/// legal hold or revocation retroactively to an already committed deletion (§8.3, §8.6).
-#[derive(Serialize, Deserialize)]
-struct CheckedBurnInputs {
-    digest: [u8; 32],
-    annotation: rtk_proto::SignedAnnotation,
-    envelope: rtk_retention::policy::Envelope,
-    devices: Vec<(DeviceId, PrincipalId, VerifyingKey)>,
-    burners: BTreeSet<PrincipalId>,
-}
-
 /// Verify a broker-signed tombstone's authorization (§8.6) against the target's broker
 /// annotation and signed header: the held copy's when this endpoint holds it, otherwise the
 /// annotation the feed carried. The target's author, and holders of `burn` in the space, may
-/// burn it; the space's envelope bounds when. `Ok(None)`: the space is not held here.
+/// burn it; the space's envelope bounds when. `Ok(None)` supplies no deletion authority:
+/// the space is absent or the policy predates this endpoint's retained history.
 pub(crate) fn verify_tombstone_with(
     ctx: &Ctx<'_>,
     tombstone: &Signed<Tombstone>,
@@ -684,58 +673,6 @@ pub(crate) fn verify_tombstone_with(
     let Some(record) = crate::space::find(ctx.tx, space)? else {
         return Ok(None);
     };
-    let proof_key = seq_key(space, statement.seq);
-    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.checked-burn-inputs", tombstone)?;
-    if let Some(inputs) = ctx
-        .tx
-        .get::<CheckedBurnInputs>("checked-burn-inputs", &proof_key)?
-        && inputs.digest == digest
-    {
-        let devices = inputs
-            .devices
-            .iter()
-            .map(|(id, principal, key)| {
-                (
-                    *id,
-                    rtk_retention::integrity::DeviceAuthority {
-                        principal: *principal,
-                        key: *key,
-                    },
-                )
-            })
-            .collect();
-        let verified = rtk_retention::integrity::verify_tombstone(
-            tombstone,
-            &rtk_retention::integrity::BurnVerification {
-                broker_key: &ctx.inner.trust.broker,
-                devices: &devices,
-                annotation: &inputs.annotation,
-                envelope: &inputs.envelope,
-                effective_burn: &statement.signed_header.statement.burn_class,
-                recipient_endpoints: &BTreeSet::new(),
-                receipts: &[],
-                authorized_burners: &inputs.burners,
-                own_copy_principal: None,
-                secret_body: None,
-                request_closure: None,
-                state_messages: &[],
-                authorized_space_close: None,
-            },
-        )?;
-        return Ok(Some(verified));
-    }
-    if let rtk_proto::BurnAuthorization::Ceiling { policy_generation } =
-        &statement.burn_authorization
-        && *policy_generation >= statement.signed_header.statement.policy_generation
-        && *policy_generation != record.policy.generation
-    {
-        // The header cannot establish a later policy's envelope. Missing historical policy
-        // is a synchronization gap, not authenticated suppression. Already checked burns
-        // above retain their verified inputs across later holds (§8.3, §8.6, §7.7).
-        return Err(
-            rtk_retention::Error::Unverifiable("historical ceiling policy is unavailable").into(),
-        );
-    }
     let held = crate::receive::message(ctx.tx, space, statement.seq)?
         .filter(|held| held.header == statement.signed_header);
     let annotation = match (&held, annotation) {
@@ -750,7 +687,47 @@ pub(crate) fn verify_tombstone_with(
         None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
     };
     let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
-    let mut envelope = record.policy.envelope()?;
+    // Explicit/time authorizations do not carry a policy generation. Keep only a reference
+    // to the authenticated history used at first verification; later holds cannot invalidate
+    // an already committed burn (PRD §8.3, §8.6).
+    let proof_digest = rtk_proto::tagged_digest("ratatoskr.sdk.burn-policy-generation", tombstone)?;
+    let generation = match statement.burn_authorization {
+        rtk_proto::BurnAuthorization::Ceiling { policy_generation } => policy_generation,
+        _ => ctx
+            .tx
+            .get("burn-policy-generation", &proof_digest)?
+            .unwrap_or(record.policy.generation),
+    };
+    let mut envelope = match statement.burn_authorization {
+        rtk_proto::BurnAuthorization::Ceiling { .. } => {
+            let policy_generation = generation;
+            if policy_generation == record.policy.generation
+                || policy_generation < statement.signed_header.statement.policy_generation
+            {
+                record.policy.envelope()?
+            } else if policy_generation > record.policy.generation {
+                return Err(rtk_retention::Error::Unverifiable(
+                    "future ceiling policy is unavailable",
+                )
+                .into());
+            } else {
+                let Some(envelope) =
+                    crate::space::retention_envelope(ctx.tx, space, policy_generation)?
+                else {
+                    // Upgrade/join prehistory cannot be reconstructed from the notice. Keep
+                    // it as metadata without deleting content or stalling native catch-up.
+                    return Ok(None);
+                };
+                envelope
+            }
+        }
+        _ if generation != record.policy.generation => {
+            crate::space::retention_envelope(ctx.tx, space, generation)?.ok_or(
+                rtk_retention::Error::Unverifiable("verified burn policy history is unavailable"),
+            )?
+        }
+        _ => record.policy.envelope()?,
+    };
     envelope.retention = rtk_retention::policy::live_retention(
         envelope.retention,
         statement.signed_header.statement.retention_class,
@@ -780,32 +757,10 @@ pub(crate) fn verify_tombstone_with(
         authorized_space_close: None,
     };
     let verified = rtk_retention::integrity::verify_tombstone(tombstone, &context)?;
-    let mut needed = BTreeSet::from([statement.signed_header.statement.sender_device]);
-    if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization {
-        needed.insert(request.statement.requester);
-    }
-    let devices: Vec<_> = needed
-        .into_iter()
-        .filter_map(|id| {
-            roster
-                .get(&id)
-                .map(|device| (id, device.principal, device.key))
-        })
-        .collect();
-    let checked_burners = devices
-        .iter()
-        .filter_map(|(_, principal, _)| burners.contains(principal).then_some(*principal))
-        .collect();
     ctx.tx.put(
-        "checked-burn-inputs",
-        &proof_key,
-        &CheckedBurnInputs {
-            digest,
-            annotation,
-            envelope,
-            devices,
-            burners: checked_burners,
-        },
+        "burn-policy-generation",
+        &proof_digest,
+        &envelope.generation,
     )?;
     Ok(Some(verified))
 }
@@ -903,6 +858,7 @@ pub(crate) fn apply_burn_feed(
 /// After a restart every space's burn feed needs a newly verified head before it gates
 /// anything again (rtk-retention's resume rule).
 pub(crate) fn resume_burn_feeds(tx: &Tx<'_>) -> Result<()> {
+    tx.delete_prefix("checked-burn-inputs", &[])?;
     let feeds: Vec<(Vec<u8>, rtk_retention::feed::BurnFeed)> = tx.scan(kind::BURN_FEED, &[])?;
     for (key, feed) in feeds {
         tx.put(
@@ -917,4 +873,16 @@ pub(crate) fn resume_burn_feeds(tx: &Tx<'_>) -> Result<()> {
 /// The global burn notice for a message, if the burn feed carried one.
 pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<BurnNotice>> {
     tx.get(kind::BURN, &seq_key(space, seq))
+}
+
+/// Keep an authenticated notice without using it as deletion authority (PRD §8.5–§8.6).
+/// An endpoint that never held the target still removes excerpts and records its tombstone view.
+pub(crate) fn record_burn_notice_only(ctx: &mut Ctx<'_>, notice: &BurnNotice) -> Result<()> {
+    let key = seq_key(notice.space, notice.seq);
+    ctx.tx.put("burn-unverified-notice", &key, notice)?;
+    if crate::receive::message(ctx.tx, notice.space, notice.seq)?.is_none() {
+        crate::receive::apply_burn_notice(ctx, notice)?;
+        ctx.tx.put(kind::BURN, &key, notice)?;
+    }
+    Ok(())
 }

@@ -255,3 +255,133 @@ async fn a_message_override_expires_while_the_endpoint_is_disconnected() {
         Outcome::TargetBurned
     );
 }
+
+#[tokio::test]
+async fn offline_ceiling_burn_uses_its_authenticated_policy_generation_after_a_later_hold_and_restart()
+ {
+    use rtk_types::{DurationMs, RetentionClass};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 19104, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let (change, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(60))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(change, WAIT).await.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "offline at the ceiling".into())
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivered = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == target.seq)
+        .unwrap();
+    assert_eq!(delivered.header.statement.policy_generation, Generation(2));
+    clock.advance(DurationMs::from_secs(60));
+    let burned_at = pki.now();
+    let (hold, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(2),
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(
+                    DurationMs::from_secs(120),
+                    Some(DurationMs::from_secs(120)),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(hold, WAIT).await.unwrap();
+    client.close().await;
+    alice.reopen(&pki).await;
+    assert_eq!(
+        alice
+            .endpoint
+            .managed_policy(space)
+            .await
+            .unwrap()
+            .generation,
+        Generation(3)
+    );
+    let tombstone = rtk_proto::Signed::sign(
+        rtk_proto::Tombstone {
+            seq: target.seq,
+            signed_header: delivered.header,
+            burn_authorization: rtk_proto::BurnAuthorization::Ceiling {
+                policy_generation: Generation(2),
+            },
+            time: burned_at,
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice().unwrap());
+    let entry = rtk_proto::JournalEntry::after(
+        &rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space)),
+        Generation(1),
+        event.dedup_key().unwrap(),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    let head = rtk_proto::Signed::sign(
+        rtk_retention::feed::BurnFeedHead {
+            space,
+            journal: rtk_proto::FeedHead {
+                position: entry.position(),
+                hash: entry.hash().0,
+            },
+            through: target.seq,
+            at: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    alice
+        .endpoint
+        .apply_burn_feed(
+            space,
+            vec![rtk_sdk::BurnFeedEntry {
+                entry,
+                tombstone: Some(tombstone),
+                annotation: Some(delivered.annotation),
+            }],
+            head,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    assert!(matches!(
+        alice.endpoint.body(target).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    ));
+}

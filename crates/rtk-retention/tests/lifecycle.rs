@@ -253,3 +253,67 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
         .check_witnessed_head(&witness_input.statement.head, &[], &f.broker_public)
         .unwrap();
 }
+
+#[test]
+fn member_burn_projection_authenticates_links_and_never_turns_a_notice_into_deletion_authority() {
+    let f = Fixture::new([AtTime { at: time(10) }]);
+    let tombstone = f.tombstone(
+        BurnAuthorization::TimeBased {
+            sequenced_at: time(0),
+            fired_at: time(10),
+        },
+        time(10),
+    );
+    let verified = verify_tombstone(&tombstone, &f.context()).unwrap();
+    let notice = verified.notice().unwrap();
+    let event = AuthorityEvent::Burn(notice.clone());
+    let entry = JournalEntry::after(
+        &JournalHead::genesis(Scope::Space(space())),
+        Generation(1),
+        event.dedup_key().unwrap(),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    let record = Signed::sign(
+        BurnFeedRecord {
+            head: entry.head(),
+            prev_hash: entry.prev_hash(),
+            notice: Some(notice),
+            proof: Some((tombstone, f.annotation.clone())),
+        },
+        &f.broker,
+    )
+    .unwrap();
+    let mut feed = BurnFeed::new(space());
+    let mut forged = record.clone();
+    forged.statement.prev_hash = EntryHash([91; 32]);
+    assert!(
+        feed.apply_record(&forged, &f.broker_public, Some(&verified), true)
+            .is_err()
+    );
+    let wrong_link = Signed::sign(forged.statement, &f.broker).unwrap();
+    assert!(
+        feed.apply_record(&wrong_link, &f.broker_public, Some(&verified), true)
+            .is_err()
+    );
+    assert_eq!(feed.journal_head().position, 0);
+    let mut metadata_only = feed.clone();
+    assert!(
+        metadata_only
+            .apply_record(&record, &f.broker_public, None, true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(metadata_only.journal_head(), entry.head());
+    let effects = feed
+        .apply_record(&record, &f.broker_public, Some(&verified), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(effects.target, f.annotation.statement.message_ref());
+    assert!(effects.remove_shared_ciphertext);
+    assert!(
+        feed.apply_record(&record, &f.broker_public, Some(&verified), true)
+            .is_err(),
+        "a replay cannot apply deletion twice"
+    );
+}

@@ -14,6 +14,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 
 on_both! {
+    legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
     automatic_time_triggers_retain_checkable_proofs => automatic_time_burn;
     automatic_time_burns_publish_during_continuous_space_activity => busy_time_burn;
@@ -1468,8 +1469,11 @@ async fn busy_time_burn(env: Env) {
     let page = signed.verify(&broker.key).unwrap();
     assert!(
         page.entries.iter().any(|entry| {
-            rtk_broker::burn_feed::proof(entry.body())
+            entry
+                .verify(&broker.key)
                 .unwrap()
+                .proof
+                .as_ref()
                 .is_some_and(|(proof, _)| proof.statement.seq == target.seq)
         }),
         "global expiry must publish while the space remains active"
@@ -1533,12 +1537,7 @@ async fn automatic_time_burn(env: Env) {
             let signed: Signed<rtk_broker::burn_feed::Page> =
                 rtk_codec::from_slice(&response.body).unwrap();
             let page = signed.verify(&broker.key).unwrap().clone();
-            if page.entries.iter().any(|e| {
-                matches!(
-                    rtk_broker::burn_feed::event(e.body()),
-                    Ok(rtk_proto::AuthorityEvent::Burn(_))
-                )
-            }) {
+            if page.entries.iter().any(|e| e.statement.notice.is_some()) {
                 break page;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -1549,19 +1548,15 @@ async fn automatic_time_burn(env: Env) {
     let entry = page
         .entries
         .iter()
-        .find(|entry| {
-            matches!(
-                rtk_broker::burn_feed::event(entry.body()),
-                Ok(rtk_proto::AuthorityEvent::Burn(_))
-            )
-        })
+        .find(|entry| entry.statement.notice.is_some())
         .unwrap();
-    let (tombstone, annotation) = rtk_broker::burn_feed::proof(entry.body()).unwrap().unwrap();
+    let (tombstone, annotation) = entry.statement.proof.clone().unwrap();
     assert_eq!(tombstone.statement.seq, target.seq);
     assert_eq!(
         tombstone.statement.signed_header.digest().unwrap(),
         target.header_digest
     );
+    assert_head_only_snapshot(&mut owner, space, &broker.key).await;
     let envelope = rtk_retention::policy::Envelope {
         retention: tombstone.statement.signed_header.statement.retention_class,
         generation: tombstone
@@ -1732,7 +1727,7 @@ async fn hold_before_automatic_expiry(env: Env) {
     let proof = page
         .entries
         .iter()
-        .find_map(|entry| rtk_broker::burn_feed::proof(entry.body()).unwrap())
+        .find_map(|entry| entry.statement.proof.clone())
         .unwrap();
     assert_eq!(
         proof.0.statement.burn_authorization,
@@ -1750,6 +1745,240 @@ async fn hold_before_automatic_expiry(env: Env) {
     );
     client.close().await;
     broker.stop().await;
+}
+
+/// Pre-proof authority bytes are independent compatibility fixtures; the member response
+/// redacts them while retaining the original chain hash (PRD §8.5–§8.6, §19).
+async fn legacy_burn_page(env: Env) {
+    use rtk_store::JournalStore;
+    use std::collections::BTreeSet;
+    #[derive(serde::Serialize)]
+    struct LegacyHistory {
+        target: MessageRef,
+        delivered: BTreeSet<rtk_types::DeviceId>,
+        burned: bool,
+    }
+    #[derive(serde::Serialize)]
+    struct LegacyData {
+        card: Option<()>,
+        credential: Option<()>,
+        delivery: Option<LegacyHistory>,
+    }
+    #[derive(serde::Serialize)]
+    struct LegacyRecord {
+        event: rtk_proto::AuthorityEvent,
+        data: LegacyData,
+    }
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let space = create_space(&mut owner).await;
+    let accepted = send_text(&mut owner, space, 0, b"legacy retained content").await;
+    let target = accepted.annotation.statement.message_ref();
+    let request = Signed::sign(
+        BurnRequest {
+            target,
+            requester: owner_id.device,
+            requested_at: now(),
+        },
+        &owner_id.key,
+    )
+    .unwrap();
+    let authorization = rtk_proto::BurnAuthorization::Explicit(request);
+    let notice = rtk_proto::BurnNotice {
+        space,
+        seq: target.seq,
+        header_digest: target.header_digest,
+        trigger_class: authorization.trigger_class(),
+        authorization_ref: authorization.digest().unwrap(),
+    };
+    let event = rtk_proto::AuthorityEvent::Burn(notice.clone());
+    let body = rtk_codec::to_vec(&LegacyRecord {
+        event: event.clone(),
+        data: LegacyData {
+            card: None,
+            credential: None,
+            delivery: Some(LegacyHistory {
+                target,
+                delivered: BTreeSet::from([owner_id.device]),
+                burned: true,
+            }),
+        },
+    })
+    .unwrap();
+    owner.close().await;
+    broker.stop().await;
+    async fn append<J: JournalStore>(
+        journal: J,
+        event: &rtk_proto::AuthorityEvent,
+        body: Vec<u8>,
+        holder: rtk_proto::BrokerId,
+    ) -> rtk_proto::JournalHead {
+        let head = journal.head(event.scope()).await.unwrap();
+        let outcome = journal
+            .append_cas(
+                event.scope(),
+                head.position + 1,
+                rtk_store::SequencerLease::new(head.generation, holder),
+                head.hash,
+                event.dedup_key().unwrap(),
+                body.clone(),
+            )
+            .await
+            .unwrap();
+        let entry = journal
+            .read_from(event.scope(), head.position + 1, 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(entry.body(), body);
+        match outcome {
+            rtk_store::AppendOutcome::Committed(head) => head,
+            _ => panic!("new legacy entry"),
+        }
+    }
+    let holder = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt")
+        .unwrap()
+        .broker_id();
+    let original = match env.backend {
+        Backend::Sqlite => {
+            append(
+                rtk_store::SqliteJournalStore::open(env.path("authority.db")).unwrap(),
+                &event,
+                body.clone(),
+                holder,
+            )
+            .await
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
+                .await
+                .unwrap();
+            let journal =
+                rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.authority, 2), &primary)
+                    .await
+                    .unwrap();
+            append(journal, &event, body.clone(), holder).await
+        }
+    };
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let query = rtk_broker::burn_feed::Query {
+        space,
+        after: 0,
+        nonce: [69; 32],
+    };
+    let response = owner
+        .call_frame(Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: "burn.sync".into(),
+            corr: 450,
+            body: rtk_codec::to_vec(&Signed::sign(query, &owner_id.key).unwrap()).unwrap(),
+        })
+        .await;
+    assert!(
+        !response
+            .body
+            .windows(b"delivery".len())
+            .any(|bytes| bytes == b"delivery")
+    );
+    assert!(
+        !response
+            .body
+            .windows(16)
+            .any(|bytes| bytes == owner_id.device.as_bytes())
+    );
+    let page: Signed<rtk_broker::burn_feed::Page> = rtk_codec::from_slice(&response.body).unwrap();
+    let page = page.verify(&broker.key).unwrap();
+    let mut feed = rtk_retention::feed::BurnFeed::new(space);
+    for entry in &page.entries {
+        feed.apply_record(entry, &broker.key, None, true).unwrap();
+    }
+    assert_eq!(feed.journal_head(), original);
+    assert_eq!(feed.notice(&target), Some(&notice));
+    feed.finish_sync(&page.head, &broker.key, now()).unwrap();
+    assert!(
+        feed.catch_up_ready(),
+        "a proofless legacy burn cannot stall synchronization"
+    );
+    let snapshot = owner
+        .call_frame(Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: "endpoint.feeds".into(),
+            corr: 451,
+            body: rtk_codec::to_vec(
+                &Signed::sign(
+                    rtk_broker::endpoint_feeds::FeedQuery {
+                        nonce: [70; 32],
+                        device: owner_id.device,
+                        spaces: vec![space],
+                    },
+                    &owner_id.key,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        })
+        .await;
+    let snapshot: Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
+        rtk_codec::from_slice(&snapshot.body).unwrap();
+    assert!(
+        snapshot
+            .verify(&broker.key)
+            .unwrap()
+            .feeds
+            .verify(&broker.key)
+            .unwrap()
+            .tombstones
+            .is_empty()
+    );
+    owner.close().await;
+    broker.stop().await;
+    assert_eq!(
+        env.journal_head(Db::Authority, event.scope()).await,
+        original
+    );
+    // The old private body is still in the independent journal; no hash was rewritten.
+    if let Backend::Sqlite = env.backend {
+        let journal = rtk_store::SqliteJournalStore::open(env.path("authority.db")).unwrap();
+        assert_eq!(
+            journal
+                .read_from(event.scope(), original.position, 1)
+                .await
+                .unwrap()[0]
+                .body(),
+            body
+        );
+    }
+}
+
+async fn assert_head_only_snapshot(
+    owner: &mut Client,
+    space: rtk_types::SpaceId,
+    key: &rtk_crypto::VerifyingKey,
+) {
+    let query = rtk_broker::endpoint_feeds::FeedQuery {
+        nonce: [82; 32],
+        device: owner.id.device,
+        spaces: vec![space],
+    };
+    let response = owner
+        .call_frame(Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: "endpoint.feeds".into(),
+            corr: 452,
+            body: rtk_codec::to_vec(&Signed::sign(query, &owner.id.key).unwrap()).unwrap(),
+        })
+        .await;
+    let snapshot: Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
+        rtk_codec::from_slice(&response.body).unwrap();
+    let feeds = snapshot.verify(key).unwrap().feeds.verify(key).unwrap();
+    assert!(
+        feeds.tombstones.is_empty(),
+        "authority snapshots carry heads; burn.sync pages carry tombstones"
+    );
 }
 
 #[tokio::test]

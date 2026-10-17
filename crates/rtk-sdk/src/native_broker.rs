@@ -226,13 +226,25 @@ fn apply_notice_payload(
             }
             // A sequencer signature alone cannot authorize suppression (§8.6). Reuse the
             // full feed's retention verifier before deleting any controlled copy or excerpt.
-            let (tombstone, target_annotation) = notice
-                .burn_proof
-                .as_deref()
-                .ok_or(Outcome::PolicyInputStale)?;
-            let verified =
-                crate::facts::verify_tombstone_with(ctx, tombstone, Some(target_annotation))?
-                    .ok_or(Outcome::PolicyInputStale)?;
+            let Some((tombstone, target_annotation)) = notice.burn_proof.as_deref() else {
+                return crate::facts::record_burn_notice_only(ctx, burn);
+            };
+            if crate::receive::message(ctx.tx, burn.space, burn.seq)?.is_none() {
+                return crate::facts::record_burn_notice_only(ctx, burn);
+            }
+            let verified = match crate::facts::verify_tombstone_with(
+                ctx,
+                tombstone,
+                Some(target_annotation),
+            ) {
+                Ok(Some(verified)) => verified,
+                Ok(None) | Err(SdkError::Retention(rtk_retention::Error::Unverifiable(_))) => {
+                    // Later policy controls must remain deliverable while historical inputs
+                    // are missing. The ordered synchronization pass retries the full proof.
+                    return crate::facts::record_burn_notice_only(ctx, burn);
+                }
+                Err(error) => return Err(error),
+            };
             if verified.notice()? != *burn {
                 return Err(rtk_retention::Error::Contradicted(
                     "burn-notice-authorization-conflict",

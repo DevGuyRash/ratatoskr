@@ -319,7 +319,32 @@ pub(crate) fn find(tx: &Tx<'_>, space: SpaceId) -> Result<Option<SpaceRecord>> {
 }
 
 pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
+    // Preserve authenticated policy generations for offline burn verification (PRD §8.5).
+    if let Some(old) = find(tx, record.space)? {
+        store_retention_envelope(tx, old.space, &old.policy.envelope()?)?;
+    }
+    store_retention_envelope(tx, record.space, &record.policy.envelope()?)?;
     tx.put(kind::SPACE, record.space.as_bytes(), record)
+}
+
+fn store_retention_envelope(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    envelope: &rtk_retention::policy::Envelope,
+) -> Result<()> {
+    let key = crate::store::seq_key(space, Seq(envelope.generation.0));
+    tx.put("retention-envelope-history", &key, envelope)
+}
+
+pub(crate) fn retention_envelope(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: Generation,
+) -> Result<Option<rtk_retention::policy::Envelope>> {
+    tx.get(
+        "retention-envelope-history",
+        &crate::store::seq_key(space, Seq(generation.0)),
+    )
 }
 
 const BROKER_GENERATION: &str = "native-broker-generation";

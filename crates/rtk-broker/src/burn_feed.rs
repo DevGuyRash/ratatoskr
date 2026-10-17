@@ -21,26 +21,13 @@ impl Statement for Query {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Page {
     pub query: Query,
-    pub entries: Vec<rtk_proto::JournalEntry>,
+    pub entries: Vec<Signed<rtk_retention::feed::BurnFeedRecord>>,
     pub head: Signed<rtk_retention::feed::BurnFeedHead>,
 }
 impl Statement for Page {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.burn-feed-page", KeyClass::Broker)
     }
-}
-
-/// Decode the native journal through its owner and expose only PRD-required proof metadata.
-pub fn event(body: &[u8]) -> BrokerResult<rtk_proto::AuthorityEvent> {
-    Ok(crate::journal::authority_record(body)?.0)
-}
-pub fn proof(
-    body: &[u8],
-) -> BrokerResult<Option<(Signed<rtk_proto::Tombstone>, rtk_proto::SignedAnnotation)>> {
-    Ok(crate::journal::authority_record(body)?
-        .1
-        .burn_proof
-        .map(|p| *p))
 }
 
 pub(crate) async fn handle<P, J>(
@@ -84,7 +71,7 @@ where
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
-    let entries = shared
+    let journal_entries = shared
         .journals
         .authority
         .read_from(scope, query.after.saturating_add(1), 64)
@@ -92,6 +79,26 @@ where
         .into_iter()
         .take_while(|e| e.position() <= journal.position)
         .collect::<Vec<_>>();
+    let entries = journal_entries
+        .into_iter()
+        .map(|entry| {
+            let (event, data) = crate::journal::authority_record(entry.body())?;
+            // This projection also redacts entries written before it existed. The independent
+            // journal stays byte-for-byte intact so restore and witnessed hashes remain valid.
+            Ok(Signed::sign(
+                rtk_retention::feed::BurnFeedRecord {
+                    head: entry.head(),
+                    prev_hash: entry.prev_hash(),
+                    notice: match event {
+                        rtk_proto::AuthorityEvent::Burn(notice) => Some(notice),
+                        _ => None,
+                    },
+                    proof: data.burn_proof.map(|proof| *proof),
+                },
+                shared.keys.signing(),
+            )?)
+        })
+        .collect::<BrokerResult<Vec<_>>>()?;
     let through = rtk_types::Seq(state.next_seq.0.saturating_sub(1));
     let head = Signed::sign(
         rtk_retention::feed::BurnFeedHead {
