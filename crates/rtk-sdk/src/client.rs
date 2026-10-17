@@ -999,6 +999,14 @@ async fn flush<T: FrameTransport>(
     inflight: &mut Inflight,
     native: bool,
 ) -> Result<()> {
+    for id in endpoint
+        .run(|ctx| crate::transmission::take_redrives(ctx))
+        .await?
+    {
+        inflight.sends.retain(|_, pending| *pending != id);
+        inflight.ids.remove(&id);
+        inflight.retry.remove(&id);
+    }
     if inflight.sends.len() >= SEND_WINDOW {
         return Ok(());
     }

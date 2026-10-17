@@ -1235,7 +1235,7 @@ impl Endpoint {
             let status = load(ctx.tx, id)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?
                 .status();
-            if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx.tx, id)? {
+            if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
                 return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
                     reason: None,
                 }));
@@ -1252,7 +1252,7 @@ impl Endpoint {
             match entry.state {
                 EntryState::Accepted { annotation, .. } => Ok(annotation.statement.message_ref()),
                 EntryState::Failed(outcome) => Err(SdkError::Outcome(outcome)),
-                _ if crate::transmission::exhausted(ctx.tx, id)? => {
+                _ if crate::transmission::exhausted(ctx, id)? => {
                     Err(Outcome::OutcomeUnknown { reason: None }.into())
                 }
                 _ => Err(SdkError::Outcome(Outcome::DurablyQueued)),

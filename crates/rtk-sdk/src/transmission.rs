@@ -7,6 +7,7 @@ use rtk_types::{Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 const RETRY: &str = "outbox-transmission-retry";
+const REDRIVE: &str = "outbox-transmission-redrive";
 
 #[derive(Serialize, Deserialize)]
 struct Retry {
@@ -16,11 +17,24 @@ struct Retry {
     exhausted: bool,
 }
 
+// A missing acknowledgment can outlive its connection. Refresh exhaustion even
+// when no new admission is attempted, so a live transport cannot strand redrive (§10.1).
+fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
+    let Some(mut retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? else {
+        return Ok(None);
+    };
+    let policy = crate::handling::policy(ctx)?;
+    if !retry.exhausted
+        && (ctx.now.saturating_since(retry.started) >= policy.horizon
+            || (retry.attempts >= policy.max_attempts && retry.due <= ctx.now))
+    {
+        retry.exhausted = true;
+        ctx.tx.put(RETRY, &id.0, &retry)?;
+    }
+    Ok(Some(retry))
+}
 pub(crate) fn ready(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
-    Ok(ctx
-        .tx
-        .get::<Retry>(RETRY, &id.0)?
-        .is_none_or(|r| !r.exhausted && r.due <= ctx.now))
+    Ok(current(ctx, id)?.is_none_or(|r| !r.exhausted && r.due <= ctx.now))
 }
 
 /// Persist admission before handing bytes to the transport. A crash before or after the
@@ -33,20 +47,13 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     let mut policy = crate::handling::policy(ctx)?;
     // Poison quarantine is for failed handlers after acceptance, not network uncertainty.
     policy.poison_after = u32::MAX;
-    let mut retry = ctx.tx.get::<Retry>(RETRY, &id.0)?.unwrap_or(Retry {
+    let mut retry = current(ctx, id)?.unwrap_or(Retry {
         started: ctx.now,
         attempts: 0,
         due: ctx.now,
         exhausted: false,
     });
     if retry.exhausted || retry.due > ctx.now {
-        return Ok(false);
-    }
-    if retry.attempts >= policy.max_attempts
-        || ctx.now.saturating_since(retry.started) >= policy.horizon
-    {
-        retry.exhausted = true;
-        ctx.tx.put(RETRY, &id.0, &retry)?;
         return Ok(false);
     }
     retry.attempts += 1;
@@ -69,11 +76,12 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn exhausted(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
-    Ok(tx.get::<Retry>(RETRY, &id.0)?.is_some_and(|r| r.exhausted))
+pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+    Ok(current(ctx, id)?.is_some_and(|r| r.exhausted))
 }
 
 pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.delete(REDRIVE, &id.0)?;
     tx.delete("outbox-transmission-refusals", &id.0)?;
     tx.delete(RETRY, &id.0)
 }
@@ -95,10 +103,7 @@ pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     Ok(())
 }
 pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
-    let previous = ctx
-        .tx
-        .get::<Retry>(RETRY, &id.0)?
-        .ok_or(Outcome::NotFound)?;
+    let previous = current(ctx, id)?.ok_or(Outcome::NotFound)?;
     if !previous.exhausted {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -112,5 +117,17 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
             due: ctx.now,
             exhausted: false,
         },
-    )
+    )?;
+    ctx.tx.put(REDRIVE, &id.0, &id)
+}
+
+/// Durable user intent also invalidates an active connection's send de-duplication cache.
+pub(crate) fn take_redrives(ctx: &Ctx<'_>) -> Result<Vec<OutboxId>> {
+    let rows = ctx.tx.scan::<OutboxId>(REDRIVE, &[])?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for (key, id) in rows {
+        ctx.tx.delete(REDRIVE, &key)?;
+        ids.push(id);
+    }
+    Ok(ids)
 }

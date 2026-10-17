@@ -273,3 +273,51 @@ async fn explicit_overload_refusals_do_not_consume_the_ambiguous_attempt_cap() {
     assert_eq!(broker.send_attempts(), 5);
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 8904, PrincipalKind::Human).await;
+    member
+        .endpoint
+        .handling_policy(policy(100, DurationMs::from_secs(1)))
+        .await
+        .unwrap();
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    broker.overload_sends(100, true);
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let id = member
+        .endpoint
+        .send_text(space, thread, "unanswered send".into())
+        .await
+        .unwrap();
+    eventually(&member.endpoint, || async { broker.send_attempts() == 1 }).await;
+    clock.advance(DurationMs::from_secs(2));
+    assert_eq!(
+        member.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None })
+    );
+    let later = member
+        .endpoint
+        .send_text(space, thread, "after unanswered send".into())
+        .await
+        .unwrap();
+    broker.overload_sends(0, false);
+    member.endpoint.redrive_outbox(id).await.unwrap();
+    client.flush();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    client.wait_accepted(later, WAIT).await.unwrap();
+    assert_eq!(broker.send_attempts(), 3);
+    client.close().await;
+}
