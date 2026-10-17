@@ -42,6 +42,10 @@ pub struct AdapterAdmission<'a> {
     pub compares_every_call: bool,
     pub issuer_expiring_credentials: bool,
     pub whole_value_candidate: bool,
+    /// Every field the operation releases is a boolean or one of its enumerated values: its
+    /// release comes from a public alphabet whatever the destination answers, so it can carry no
+    /// candidate and is compared with nothing (§7.11 Tier L).
+    pub closed_release: bool,
 }
 impl AdapterAdmission<'_> {
     pub fn crypto_metadata_complete(&self) -> bool {
@@ -529,6 +533,7 @@ impl UseState {
         let mut credential = CredentialAction::UseAtGate;
         let mut write_residual = false;
         let mut candidates = 0;
+        let mut closed_release = false;
         let mut output = None;
         match &clause.form {
             UseForm::Bound { .. } => {
@@ -545,6 +550,7 @@ impl UseState {
                     return Err(Error::outside());
                 }
                 candidates = u64::from(a.whole_value_candidate);
+                closed_release = a.closed_release;
                 if !a.crypto_metadata_complete() {
                     return Err(Error::denied("crypto authority or output metadata missing"));
                 }
@@ -721,12 +727,14 @@ impl UseState {
             ) if context.journal_acknowledged => {}
             _ => return Err(Outcome::JournalUnavailable.into()),
         }
-        // A reveal-equivalent use's release is scrubbed in custody (§7.11 pass-through
-        // scrubbing), which checks whatever agent-supplied candidates it reflects against the
-        // value. Against a Tier L value that check is one attempt against N_try, admitted with the
-        // use and before anything is sent (§7.11 Tier L); the release then shows only whether
-        // anything matched.
-        if class == UseClass::Mediated(MraClass::Mra4) && ledger.tier() == crate::ledger::Tier::L {
+        // A use's release is scrubbed in custody (§7.11 scrubbing), which checks whatever it
+        // carries against the value: a reply holding what others posted, a request echoed back,
+        // a plaintext the agent chose, whatever the clause's class. Against a Tier L value that
+        // check is one attempt against N_try and the rate, admitted with the use and before
+        // anything is sent (§7.11 Tier L); the release then shows only whether anything matched.
+        // A charged release (veiled ones included) is a fixed alphabet and is never scrubbed,
+        // and neither is a release drawn from a public alphabet: neither carries a candidate.
+        if !charged && !closed_release && ledger.tier() == crate::ledger::Tier::L {
             candidates += 1;
         }
         Ok(AdmissionPlan {

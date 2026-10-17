@@ -211,6 +211,7 @@ pub(crate) fn admission_metadata<'a>(
         compares_every_call: true,
         issuer_expiring_credentials: manifest.id == "assertion-exchange",
         whole_value_candidate: manifest.id == "webhook-verify",
+        closed_release: false,
     }
 }
 

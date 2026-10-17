@@ -105,6 +105,7 @@ pub fn adapter<'a>() -> AdapterAdmission<'a> {
         compares_every_call: true,
         issuer_expiring_credentials: false,
         whole_value_candidate: false,
+        closed_release: false,
     }
 }
 pub static OBSERVED: std::sync::LazyLock<CapabilityEvidence> =
