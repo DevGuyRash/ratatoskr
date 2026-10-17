@@ -195,7 +195,12 @@ impl AgentDirectory {
         failure.map_or(Ok(()), Err)
     }
     pub async fn disclosure_retirement_overdue(&self) -> bool {
-        self.0.lock().await.agents.values().any(|(_, endpoint, _)| endpoint.endpoint().disclosure_retirement_overdue())
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .any(|(_, endpoint, _)| endpoint.endpoint().disclosure_retirement_overdue())
     }
     /// PRD §3.8: every managed endpoint monitors its own authenticated broker connection.
     pub async fn refresh_operator_labels(&self) {

@@ -119,11 +119,21 @@ async fn pending_configuration_does_not_relabel_the_running_evidence() {
 #[test]
 fn legacy_operational_bounds_and_declared_backup_retention_remain_configurable() {
     let config = rtkd_core::config::DaemonConfig::from_toml(
-        "[bounds]\nairlock-window = \"7d\"\nkt-witness-n = \"3\"\nbackup-retention = \"30d\"\n"
-    ).unwrap();
-    assert_eq!(config.operational().airlock_window, rtk_types::DurationMs::from_days(7));
+        "[bounds]\nairlock-window = \"7d\"\nkt-witness-n = \"3\"\nbackup-retention = \"30d\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        config.operational().airlock_window,
+        rtk_types::DurationMs::from_days(7)
+    );
     assert_eq!(config.operational().kt_witness_n, 3);
-    assert_eq!(config.bounds().get(&rtk_types::Param::BackupRetention).unwrap(), "30d");
+    assert_eq!(
+        config
+            .bounds()
+            .get(&rtk_types::Param::BackupRetention)
+            .unwrap(),
+        "30d"
+    );
     let canonical = config.to_toml().unwrap();
     let reopened = rtkd_core::config::DaemonConfig::from_toml(&canonical).unwrap();
     assert_eq!(reopened.operational(), config.operational());
