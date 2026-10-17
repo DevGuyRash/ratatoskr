@@ -158,12 +158,12 @@ pub(crate) fn inputs(
     policy: &SpacePolicy,
     certificates: &[DeviceCertificate],
     epoch: u64,
+    declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<LabelInputs> {
     let marks = crate::facts::marks(ctx.tx)?;
-    let inventories = crate::egress::declarations(ctx, space)?;
     let present: BTreeSet<_> = certificates.iter().map(|c| c.device).collect();
-    let inventories: Vec<_> = inventories
-        .into_iter()
+    let inventories: Vec<_> = declarations
+        .iter()
         .filter(|i| present.contains(&i.declaration().device))
         .collect();
     let mut roster = Vec::new();
@@ -432,6 +432,11 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     ) {
         return Ok(());
     }
+    // Idempotent application of the same sequence must not fabricate a second transition.
+    let previous_seq: Option<Seq> = ctx.tx.get("label-last-sequence", space.as_bytes())?;
+    if previous_seq.is_some_and(|seq| seq >= record.cursor) {
+        return Ok(());
+    }
     let snapshot = with_mls_read(
         ctx,
         |p, v| Ok(rtk_mls::Group::from_space(space).info(p, v)?),
@@ -450,20 +455,16 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         ctx.tx
             .put("label-current-devices", space.as_bytes(), &present)?;
     }
+    let declarations = crate::egress::declarations(ctx, space)?;
     let input = inputs(
         ctx,
         space,
         &record.policy,
         &snapshot.members,
         snapshot.epoch,
+        &declarations,
     )?;
     let mut history = history(ctx.tx, space)?;
-    // Idempotent application of the same sequence must not fabricate a second transition.
-    let previous_seq: Option<Seq> = ctx.tx.get("label-last-sequence", space.as_bytes())?;
-    if previous_seq.is_some_and(|seq| seq >= record.cursor) {
-        return Ok(());
-    }
-    let declarations = crate::egress::declarations(ctx, space)?;
     let generations = input
         .roster
         .iter()
@@ -481,7 +482,8 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         &generations,
         ctx.now,
     );
-    let facts = crate::runtime_facts::facts(ctx, record.space, &record.policy, &input, &inventory)?;
+    let facts =
+        crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
     let previous = history.clone();
     history
         .advance_with_combinations(
@@ -619,8 +621,8 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     let (epoch, members) = snapshot
         .map(|snapshot| (snapshot.epoch, snapshot.members))
         .unwrap_or_else(|| (0, Vec::new()));
-    let input = inputs(ctx, space, &record.policy, &members, epoch)?;
     let declarations = crate::egress::declarations(ctx, space)?;
+    let input = inputs(ctx, space, &record.policy, &members, epoch, &declarations)?;
     let generations = input
         .roster
         .iter()
@@ -638,7 +640,8 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         &generations,
         ctx.now,
     );
-    let combinations = crate::runtime_facts::report(ctx, &record, &input, &plaintext)?;
+    let combinations =
+        crate::runtime_facts::report(ctx, &record, &input, &plaintext, &declarations)?;
     let (ledger, history) = ledger(ctx.tx, space)?;
     let present: BTreeSet<_> = input.roster.iter().map(|m| m.certificate.device).collect();
     let signed_declarations = declarations

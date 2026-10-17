@@ -1964,8 +1964,7 @@ pub(crate) fn earned_label(
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
-    let input = label_inputs(ctx, space, policy, roster, epoch)?;
-    let declarations = crate::egress::declarations(ctx, space)?;
+    let (input, declarations) = label_inputs(ctx, space, policy, roster, epoch)?;
     let generations = input
         .roster
         .iter()
@@ -1983,7 +1982,7 @@ pub(crate) fn earned_label(
         &generations,
         ctx.now,
     );
-    let facts = crate::runtime_facts::facts(ctx, space, policy, &input, &inventory)?;
+    let facts = crate::runtime_facts::facts(ctx, &declarations, policy, &input, &inventory)?;
     let mut decision = rtk_labels::labels::evaluate(&input, ctx.now);
     rtk_labels::combinations::apply_reductions(&mut decision, &facts);
     crate::label_state::history(ctx.tx, space)?.qualify_current(
@@ -1999,8 +1998,13 @@ pub(crate) fn label_inputs(
     policy: &SpacePolicy,
     roster: &[DeviceCertificate],
     epoch: u64,
-) -> Result<rtk_labels::LabelInputs> {
-    crate::label_state::inputs(ctx, space, policy, roster, epoch)
+) -> Result<(
+    rtk_labels::LabelInputs,
+    Vec<rtk_labels::inventory::SequencedDeclaration>,
+)> {
+    let declarations = crate::egress::declarations(ctx, space)?;
+    let input = crate::label_state::inputs(ctx, space, policy, roster, epoch, &declarations)?;
+    Ok((input, declarations))
 }
 
 pub(crate) fn invite(

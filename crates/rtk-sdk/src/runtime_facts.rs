@@ -15,7 +15,7 @@ use rtk_types::{ClientClass, ConfidentialityLabel, KeyCustody};
 
 pub(crate) fn facts(
     ctx: &Ctx<'_>,
-    space: rtk_types::SpaceId,
+    declarations: &[rtk_labels::inventory::SequencedDeclaration],
     policy: &SpacePolicy,
     input: &LabelInputs,
     inventory: &PlaintextInventory,
@@ -79,7 +79,7 @@ pub(crate) fn facts(
             _ => {}
         }
     }
-    facts.gateway_custodian = crate::egress::declarations(ctx, space)?.iter().any(|d| {
+    facts.gateway_custodian = declarations.iter().any(|d| {
         let destinations = &d.declaration().destinations;
         destinations
             .iter()
@@ -95,10 +95,11 @@ pub(crate) fn report(
     record: &SpaceRecord,
     input: &LabelInputs,
     inventory: &PlaintextInventory,
+    declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<rtk_labels::CombinationReport> {
     Ok(rtk_labels::combinations::validate(&facts(
         ctx,
-        record.space,
+        declarations,
         &record.policy,
         input,
         inventory,

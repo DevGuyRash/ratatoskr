@@ -271,7 +271,7 @@ impl Endpoint {
                 return Err(Outcome::NotFound.into());
             }
             let roster = crate::space::roster(ctx, space)?;
-            let labels =
+            let (labels, declarations) =
                 crate::space::label_inputs(ctx, record.space, &record.policy, &roster, info.epoch)?;
             let rules = record
                 .policy
@@ -406,7 +406,7 @@ impl Endpoint {
                 },
                 combinations: crate::runtime_facts::facts(
                     ctx,
-                    record.space,
+                    &declarations,
                     &record.policy,
                     &labels_for_combinations,
                     &actual_inventory.plaintext,
