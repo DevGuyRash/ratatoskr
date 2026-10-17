@@ -371,7 +371,7 @@ async fn monitoring_retains_the_best_cosigned_prefix_and_does_not_pin_an_unwitne
     let log_key =
         TransparencySigningKey::from_seed("sdk-kt-log", NoteRole::Log, &[101; 32]).unwrap();
     let uncosigned = CheckpointNote::sign(broker.checkpoint.head().clone(), &log_key).unwrap();
-    let observations = ["w1", "w2"]
+    let mut observations: Vec<_> = ["w1", "w2"]
         .into_iter()
         .map(|name| {
             // Real witnesses can each return only their own signature on the same head.
@@ -392,6 +392,29 @@ async fn monitoring_retains_the_best_cosigned_prefix_and_does_not_pin_an_unwitne
             )
         })
         .collect();
+    let mut oversized = CheckpointNote::sign(prefix.checkpoint.head().clone(), &log_key).unwrap();
+    for index in 0..256 {
+        let signature = rtk_kt::NoteSignature {
+            name: format!("unrelated-{index}"),
+            key_id: 0,
+            payload: vec![0; 72],
+        };
+        match oversized.with_signature(signature) {
+            Ok(next) => oversized = next,
+            Err(_) => break,
+        }
+    }
+    assert!(oversized.as_bytes().len() > 16_000);
+    // This observation comes first and is individually parseable, but its extra lines
+    // must not crowd out the actual quorum or fail an otherwise fresh cycle (§7.6).
+    observations.insert(
+        0,
+        (
+            "w3".into(),
+            oversized,
+            pki.kt_consistency(prefix.checkpoint.head()),
+        ),
+    );
     assert_eq!(
         alice
             .endpoint

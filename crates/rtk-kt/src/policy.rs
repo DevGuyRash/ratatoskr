@@ -205,15 +205,29 @@ pub fn evaluate_observed_freshness(
         .ok_or(KtError::NoQuorum)?;
     // Direct witnesses may return separate signature lines for the same head. Combine
     // only identical checkpoint texts, then use the owning independence verifier (§7.6).
+    let mut candidates = std::iter::once(note)
+        .chain(observations.iter().map(|(note, _)| *note))
+        .collect::<Vec<_>>();
+    // Preserve compact quorum notes before considering a witness's optional extra lines.
+    candidates.sort_by_key(|candidate| candidate.as_bytes().len());
     let mut prefixes = std::collections::BTreeMap::new();
-    for candidate in std::iter::once(note).chain(observations.iter().map(|(note, _)| *note)) {
+    for candidate in candidates {
         let combined = prefixes
             .entry((candidate.head().size, candidate.head().root))
             .or_insert_with(|| candidate.clone());
+        let mut merged = combined.clone();
+        let mut fits = true;
         for signature in candidate.signatures() {
-            if !combined.signatures().contains(signature) {
-                *combined = combined.with_signature(signature.clone())?;
+            if !merged.signatures().contains(signature) {
+                let Ok(next) = merged.with_signature(signature.clone()) else {
+                    fits = false;
+                    break;
+                };
+                merged = next;
             }
+        }
+        if fits {
+            *combined = merged;
         }
     }
     let cosigned = prefixes.into_values().rev().find(|candidate| {
