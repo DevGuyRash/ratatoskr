@@ -1020,7 +1020,10 @@ fn follow_chain(
     let Some(principal) = facts::principal_of(ctx.tx, sender)? else {
         return Ok(());
     };
-    let Ok(key) = facts::device_key(ctx.tx, ctx.now, principal, sender) else {
+    // A header no active device of the sender's chain signed is not followed. A key that cannot
+    // be read is not that answer: it fails the delivery, which would otherwise leave the header
+    // out of the chain.
+    let Ok(key) = verdict(facts::device_key(ctx.tx, ctx.now, principal, sender))? else {
         return Ok(());
     };
     if header.verify(&key).is_err() {
