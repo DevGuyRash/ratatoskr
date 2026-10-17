@@ -1885,6 +1885,11 @@ async fn legacy_burn_page(env: Env) {
         }
     };
     let broker = env.start(Start::default()).await;
+    // Startup may advance the writer fence while publishing the already journaled legacy
+    // notice. Serving a member projection must leave that resulting head untouched.
+    let before_serving = env.journal_head(Db::Authority, event.scope()).await;
+    assert_eq!(before_serving.position, original.position);
+    assert_eq!(before_serving.hash, original.hash);
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let query = rtk_broker::burn_feed::Query {
         space,
@@ -1995,7 +2000,7 @@ async fn legacy_burn_page(env: Env) {
     broker.stop().await;
     assert_eq!(
         env.journal_head(Db::Authority, event.scope()).await,
-        original
+        before_serving
     );
     // The old private body is still in the independent journal; no hash was rewritten.
     if let Backend::Sqlite = env.backend {
