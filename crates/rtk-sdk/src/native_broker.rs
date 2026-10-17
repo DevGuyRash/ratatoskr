@@ -238,9 +238,9 @@ fn apply_notice_payload(
                 Some(target_annotation),
             ) {
                 Ok(Some(verified)) => verified,
-                Ok(None) | Err(SdkError::Retention(rtk_retention::Error::Unverifiable(_))) => {
-                    // Later policy controls must remain deliverable while historical inputs
-                    // are missing. The ordered synchronization pass retries the full proof.
+                Ok(None) => {
+                    // Pre-history is notice-only. Missing signer facts and future policies
+                    // remain pending for the ordinary authenticated-notice retry path.
                     return crate::facts::record_burn_notice_only(ctx, burn);
                 }
                 Err(error) => return Err(error),
