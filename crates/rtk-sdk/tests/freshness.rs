@@ -30,7 +30,7 @@ async fn complete_resync_waits_for_every_failed_burn_feed_to_synchronize() {
         .unwrap();
     client.wait_accepted(sent, common::WAIT).await.unwrap();
     let target = alice.endpoint.sent_ref(sent).await.unwrap();
-    client.synchronize_evidence(space).await.unwrap();
+    broker.replay_evidence(&alice.endpoint, space).await;
     alice.endpoint.complete_resync().await.unwrap();
     broker.burn_sync_page(space, Err(Outcome::PolicyInputStale));
     client.synchronize_burns().await.unwrap();
