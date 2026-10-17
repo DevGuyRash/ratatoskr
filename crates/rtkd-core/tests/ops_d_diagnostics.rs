@@ -285,6 +285,24 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preflight_reports_cached_state_when_no_live_broker_can_be_read() {
     let (state, runtime, server, space, info) = support::broker_runtime().await;
+    // Freeze the cached input state before comparing the two read modes. The original
+    // fixture client can otherwise advance this shared endpoint's cursor between calls.
+    let client = runtime.sequencer().await.unwrap();
+    let mut client_status = client.status();
+    client.stop().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if matches!(
+                *client_status.borrow_and_update(),
+                rtk_sdk::ClientStatus::Closed
+            ) {
+                break;
+            }
+            client_status.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
     let offline_state = tempfile::tempdir().unwrap();
     let offline = std::sync::Arc::new(
         rtkd_core::endpoint::EndpointRuntime::from_endpoint(
