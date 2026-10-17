@@ -242,7 +242,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         witnessing: Some(configuration.clone()),
         ..Start::default()
     };
-    let broker = env.start(start()).await;
+    let (broker, primary_reads, authority_reads) = counting::start(&env, start()).await;
     // No explicit checkpoint call: the periodic driver's immediate first tick creates this.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -267,6 +267,9 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         requested_at: now(),
     };
     open_or_refusal::<rtk_broker::wire::AuthorityAck>(&laptop.call(&revoke).await).unwrap();
+    let space = create_space(&mut laptop).await;
+    let sent = send_text(&mut laptop, space, 0, b"audited once").await;
+    items(&mut laptop, 1, WAIT).await;
     laptop.close().await;
     let heads = broker.running.checkpoint_journals().await.unwrap();
     let scope = rtk_proto::Scope::Principal(laptop_id.principal);
@@ -296,6 +299,8 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     };
     let before = leaves();
     let unchanged = std::fs::read(&configuration.retained_heads).unwrap();
+    primary_reads.take_reads();
+    authority_reads.take_reads();
     for mode in 0..=2 {
         bad_mode.store(mode, std::sync::atomic::Ordering::SeqCst);
         broker
@@ -313,10 +318,90 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
             unchanged,
             "unchanged snapshots are not republished"
         );
+        assert_eq!(
+            authority_reads
+                .take_reads()
+                .into_iter()
+                .filter(|(s, _)| *s == scope)
+                .collect::<Vec<_>>(),
+            vec![(scope, 2)],
+            "successive audit cycles start after the collected authority entry"
+        );
+        assert_eq!(
+            primary_reads.take_reads(),
+            vec![(
+                rtk_proto::Scope::Space(space),
+                sent.annotation.statement.seq.0 + 1
+            )],
+            "successive audit cycles start after the collected message"
+        );
     }
     broker.stop().await;
-    let restarted = env.start(start()).await;
+    let (restarted, primary_reads, authority_reads) = counting::start(&env, start()).await;
     assert_eq!(restarted.mode, rtk_broker::ServingMode::Serving);
+    primary_reads.take_reads();
+    authority_reads.take_reads();
+    restarted.running.checkpoint_journals().await.unwrap();
+    let authority_reads = authority_reads.take_reads();
+    assert!(
+        authority_reads
+            .iter()
+            .any(|(s, from)| *s == scope && *from == 2)
+    );
+    assert!(
+        authority_reads
+            .iter()
+            .all(|(s, from)| *s != scope || *from == 2),
+        "authority audit cursors survive restart"
+    );
+    let reads = primary_reads.take_reads();
+    assert!(
+        reads
+            .iter()
+            .any(|(s, from)| *s == rtk_proto::Scope::Space(space)
+                && *from == sent.annotation.statement.seq.0 + 1)
+    );
+    assert!(
+        reads
+            .iter()
+            .all(|(s, from)| *s != rtk_proto::Scope::Space(space)
+                || *from == sent.annotation.statement.seq.0 + 1),
+        "message audit cursors survive restart"
+    );
+    let retained = std::fs::read(&configuration.retained_heads).unwrap();
+    let audit_path = configuration.retained_heads.with_extension("audit.rce");
+    let audit_retained = std::fs::read(&audit_path).unwrap();
+    let audit_db = rusqlite::Connection::open(env.path("state/audit.db")).unwrap();
+    let (audit_scope, position, source, record): (Vec<u8>, i64, Vec<u8>, Vec<u8>) = audit_db.query_row(
+        "SELECT scope,position,source,record FROM audit_records WHERE scope=?1 ORDER BY position DESC LIMIT 1",
+        [rtk_codec::to_vec(&scope).unwrap()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(
+        audit_db
+            .execute(
+                "DELETE FROM audit_records WHERE scope=?1 AND position=?2",
+                rusqlite::params![&audit_scope, position]
+            )
+            .unwrap(),
+        1
+    );
+    assert!(
+        restarted.running.checkpoint_journals().await.is_err(),
+        "publication must recheck retained audit anchors while the broker is running"
+    );
+    assert_eq!(
+        std::fs::read(&configuration.retained_heads).unwrap(),
+        retained
+    );
+    assert_eq!(std::fs::read(&audit_path).unwrap(), audit_retained);
+    audit_db
+        .execute(
+            "INSERT INTO audit_records(scope,position,source,record) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![audit_scope, position, source, record],
+        )
+        .unwrap();
+    drop(audit_db);
     restarted.stop().await;
     // A record-log rollback fails before serving even when the primary journals are intact.
     let db = rusqlite::Connection::open(&log_path).unwrap();
