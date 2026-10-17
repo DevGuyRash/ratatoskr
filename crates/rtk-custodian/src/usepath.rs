@@ -39,6 +39,7 @@ use rtk_secrets::{CellId, CustodianId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Parameters of one use decode under these limits (rtk-secrets applies the same).
 const PARAM_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
@@ -1220,10 +1221,18 @@ impl Custodian {
                 predicate.delay_ms,
             )?;
             let deadline = predicate.delay_ms.saturating_sub(50);
+            let received = Received::new(false);
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
-                    let run =
-                        self.execute(adapter.as_ref(), &prepared, request, record, &value, now);
+                    let run = self.execute(
+                        adapter.as_ref(),
+                        &prepared,
+                        request,
+                        record,
+                        &value,
+                        now,
+                        &received,
+                    );
                     match tokio::time::timeout(std::time::Duration::from_millis(deadline), run)
                         .await
                     {
@@ -1256,13 +1265,21 @@ impl Custodian {
                 now,
                 20_000,
             )?;
+            let received = Received::new(false);
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
                     if self.mark_calling(attempt.as_ref()).await.is_err() {
                         return 1;
                     }
-                    let run =
-                        self.execute(adapter.as_ref(), &prepared, request, record, &value, now);
+                    let run = self.execute(
+                        adapter.as_ref(),
+                        &prepared,
+                        request,
+                        record,
+                        &value,
+                        now,
+                        &received,
+                    );
                     match tokio::time::timeout(std::time::Duration::from_millis(19_950), run).await
                     {
                         Ok(Ok(projection)) => op.encode_charged(&projection).unwrap_or(1),
@@ -1289,16 +1306,28 @@ impl Custodian {
                 .map(|(output, echo)| Release::Ready(output, echo))
         } else {
             let whole = self.whole_release(record, prepared.clause.class).await?;
+            let scrubber = release_scrubber(
+                &value,
+                record.bundle.policy.evidence.kind,
+                prepared.plan.as_ref(),
+            )?;
             self.mark_calling(attempt.as_ref()).await?;
+            let received = Received::new(whole);
             let projection = self
-                .execute(adapter.as_ref(), &prepared, request, record, &value, now)
+                .execute(
+                    adapter.as_ref(),
+                    &prepared,
+                    request,
+                    record,
+                    &value,
+                    now,
+                    &received,
+                )
                 .await;
-            match projection {
+            let output = match projection {
                 Ok(projection) => {
                     let provenance = output_provenance(class, admitted.charged());
                     self.deliver_into_cell(cell_id, record, provenance).await?;
-                    let scrubber =
-                        Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
                     // Fields a persistent twin mismatch dropped for this secret never leave,
                     // including through the MRA-3 fallback the quarantine leaves the read at.
                     let dropped = self
@@ -1310,17 +1339,11 @@ impl Custodian {
                                 .unwrap_or_default())
                         })
                         .await?;
-                    let output = projection.release(|name| !dropped.contains(name));
-                    Ok(released_projection(
-                        scrubber,
-                        output,
-                        projection.echo_detected(),
-                        whole,
-                        request.handle,
-                    ))
+                    Ok(projection.release(|name| !dropped.contains(name)))
                 }
                 Err(e) => Err(e),
-            }
+            };
+            released_projection(scrubber, output, received, request.handle)
         };
         match result {
             Ok(release) => {
@@ -1335,6 +1358,8 @@ impl Custodian {
     }
 
     /// Run the adapter's plan to its output with the credential placed by the custodian.
+    /// What the destination returns is scrubbed, or kept for a Tier L release's check, as
+    /// `received` says.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute(
         &self,
@@ -1344,6 +1369,7 @@ impl Custodian {
         record: &HandleRecord,
         value: &SecretValue,
         now: Timestamp,
+        received: &Received,
     ) -> Result<Projection> {
         let op = prepared.operation.ok_or_else(outside)?;
         let ext_key = match request.effect {
@@ -1368,7 +1394,13 @@ impl Custodian {
                 #[cfg(feature = "adapter-platform")]
                 Plan::Platform(plan) => {
                     return self
-                        .execute_platform(plan, &prepared.clause.destination, value, request.handle)
+                        .execute_platform(
+                            plan,
+                            &prepared.clause.destination,
+                            value,
+                            request.handle,
+                            received,
+                        )
                         .await;
                 }
                 #[cfg(feature = "adapter-cloud")]
@@ -1382,19 +1414,19 @@ impl Custodian {
                 #[cfg(feature = "adapter-ssh")]
                 Plan::Ssh(ssh) => {
                     return self
-                        .execute_ssh(ssh, &prepared.clause.destination, value)
+                        .execute_ssh(ssh, &prepared.clause.destination, value, received)
                         .await;
                 }
                 #[cfg(feature = "adapter-git")]
                 Plan::Git(git) => {
                     return self
-                        .execute_git(git, &prepared.clause.destination, value)
+                        .execute_git(git, &prepared.clause.destination, value, received)
                         .await;
                 }
                 #[cfg(feature = "adapter-aws")]
                 Plan::Aws(aws) => {
                     return self
-                        .execute_aws(aws.clone(), &prepared.clause.destination, value)
+                        .execute_aws(aws.clone(), &prepared.clause.destination, value, received)
                         .await;
                 }
                 Plan::Http(http) => {
@@ -1406,6 +1438,7 @@ impl Custodian {
                             value,
                         )
                         .await?;
+                    received.keep(&body);
                     adapter.finish(
                         &input,
                         StepResult::Http {
@@ -1549,10 +1582,7 @@ impl Custodian {
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
-                    binding.stage = AttemptStage::Done {
-                        output: output.clone(),
-                        echo_detected: echo,
-                    };
+                    binding.stage = stage(&output, echo);
                 }
                 if echo && let Some(r) = txn.handle_mut(&record.bundle.policy.handle) {
                     r.state.record_echo();
@@ -1569,7 +1599,7 @@ impl Custodian {
                         destination: destination_label(&prepared.clause.destination),
                         stamp: Some(stamp),
                         at: now,
-                        outcome: None,
+                        outcome: output.as_ref().err().map(|error| error.outcome.clone()),
                         reveal_equivalent: admitted.reveal_equivalent(),
                         echo_detected: echo,
                         attempt: attempt.map(|a| a.attempt),
@@ -1578,14 +1608,17 @@ impl Custodian {
                 Ok((signed, output, echo))
             })
             .await?;
-        Ok(UseAnswer {
-            result: UseResult::Done {
-                output,
-                echo_detected: echo,
-                ledger_ordinal: ordinal(stamp),
+        Ok(match output {
+            Ok(output) => UseAnswer {
+                result: UseResult::Done {
+                    output,
+                    echo_detected: echo,
+                    ledger_ordinal: ordinal(stamp),
+                },
+                ledger: Some(signed),
+                reserve: None,
             },
-            ledger: Some(signed),
-            reserve: None,
+            Err(error) => refused(error.outcome, Some(signed)),
         })
     }
 
@@ -1652,6 +1685,11 @@ impl Custodian {
             .open_envelope(envelope, record.bundle.policy.clone())
             .await?;
         let whole = self.whole_release(record, prepared.clause.class).await?;
+        let scrubber = release_scrubber(
+            &value,
+            record.bundle.policy.evidence.kind,
+            prepared.plan.as_ref(),
+        )?;
         self.mark_calling(Some(&bound)).await?;
         let keys = &self.inner.keys;
         let run = async {
@@ -1671,19 +1709,22 @@ impl Custodian {
                 .adapter
                 .as_ref()
                 .ok_or_else(|| Error::denied("adapter absent"))?;
-            let projection = self
-                .execute(adapter.as_ref(), &prepared, request, record, &value, now)
-                .await?;
-            let scrubber = Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
-            Ok::<_, Error>(released_projection(
-                scrubber,
-                projection.release(|_| true),
-                projection.echo_detected(),
-                whole,
-                request.handle,
-            ))
+            let received = Received::new(whole);
+            let output = self
+                .execute(
+                    adapter.as_ref(),
+                    &prepared,
+                    request,
+                    record,
+                    &value,
+                    now,
+                    &received,
+                )
+                .await
+                .map(|projection| projection.release(|_| true));
+            released_projection(scrubber, output, received, request.handle)
         };
-        let (release, outcome) = match run.await {
+        let release = match run.await {
             Ok(release) => {
                 self.deliver_into_cell(
                     cell,
@@ -1692,32 +1733,21 @@ impl Custodian {
                 )
                 .await
                 .map_err(|error| Error::unknown(error.reason))?;
-                (Some(release), None)
+                Ok(release)
             }
-            Err(e) => {
-                let stage = AttemptStage::after(crate::net::external_result(&e), e.outcome.clone());
-                (None, Some((stage, e.outcome)))
-            }
+            Err(e) => Err(e),
         };
-        let (signed, output) = self
+        let (signed, output, echo) = self
             .transact(|txn, _| {
                 // The release is decided here, in the transaction that records it.
-                let output = release
-                    .as_ref()
-                    .map(|release| release.decide(txn, record.lineage));
-                let stage = match (&output, &outcome) {
-                    (Some((output, echo)), _) => AttemptStage::Done {
-                        output: output.clone(),
-                        echo_detected: *echo,
-                    },
-                    (None, Some((stage, _))) => stage.clone(),
-                    (None, None) => AttemptStage::OutcomeUnknown,
+                let (output, echo) = match &release {
+                    Ok(release) => release.decide(txn, record.lineage),
+                    Err(error) => (Err(error.clone()), false),
                 };
                 if let Some(b) = txn.attempt_mut(&bound.key) {
-                    b.stage = stage;
+                    b.stage = stage(&output, echo);
                 }
-                let echoed = output.as_ref().is_some_and(|(_, echo)| *echo);
-                if echoed && let Some(r) = txn.handle_mut(&request.handle) {
+                if echo && let Some(r) = txn.handle_mut(&request.handle) {
                     r.state.record_echo();
                     r.echoes += 1;
                 }
@@ -1732,18 +1762,18 @@ impl Custodian {
                         destination: destination_label(&prepared.clause.destination),
                         stamp: Some(binding.stamp),
                         at: now,
-                        outcome: outcome.as_ref().map(|(_, outcome)| outcome.clone()),
+                        outcome: output.as_ref().err().map(|error| error.outcome.clone()),
                         reveal_equivalent: prepared.clause.class
                             == UseClass::Mediated(MraClass::Mra4),
-                        echo_detected: echoed,
+                        echo_detected: echo,
                         attempt: Some(bound.attempt),
                     },
                 )?;
-                Ok((signed, output))
+                Ok((signed, output, echo))
             })
             .await?;
-        Ok(match (output, outcome) {
-            (Some((output, echo)), _) => UseAnswer {
+        Ok(match output {
+            Ok(output) => UseAnswer {
                 result: UseResult::Done {
                     output,
                     echo_detected: echo,
@@ -1752,10 +1782,7 @@ impl Custodian {
                 ledger: Some(signed),
                 reserve: None,
             },
-            (None, outcome) => refused(
-                outcome.map_or(Outcome::Failed, |(_, outcome)| outcome),
-                Some(signed),
-            ),
+            Err(error) => refused(error.outcome, Some(signed)),
         })
     }
 
@@ -1803,72 +1830,159 @@ pub(crate) enum Release {
 /// A Tier L release before its check. Its check, already admitted against N_try with its use,
 /// is made only when it is released, in the transaction that records it: one release at a time
 /// per deployment, so the first match ends the lineage's comparisons before any other result
-/// shows, and every release after it is withheld without being compared.
+/// shows, and every release after it is withheld without being compared. Nothing before that
+/// check depends on the value: the adapter scrubbed nothing, so a failure to project or encode
+/// what it received is decided there too.
 pub(crate) struct WholeRelease {
     pub(crate) scrubber: Scrubber,
     /// The session's placeholder, which is never part of a match.
     pub(crate) opaque: Vec<u8>,
-    /// What is checked: a response's header names and values and its body, or a projection.
-    pub(crate) checked: Vec<Vec<u8>>,
-    /// The adapter's own scrubbing found the value.
-    pub(crate) adapter_echo: bool,
-    /// Released when nothing matched.
-    pub(crate) released: Vec<u8>,
+    /// What is checked: what the destination returned, as received, and what is released.
+    pub(crate) checked: Vec<Zeroizing<Vec<u8>>>,
+    /// Released when nothing matched: the release, or the failure that refuses it.
+    pub(crate) released: Result<Vec<u8>>,
     /// Released instead, as a whole: the handle in place of the release.
     pub(crate) withheld: Vec<u8>,
 }
 
 impl Release {
-    /// What is released and whether it held the value, decided inside the transaction that
-    /// records the release. Once the lineage's comparisons ended, a Tier L release is withheld
-    /// uncompared; otherwise it is checked, as one comparison made with the same work wherever
-    /// and whether it matches, and a match ends them in this same transaction.
+    /// What is released and whether it held the value, or the failure that refuses it, decided
+    /// inside the transaction that records the release. Once the lineage's comparisons ended,
+    /// a Tier L release is withheld, and a failure refuses, uncompared. Otherwise everything
+    /// checked is one comparison, made with the same work wherever and whether it matches; a
+    /// match replaces the release or the failure by the handle and ends the comparisons, in
+    /// this same transaction.
     pub(crate) fn decide(
         &self,
         txn: &mut Txn<'_>,
         lineage: rtk_types::LineageId,
-    ) -> (Vec<u8>, bool) {
+    ) -> (Result<Vec<u8>>, bool) {
         let whole = match self {
-            Self::Ready(output, echo) => return (output.clone(), *echo),
+            Self::Ready(output, echo) => return (Ok(output.clone()), *echo),
             Self::Whole(whole) => whole,
         };
         if comparisons_ended(txn, lineage) {
-            return (whole.withheld.clone(), false);
+            let withheld = whole.released.as_ref().map(|_| whole.withheld.clone());
+            return (withheld.map_err(Clone::clone), false);
         }
-        let checked: Vec<&[u8]> = whole.checked.iter().map(Vec::as_slice).collect();
-        let found = whole.adapter_echo | whole.scrubber.found_whole(&checked, &whole.opaque);
-        if found {
+        let checked: Vec<&[u8]> = whole.checked.iter().map(|part| part.as_slice()).collect();
+        if whole.scrubber.found_whole(&checked, &whole.opaque) {
             end_comparisons(txn, lineage);
-            (whole.withheld.clone(), true)
-        } else {
-            (whole.released.clone(), false)
+            return (Ok(whole.withheld.clone()), true);
+        }
+        (whole.released.clone(), false)
+    }
+}
+
+/// The attempt stage a decided release leaves: done with what it released, or after the
+/// failure that refused it.
+fn stage(output: &Result<Vec<u8>>, echo: bool) -> AttemptStage {
+    match output {
+        Ok(output) => AttemptStage::Done {
+            output: output.clone(),
+            echo_detected: echo,
+        },
+        Err(error) => {
+            AttemptStage::after(crate::net::external_result(error), error.outcome.clone())
         }
     }
 }
 
-/// An adapter's projection as its use releases it (§7.11 step 7, scrubbing): with matches of
-/// the value replaced by the handle, or, for a Tier L value (`whole`), checked as a whole when it
-/// is released.
+/// What a use's adapter receives from its destination (§7.11 step 7). Ordinarily it is
+/// scrubbed as it arrives, and any match noted. For a Tier L release ([`WholeRelease`]) nothing
+/// is scrubbed: it is kept as received for the release's one check, so nothing shows of the
+/// value before that check, neither in a release nor in a failure.
+pub(crate) struct Received {
+    kept: Option<std::sync::Mutex<Vec<Zeroizing<Vec<u8>>>>>,
+    echo: std::sync::atomic::AtomicBool,
+}
+
+impl Received {
+    /// What an adapter receives toward a Tier L release (`whole`), or toward any other.
+    pub(crate) fn new(whole: bool) -> Self {
+        Self {
+            kept: whole.then(Default::default),
+            echo: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// `data` with every match of `scrubber` replaced by `replacement`, any match noted; toward
+    /// a Tier L release, `data` as received, kept for its check.
+    pub(crate) fn scrub(&self, scrubber: &Scrubber, data: &[u8], replacement: &[u8]) -> Vec<u8> {
+        if self.kept.is_some() {
+            self.keep(data);
+            return data.to_vec();
+        }
+        let (clean, found) = scrubber.scrub(data, replacement);
+        self.echo
+            .fetch_or(found, std::sync::atomic::Ordering::SeqCst);
+        clean
+    }
+
+    /// Keep `data` as received for a Tier L release's check; otherwise nothing.
+    pub(crate) fn keep(&self, data: &[u8]) {
+        if let Some(kept) = &self.kept {
+            kept.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Zeroizing::new(data.to_vec()));
+        }
+    }
+}
+
+/// What a use's release is checked for (§7.11 scrubbing): the value and its common encodings,
+/// and a structured credential's components on their own, as its adapter scrubs them.
+fn release_scrubber(
+    value: &SecretValue,
+    kind: rtk_types::SecretKind,
+    plan: Option<&Plan>,
+) -> Result<Scrubber> {
+    let scrubber = Scrubber::for_kind(value.expose(), kind);
+    Ok(match plan {
+        #[cfg(feature = "adapter-aws")]
+        Some(Plan::Aws(_)) => {
+            let mut scrubber = scrubber;
+            crate::adapter::aws::extend_scrubber(&mut scrubber, value)?;
+            scrubber
+        }
+        #[cfg(feature = "adapter-git")]
+        Some(Plan::Git(_)) if kind != rtk_types::SecretKind::Login => {
+            let mut scrubber = scrubber;
+            scrubber.extend_password(value.expose());
+            scrubber
+        }
+        _ => scrubber,
+    })
+}
+
+/// An adapter's result as its use releases it (§7.11 step 7, scrubbing). Toward a Tier L value
+/// (`received` kept what the destination returned) it is checked as a whole when it is
+/// released, with everything received, and a failure is decided there too. Otherwise every
+/// match of the value is replaced by the handle, and a failure releases nothing.
 fn released_projection(
     scrubber: Scrubber,
-    output: Vec<u8>,
-    adapter_echo: bool,
-    whole: bool,
+    output: Result<Vec<u8>>,
+    received: Received,
     handle: rtk_types::SecretHandleId,
-) -> Release {
+) -> Result<Release> {
     let handle = handle.to_string();
-    if whole {
-        return Release::Whole(WholeRelease {
-            scrubber,
-            opaque: Vec::new(),
-            checked: vec![output.clone()],
-            adapter_echo,
-            released: output,
-            withheld: handle.into_bytes(),
-        });
+    let Some(kept) = received.kept else {
+        let output = received.scrub(&scrubber, &output?, handle.as_bytes());
+        let echo = received.echo.load(std::sync::atomic::Ordering::SeqCst);
+        return Ok(Release::Ready(output, echo));
+    };
+    let mut checked = kept
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(output) = &output {
+        checked.push(Zeroizing::new(output.clone()));
     }
-    let (output, echo) = scrubber.scrub(&output, handle.as_bytes());
-    Release::Ready(output, echo || adapter_echo)
+    Ok(Release::Whole(WholeRelease {
+        scrubber,
+        opaque: Vec::new(),
+        checked,
+        released: output,
+        withheld: handle.into_bytes(),
+    }))
 }
 
 /// Whether a Tier L lineage's comparisons ended.

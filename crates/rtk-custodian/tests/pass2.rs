@@ -43,37 +43,6 @@ fn content_rule(clause: &mut UseClause) {
         ParameterRule::Text { max_bytes: 64 },
     );
 }
-fn grant(
-    creator: &Creator,
-    policy: &UsePolicy,
-    clause: &UseClause,
-    now: rtk_types::Timestamp,
-) -> GrantFacts {
-    let key =
-        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
-    GrantFacts {
-        grant: Signed::sign(
-            ControllerGrant {
-                kind: ControllerGrantKind::PassThrough,
-                creator: creator.principal,
-                handle: policy.handle,
-                generation: policy.generation,
-                recipient: principal(AGENT),
-                destination: clause.destination.clone(),
-                use_name: clause.name.clone(),
-                expires: policy.expires,
-                acknowledgment: "acknowledged: reveal-equivalent".into(),
-            },
-            &key,
-        )
-        .unwrap(),
-        key: key.verifying_key(),
-        human: true,
-        separation: rtk_types::ControllerSeparation::Cc1,
-        user_verified: true,
-        ceremony_completed: now < policy.expires,
-    }
-}
 fn no_value(answer: &UseAnswer, value: &[u8]) {
     let wire = rtk_codec::to_vec(answer).unwrap();
     assert!(!wire.windows(value.len()).any(|w| w == value));
@@ -409,6 +378,207 @@ async fn a_one_use_sequenced_aws_budget_reaches_its_destination_once_across_a_re
         Outcome::SecretBudgetExhausted
     );
     assert_eq!(fake.seen().len(), 1);
+}
+
+/// R6-A1 (§7.11 Tier L: every comparison counts against N_try, recovery N_try · 2^−H; §7.11
+/// scrubbing: every match is recorded). A re-signed AWS use of a Tier L credential hands its
+/// response to the release's one check as received: the adapter scrubs nothing before it, so
+/// whether the projection fits never depends on the value. The destination answers with a
+/// public dictionary of sixteen-byte keys (`key` and thirteen digits, for 0 to 255), each
+/// repeated 256 times, of those whose index has one bit set: 524,288 bytes, which encode to
+/// 699,052 of the projection's 700,000 (4 · ⌈524,288 / 3⌉, worked out by hand). Replacing 256
+/// occurrences of the key by the 19-byte marker would make 700,076, a failure that would show
+/// the match and record nothing. Without the key (index 7 lacks bit 4; every key there differs
+/// from it in two digits, so no encoding of it matches either) the response is released
+/// unchanged; with it (bit 0), the use releases the handle as a whole, records
+/// `secret-echo-detected` and ends the lineage's comparisons, so the next use is refused before
+/// the destination sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_aws_response_is_checked_as_it_was_received() {
+    fn dictionary(bit: usize) -> Vec<u8> {
+        (0..256usize)
+            .filter(|index| index >> bit & 1 == 1)
+            .flat_map(|index| format!("key{index:013}").repeat(256).into_bytes())
+            .collect()
+    }
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |seen| {
+        let bit = seen
+            .path
+            .strip_prefix("/examplebucket/bit")
+            .and_then(|bit| bit.parse().ok())
+            .unwrap();
+        Reply::Raw(200, vec![], dictionary(bit))
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("aws-sigv4"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "aws-sigv4",
+        "request",
+        "aws-sigv4",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E3,
+    );
+    clause.parameters = BTreeMap::from([
+        ("region".into(), fixed("us-east-1")),
+        ("service".into(), fixed("s3")),
+    ]);
+    content_rule(&mut clause);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    let value = format!("{}\nkey{:013}", ["AK", "IDRTKDICTIONARY"].concat(), 7);
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let call = |bit: usize| {
+        let body = rtk_codec::to_vec(&rtk_custodian::adapter::aws::Request {
+            method: "GET".into(),
+            path: format!("/examplebucket/bit{bit}"),
+            headers: BTreeMap::new(),
+            body: vec![],
+        })
+        .unwrap();
+        let args = content_params(
+            &body,
+            &[("region", text("us-east-1")), ("service", text("s3"))],
+        );
+        let mut call = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &args,
+            effect(),
+            Some(&body),
+            env.now(),
+        );
+        call.facts.grant = Some(facts.clone());
+        call
+    };
+    let answer = custodian.use_secret(call(4)).await;
+    let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    let released = output["body_base64"].as_str().unwrap();
+    assert_eq!(released.len(), 699_052);
+    assert_eq!(
+        data_encoding::BASE64.decode(released.as_bytes()).unwrap(),
+        dictionary(4)
+    );
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: false,
+            ..
+        }
+    ));
+    let answer = custodian.use_secret(call(0)).await;
+    assert_eq!(done(&answer), p.handle.to_string().into_bytes());
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert!(answer.ledger.unwrap().statement.echo_detected);
+    assert_eq!(
+        refusal(&custodian.use_secret(call(1)).await).to_string(),
+        n_try_refusal()
+    );
+    assert_eq!(fake.seen().len(), 2);
+}
+
+/// R6-A1 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): a response a Tier L use
+/// cannot project fails only in the transaction that checks it, with what was received. The
+/// destination's orders carry a status the schema does not declare. Without the value the
+/// failure shows as it is, `failed`; holding it, the use releases the handle as a whole instead,
+/// records `secret-echo-detected` and ends the lineage's comparisons, so the next use is
+/// refused before the destination sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_failure_to_project_is_decided_with_its_check() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    // Short and human-shaped: estimated at Tier L.
+    let key = "acme_42";
+    let fake = Fake::start(&ca, move |seen| {
+        let id = if seen.path == "/v1/orders/echo" {
+            key
+        } else {
+            "o1"
+        };
+        Reply::Json(
+            200,
+            json!({"id": id, "status": "lost", "total_cents": 1, "request_id": "r1"}),
+        )
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "acme-http",
+        "get_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([("order".into(), ParameterRule::Text { max_bytes: 32 })]);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    import(&custodian, &creator, &p, key.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let call = |order: &str| {
+        let mut call = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &params(&[("order", text(order))]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        );
+        call.facts.grant = Some(facts.clone());
+        call
+    };
+    let answer = custodian.use_secret(call("o1")).await;
+    assert_eq!(refusal(&answer), Outcome::Failed);
+    assert!(!answer.ledger.unwrap().statement.echo_detected);
+    let answer = custodian.use_secret(call("echo")).await;
+    assert_eq!(done(&answer), p.handle.to_string().into_bytes());
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert!(answer.ledger.unwrap().statement.echo_detected);
+    assert_eq!(
+        refusal(&custodian.use_secret(call("o2")).await).to_string(),
+        n_try_refusal()
+    );
+    assert_eq!(fake.seen().len(), 2);
 }
 
 /// SEC-14.3-CREDENTIAL-PROXY: both wire formats, actual provider usage settlement and

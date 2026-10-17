@@ -455,6 +455,7 @@ impl crate::Custodian {
         plan: AwsPlan,
         destination: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
     ) -> Result<Projection> {
         let owned = SecretValue::new(Zeroizing::new(value.expose().to_vec()));
         let http = self.compute(move || sign(plan, &owned)).await??;
@@ -467,10 +468,10 @@ impl crate::Custodian {
         if let Some(token) = token {
             scrubber.extend(token.as_bytes());
         }
-        let (body, echo) = scrubber.scrub(&body, b"[sealed credential]");
+        let body = received.scrub(&scrubber, &body, b"[sealed credential]");
         aws_sigv4::project(
             "request",
             &serde_json::json!({ "status": status, "body_base64": data_encoding::BASE64.encode(&body) }),
-        ).map(|projection| projection.with_echo(echo))
+        )
     }
 }

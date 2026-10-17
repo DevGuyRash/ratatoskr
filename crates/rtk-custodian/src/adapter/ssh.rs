@@ -175,6 +175,7 @@ impl Custodian {
         plan: &SshPlan,
         destination: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
     ) -> Result<Projection> {
         let Destination::Origin {
             origin,
@@ -282,17 +283,17 @@ impl Custodian {
                 }
                 Ok(())
             };
-            let (sent, received) = tokio::join!(send, receive);
+            let (sent, read) = tokio::join!(send, receive);
             sent?;
-            received?;
+            read?;
             let status = status
                 .filter(|s| *s <= 255)
                 .ok_or_else(|| Error::unknown("SSH exit status missing"))?;
-            let (output, echo) = scrubber.scrub(&output, b"[sealed credential]");
+            let output = received.scrub(&scrubber, &output, b"[sealed credential]");
             ssh::project(
                 plan.operation,
                 &serde_json::json!({"status":status,"stdout_base64":data_encoding::BASE64.encode(&output)}),
-            ).map(|projection| projection.with_echo(echo))
+            )
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), run)
             .await

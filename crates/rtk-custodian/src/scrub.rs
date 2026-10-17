@@ -143,12 +143,16 @@ impl Scrubber {
         self.patterns.extend(Self::new(value).patterns);
         self.sort();
     }
+    /// Add a login's password on its own: what follows its first `:`.
+    pub(crate) fn extend_password(&mut self, login: &[u8]) {
+        if let Some(at) = login.iter().position(|b| *b == b':') {
+            self.extend(&login[at + 1..]);
+        }
+    }
     pub(crate) fn for_kind(value: &[u8], kind: rtk_types::SecretKind) -> Self {
         let mut scrubber = Self::new(value);
-        if kind == rtk_types::SecretKind::Login
-            && let Some(at) = value.iter().position(|b| *b == b':')
-        {
-            scrubber.extend(&value[at + 1..]);
+        if kind == rtk_types::SecretKind::Login {
+            scrubber.extend_password(value);
         }
         scrubber
     }

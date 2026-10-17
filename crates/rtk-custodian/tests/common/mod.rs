@@ -207,6 +207,39 @@ impl Creator {
     }
 }
 
+/// The controller's signed pass-through grant of `clause` to the agent, acknowledging the use
+/// reveal-equivalent, as the gate hands it with a reveal-equivalent use.
+pub fn grant(
+    creator: &Creator,
+    policy: &UsePolicy,
+    clause: &UseClause,
+    now: Timestamp,
+) -> rtk_custodian::protocol::GrantFacts {
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Controller);
+    rtk_custodian::protocol::GrantFacts {
+        grant: Signed::sign(
+            rtk_secrets::policy::ControllerGrant {
+                kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                creator: creator.principal,
+                handle: policy.handle,
+                generation: policy.generation,
+                recipient: principal(AGENT),
+                destination: clause.destination.clone(),
+                use_name: clause.name.clone(),
+                expires: policy.expires,
+                acknowledgment: "acknowledged: reveal-equivalent".into(),
+            },
+            &key,
+        )
+        .unwrap(),
+        key: key.verifying_key(),
+        human: true,
+        separation: rtk_types::ControllerSeparation::Cc1,
+        user_verified: true,
+        ceremony_completed: now < policy.expires,
+    }
+}
+
 pub fn device_key() -> SigningKey {
     SigningKey::generate(&mut OsRng, KeyClass::Device)
 }

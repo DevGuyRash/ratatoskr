@@ -483,25 +483,13 @@ impl ProjectedValue {
 pub struct Projection {
     operation: &'static str,
     fields: Vec<(&'static str, ProjectedValue)>,
-    echo_detected: bool,
 }
 impl Projection {
     pub(crate) fn new(
         operation: &'static str,
         fields: Vec<(&'static str, ProjectedValue)>,
     ) -> Self {
-        Self {
-            operation,
-            fields,
-            echo_detected: false,
-        }
-    }
-    pub(crate) fn with_echo(mut self, echo: bool) -> Self {
-        self.echo_detected |= echo;
-        self
-    }
-    pub(crate) fn echo_detected(&self) -> bool {
-        self.echo_detected
+        Self { operation, fields }
     }
     /// The operation.
     pub fn operation(&self) -> &'static str {

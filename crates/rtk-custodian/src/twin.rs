@@ -14,7 +14,7 @@ use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::scrub::Scrubber;
 use crate::state::HandleRecord;
-use crate::usepath::Prepared;
+use crate::usepath::{Prepared, Received};
 use crate::value::SecretValue;
 use rtk_proto::UseRequest;
 use rtk_secrets::ledger::Charge;
@@ -193,10 +193,26 @@ impl Custodian {
             for _ in 0..2 {
                 // Random order, independent connections, no role metadata.
                 let primary_first = self.random::<1>()[0] & 1 == 0;
-                let run_primary =
-                    self.execute(adapter.as_ref(), prepared, request, record, &value, now);
-                let run_twin =
-                    self.execute(adapter.as_ref(), prepared, request, &twin, &twin_value, now);
+                let (primary_received, twin_received) =
+                    (Received::new(false), Received::new(false));
+                let run_primary = self.execute(
+                    adapter.as_ref(),
+                    prepared,
+                    request,
+                    record,
+                    &value,
+                    now,
+                    &primary_received,
+                );
+                let run_twin = self.execute(
+                    adapter.as_ref(),
+                    prepared,
+                    request,
+                    &twin,
+                    &twin_value,
+                    now,
+                    &twin_received,
+                );
                 let (primary, twin_projection) = if primary_first {
                     tokio::join!(run_primary, run_twin)
                 } else {

@@ -239,7 +239,6 @@ impl Custodian {
         let (acknowledgments, acknowledgments_rx) = tokio::sync::mpsc::channel(4);
         let mut tasks = tokio::task::JoinSet::new();
         let slack = plan.platform == "slack";
-        let scrubber = crate::scrub::Scrubber::new(value.expose());
         tasks.spawn(async move {
             let connected = Connected {
                 socket,
@@ -247,9 +246,7 @@ impl Custodian {
                 heartbeat,
                 awaiting_heartbeat: false,
             };
-            if let Err(error) =
-                drive(connected, slack, &events_tx, acknowledgments_rx, scrubber).await
-            {
+            if let Err(error) = drive(connected, slack, &events_tx, acknowledgments_rx).await {
                 let _ = events_tx.try_send(Err(error));
             }
         });
@@ -265,12 +262,12 @@ impl Custodian {
 
 // The session owns this task. Heartbeats continue while its client seals an event or uploads
 // an attachment. Full queues close the session; the caller resumes from its committed cursor.
+// An event is scrubbed, or kept for a Tier L release's check, when a use returns it.
 async fn drive(
     mut state: Connected,
     slack: bool,
     events: &tokio::sync::mpsc::Sender<Result<Vec<u8>>>,
     mut acks: tokio::sync::mpsc::Receiver<String>,
-    scrubber: crate::scrub::Scrubber,
 ) -> Result<()> {
     let mut outstanding = std::collections::BTreeSet::new();
     loop {
@@ -357,7 +354,6 @@ async fn drive(
                 _ => return Err(fixed_error()),
             }
         };
-        let (body, _) = scrubber.scrub(&body, b"[redacted]");
         events
             .try_send(Ok(body))
             .map_err(|_| Error::from(Outcome::Overloaded))?;

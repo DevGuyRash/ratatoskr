@@ -1328,6 +1328,125 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
     }
 }
 
+/// B3 (§7.11 Tier L: every comparison counts against N_try, recovery N_try · 2^−H; §7.11
+/// scrubbing: every match is recorded). A reveal-equivalent `receive` of a Tier L value hands
+/// what the platform returned to the release's one check as received: nothing is scrubbed
+/// before it, so no projection shows where the value was. A Matrix sync answers with the public
+/// dictionary of the 256 values 1007, 1017, …, 3557. Without the value it is released unchanged;
+/// with it, the use releases the handle as a whole, records `secret-echo-detected` and ends the
+/// lineage's comparisons, so the next receive is refused before the platform sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_receive_is_checked_as_it_was_received() {
+    fn dictionary(without: Option<&str>) -> Vec<u8> {
+        (0..256)
+            .map(|k| (1007 + 10 * k).to_string())
+            .filter(|entry| Some(entry.as_str()) != without)
+            .collect::<Vec<_>>()
+            .join(",")
+            .into_bytes()
+    }
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, move |seen| {
+        assert!(
+            seen.path.starts_with("/_matrix/client/v3/sync?"),
+            "{}",
+            seen.path
+        );
+        let without = seen.path.ends_with("since=s1").then_some(value);
+        Reply::Raw(200, vec![], dictionary(without))
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "matrix".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let poll = |cursor: Option<&str>| Request::Poll {
+        cursor: cursor.map(Into::into),
+    };
+    let creator = Creator::new(1);
+    let cell = Cell::register(&custodian, env.now()).await;
+    let mut clause = bound(
+        "bridge-platform",
+        "receive",
+        "bridge-platform",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E1,
+    );
+    for (name, parameter) in profile.parameters(&poll(None)).unwrap() {
+        let Parameter::Text(value) = parameter else {
+            panic!("text parameter");
+        };
+        clause.parameters.insert(
+            name.clone(),
+            if name == "content_sha256" {
+                ParameterRule::Text { max_bytes: 64 }
+            } else {
+                fixed(&value)
+            },
+        );
+    }
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let receive = |cursor: Option<&str>| {
+        let mut call = call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &poll(cursor),
+            UseEffect::Internal,
+            &env,
+        );
+        call.facts.grant = Some(facts.clone());
+        call
+    };
+    let answer = custodian.use_secret(receive(Some("s1"))).await;
+    let (status, body) = Output::decode(&done(&answer)).unwrap();
+    assert_eq!((status, body.to_vec()), (200, dictionary(Some(value))));
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: false,
+            ..
+        }
+    ));
+    let answer = custodian.use_secret(receive(None)).await;
+    assert_eq!(done(&answer), p.handle.to_string().into_bytes());
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert!(answer.ledger.unwrap().statement.echo_detected);
+    assert_eq!(
+        refusal(&custodian.use_secret(receive(Some("s2"))).await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    assert_eq!(fake.seen().len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn github_attachments_use_the_creator_pinned_file_origin() {
     let env = Env::new();

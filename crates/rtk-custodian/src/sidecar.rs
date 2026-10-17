@@ -268,8 +268,10 @@ fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<V
 /// them. Against a Tier L value (`whole`) the check is one comparison, made when the response is
 /// released ([`crate::usepath::Release::Whole`]), whose result shows only as a whole: a response
 /// holding the value or an encoding of it anywhere is replaced as a whole by the handle, keeping
-/// only its status, so where it matched, and which candidate, never shows (§7.11 Tier L).
-/// Otherwise a header named by it is dropped and every other match is replaced by the handle.
+/// only its status, so where it matched, and which candidate, never shows (§7.11 Tier L); a
+/// header that cannot be released fails the use only there, and a match replaces that failure
+/// too. Otherwise a header named by it is dropped and every other match is replaced by the
+/// handle.
 fn released(
     scrubber: crate::scrub::Scrubber,
     whole: bool,
@@ -295,21 +297,28 @@ fn released(
         })
         .collect();
     if whole {
-        let mut checked = vec![response.body.to_vec()];
-        let mut kept = Vec::with_capacity(headers.len());
-        for (name, value) in headers {
-            checked.extend([name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec()]);
-            kept.push((
-                name.to_string(),
-                std::str::from_utf8(value.as_bytes())
-                    .map_err(|_| outside())?
-                    .to_owned(),
-            ));
+        let mut checked = vec![Zeroizing::new(response.body.to_vec())];
+        for (name, value) in &headers {
+            checked.extend([
+                Zeroizing::new(name.as_str().as_bytes().to_vec()),
+                Zeroizing::new(value.as_bytes().to_vec()),
+            ]);
         }
-        let released = HttpOutput {
-            status,
-            headers: kept,
-            body: response.body.to_vec(),
+        let kept: std::result::Result<Vec<_>, _> = headers
+            .iter()
+            .map(|(name, value)| {
+                std::str::from_utf8(value.as_bytes()).map(|value| (name.to_string(), value.into()))
+            })
+            .collect();
+        let released = match kept {
+            Ok(headers) => Ok(rtk_codec::to_vec(&HttpOutput {
+                status,
+                headers,
+                body: response.body.to_vec(),
+            })?),
+            // The response was received, so a header that cannot be released leaves the use's
+            // outcome unknown; that too is decided with the check.
+            Err(_) => Err(Error::unknown(outside().reason)),
         };
         let withheld = HttpOutput {
             status,
@@ -321,8 +330,7 @@ fn released(
                 scrubber,
                 opaque: opaque.to_vec(),
                 checked,
-                adapter_echo: false,
-                released: rtk_codec::to_vec(&released)?,
+                released,
                 withheld: rtk_codec::to_vec(&withheld)?,
             },
         ));

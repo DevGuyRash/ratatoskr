@@ -498,6 +498,7 @@ impl Custodian {
         destination: &Destination,
         value: &SecretValue,
         handle: SecretHandleId,
+        received: &crate::usepath::Received,
     ) -> Result<Projection> {
         let (status, body) = match &plan.request {
             Request::Notify { target, notice } if plan.platform == "email" => {
@@ -550,7 +551,7 @@ impl Custodian {
                 let operation = async {
                     Ok::<_, Error>(match &plan.request {
                         Request::Mailbox { .. } => {
-                            self.platform_mailbox(plan, destination, value, session)
+                            self.platform_mailbox(plan, destination, value, session, received)
                                 .await?
                         }
                         _ => {
@@ -620,9 +621,13 @@ impl Custodian {
         {
             return Err(Error::unknown("transient platform outcome"));
         }
-        // Scrub the raw response BEFORE its binary transport encoding (and again in usepath).
-        let (body, _) =
-            crate::scrub::Scrubber::new(value.expose()).scrub(&body, handle.to_string().as_bytes());
+        // Scrub the raw response before its binary transport encoding (and the projection again
+        // in usepath), or keep it as received for a Tier L release's check.
+        let body = received.scrub(
+            &crate::scrub::Scrubber::new(value.expose()),
+            &body,
+            handle.to_string().as_bytes(),
+        );
         bridge_platform::project(
             plan.request.operation(),
             &serde_json::json!({

@@ -160,6 +160,7 @@ impl Custodian {
         dest: &Destination,
         value: &SecretValue,
         session: Option<super::Session>,
+        received: &crate::usepath::Received,
     ) -> Result<(super::Session, Vec<u8>)> {
         let Request::Mailbox {
             mailbox,
@@ -260,9 +261,11 @@ impl Custodian {
                 }
                 let mut data = Zeroizing::new(vec![0; n]);
                 c.read_exact(&mut data).await.map_err(|_| fixed_error())?;
-                let (clean, _) =
-                    crate::scrub::Scrubber::new(value.expose()).scrub(&data, b"[redacted]");
-                mail = Some(clean);
+                mail = Some(received.scrub(
+                    &crate::scrub::Scrubber::new(value.expose()),
+                    &data,
+                    b"[redacted]",
+                ));
             }
         }
         Err(fixed_error())
