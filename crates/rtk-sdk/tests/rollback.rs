@@ -24,6 +24,7 @@ use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
     Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, HistoryStatus,
     InboxState, MAX_APPLY_ATTEMPTS, OutboxStatus, RoleMutation, SpaceKind, SpaceState,
+    StartupState,
 };
 use rtk_types::{
     DurationMs, Generation, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
@@ -1241,6 +1242,71 @@ async fn unreadable_facts_about_the_sender_do_not_deny_a_header_only_item() {
         message.seq
     );
     a.close().await;
+}
+
+/// A restored endpoint finds out whether its own device still stands in its principal's recorded
+/// chain: that decides between resuming (`restored`) and being readmitted by another member
+/// (`readmission-required`). Facts that cannot be read are not the answer "revoked". The
+/// comparison fails whole and the endpoint stays unsynchronized; once the facts read again it
+/// comes out as it should.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_own_facts_do_not_send_a_restored_endpoint_to_readmission() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 139, PrincipalKind::Human).await;
+    member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let recorded = member.endpoint.device_state().await.unwrap().statement;
+    // The disk is opened again by a new process, which compares itself with the broker.
+    let endpoint = rtk_sdk::Endpoint::open(
+        rtk_store::EndpointStore::open(&member.db).unwrap(),
+        pki.config(member.keystore.clone(), 3903),
+    )
+    .await
+    .unwrap();
+    let challenge = endpoint.startup_challenge().await.unwrap();
+    // The broker has seen a later state of this device than the disk holds.
+    let evidence = rtk_proto::Signed::sign(
+        rtk_sdk::StartupEvidence {
+            device: recorded.device,
+            nonce: challenge.nonce,
+            generation: recorded.generation + 1,
+            at: pki.now(),
+            epochs: recorded
+                .epochs
+                .iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space: *space,
+                    epoch: *epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+
+    let damage = Damage::undecodable(&member, "peer");
+    assert!(
+        endpoint
+            .synchronize_startup(evidence.clone(), Vec::new())
+            .await
+            .is_err(),
+        "the comparison reports the endpoint's fault"
+    );
+    assert_eq!(endpoint.startup_state(), StartupState::Synchronizing);
+    damage.lift();
+
+    assert_eq!(
+        endpoint
+            .synchronize_startup(evidence, Vec::new())
+            .await
+            .unwrap(),
+        StartupState::Restored
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
