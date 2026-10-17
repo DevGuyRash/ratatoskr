@@ -498,6 +498,9 @@ impl EgressProxy {
             .await?;
         let kind = record.bundle.policy.evidence.kind;
         let output_scrubber = credential_scrubber(&value, kind, route)?;
+        if tier_l && !output_scrubber.comparable() {
+            return Err(crate::scrub::incomparable());
+        }
         let placeholder = placeholder(&custodian);
         let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {

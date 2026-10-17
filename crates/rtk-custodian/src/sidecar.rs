@@ -392,6 +392,9 @@ impl Custodian {
                 rtk_types::SecretKind::Token
             },
         ));
+        if whole && scrubber.as_ref().is_some_and(|s| !s.comparable()) {
+            return Err(crate::scrub::incomparable());
+        }
         let mut sent = false;
         let result = async {
             for hop in 0..=MAX_REDIRECTS {

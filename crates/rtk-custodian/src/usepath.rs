@@ -1321,6 +1321,18 @@ impl Custodian {
                 record.bundle.policy.evidence.kind,
                 prepared.plan.as_ref(),
             )?;
+            if check == Check::Whole && !scrubber.comparable() {
+                return self
+                    .fail_use(
+                        request,
+                        &prepared,
+                        &admitted,
+                        attempt,
+                        crate::scrub::incomparable(),
+                        now,
+                    )
+                    .await;
+            }
             self.mark_calling(attempt.as_ref()).await?;
             let received = Received::new(check);
             let projection = self
@@ -1703,6 +1715,9 @@ impl Custodian {
         self.mark_calling(Some(&bound)).await?;
         let keys = &self.inner.keys;
         let run = async {
+            if check == Check::Whole && !scrubber.comparable() {
+                return Err(crate::scrub::incomparable());
+            }
             #[cfg(feature = "egress-proxy")]
             if let Some(plan) = &prepared.contained {
                 return self

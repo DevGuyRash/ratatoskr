@@ -581,6 +581,69 @@ async fn a_tier_l_failure_to_project_is_decided_with_its_check() {
     assert_eq!(fake.seen().len(), 2);
 }
 
+/// R7-B2 (§7.11 Tier L; H is conditional on everything public about the value): every Tier L
+/// check does the work of one public length bound, `WHOLE_VALUE_BOUND` (256 bytes) per
+/// component, never of the value's own length, so a Tier L value longer than that is never
+/// compared. A use whose release would compare one is refused `capability-absent` before the
+/// destination sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| {
+        Reply::Json(
+            200,
+            json!({"id": "o1", "status": "paid", "total_cents": 4200, "request_id": "r1"}),
+        )
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("acme-http"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "acme-http",
+        "get_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([("order".into(), ParameterRule::Text { max_bytes: 32 })]);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reviewed_not_tested = true;
+    // A long human-shaped passphrase: estimated at Tier L whatever its length.
+    let value: Vec<u8> = b"correct horse battery staple "
+        .iter()
+        .copied()
+        .cycle()
+        .take(rtk_custodian::scrub::WHOLE_VALUE_BOUND + 44)
+        .collect();
+    import(&custodian, &creator, &p, &value, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let answer = custodian
+        .use_secret(cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await;
+    assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+    assert!(fake.seen().is_empty());
+}
+
 /// SEC-14.3-CREDENTIAL-PROXY: both wire formats, actual provider usage settlement and
 /// an output cap smaller than the agent requested. The fake checks the placed credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

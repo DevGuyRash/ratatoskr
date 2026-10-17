@@ -300,7 +300,8 @@ pub(crate) fn secret_access_key(value: &[u8]) -> Option<&[u8]> {
 }
 
 /// Add the credential's components to `scrubber`: the access-key ID, the secret-access key and
-/// any session token each appear on their own, never as the stored triple.
+/// any session token each appear on their own, never as the stored triple. A missing session
+/// token still holds its place, so every AWS credential has the same components to check.
 pub(crate) fn extend_scrubber(
     scrubber: &mut crate::scrub::Scrubber,
     value: &SecretValue,
@@ -308,8 +309,9 @@ pub(crate) fn extend_scrubber(
     let (id, key, token) = credentials(value)?;
     scrubber.extend(id.as_bytes());
     scrubber.extend(key);
-    if let Some(token) = token {
-        scrubber.extend(token.as_bytes());
+    match token {
+        Some(token) => scrubber.extend(token.as_bytes()),
+        None => scrubber.extend_missing(),
     }
     Ok(())
 }
