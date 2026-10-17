@@ -170,6 +170,26 @@ impl BudgetLedger {
         self.compacted_settled = amount;
         Ok(self)
     }
+    /// The bounded ledger header; reservations are stored as independently keyed rows (§14.3, §15.3).
+    pub fn storage_header(&self) -> Self {
+        let mut header = self.clone();
+        header.reservations.clear();
+        header
+    }
+    /// Retire settled evidence while keeping its immutable charge in the ledger total (§14.3).
+    pub fn retire_settled(&mut self, id: AttemptId) -> Result<Reservation> {
+        let row = self.reservations.get(&id).ok_or(Outcome::NotFound)?;
+        if row.state != ReservationState::Settled {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.compacted_settled = self
+            .compacted_settled
+            .checked_add(row.settled)
+            .ok_or(Outcome::BudgetDenied)?;
+        self.reservations
+            .remove(&id)
+            .ok_or_else(|| Outcome::NotFound.into())
+    }
     pub fn reservations(&self) -> impl Iterator<Item = &Reservation> {
         self.reservations.values()
     }

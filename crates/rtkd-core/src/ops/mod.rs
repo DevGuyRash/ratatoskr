@@ -160,7 +160,8 @@ pub async fn dispatch_with_caller(
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
-        ) && context.agents.is_managed().await
+        ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
+            && context.agents.is_managed().await
             && !context.agents.is_owner(caller.token).await
         {
             return Err(Error::refused(

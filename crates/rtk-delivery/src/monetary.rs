@@ -38,7 +38,13 @@ pub enum BudgetCommand {
         ledger: BudgetId,
         request: RequestId,
     },
+    Cancel {
+        ledger: BudgetId,
+        request: RequestId,
+    },
+    /// One unverified report, deduplicated by the reporting principal and report ID (§14.3).
     SelfReport {
+        report: RequestId,
         ledger: BudgetId,
         amount: u64,
     },
@@ -54,6 +60,9 @@ pub struct BudgetView {
     /// Uncontrolled credential spend is always marked unverified and has no finite overshoot bound.
     pub self_reported_unverified: u128,
     pub finite_overshoot_bound: Option<u64>,
+    /// The zero bound is enforced-conditional on correct prices and the provider honoring
+    /// its output limit. Uncontrolled/advisory ledgers have no finite bound (§14.3).
+    pub bound_requires_correct_prices_and_provider_output_limit: bool,
     pub reservations: Vec<Reservation>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

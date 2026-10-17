@@ -21,10 +21,11 @@ async fn unverified_reports_above_u64_remain_advisory_and_survive_restart() {
         })
         .await
         .unwrap();
-    for _ in 0..2 {
+    for report in 0..2 {
         let view = member
             .endpoint
             .monetary_budget(BudgetCommand::SelfReport {
+                report: rtk_types::RequestId::from_bytes([report; 16]),
                 ledger,
                 amount: u64::MAX,
             })
@@ -33,7 +34,18 @@ async fn unverified_reports_above_u64_remain_advisory_and_survive_restart() {
         assert!(view.advisory);
         assert_eq!(view.finite_overshoot_bound, None);
     }
+    let report = BudgetCommand::SelfReport {
+        ledger,
+        report: rtk_types::RequestId::from_bytes([1; 16]),
+        amount: u64::MAX,
+    };
+    member
+        .endpoint
+        .monetary_budget(report.clone())
+        .await
+        .unwrap();
     member.reopen(&pki).await;
+    member.endpoint.monetary_budget(report).await.unwrap();
     let view = member.endpoint.monetary_budget_view(ledger).await.unwrap();
     assert!(view.advisory);
     assert_eq!(view.self_reported_unverified, 2 * u128::from(u64::MAX));

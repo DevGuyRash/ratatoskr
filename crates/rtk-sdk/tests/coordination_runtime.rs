@@ -104,6 +104,11 @@ async fn monetary_reservations_recover_at_maximum_and_keep_the_original_price_ve
             .reserved,
         253
     );
+    member
+        .endpoint
+        .begin_provider_usage(ledger, request)
+        .await
+        .unwrap();
     client.close().await;
     member.reopen(&pki).await;
     let recovered = member.endpoint.monetary_budget_view(ledger).await.unwrap();

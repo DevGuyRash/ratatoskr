@@ -846,6 +846,7 @@ async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finit
             concurrency: 1,
         },
         C::SelfReport {
+            report: rtk_types::RequestId::from_bytes([234; 16]),
             ledger: advisory,
             amount: 500,
         },

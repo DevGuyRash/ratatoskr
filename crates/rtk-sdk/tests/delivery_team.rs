@@ -2,7 +2,7 @@
 mod common;
 
 use common::{Member, Pki, SqliteBroker, WAIT, eventually, introduce, join};
-use rtk_delivery::{AcceptanceEvidence, RequestState};
+use rtk_delivery::{AcceptanceEvidence, RequestState, BudgetCommand as Budget, BudgetId, BudgetMode, CredentialControl};
 use rtk_proto::{Audience, PrincipalKind, ResultStatus};
 use rtk_sdk::{BrokerClient, EffectRunner, RequestSpec, SpaceKind};
 use rtk_types::{
@@ -235,5 +235,104 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
             (RequestState::Accepted, true)
         );
     }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_work() {
+    let mut team = Team::new(7760).await;
+    let ledger = BudgetId([77; 16]);
+    team.alice
+        .endpoint
+        .monetary_budget(Budget::Create {
+            ledger,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 100,
+            concurrency: 2,
+        })
+        .await
+        .unwrap();
+    team.alice
+        .endpoint
+        .monetary_budget(Budget::Prices {
+            ledger,
+            prices: rtk_delivery::PriceTable {
+                version: Generation(1),
+                input_price: 1,
+                output_price: 1,
+            },
+        })
+        .await
+        .unwrap();
+    let never_started = team.submit().await;
+    let started = team.submit().await;
+    for request in [never_started, started] {
+        team.alice
+            .endpoint
+            .monetary_budget(Budget::Reserve {
+                ledger,
+                space: team.space,
+                request,
+                input: rtk_delivery::CostInput {
+                    max_input: Some(10),
+                    max_output: Some(1),
+                    provider_output_cap: true,
+                    tool_cost: Some(0),
+                },
+            })
+            .await
+            .unwrap();
+    }
+    team.alice
+        .endpoint
+        .begin_provider_usage(ledger, started)
+        .await
+        .unwrap();
+    team.a.close().await;
+    team.alice.reopen(&team.pki).await;
+    let view = team
+        .alice
+        .endpoint
+        .monetary_budget_view(ledger)
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.reserved, view.settled, view.disputed, view.headroom),
+        (0, 11, 11, 89)
+    );
+    assert_eq!(view.finite_overshoot_bound, Some(0));
+    assert!(view.bound_requires_correct_prices_and_provider_output_limit);
+    for _ in 0..2 {
+        let view = team
+            .alice
+            .endpoint
+            .settle_provider_usage(ledger, started, 4, 1)
+            .await
+            .unwrap();
+        assert_eq!((view.settled, view.disputed, view.headroom), (5, 0, 95));
+    }
+    let db = rusqlite::Connection::open(&team.alice.db).unwrap();
+    assert_eq!(
+        db.query_row::<u32, _, _>(
+            "SELECT count(*) FROM sdk_records WHERE kind='monetary-reservation'",
+            [],
+            |row| row.get(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row::<u32, _, _>(
+            "SELECT count(*) FROM sdk_records WHERE kind='monetary-reservation-retired'",
+            [],
+            |row| row.get(0)
+        )
+        .unwrap(),
+        2
+    );
+    drop(db);
+    team.a = BrokerClient::start(team.alice.endpoint.clone(), team.broker.connector());
+    team.a.connected(WAIT).await.unwrap();
     team.close().await;
 }
