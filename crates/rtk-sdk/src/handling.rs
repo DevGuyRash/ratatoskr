@@ -13,10 +13,7 @@ use rtk_types::{
 
 const ROW: &str = "delivery-handling";
 const POLICY: &[u8] = b"handling-retry-policy";
-pub(crate) fn policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<RetryPolicy> {
-    if let Some(policy) = ctx.tx.get("space-handling-policy", space.as_bytes())? {
-        return Ok(policy);
-    }
+pub(crate) fn policy(ctx: &Ctx<'_>) -> Result<RetryPolicy> {
     Ok(ctx
         .tx
         .get(kind::SINGLETON, POLICY)?
@@ -27,7 +24,7 @@ fn queue(ctx: &Ctx<'_>, message: MessageRef) -> Result<DeliveryQueue> {
         .tx
         .get(ROW, &crate::store::seq_key(message.space, message.seq))?;
     Ok(DeliveryQueue::from_stored(
-        policy(ctx, message.space)?,
+        policy(ctx)?,
         1,
         entry,
     )?)

@@ -30,7 +30,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     if !matches!(entry.state, crate::outbox::EntryState::Prepared { .. }) {
         return Ok(false);
     }
-    let mut policy = crate::handling::policy(ctx, entry.space)?;
+    let mut policy = crate::handling::policy(ctx)?;
     // Poison quarantine is for failed handlers after acceptance, not network uncertainty.
     policy.poison_after = u32::MAX;
     let mut retry = ctx.tx.get::<Retry>(RETRY, &id.0)?.unwrap_or(Retry {

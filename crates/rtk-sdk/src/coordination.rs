@@ -119,17 +119,6 @@ pub(crate) fn apply(
                 &authority,
             )?;
         }
-        Command::HandlingPolicy {
-            max_attempts,
-            poison_after,
-        } => {
-            if !record.policy.holds(sender, "space:admin") {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let policy = rtk_delivery::RetryPolicy::webhook(max_attempts, poison_after)?;
-            ctx.tx
-                .put("space-handling-policy", space.as_bytes(), &policy)?;
-        }
         Command::CreateRound {
             round,
             participants,
