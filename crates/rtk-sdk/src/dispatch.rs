@@ -94,7 +94,7 @@ pub struct Dispatched {
     pub reply_meta: Option<crate::ops::ReplyMeta>,
     /// The cleared message: content or, for a secret, its handle only.
     pub message_value: DispatchableMessage,
-    /// Active, currently readable notices automatically supplied on each spawn/resume/join dispatch (§14.7).
+    /// Active, currently readable notices supplied with this dispatch for the runtime's briefing (§14.7).
     pub active_notices: Vec<crate::NoticeView>,
     /// Accumulated request constraints for the agent's briefing (§14.9).
     pub inherited_constraints: rtk_policy::InheritedConstraints,

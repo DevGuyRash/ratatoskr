@@ -770,8 +770,8 @@ impl EffectRunner {
                         crate::coordination::execution_gate(ctx, message.space, request_id)
                             .map_err(|error| rtk_types::HasOutcome::outcome(&error))
                     });
-                // A warning, or an andon in force for this principal, holds every effect: none
-                // starts, and none continues (§20, §14.5).
+                // Space warnings pause automation. Stop-execution holds running effects;
+                // pause-dispatch is checked when starting claims or dispatch (§20, §14.5).
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
                     || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?
                         .stop_execution;
