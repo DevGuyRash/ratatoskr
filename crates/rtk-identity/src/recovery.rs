@@ -305,8 +305,14 @@ pub enum RecoveryDecision {
 pub fn evaluate_recovery(
     event: RecoveryEvent,
     now: Timestamp,
-    device_vetoes: &[(Signed<crate::controller::DeviceControllerVeto>, Timestamp)],
-    recovery_vetoes: &[(Signed<crate::controller::RecoveryControllerVeto>, Timestamp)],
+    device_vetoes: &[(
+        Signed<crate::controller::DeviceControllerVeto>,
+        crate::JournalPoint,
+    )],
+    recovery_vetoes: &[(
+        Signed<crate::controller::RecoveryControllerVeto>,
+        crate::JournalPoint,
+    )],
     device_set: &crate::core::DeviceSet,
 ) -> Result<RecoveryDecision, IdentityError> {
     if device_set.principal() != event.principal {

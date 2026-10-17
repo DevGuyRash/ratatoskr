@@ -266,18 +266,18 @@ impl ExternalRoleBinding {
     }
 
     /// Both signatures cover the same binding and compromise range under separate key classes:
-    /// one by a device that was a member of `devices` at `at`, with the key it held then, the
-    /// other by the recovery signer in force then.
+    /// one by a device that was a member of `devices` at `at`, with the key it held there, the
+    /// other by the recovery signer in force there.
     pub fn revoke_by_device_and_recovery(
         &mut self,
         statement: &BindingRevocation,
         devices: &DeviceSet,
         device_signature: &Signature,
         recovery_signature: &Signature,
-        at: Timestamp,
+        at: crate::JournalPoint,
         now: Timestamp,
     ) -> Result<(), IdentityError> {
-        self.check_revocation(statement, at, now)?;
+        self.check_revocation(statement, at.at, now)?;
         if devices.principal() != self.principal() {
             return Err(IdentityError::PolicyDenied);
         }
@@ -290,12 +290,12 @@ impl ExternalRoleBinding {
         }) {
             return Err(IdentityError::SignatureInvalid);
         }
-        self.record_revocation(at, statement.compromised_since);
+        self.record_revocation(at.at, statement.compromised_since);
         Ok(())
     }
 
-    /// Whether `proof` authorizes `revocation` of this binding at its journal position, sequenced
-    /// at `at` (§4.11): signed by `set`, the controller set in force there, at its change
+    /// Whether `proof` authorizes `revocation` of this binding at its journal position `at`
+    /// (§4.11): signed by `set`, the controller set in force there, at its change
     /// threshold; by a device of the principal together with its recovery signer, as `devices`
     /// stood there; or a valid OpenPGP revocation of the bound key, whose evidence the declared
     /// compromise time must match. A journal receipt alone grants no authority, and a revocation
@@ -308,7 +308,7 @@ impl ExternalRoleBinding {
         set: &ControllerSet,
         bindings: &[ExternalRoleBinding],
         devices: &DeviceSet,
-        at: Timestamp,
+        at: crate::JournalPoint,
         now: Timestamp,
         head: Timestamp,
         max_staleness: DurationMs,
@@ -328,7 +328,7 @@ impl ExternalRoleBinding {
                     signatures,
                     set,
                     bindings,
-                    at,
+                    at.at,
                     now,
                     head,
                     max_staleness,
@@ -356,9 +356,9 @@ impl ExternalRoleBinding {
                 certificate,
                 revocation: signature,
             } => {
-                binding.check_revocation(revocation, at, now)?;
+                binding.check_revocation(revocation, at.at, now)?;
                 let compromised =
-                    verify_openpgp_revocation(self.key(), certificate, signature, at)?;
+                    verify_openpgp_revocation(self.key(), certificate, signature, at.at)?;
                 if revocation.compromised_since != compromised {
                     return Err(IdentityError::PolicyDenied);
                 }

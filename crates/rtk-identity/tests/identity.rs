@@ -768,7 +768,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         DurationMs::from_hours(72),
         &[],
         None,
-        &[(stranger_veto.clone(), Timestamp::from_millis(2))],
+        &[(stranger_veto.clone(), Timestamp::from_millis(2).into())],
         &[],
         &device_set,
         &[],
@@ -2189,7 +2189,7 @@ fn recovery_veto_survives_replay_after_the_window() {
         evaluate_recovery(
             event.clone(),
             Timestamp::from_millis(101),
-            &[(veto.clone(), Timestamp::from_millis(101))],
+            &[(veto.clone(), Timestamp::from_millis(101).into())],
             &[],
             &device_set,
         )
@@ -2208,7 +2208,7 @@ fn recovery_veto_survives_replay_after_the_window() {
                 event
                     .window_ends()
                     .saturating_add(DurationMs::from_millis(1)),
-                &[(veto.clone(), veto_at)],
+                &[(veto.clone(), veto_at.into())],
                 &[],
                 &device_set
             )
@@ -2220,7 +2220,7 @@ fn recovery_veto_survives_replay_after_the_window() {
         evaluate_recovery(
             event,
             Timestamp::from_millis(100 + 24 * 3_600_000 + 1),
-            &[(veto.clone(), Timestamp::from_millis(101))],
+            &[(veto.clone(), Timestamp::from_millis(101).into())],
             &[],
             &device_set,
         ),

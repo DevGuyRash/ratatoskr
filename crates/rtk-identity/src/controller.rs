@@ -12,7 +12,7 @@ use rtk_proto::{
 use rtk_types::{ControllerSeparation, DurationMs, Param, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::core::DeviceSet;
+use crate::core::{DeviceSet, JournalPoint};
 use crate::error::IdentityError;
 use crate::handles::ExternalRoleBinding;
 use crate::org::{IdentityAuthorityKeyCertificate, OrgRoot};
@@ -644,20 +644,20 @@ fn has_authority_veto(
 }
 
 /// Whether any of `vetoes` is a device veto of `change_digest`, sequenced inside `window` and
-/// signed by a device that was a member of the authenticated set when the veto was sequenced.
+/// signed by a device that was a member of the authenticated set where the veto was sequenced.
 /// Every candidate is checked, so a forged or late veto never masks a valid one, and a later
 /// removal of the vetoing device never takes the veto back.
 pub(crate) fn has_device_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    vetoes: &[(Signed<DeviceControllerVeto>, Timestamp)],
+    vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
     device_set: &DeviceSet,
     now: Timestamp,
     window: &Range<Timestamp>,
 ) -> bool {
     vetoes.iter().any(|(signed, veto_at)| {
-        window.contains(veto_at)
-            && *veto_at <= now
+        window.contains(&veto_at.at)
+            && veto_at.at <= now
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
             && device_set
@@ -666,19 +666,19 @@ pub(crate) fn has_device_veto(
     })
 }
 
-/// Whether any of `vetoes` is a veto of `change_digest` by the recovery signer in force when the
+/// Whether any of `vetoes` is a veto of `change_digest` by the recovery signer in force where the
 /// veto was sequenced, inside `window`; a later rotation of the signer never takes it back.
 pub(crate) fn has_recovery_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    vetoes: &[(Signed<RecoveryControllerVeto>, Timestamp)],
+    vetoes: &[(Signed<RecoveryControllerVeto>, JournalPoint)],
     device_set: &DeviceSet,
     now: Timestamp,
     window: &Range<Timestamp>,
 ) -> bool {
     vetoes.iter().any(|(signed, veto_at)| {
-        window.contains(veto_at)
-            && *veto_at <= now
+        window.contains(&veto_at.at)
+            && veto_at.at <= now
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
             && device_set
@@ -705,8 +705,8 @@ pub fn evaluate_controller_change(
         &OrgRoot,
         Timestamp,
     )>,
-    device_vetoes: &[(Signed<DeviceControllerVeto>, Timestamp)],
-    recovery_vetoes: &[(Signed<RecoveryControllerVeto>, Timestamp)],
+    device_vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
+    recovery_vetoes: &[(Signed<RecoveryControllerVeto>, JournalPoint)],
     device_set: &DeviceSet,
     pending: &[PendingChange],
     bindings: &[ExternalRoleBinding],
@@ -882,8 +882,8 @@ pub fn evaluate_high_risk_statement(
         &OrgRoot,
         Timestamp,
     )>,
-    device_vetoes: &[(Signed<DeviceControllerVeto>, Timestamp)],
-    recovery_vetoes: &[(Signed<RecoveryControllerVeto>, Timestamp)],
+    device_vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
+    recovery_vetoes: &[(Signed<RecoveryControllerVeto>, JournalPoint)],
     device_set: &DeviceSet,
     pending: &[PendingChange],
     bindings: &[ExternalRoleBinding],

@@ -738,6 +738,251 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
     );
 }
 
+/// Lifecycle changes sequenced in the same instant as what they bear on are decided by journal
+/// position (§4.11): a key rotation, a removal and a recovery-signer rotation are in force for
+/// what the journal holds after them, and for nothing before them, in either order.
+#[test]
+fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let surviving = DeviceId::from_bytes([43; 16]);
+    let replacement = SigningKey::generate(&mut SeededRng::from_u64(4195), KeyClass::Device);
+    let replacement_id = DeviceId::from_bytes([46; 16]);
+    let mut devices = p.devices.clone();
+    devices
+        .admit_certificate(
+            Signed::sign(
+                DeviceCertificate {
+                    principal: p.id,
+                    device: replacement_id,
+                    device_key: replacement.verifying_key(),
+                    client_class: ClientClass::Native,
+                    key_custody: KeyCustody::PrincipalHeld,
+                    admitted_by: Admitter::Device(surviving),
+                    issued_at: at(2),
+                },
+                &p.device,
+            )
+            .unwrap(),
+            &p.device.verifying_key(),
+            at(3),
+        )
+        .unwrap();
+    let announced_by = |key: &SigningKey| {
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement: Signed::sign(
+                RecoveryAnnouncement {
+                    principal: p.id,
+                    kind: RecoveryEventKind::NewDevice,
+                    signer: AnnouncementSigner::Device(surviving),
+                    device: Some(replacement_id),
+                    approving_device: Some(surviving),
+                    removed_device: None,
+                    org: Some(p.org),
+                    controller_set: None,
+                    proposed_at: at(9 * HOUR),
+                },
+                key,
+            )
+            .unwrap(),
+            authority: None,
+            certificate: None,
+        })
+    };
+    // The approving device rotates its key in the same instant as the announcement.
+    let next = SigningKey::generate(&mut SeededRng::from_u64(4196), KeyClass::Device);
+    let rotation = rtk_identity::DeviceKeyRotation::sign(
+        surviving,
+        &p.device,
+        next.verifying_key(),
+        at(10 * HOUR),
+    )
+    .unwrap();
+    let mut rotated = devices.clone();
+    rotated.apply_device_key_rotation(rotation.clone()).unwrap();
+    let rotated_event =
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+            principal: p.id,
+            rotation,
+        }));
+    let open = RecoveryState::WindowOpen {
+        until: at(82 * HOUR),
+    };
+    let rotation_first = [
+        (10 * HOUR, rotated_event.clone()),
+        (10 * HOUR, announced_by(&next)),
+    ];
+    let announcement_first = [
+        (10 * HOUR, announced_by(&p.device)),
+        (10 * HOUR, rotated_event.clone()),
+    ];
+    for entries in [&rotation_first, &announcement_first] {
+        assert_eq!(
+            p.replay_with(&rotated, &set, entries, &[], 11 * HOUR)
+                .recoveries[0]
+                .state,
+            open
+        );
+        assert_eq!(
+            p.recoveries(&rotated, entries, 11 * HOUR),
+            vec![open.clone()]
+        );
+    }
+    // The key the rotation replaced signs nothing after it.
+    assert!(matches!(
+        p.recoveries(
+            &rotated,
+            &[
+                (10 * HOUR, rotated_event),
+                (10 * HOUR, announced_by(&p.device))
+            ],
+            11 * HOUR
+        )
+        .as_slice(),
+        [RecoveryState::Refused(IdentityError::SignatureInvalid)]
+    ));
+
+    // A second device is removed in the same instant as its veto of a one-key change.
+    let change = p.change(20, &[&p.controllers[0]], 10);
+    let digest = change.digest().unwrap();
+    let mut devices = p.devices.clone();
+    let (second, second_key) = second_device(&p, &mut devices);
+    let removal = Signed::sign(
+        DeviceSetRemoval {
+            principal: p.id,
+            device: second,
+            removed_at: at(11 * HOUR),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let mut removed = devices.clone();
+    removed
+        .remove(removal.clone(), &p.device.verifying_key())
+        .unwrap();
+    let removed_event =
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal,
+            signer: p.device.verifying_key(),
+        }));
+    let device_veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(
+            DeviceControllerVeto {
+                principal: p.id,
+                change: digest,
+            },
+            &second_key,
+        )
+        .unwrap(),
+    ));
+    let proposed = (10 * HOUR, IdentityEvent::Statement(change.clone()));
+    assert_eq!(
+        state(
+            &p.replay_with(
+                &removed,
+                &set,
+                &[
+                    proposed.clone(),
+                    (11 * HOUR, device_veto.clone()),
+                    (11 * HOUR, removed_event.clone())
+                ],
+                &[],
+                200 * HOUR
+            ),
+            &change
+        ),
+        StatementState::Vetoed
+    );
+    assert!(matches!(
+        state(
+            &p.replay_with(
+                &removed,
+                &set,
+                &[
+                    proposed.clone(),
+                    (11 * HOUR, removed_event),
+                    (11 * HOUR, device_veto)
+                ],
+                &[],
+                200 * HOUR
+            ),
+            &change
+        ),
+        StatementState::Applied { .. }
+    ));
+
+    // The recovery signer is rotated in the same instant as a veto.
+    let fresh = SigningKey::generate(&mut SeededRng::from_u64(4197), KeyClass::RecoverySigner);
+    let recovery_rotation = RecoveryKeyRotation {
+        principal: p.id,
+        new_key: fresh.verifying_key(),
+        rotated_at: at(11 * HOUR),
+    };
+    let signed_rotation = Signed::sign(recovery_rotation.clone(), &p.recovery).unwrap();
+    let device_signature = p
+        .device
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &recovery_rotation)
+        .unwrap();
+    let mut recovered = p.devices.clone();
+    recovered
+        .rotate_recovery_key(
+            signed_rotation.clone(),
+            device_signature,
+            &p.device.verifying_key(),
+        )
+        .unwrap();
+    let recovery_rotated = IdentityEvent::Record(IdentityRecord::DeviceSet(
+        DeviceSetChange::RecoveryRotated {
+            rotation: signed_rotation,
+            device_signature,
+            signer: p.device.verifying_key(),
+        },
+    ));
+    let recovery_veto = |key: &SigningKey| {
+        IdentityEvent::Record(IdentityRecord::RecoveryVeto(
+            Signed::sign(
+                RecoveryControllerVeto {
+                    principal: p.id,
+                    change: digest,
+                },
+                key,
+            )
+            .unwrap(),
+        ))
+    };
+    let decided = |entries: &[(u64, IdentityEvent)]| {
+        state(
+            &p.replay_with(&recovered, &set, entries, &[], 200 * HOUR),
+            &change,
+        )
+    };
+    // The signer in force where each veto is journaled vetoes; the other does not.
+    assert_eq!(
+        decided(&[
+            proposed.clone(),
+            (11 * HOUR, recovery_veto(&p.recovery)),
+            (11 * HOUR, recovery_rotated.clone())
+        ]),
+        StatementState::Vetoed
+    );
+    assert_eq!(
+        decided(&[
+            proposed.clone(),
+            (11 * HOUR, recovery_rotated.clone()),
+            (11 * HOUR, recovery_veto(&fresh))
+        ]),
+        StatementState::Vetoed
+    );
+    assert!(matches!(
+        decided(&[
+            proposed,
+            (11 * HOUR, recovery_rotated),
+            (11 * HOUR, recovery_veto(&p.recovery))
+        ]),
+        StatementState::Applied { .. }
+    ));
+}
+
 /// A second device of the principal, admitted by its first device.
 fn second_device(p: &Principal, devices: &mut DeviceSet) -> (DeviceId, SigningKey) {
     let key = SigningKey::generate(&mut SeededRng::from_u64(4160), KeyClass::Device);
@@ -1261,27 +1506,32 @@ fn a_journaled_binding_revocation_takes_effect_only_with_its_proof_at_its_positi
         signer: p.device.verifying_key(),
     }));
     // Removed before it: its signature counts for nothing. Removed after it, whatever time the
-    // removal claims: it stands.
-    assert_eq!(
-        decide(
-            &removed,
-            held,
-            &[
-                (9 * HOUR, journaled.clone()),
-                (10 * HOUR, revoked(by_device.clone(), &revocation))
-            ]
-        ),
-        vec![RevocationState::Refused(IdentityError::SignatureInvalid)]
-    );
-    assert_eq!(
-        decide(
-            &removed,
-            held,
-            &[
-                (10 * HOUR, revoked(by_device, &revocation)),
-                (11 * HOUR, journaled)
-            ]
-        ),
-        vec![RevocationState::Authorized]
-    );
+    // removal claims: it stands. Journal position decides, also between entries sequenced in
+    // the same instant.
+    for (removed_at, revoked_at) in [(9, 10), (10, 10)] {
+        assert_eq!(
+            decide(
+                &removed,
+                held,
+                &[
+                    (removed_at * HOUR, journaled.clone()),
+                    (revoked_at * HOUR, revoked(by_device.clone(), &revocation))
+                ]
+            ),
+            vec![RevocationState::Refused(IdentityError::SignatureInvalid)]
+        );
+    }
+    for (revoked_at, removed_at) in [(10, 11), (10, 10)] {
+        assert_eq!(
+            decide(
+                &removed,
+                held,
+                &[
+                    (revoked_at * HOUR, revoked(by_device.clone(), &revocation)),
+                    (removed_at * HOUR, journaled.clone())
+                ]
+            ),
+            vec![RevocationState::Authorized]
+        );
+    }
 }

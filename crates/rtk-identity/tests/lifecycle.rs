@@ -989,7 +989,7 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
             f.principal.devices(),
             &device_sig,
             &Signature::from_bytes(&[0; 64]),
-            at(20),
+            at(20).into(),
             at(20)
         ),
         Err(IdentityError::SignatureInvalid)
@@ -1002,7 +1002,7 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
                 f.principal.devices(),
                 &Signature::from_bytes(&[0; 64]),
                 &recovery_sig,
-                at(20),
+                at(20).into(),
                 at(20)
             )
             .unwrap_err()
@@ -1017,7 +1017,7 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
             f.principal.devices(),
             &device_sig,
             &recovery_sig,
-            at(20),
+            at(20).into(),
             at(20),
         )
         .unwrap();

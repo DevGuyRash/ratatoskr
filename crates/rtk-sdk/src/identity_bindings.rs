@@ -685,7 +685,7 @@ impl Endpoint {
                                 &facts.device_set(ctx.now)?,
                                 device_signature,
                                 recovery_signature,
-                                requested_at,
+                                requested_at.into(),
                                 ctx.now.max(requested_at),
                             )?;
                             statement.clone()

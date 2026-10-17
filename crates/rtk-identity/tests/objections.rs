@@ -241,11 +241,11 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
                     vec![]
                 };
                 let devices: Vec<_> = (kind == 1)
-                    .then(|| (device.clone(), at(veto_at)))
+                    .then(|| (device.clone(), at(veto_at).into()))
                     .into_iter()
                     .collect();
                 let recoveries: Vec<_> = (kind == 2)
-                    .then(|| (recovery.clone(), at(veto_at)))
+                    .then(|| (recovery.clone(), at(veto_at).into()))
                     .into_iter()
                     .collect();
                 if high_risk {
@@ -454,7 +454,7 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
                 event.clone(),
                 at(now),
                 &[],
-                &[(veto.clone(), at(150))],
+                &[(veto.clone(), at(150).into())],
                 &f.devices
             )
             .unwrap(),
@@ -467,7 +467,7 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
                 event.clone(),
                 at(END + 1),
                 &[],
-                &[(veto.clone(), at(veto_at))],
+                &[(veto.clone(), at(veto_at).into())],
                 &f.devices
             )
             .unwrap(),
@@ -483,7 +483,7 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
             event,
             at(END + 1),
             &[],
-            &[(forged.clone(), at(150))],
+            &[(forged.clone(), at(150).into())],
             &f.devices
         )
         .unwrap(),

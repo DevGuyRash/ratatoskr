@@ -65,8 +65,8 @@ pub use controller::{
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
-    Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryKeyRotation, verify_custodian_key_certificate,
-    verify_principal_credential,
+    JournalPoint, Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryKeyRotation,
+    verify_custodian_key_certificate, verify_principal_credential,
 };
 pub use enrollment::{
     DEVICE_LINK_OFFER, DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentAuthentication,

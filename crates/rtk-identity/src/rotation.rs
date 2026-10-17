@@ -119,7 +119,7 @@ impl CustodianKeyRotation {
         let device_certificate =
             device_set.verify_current_device(&self.device_certificate, &current_key)?;
         let old_key = device_set
-            .device_key_at(device_id, self.old.statement.issued_at)
+            .device_key_at(device_id, self.old.statement.issued_at.into())
             .ok_or(IdentityError::NotAdmitted)?;
         let old = crate::core::verify_custodian_key_certificate_with_key(
             &self.old,
