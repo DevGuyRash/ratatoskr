@@ -119,6 +119,7 @@ impl BurnFeed {
 
     /// Feed every authority entry, in order, including non-burn entries. Publication belongs
     /// after the independent journal's durable acknowledgment; this pure function does no I/O.
+    /// Proof-less legacy entries advance as notices without deletion effects (PRD §8.5–§8.6).
     pub fn apply(
         &mut self,
         entry: &JournalEntry,
@@ -149,22 +150,27 @@ impl BurnFeed {
             return Err(Error::Invalid("authority event belongs to another scope"));
         }
         let effects = if let AuthorityEvent::Burn(notice) = event {
-            let t = tombstone.ok_or(Error::Unverifiable("burn authorization missing"))?;
-            require(
-                notice.space == self.space && t.notice()? == notice,
-                "burn notice/tombstone mismatch",
-            )?;
-            let target = t.target()?;
+            let target = MessageRef {
+                space: notice.space,
+                seq: notice.seq,
+                header_digest: notice.header_digest,
+            };
             require(
                 !self.burned.contains_key(&target),
                 "duplicate global burn event",
             )?;
-            let effects = BurnEffects::for_tombstone(t, force_mls_update)?;
+            let effects = if let Some(t) = tombstone {
+                require(t.notice()? == notice, "burn notice/tombstone mismatch")?;
+                self.latest_burn =
+                    Some(self.latest_burn.map_or(t.record().statement.time, |old| {
+                        old.max(t.record().statement.time)
+                    }));
+                Some(BurnEffects::for_tombstone(t, force_mls_update)?)
+            } else {
+                None
+            };
             self.burned.insert(target, notice);
-            self.latest_burn = Some(self.latest_burn.map_or(t.record().statement.time, |old| {
-                old.max(t.record().statement.time)
-            }));
-            Some(effects)
+            effects
         } else {
             require(tombstone.is_none(), "tombstone without burn entry")?;
             None

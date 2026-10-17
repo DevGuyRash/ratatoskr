@@ -490,6 +490,80 @@ async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofl
 }
 
 #[tokio::test]
+async fn direct_burn_replay_advances_proofless_legacy_notices_without_deleting_held_content() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19108, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "legacy proof is unavailable".into())
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(id).await.unwrap();
+    client.close().await;
+    let event = rtk_proto::AuthorityEvent::Burn(rtk_proto::BurnNotice {
+        space,
+        seq: target.seq,
+        header_digest: target.header_digest,
+        trigger_class: rtk_proto::BurnTriggerClass::Explicit,
+        authorization_ref: [94; 32],
+    });
+    let entry = rtk_proto::JournalEntry::after(
+        &rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space)),
+        Generation(1),
+        event.dedup_key().unwrap(),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    let head = rtk_proto::Signed::sign(
+        rtk_retention::feed::BurnFeedHead {
+            space,
+            journal: rtk_proto::FeedHead {
+                position: entry.position(),
+                hash: entry.hash().0,
+            },
+            through: target.seq,
+            at: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    alice
+        .endpoint
+        .apply_burn_feed(
+            space,
+            vec![rtk_sdk::BurnFeedEntry {
+                entry,
+                tombstone: None,
+                annotation: None,
+            }],
+            head.clone(),
+        )
+        .await
+        .unwrap();
+    // An empty follow-up pass at the same signed head proves that the cursor advanced.
+    alice
+        .endpoint
+        .apply_burn_feed(space, Vec::new(), head)
+        .await
+        .unwrap();
+    assert!(alice.endpoint.body(target).await.is_ok());
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+}
+
+#[tokio::test]
 async fn a_verified_burn_survives_later_withdrawal_of_the_requesters_burn_right() {
     verified_burn_after_authority_change(false).await;
 }

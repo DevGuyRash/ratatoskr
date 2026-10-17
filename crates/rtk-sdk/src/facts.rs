@@ -908,6 +908,10 @@ pub(crate) fn apply_burn_feed(
                 ctx.tx
                     .put(kind::BURN, &seq_key(target.space, target.seq), &notice)?;
             }
+        } else if let rtk_proto::AuthorityEvent::Burn(notice) =
+            rtk_codec::from_slice(item.entry.body())?
+        {
+            record_burn_notice_only(ctx, &notice)?;
         }
     }
     feed.finish_sync(head, &ctx.inner.trust.broker, ctx.now)?;
