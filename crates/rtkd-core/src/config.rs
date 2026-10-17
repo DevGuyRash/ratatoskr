@@ -177,9 +177,10 @@ impl TryFrom<RawConfig> for DaemonConfig {
             }
             settings[&key] = match value {
                 Value::Duration(duration) => serde_json::json!(duration.as_millis()),
-                Value::Count(count) | Value::Bytes(count) | Value::Bits(count) => {
+                Value::Count(count) | Value::Bytes(count) => {
                     serde_json::json!(count)
                 }
+                Value::Bits(bits) => serde_json::json!(bits),
                 Value::Rate { count, per } => {
                     serde_json::json!({"count": count, "per": per.as_millis()})
                 }
