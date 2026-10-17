@@ -546,7 +546,11 @@ fn prepare(
                     })
             })
         };
-        if (weaker && !permits("declassify")) || (plan.projection && !permits("project")) {
+        // Exporting into an existing space still needs its destination/audience-scoped
+        // grant, including when labels happen to match (§6.6, §7.9).
+        if ((!new_fork || weaker) && !permits("declassify"))
+            || (plan.projection && !permits("project"))
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         let bytes = crate::receive::message_body(ctx.tx, source, reference.seq)?
