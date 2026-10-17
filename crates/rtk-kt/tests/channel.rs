@@ -221,16 +221,12 @@ fn channel_rotation_requires_remaining_threshold_and_persists_across_reopen() {
     let path = directory.path().join("rotation.db");
     let keys = [10, 11, 12, 13].map(|seed| signer(seed, KeyClass::ReleaseSigner));
     let mut trust = trust();
-    trust.signers = ReleaseSignerSet::new(
-        keys[..3].iter().map(SigningKey::verifying_key).collect(),
-        2,
-    )
-    .unwrap();
-    let mut next = ReleaseSignerSet::new(
-        keys[1..].iter().map(SigningKey::verifying_key).collect(),
-        2,
-    )
-    .unwrap();
+    trust.signers =
+        ReleaseSignerSet::new(keys[..3].iter().map(SigningKey::verifying_key).collect(), 2)
+            .unwrap();
+    let mut next =
+        ReleaseSignerSet::new(keys[1..].iter().map(SigningKey::verifying_key).collect(), 2)
+            .unwrap();
     next.generation = 1;
     let signatures = keys[1..3]
         .iter()
@@ -282,7 +278,10 @@ fn channel_rotation_requires_remaining_threshold_and_persists_across_reopen() {
     channel.accept(&release, b"rotated release", now).unwrap();
     drop(channel);
     assert_eq!(
-        ReleaseChannel::open(&path, trust).unwrap().accepted().unwrap(),
+        ReleaseChannel::open(&path, trust)
+            .unwrap()
+            .accepted()
+            .unwrap(),
         Some(release.artifact)
     );
 }

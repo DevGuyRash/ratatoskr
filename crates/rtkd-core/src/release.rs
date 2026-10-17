@@ -11,7 +11,6 @@ use std::{net::IpAddr, path::Path, sync::Arc};
 pub struct ReleaseConfiguration {
     pub trust: rtk_kt::ReleaseTrust,
     /// Public release descriptor delivered by the signed installer, before update state exists.
-    #[serde(default)]
     pub installer_artifact: Option<rtk_kt::ReleaseArtifact>,
     pub endpoint: String,
     pub ca: Vec<Vec<u8>>,
@@ -90,6 +89,8 @@ pub async fn refresh(
                 zeroize::Zeroizing::new(Vec::new()),
             ),
             rtk_net::Limits {
+                // At least 256 KiB/s for the maximum package, plus connection overhead.
+                absolute: rtk_types::DurationMs::from_mins(5),
                 response_bytes: 64 * 1024 * 1024,
                 ..Default::default()
             },

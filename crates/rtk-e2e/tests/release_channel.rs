@@ -112,14 +112,23 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
     let state = served.clone();
     let cancel = tokio_util::sync::CancellationToken::new();
     let shutdown = cancel.clone();
+    let first_download = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let server = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! { _=shutdown.cancelled()=>break, accepted=listener.accept()=>{
-                let (stream,_)=accepted.unwrap();let tls=tls.clone();let state=state.clone();
+                let (stream,_)=accepted.unwrap();let tls=tls.clone();let state=state.clone();let first_download=first_download.clone();
                 tasks.spawn(async move {
                     let stream=tokio::time::timeout(Duration::from_secs(5),tls.accept(stream)).await.unwrap().unwrap();
-                    let service=hyper::service::service_fn(move |_:hyper::Request<hyper::body::Incoming>| { let bytes=state.lock().unwrap().clone();async move { Ok::<_,std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(bytes)))) } });
+                    let service=hyper::service::service_fn(move |_:hyper::Request<hyper::body::Incoming>| {
+                        let bytes=state.lock().unwrap().clone();
+                        let slow=first_download.swap(false,std::sync::atomic::Ordering::SeqCst);
+                        async move {
+                            // A valid package may take longer than the ordinary 10-second HTTP budget.
+                            if slow { tokio::time::sleep(Duration::from_secs(11)).await; }
+                            Ok::<_,std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(bytes))))
+                        }
+                    });
                     let _=hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream),service).await;
                 });
             }, Some(_)=tasks.join_next(),if !tasks.is_empty()=>{} }
