@@ -1022,8 +1022,8 @@ where
     J: JournalStore + Clone + 'static,
 {
     // Bound unauthenticated HPKE work before submitting it to the sequencer's pool.
-    // One relay aggregates many clients; give its address 50 ordinary link-fetch shares.
-    let rate = server.shared.rates.link_fetches;
+    // Envelope work has its own budget; disabling links must not disable other relayed reads.
+    let rate = server.shared.rates.oblivious_requests;
     if !server.shared.limiter.allow(
         "ohttp",
         &[(

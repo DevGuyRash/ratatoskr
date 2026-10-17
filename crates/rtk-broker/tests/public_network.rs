@@ -80,7 +80,8 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
     };
     assert!(error.to_string().contains("seed must match"), "{error}");
     config.operator.gateway_configs[0].key_config_digest = valid_digest;
-    config.rate.link_fetches.count = 1;
+    config.rate.link_fetches.count = 0;
+    config.rate.oblivious_requests.count = 1;
     config.rate.directory_searches.count = 1;
     config.rate.lookups.count = 0;
     let broker = rtk_broker::launch(&config, false).await.unwrap();
@@ -165,7 +166,11 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
         assert_eq!(response.status, 200);
         let plain = context.decapsulate(&response.body).unwrap();
         let inner = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(plain)).unwrap();
-        assert_eq!(inner.control().status().map(u16::from), Some(200));
+        assert_eq!(
+            inner.control().status().map(u16::from),
+            Some(200),
+            "disabling links must not disable relayed directory reads"
+        );
     }
     // Invalid ciphertext is rejected before any decapsulation is queued once the address is spent.
     assert_eq!(
