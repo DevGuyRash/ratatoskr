@@ -9,6 +9,71 @@ use rtk_sdk::SpaceKind;
 use rtk_types::DurationMs;
 use rtk_types::{HasOutcome, Outcome};
 
+/// Aggregate snapshots cannot clear a per-space burn synchronization failure (§4.6, §8.5).
+#[tokio::test]
+async fn complete_resync_waits_for_every_failed_burn_feed_to_synchronize() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 3511, PrincipalKind::Human).await;
+    let client = rtk_sdk::BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let sent = alice
+        .endpoint
+        .send_text(space, thread, "resync barrier".into())
+        .await
+        .unwrap();
+    client.wait_accepted(sent, common::WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(sent).await.unwrap();
+    client.synchronize_evidence(space).await.unwrap();
+    alice.endpoint.complete_resync().await.unwrap();
+    broker.burn_sync_page(space, Err(Outcome::PolicyInputStale));
+    client.synchronize_burns().await.unwrap();
+    // A fresh aggregate head cannot certify that this space's ordered feed was replayed.
+    alice.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .complete_resync()
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    broker.burn_sync_page(
+        space,
+        Ok(rtk_broker::burn_feed::Page {
+            query: rtk_broker::burn_feed::Query {
+                space,
+                after: 0,
+                nonce: [0; 32],
+            },
+            entries: vec![],
+            head: rtk_proto::Signed::sign(
+                rtk_retention::feed::BurnFeedHead {
+                    space,
+                    journal: rtk_proto::FeedHead {
+                        position: 0,
+                        hash: [0; 32],
+                    },
+                    through: target.seq,
+                    at: pki.now(),
+                },
+                &pki.broker,
+            )
+            .unwrap(),
+        }),
+    );
+    client.synchronize_burns().await.unwrap();
+    alice.endpoint.complete_resync().await.unwrap();
+    client.close().await;
+}
+
 /// Pre-v2 stores have authority marks but no private-hash namespace record. Rebinding a
 /// hash once must not erase the old position/time floors or permit later forks (§8.5, §19).
 #[tokio::test]

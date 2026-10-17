@@ -324,6 +324,9 @@ impl Endpoint {
     pub async fn complete_resync(&self) -> Result<()> {
         self.run(|ctx| {
             let mut state = rejoin_state(ctx.tx)?;
+            if !ctx.tx.scan::<Outcome>("burn-sync-error", &[])?.is_empty() {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
             let marks = facts::marks(ctx.tx)?;
             let since = state
                 .detected_at
