@@ -546,6 +546,37 @@ async fn verified_burn_after_authority_change(retire_sender: bool) {
         bob.endpoint.managed_policy(space).await.unwrap().generation == generation
     })
     .await;
+    // Moderation is explicitly granted; creating the space does not imply a burn right.
+    let mut rights = alice
+        .endpoint
+        .authority_view(space, alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("burn").unwrap());
+    let grant = alice
+        .endpoint
+        .publish_authority(
+            space,
+            alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(grant, WAIT).await.unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .authority_view(space, alice.principal)
+            .await
+            .unwrap()
+            .rights
+            .contains(&rtk_policy::Right::new("burn").unwrap())
+    })
+    .await;
     let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
     let mut targets = Vec::new();
     for text in [
