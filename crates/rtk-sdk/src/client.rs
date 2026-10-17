@@ -1,5 +1,5 @@
 //! The broker client (§4.9, §5): one owned driver task runs one session at a time over any
-//! [`FrameTransport`], and reconnects with bounded backoff when the session is lost.
+//! [`FrameTransport`], and reconnects with bounded, jittered backoff when the session is lost.
 //!
 //! A session starts with proof of possession: the device certifies a fresh session key over
 //! the transcript of its hello and the broker's signed challenge (which carries both capability
@@ -20,6 +20,11 @@
 //! state or a record it stored is corrupt, the client stops with [`ClientStatus::DeliveryHeld`]
 //! and the cursor still before the item. A client started again resumes from there and tries
 //! again.
+//!
+//! Between attempts to reconnect the client waits an exponentially growing delay, from 25 ms to
+//! five seconds, and jitters it: the wait is drawn from the endpoint's own randomness in the
+//! upper half of the delay, so that clients cut off together do not come back together (§10.1:
+//! retries are bounded and use exponential backoff with jitter).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -162,6 +167,7 @@ const COMMAND_CAPACITY: usize = 64;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 const SEND_WINDOW: usize = 32;
 const SESSION_LIFETIME: DurationMs = DurationMs::from_hours(1);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(25);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Execution-evidence appends awaiting the broker's acknowledgment at once, at most: past it an
@@ -614,6 +620,41 @@ impl ApplyAttempts {
     }
 }
 
+/// The delays between attempts to reconnect (§10.1: exponential backoff with jitter): the delay
+/// doubles from [`INITIAL_BACKOFF`] to [`MAX_BACKOFF`], and the wait for an attempt is a point in
+/// the upper half of it, chosen by a draw of the endpoint's randomness, so that clients cut off
+/// together do not reconnect in step.
+struct Backoff(Duration);
+
+impl Backoff {
+    fn new() -> Self {
+        Backoff(INITIAL_BACKOFF)
+    }
+
+    /// The wait for this attempt, after which the delay doubles. `draw` is uniform over `u64`: `0`
+    /// waits half the delay, the largest draw nearly all of it. Without a draw (the endpoint's
+    /// storage failed, and a retry must not wait for it) the wait is the whole delay.
+    fn wait(&mut self, draw: Option<u64>) -> Duration {
+        let delay = self.0;
+        self.0 = (delay * 2).min(MAX_BACKOFF);
+        let Some(draw) = draw else {
+            return delay;
+        };
+        let half = delay / 2;
+        // The share of the other half is draw / 2^64 of it, in whole nanoseconds below it.
+        let share = ((delay - half).as_nanos() * u128::from(draw)) >> 64;
+        half + Duration::from_nanos(u64::try_from(share).unwrap_or(u64::MAX))
+    }
+}
+
+/// A draw of the endpoint's randomness for [`Backoff::wait`], if it can be had.
+async fn jitter(endpoint: &Endpoint) -> Option<u64> {
+    endpoint
+        .run(|ctx| Ok(u64::from_be_bytes(ctx.random())))
+        .await
+        .ok()
+}
+
 async fn drive<C: Connector>(
     endpoint: Endpoint,
     mut connector: C,
@@ -623,7 +664,7 @@ async fn drive<C: Connector>(
     native: bool,
 ) {
     let explicit_cursor_reads = !sending;
-    let mut backoff = Duration::from_millis(25);
+    let mut backoff = Backoff::new();
     let mut attempts = ApplyAttempts::default();
     loop {
         if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
@@ -676,7 +717,7 @@ async fn drive<C: Connector>(
                 }
             }
         }
-        let wait = tokio::time::sleep(backoff);
+        let wait = tokio::time::sleep(backoff.wait(jitter(&endpoint).await));
         tokio::pin!(wait);
         loop {
             tokio::select! {
@@ -697,7 +738,6 @@ async fn drive<C: Connector>(
                 },
             }
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -1408,5 +1448,56 @@ impl Endpoint {
             )
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wait for every attempt lies in the upper half of its exponential delay, whatever the
+    /// draw; the extreme draws reach the ends of that half, and the cap holds. A fixed schedule
+    /// ignores the draw and waits the whole delay.
+    #[test]
+    fn a_draw_picks_a_wait_in_the_upper_half_of_the_exponential_delay() {
+        let (mut low, mut middle, mut high, mut fixed) = (
+            Backoff::new(),
+            Backoff::new(),
+            Backoff::new(),
+            Backoff::new(),
+        );
+        let mut delay = INITIAL_BACKOFF;
+        for step in 0..12 {
+            let waits = [
+                low.wait(Some(0)),
+                middle.wait(Some(1 << 63)),
+                high.wait(Some(u64::MAX)),
+                fixed.wait(None),
+            ];
+            // Half the delay, three quarters of it, the last nanosecond short of all of it.
+            assert_eq!(waits[0], delay / 2, "step {step}");
+            assert_eq!(waits[1], delay / 2 + delay / 4, "step {step}");
+            assert_eq!(waits[2], delay - Duration::from_nanos(1), "step {step}");
+            assert_eq!(waits[3], delay, "step {step}");
+            delay = (delay * 2).min(MAX_BACKOFF);
+        }
+        // The cap is reached and kept: no wait is longer, and the delay stops doubling.
+        assert_eq!(delay, MAX_BACKOFF);
+        assert_eq!(low.wait(Some(0)), MAX_BACKOFF / 2);
+        assert!(high.wait(Some(u64::MAX)) < MAX_BACKOFF);
+        assert_eq!(fixed.wait(None), MAX_BACKOFF);
+    }
+
+    /// Draws spread the waits: distinct draws give distinct waits, in the order of the draws.
+    #[test]
+    fn distinct_draws_give_distinct_waits_in_order() {
+        let waits: Vec<Duration> = [0, 1 << 40, 1 << 50, 1 << 62, 1 << 63, u64::MAX]
+            .into_iter()
+            .map(|draw| {
+                let mut backoff = Backoff(Duration::from_millis(800));
+                backoff.wait(Some(draw))
+            })
+            .collect();
+        assert!(waits.windows(2).all(|pair| pair[0] < pair[1]), "{waits:?}");
     }
 }

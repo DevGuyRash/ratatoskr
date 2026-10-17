@@ -52,11 +52,11 @@ async fn items_after(broker: &common::SqliteBroker, space: SpaceId, after: Seq) 
 
 /// Wait until the live session of `client` has met the failure injected into its endpoint and
 /// ended. The wait only bounds when the failure is lifted, nothing after it depends on having
-/// seen the session end, and it stays well short of the client's last attempt (more than three
-/// seconds of backoff in), after which the client would hold.
+/// seen the session end, and it stays well short of the client's last attempt (at least a second
+/// and a half of jittered backoff in), after which the client would hold.
 async fn session_ended(client: &BrokerClient) {
     let _ = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(1),
         client
             .status()
             .wait_for(|status| !matches!(status, ClientStatus::Connected { .. })),
