@@ -893,9 +893,9 @@ impl EffectRunner {
     ) -> Result<EffectOutcome> {
         // The runner composes a generic adapter's crypto/storage futures. Keep that large
         // state off each caller's poll stack instead of requiring a larger runtime stack.
-        let result = Box::pin(self.execute(client, space, request, system)).await?;
-        self.endpoint.maintain_disclosure_details().await?;
-        Ok(result)
+        // Retention has its own explicit/daemon owner. Cleanup failure after an acknowledged
+        // external call must not replace that effect's durable outcome with an unrelated error.
+        Box::pin(self.execute(client, space, request, system)).await
     }
 
     async fn execute<S: ExternalSystem>(

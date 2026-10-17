@@ -457,7 +457,20 @@ async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_struct
         "ledger.retention.after_rewrap",
         rtk_env::failpoints::Action::Error,
     );
-    assert!(runner.run(&b, space, request, &system).await.is_err());
+    assert!(matches!(
+        runner.run(&b, space, request, &system).await.unwrap(),
+        rtk_sdk::EffectOutcome::Done { .. }
+    ));
+    assert!(bob.endpoint.maintain_disclosure_details().await.is_err());
+    assert!(matches!(
+        runner.run(&b, space, request, &system).await.unwrap(),
+        rtk_sdk::EffectOutcome::Done { .. }
+    ));
+    assert_eq!(
+        fake.counts().requests,
+        1,
+        "cleanup failure must neither hide durable success nor repeat the external call"
+    );
     let id = capture
         .lock()
         .unwrap()
@@ -493,6 +506,17 @@ async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_struct
     clock.set(Timestamp::from_millis(
         (cohort + 1) * DurationMs::from_days(1).as_millis(),
     ));
+    rtk_env::failpoints::set(
+        "ledger.retention.before_destroy",
+        rtk_env::failpoints::Action::Error,
+    );
+    assert!(bob.endpoint.maintain_disclosure_details().await.is_err());
+    assert!(
+        bob.keystore.agreement_key(&cohort_name).unwrap().is_some(),
+        "the destruction marker commits before the cohort key is removed"
+    );
+    rtk_env::failpoints::remove("ledger.retention.before_destroy");
+    bob.reopen(&pki).await;
     assert!(matches!(
         bob.endpoint.disclosure_detail(space, id).await.unwrap(),
         rtk_labels::ledger::DetailView::Reduced
