@@ -89,6 +89,17 @@ async fn up_and_space_metadata_survive_an_endpoint_process_kill() {
     let first = completed(response);
     assert_eq!(first.classes.custodian, CustodianClass::Sc3);
     assert_eq!(first.solo.label, ConfidentialityLabel::Sealed);
+    let before = completed(
+        daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest {
+                space: first.solo.space,
+            })
+            .await,
+    )
+    .history
+    .decode()
+    .unwrap();
+    assert!(before.current().is_some());
     let parent = daemon.process.as_ref().unwrap().child.id();
     #[cfg(target_os = "linux")]
     {
@@ -133,7 +144,30 @@ async fn up_and_space_metadata_survive_an_endpoint_process_kill() {
             })
             .await,
     );
-    assert_eq!(space, first.solo);
+    // Label text includes live declaration ages and asynchronously sequenced history. The
+    // persisted metadata is stable, and earlier history records remain an exact prefix.
+    let mut stable = space.clone();
+    stable.label_text.clear();
+    let mut expected = first.solo.clone();
+    expected.label_text.clear();
+    assert_eq!(stable, expected);
+    assert!(
+        space
+            .label_text
+            .contains("Members declare that content in this space reaches:")
+    );
+    let after = completed(
+        daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest {
+                space: first.solo.space,
+            })
+            .await,
+    )
+    .history
+    .decode()
+    .unwrap();
+    assert!(after.ranges().starts_with(before.ranges()));
+    assert_eq!(after.exposures(), before.exposures());
     let (status, value) = daemon.cli(&["up"], None).await;
     assert!(status.success());
     let next = completed(serde_json::from_value::<Response<UpResult>>(value).unwrap());

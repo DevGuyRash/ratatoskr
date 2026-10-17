@@ -545,6 +545,10 @@ impl EndpointRuntime {
                 "embedded broker exited",
             ));
         }
+        self.endpoint
+            .record_member_embedded_sequencer(true)
+            .await
+            .map_err(domain)?;
         self.prepare_broker_spaces(&session.client).await?;
         session.client.flush();
         *slot = Some(session);
@@ -590,6 +594,10 @@ impl EndpointRuntime {
             .connected(std::time::Duration::from_secs(15))
             .await
             .map_err(|error| assembly(error, "remote broker session"))?;
+        self.endpoint
+            .record_member_embedded_sequencer(false)
+            .await
+            .map_err(domain)?;
         self.prepare_broker_spaces(&client).await?;
         if let Some(display_name) = load_display_name(&self.state_dir)? {
             client
