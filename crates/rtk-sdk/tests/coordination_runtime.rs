@@ -1951,3 +1951,145 @@ async fn uncertain_workflow_effects_hold_compensation_until_journaled_reconcilia
     assert!(!graph.ready(next));
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completed_result_cannot_finish_a_workflow_with_unresolved_e3_attempts() {
+    use rtk_delivery::{
+        CoordinationCommand as C, CoordinationView, WorkflowStep, WorkflowStepState,
+    };
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 1895, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let capability = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            [rtk_policy::Right::new(common::NOTIFY_E3).unwrap()].into(),
+            DurationMs::from_mins(5),
+        )
+        .await
+        .unwrap();
+    let (id, request) = member
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: common::NOTIFY_E3.into(),
+            args: vec![],
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_mins(5)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let next = submit(&member, &client, space, None).await;
+    let undo = submit(&member, &client, space, None).await;
+    let workflow = rtk_types::RequestId::from_bytes([95; 16]);
+    apply_coordination(
+        &member,
+        &client,
+        space,
+        C::CreateWorkflow {
+            workflow,
+            steps: vec![
+                WorkflowStep {
+                    request,
+                    effect_class: rtk_types::EffectClass::E3,
+                    compensation: Some(undo),
+                    dependencies: Default::default(),
+                },
+                WorkflowStep {
+                    request: next,
+                    effect_class: rtk_types::EffectClass::E1,
+                    compensation: None,
+                    dependencies: [request].into(),
+                },
+                WorkflowStep {
+                    request: undo,
+                    effect_class: rtk_types::EffectClass::E1,
+                    compensation: None,
+                    dependencies: [request].into(),
+                },
+            ],
+        },
+    )
+    .await;
+    let runner = rtk_sdk::EffectRunner::new(member.endpoint.clone());
+    runner
+        .claim(&client, space, request, Generation(1))
+        .await
+        .unwrap();
+    apply_coordination(
+        &member,
+        &client,
+        space,
+        C::BeginStep {
+            workflow,
+            request,
+            generation: Generation(1),
+            resume: false,
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        runner
+            .run(&client, space, request, &AmbiguousWorkflowEffect)
+            .await
+            .unwrap(),
+        rtk_sdk::EffectOutcome::OutcomeUnknown { .. }
+    ));
+    let id = member
+        .endpoint
+        .send_result(
+            space,
+            thread,
+            request,
+            rtk_proto::ResultStatus::Completed,
+            vec![],
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .coordinate(
+                space,
+                C::FinishStep {
+                    workflow,
+                    request,
+                    generation: Generation(1),
+                    outcome: None
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    let CoordinationView::Workflow(graph) =
+        member.endpoint.coordination(space, workflow).await.unwrap()
+    else {
+        panic!("workflow");
+    };
+    assert_eq!(graph.state(request), Some(WorkflowStepState::Executing));
+    assert_eq!(graph.state(next), Some(WorkflowStepState::Pending));
+    client.close().await;
+}

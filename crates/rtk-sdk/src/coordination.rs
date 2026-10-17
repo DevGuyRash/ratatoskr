@@ -232,6 +232,12 @@ pub(crate) fn apply(
         } => {
             let claim = claimed(ctx, space, request, device, generation, at)?;
             let held = crate::request::require(ctx.tx, space, request)?;
+            if matches!(held.result, Some((ResultStatus::Completed, _)))
+                && held.header.statement.effect_class == Some(rtk_types::EffectClass::E3)
+                && !crate::effect::unresolved_attempts(ctx, space, request)?.is_empty()
+            {
+                return Err(Outcome::OutcomeUnknown { reason: None }.into());
+            }
             let actual = match held.result {
                 Some((ResultStatus::Completed, _)) => None,
                 Some((ResultStatus::Failed(outcome), _)) => Some(outcome),
