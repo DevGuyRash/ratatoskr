@@ -19,6 +19,11 @@
 //! restored endpoint that cannot read its own facts does not conclude that it was revoked.
 //! Nothing here is told to a sender.
 //!
+//! The bound covers the client's own steps as well: a queued message that cannot be prepared, the
+//! spaces that cannot be read to open a session, a resume that fails, and the receipts and
+//! denials that cannot be read to be reported each hold the client after the bound, with nothing
+//! lost and the hold named; a connection that fails is no fault of the endpoint and holds nothing.
+//!
 //! Failpoints are process-wide, so the tests in this binary take one lock.
 
 mod common;
@@ -29,8 +34,8 @@ use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
     Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, Erasure,
-    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, SpaceKind,
-    SpaceState, StartupState,
+    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation,
+    SessionStep, SpaceKind, SpaceState, StartupState,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
@@ -520,9 +525,9 @@ impl<C: Connector> Connector for Counted<C> {
     }
 }
 
-/// The status of `client` once it holds an item (a delivery it cannot apply, or a queued message
-/// it cannot prepare), and the proof that its driver ended: it let go of its connector, the other
-/// holder of `sessions`.
+/// The status of `client` once it holds (a delivery it cannot apply, a queued message it cannot
+/// prepare, or a step of its session it cannot take), and the proof that its driver ended: it let
+/// go of its connector, the other holder of `sessions`.
 async fn held(client: &BrokerClient, sessions: &Arc<AtomicUsize>) -> ClientStatus {
     let mut status = client.status();
     let held = match tokio::time::timeout(
@@ -530,7 +535,9 @@ async fn held(client: &BrokerClient, sessions: &Arc<AtomicUsize>) -> ClientStatu
         status.wait_for(|status| {
             matches!(
                 status,
-                ClientStatus::DeliveryHeld { .. } | ClientStatus::SendHeld { .. }
+                ClientStatus::DeliveryHeld { .. }
+                    | ClientStatus::SendHeld { .. }
+                    | ClientStatus::SessionHeld { .. }
             )
         }),
     )
@@ -1226,6 +1233,280 @@ async fn a_message_that_cannot_be_put_in_a_frame_holds_the_client_after_the_boun
     b.wait_accepted(id, WAIT).await.unwrap();
     assert_eq!(denials_queued(&bob), 0);
     a.close().await;
+    b.close().await;
+}
+
+/// The records of one kind that a member's database holds.
+fn queued(member: &Member, kind: &str) -> i64 {
+    let database = rusqlite::Connection::open(&member.db).unwrap();
+    database.busy_timeout(Duration::from_secs(5)).unwrap();
+    database
+        .query_row(
+            "SELECT COUNT(*) FROM sdk_records WHERE kind=?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// A failpoint that stays set until it is dropped, so that a test that fails does not leave it set
+/// for the tests after it.
+struct Armed(&'static str);
+impl Armed {
+    fn new(name: &'static str) -> Self {
+        failpoints::set(name, Action::Error);
+        Self(name)
+    }
+}
+impl Drop for Armed {
+    fn drop(&mut self) {
+        failpoints::remove(self.0);
+    }
+}
+
+/// What an endpoint owes the broker, its receipts and the typed denials of what it refused, is
+/// reported by its client and cleared once sent. When the endpoint keeps failing to read it the
+/// client does not try for ever (§10.1: retries are bounded): after the bound it holds and names
+/// the step, and everything owed stays queued and durable. A client started again reports it: the
+/// broker has the receipts and the sender learns of the denial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reports_that_keep_failing_to_be_read_hold_the_client_after_the_bound() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(161).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut sent = Vec::new();
+    for text in ["refused", "received"] {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        sent.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    // Bob's endpoint takes both in, the first with its ciphertext corrupted on the way: it owes
+    // the broker receipts, and the sender a denial.
+    let mut items = items_after(&broker, space, cursor).await;
+    let middle = items[0].mls.len() / 2;
+    items[0].mls[middle] ^= 0x01;
+    let mut denial = None;
+    for item in items {
+        for report in bob.endpoint.process_delivery(item).await.unwrap() {
+            denial = denial.or(report.denial);
+        }
+    }
+    let denial = denial.expect("the first message is refused");
+    let owed = queued(&bob, "receipt-out");
+    assert!(owed > 0);
+    assert_eq!(queued(&bob, "denial-out"), 1);
+    let received = broker.receipts();
+
+    // The receipts can no longer be read from the database, and the denial is read with them.
+    let damage = Damage::new(&bob, "receipt-out", None, 0i64);
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let b = BrokerClient::start(
+        bob.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    assert_eq!(
+        held(&b, &sessions).await,
+        ClientStatus::SessionHeld {
+            step: SessionStep::Reports,
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize,
+        "one session for each attempt, and no more"
+    );
+    // Nothing was reported, and nothing owed was dropped.
+    assert_eq!(queued(&bob, "receipt-out"), owed);
+    assert_eq!(queued(&bob, "denial-out"), 1);
+    assert_eq!(alice.endpoint.denial(sent[0]).await.unwrap(), None);
+
+    damage.lift();
+    let c = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(sent[0]).await.unwrap() == Some(denial.outcome.clone())
+    })
+    .await;
+    common::eventually(&bob.endpoint, || async {
+        queued(&bob, "receipt-out") == 0 && queued(&bob, "denial-out") == 0
+    })
+    .await;
+    assert!(broker.receipts() >= received + owed as u64);
+    assert_eq!(alice.endpoint.denial(sent[1]).await.unwrap(), None);
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}
+
+/// The same bound holds on the first step of a session, which reads the spaces the endpoint
+/// holds: an endpoint that keeps failing to read them does not reconnect for ever. The client
+/// holds after the bound and names the step, what is queued stays queued, and a client started
+/// again sends it once the spaces read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spaces_that_keep_failing_to_be_read_hold_the_client_after_the_bound() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(171).await;
+    a.close().await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "sent when the space reads".into())
+        .await
+        .unwrap();
+
+    // The record of the space can no longer be read from the database.
+    let damage = Damage::unreadable(&alice, "space", space.as_bytes().to_vec());
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let a = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    assert_eq!(
+        held(&a, &sessions).await,
+        ClientStatus::SessionHeld {
+            step: SessionStep::Start,
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize,
+        "one session for each attempt, and no more"
+    );
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    damage.lift();
+    let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    b.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(denials_queued(&bob), 0);
+    a.close().await;
+    b.close().await;
+}
+
+/// The same bound holds on resuming the spaces from their cursors. A resume that keeps failing
+/// does not end session after session for ever: the client holds after the bound and names the
+/// step, the cursor stays where it was, what is queued stays queued, and a client started again
+/// resumes, takes in what the broker has for it and sends what it queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_that_keeps_failing_holds_the_client_after_the_bound() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(181).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "for Bob when he resumes".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    // Alice's client would meet the failure as well.
+    a.close().await;
+    let queued_id = bob
+        .endpoint
+        .send_text(space, thread, "queued while held".into())
+        .await
+        .unwrap();
+
+    let failure = Armed::new("client.resume");
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let b = BrokerClient::start(
+        bob.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    assert_eq!(
+        held(&b, &sessions).await,
+        ClientStatus::SessionHeld {
+            step: SessionStep::Resume,
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize,
+        "one session for each attempt, and no more"
+    );
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert_eq!(
+        bob.endpoint.outbox_status(queued_id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    drop(failure);
+    let c = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    c.wait_accepted(queued_id, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+    assert_eq!(text_of(&bob, message).await, "for Bob when he resumes");
+    b.close().await;
+    c.close().await;
+}
+
+/// Opens connections that are dead on arrival, `dead` of them, and then the inner connector's.
+struct DeadFirst<C> {
+    inner: C,
+    dead: usize,
+}
+impl<C: Connector<Transport = rtk_proto::MemoryTransport>> Connector for DeadFirst<C> {
+    type Transport = rtk_proto::MemoryTransport;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(rtk_proto::MemoryTransport, Option<[u8; 32]>)> {
+        if self.dead == 0 {
+            return self.inner.connect().await;
+        }
+        self.dead -= 1;
+        let (client, _server) = rtk_proto::MemoryTransport::pair(8, rtk_proto::MAX_FRAME_LEN);
+        Ok((client, None))
+    }
+}
+
+/// A connection that fails is no fault of the endpoint: the bound on a session's steps does not
+/// count it however often it fails, and the client connects once the broker is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_that_keep_failing_do_not_hold_the_client() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair { broker, bob, a, .. } = pair(191).await;
+    a.close().await;
+    // The bound is passed, and the client still goes on.
+    let b = BrokerClient::start(
+        bob.endpoint.clone(),
+        DeadFirst {
+            inner: broker.connector(),
+            dead: MAX_APPLY_ATTEMPTS as usize + 1,
+        },
+    );
+    b.connected(Duration::from_secs(60)).await.unwrap();
     b.close().await;
 }
 

@@ -27,6 +27,15 @@
 //! [`ClientStatus::SendHeld`]. The message stays queued and durable, so a client started again
 //! prepares and sends it.
 //!
+//! The steps of a session that only this endpoint's own storage or runtime can fail are bounded
+//! in the same way: opening the session (reading the identity and the spaces), resuming the
+//! spaces from their cursors, and reporting the receipts and typed denials queued for the broker.
+//! A fault in one ends the session, until the bound on failures of that step is spent (a step
+//! that works again starts its count over) or the fault is one no retry mends; then the client
+//! stops with [`ClientStatus::SessionHeld`]. Nothing is lost: the queued reports, the queued
+//! messages and the cursors are as they were, and a client started again takes the step again.
+//! A connection that fails is not counted: the client keeps reconnecting, with the backoff below.
+//!
 //! Between attempts to reconnect the client waits an exponentially growing delay, from 25 ms to
 //! five seconds, and jitters it: the wait is drawn from the endpoint's own randomness in the
 //! upper half of the delay, so that clients cut off together do not come back together (§10.1:
@@ -153,8 +162,33 @@ pub enum ClientStatus {
         /// The typed outcome of the last failure.
         outcome: Outcome,
     },
+    /// The endpoint's own storage or runtime failed a step of the session in
+    /// [`MAX_APPLY_ATTEMPTS`] sessions, or found a record the step needs corrupt, and the client
+    /// stopped reconnecting. Nothing is lost, denied or failed: the receipts and denials queued
+    /// for the broker, the queued messages and the cursors are as they were. A client started
+    /// again takes the step again.
+    SessionHeld {
+        /// The step that could not be taken.
+        step: SessionStep,
+        /// The typed outcome of the last failure.
+        outcome: Outcome,
+    },
     /// Closed by its owner.
     Closed,
+}
+
+/// A step of a session that this endpoint's own storage or runtime can fail. The failures of each
+/// step are counted on their own, against the bound of [`MAX_APPLY_ATTEMPTS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SessionStep {
+    /// Opening the session: reading the identity and the spaces the handshake and the resume
+    /// are made from.
+    Start,
+    /// Resuming the spaces: reading their cursors.
+    Resume,
+    /// Reporting the receipts and typed denials queued for the broker, and clearing them once
+    /// they are sent.
+    Reports,
 }
 
 enum Command {
@@ -198,14 +232,16 @@ const EVIDENCE_WINDOW: usize = 64;
 /// retry recognize it (§19).
 const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
 /// N of §10.1 ("poison-message quarantine applies after N failed handling attempts") for this
-/// endpoint's own handling of one item: applying a sequenced item at the cursor, or preparing a
-/// queued message for sending. After this many failed attempts, a session apart with the
-/// reconnect backoff between them, the client stops retrying and holds (spec 09 §3.2–3.3, "not
-/// retried further"). The PRD gives N no value (spec 09 §5: an operational default). Its poison
-/// rule is carried out for agent handling and egress by `rtk-delivery`; neither handling is
-/// either, and nothing is skipped or failed: the cursor stays before the item, so a mandatory
-/// control that cannot be applied is not passed over, and the message stays queued, so a send
-/// that cannot be prepared is neither lost nor refused.
+/// endpoint's own handling of one item: applying a sequenced item at the cursor, preparing a
+/// queued message for sending, or taking a step of the session. After this many failed attempts,
+/// a session apart with the reconnect backoff between them, the client stops retrying and holds
+/// (spec 09 §3.2–3.3, "not retried further"). The PRD gives N no value (spec 09 §5: an
+/// operational default). Its poison rule is carried out for agent handling and egress by
+/// `rtk-delivery`; neither handling is either, and nothing is skipped or failed: the cursor stays
+/// before the item, so a mandatory control that cannot be applied is not passed over, the message
+/// stays queued, so a send that cannot be prepared is neither lost nor refused, and the reports
+/// stay queued, so a receipt or denial that cannot be sent is sent when the client is started
+/// again.
 pub const MAX_APPLY_ATTEMPTS: u32 = 8;
 
 impl BrokerClient {
@@ -616,6 +652,11 @@ enum SessionEnd {
         entry: Option<OutboxId>,
         outcome: Outcome,
     },
+    /// A step of the session cannot be taken; the client stops with everything it holds as it was.
+    StepHeld {
+        step: SessionStep,
+        outcome: Outcome,
+    },
 }
 
 /// Failed attempts to apply sequenced items, kept across sessions: the bound on the automatic
@@ -681,6 +722,56 @@ impl SendAttempts {
     }
 }
 
+/// Failed steps of sessions, kept across sessions: the bound on the automatic recovery from a
+/// failed step, which is to end the session and take the step again after the reconnect backoff.
+#[derive(Default)]
+struct StepAttempts {
+    failed: BTreeMap<SessionStep, u32>,
+    /// The step the session is in, from when it starts until it completes.
+    current: Option<SessionStep>,
+}
+
+impl StepAttempts {
+    /// Take `step`. Its failures so far no longer count once it completes. One that fails ends the
+    /// session with `current` still naming it, for [`StepAttempts::ended`] to charge.
+    async fn take<T>(
+        &mut self,
+        step: SessionStep,
+        run: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.current = Some(step);
+        let done = run.await?;
+        self.current = None;
+        self.failed.remove(&step);
+        Ok(done)
+    }
+
+    /// A session ended on `error`. When it met it in a step, and it is a fault of this endpoint's
+    /// own storage or runtime, the step is charged for it: until the bound is spent the session
+    /// is lost and the next one takes the step again, then the client holds. A failure of the
+    /// connection or of the broker is not counted, nor is one outside every step.
+    fn ended(&mut self, error: SdkError) -> SessionEnd {
+        let outcome = error.outcome();
+        let Some(step) = self.current.take().filter(|_| local_fault(&error)) else {
+            return SessionEnd::Lost(Some(outcome));
+        };
+        let attempts = count(&mut self.failed, step);
+        if !spent(attempts, &error) {
+            tracing::warn!(target: "rtk_sdk", ?step, %outcome, attempts, "a step of the session failed; ending the session to take it again");
+            return SessionEnd::Lost(Some(outcome));
+        }
+        tracing::error!(target: "rtk_sdk", ?step, %outcome, attempts, "a step of the session cannot be taken; holding the client");
+        SessionEnd::StepHeld { step, outcome }
+    }
+}
+
+/// Whether `error` is a fault of this endpoint's own storage or runtime, as against a fault of
+/// the item it handles ([`receive::item_error`]), and of the connection, which fails with the
+/// network and the broker, not with this endpoint, and which the client answers by reconnecting.
+fn local_fault(error: &SdkError) -> bool {
+    !receive::item_error(error) && !matches!(error, SdkError::Transport(_) | SdkError::Net(_))
+}
+
 /// Count a failed attempt at `key`, and return how many there have been.
 fn count<K: Ord>(counts: &mut BTreeMap<K, u32>, key: K) -> u32 {
     let attempts = counts.entry(key).or_default();
@@ -741,6 +832,7 @@ async fn drive<C: Connector>(
     let mut backoff = Backoff::new();
     let mut attempts = ApplyAttempts::default();
     let mut sends = SendAttempts::default();
+    let mut steps = StepAttempts::default();
     loop {
         if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
             status.send_replace(ClientStatus::Connecting);
@@ -759,12 +851,13 @@ async fn drive<C: Connector>(
                         native,
                         attempts: &mut attempts,
                         sends: &mut sends,
+                        steps: &mut steps,
                     },
                 )
                 .await;
                 match end {
                     Ok(end) => end,
-                    Err(error) => SessionEnd::Lost(Some(error.outcome())),
+                    Err(error) => steps.ended(error),
                 }
             }
             Err(error) => SessionEnd::Lost(Some(error.outcome())),
@@ -796,6 +889,10 @@ async fn drive<C: Connector>(
                     entry,
                     outcome,
                 });
+                return;
+            }
+            SessionEnd::StepHeld { step, outcome } => {
+                status.send_replace(ClientStatus::SessionHeld { step, outcome });
                 return;
             }
             SessionEnd::Lost(outcome) => {
@@ -961,13 +1058,14 @@ struct Inflight {
     read_next: BTreeMap<SpaceId, Seq>,
 }
 
-/// How a session runs, and the counts of failed attempts to apply items and to prepare queued
-/// messages that the driver keeps from one session to the next.
+/// How a session runs, and the counts of failed attempts to apply items, to prepare queued
+/// messages and to take the steps of a session that the driver keeps from one session to the next.
 struct SessionMode<'a> {
     explicit_cursor_reads: bool,
     native: bool,
     attempts: &'a mut ApplyAttempts,
     sends: &'a mut SendAttempts,
+    steps: &'a mut StepAttempts,
 }
 
 async fn run_session<T: FrameTransport>(
@@ -984,9 +1082,14 @@ async fn run_session<T: FrameTransport>(
         native,
         attempts,
         sends,
+        steps,
     } = mode;
-    let initial_spaces = endpoint.spaces().await?.into_iter().collect();
-    let mut session = handshake(endpoint, transport, exporter).await?;
+    let (initial_spaces, mut session) = steps
+        .take(SessionStep::Start, async {
+            let spaces: BTreeSet<SpaceId> = endpoint.spaces().await?.into_iter().collect();
+            Ok((spaces, handshake(endpoint, transport, exporter).await?))
+        })
+        .await?;
     let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
     if !regressed {
         status.send_replace(ClientStatus::Connected {
@@ -1000,7 +1103,12 @@ async fn run_session<T: FrameTransport>(
     };
     // Resume every space from its cursor.
     if *sending {
-        resume(endpoint, &mut session, &mut inflight, native).await?;
+        steps
+            .take(
+                SessionStep::Resume,
+                resume(endpoint, &mut session, &mut inflight, native),
+            )
+            .await?;
     }
     let mut changes = endpoint.changes();
     let mut retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
@@ -1032,7 +1140,9 @@ async fn run_session<T: FrameTransport>(
             fail_evidence(&mut inflight);
             return Ok(end);
         }
-        flush_receipts(endpoint, &mut session).await?;
+        steps
+            .take(SessionStep::Reports, flush_receipts(endpoint, &mut session))
+            .await?;
         tokio::select! {
             frame = session.transport.recv() => {
                 let frame = match frame {
@@ -1057,7 +1167,12 @@ async fn run_session<T: FrameTransport>(
                 }
                 Some(Command::Flush) => {
                     *sending = true;
-                    resume(endpoint, &mut session, &mut inflight, native).await?;
+                    steps
+                        .take(
+                            SessionStep::Resume,
+                            resume(endpoint, &mut session, &mut inflight, native),
+                        )
+                        .await?;
                 }
                 Some(Command::Control { mut frame, reply }) => {
                     inflight.control.retain(|_, waiting| !waiting.is_closed());
@@ -1106,7 +1221,12 @@ async fn run_session<T: FrameTransport>(
             _ = changes.changed() => {
                 // Spaces joined since the session started are resumed from their cursors.
                 if *sending {
-                    resume(endpoint, &mut session, &mut inflight, native).await?;
+                    steps
+                        .take(
+                            SessionStep::Resume,
+                            resume(endpoint, &mut session, &mut inflight, native),
+                        )
+                        .await?;
                 }
             }
             _ = &mut retry_timer => {
@@ -1134,6 +1254,7 @@ async fn resume<T: FrameTransport>(
     let initial_spaces = inflight.initial_spaces.clone();
     let cursors = endpoint
         .run(move |ctx| {
+            rtk_env::failpoint!("client.resume")?;
             let mut cursors = Vec::new();
             let principal = ctx.principal()?;
             for record in space::all(ctx.tx)? {
@@ -1650,6 +1771,105 @@ mod tests {
         assert!(matches!(
             SendAttempts::default().failed(blame(3), corrupt).unwrap(),
             Some(SessionEnd::SendHeld { .. })
+        ));
+    }
+
+    /// Take `step`, which fails with `error`, and end the session on it.
+    async fn failing(steps: &mut StepAttempts, step: SessionStep, error: SdkError) -> SessionEnd {
+        let failed = steps
+            .take(step, async { Err::<(), _>(error) })
+            .await
+            .unwrap_err();
+        steps.ended(failed)
+    }
+
+    /// Take `step`, which works.
+    async fn working(steps: &mut StepAttempts, step: SessionStep) {
+        steps.take(step, async { Ok(()) }).await.unwrap();
+    }
+
+    /// The bound on failed steps is per step: failures of one accumulate across sessions until it
+    /// works again (which starts its count over, and no other step's), a failure of the
+    /// connection or of the broker, or one outside every step, is not counted, and a fault no
+    /// retry mends spends the bound at once.
+    #[tokio::test]
+    async fn failed_steps_are_counted_for_each_step_until_it_completes() {
+        let storage = || SdkError::Store(rtk_store::StoreError::Backend("medium".into()));
+        let lost = |end: SessionEnd| matches!(end, SessionEnd::Lost(Some(Outcome::Failed)));
+        let mut steps = StepAttempts::default();
+        // One step fails in session after session; steps that work in between do not mend it.
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(lost(
+                failing(&mut steps, SessionStep::Resume, storage()).await
+            ));
+            working(&mut steps, SessionStep::Start).await;
+            working(&mut steps, SessionStep::Reports).await;
+        }
+        match failing(&mut steps, SessionStep::Resume, storage()).await {
+            SessionEnd::StepHeld { step, outcome } => {
+                assert_eq!(step, SessionStep::Resume);
+                assert_eq!(outcome, Outcome::Failed);
+            }
+            _ => panic!("the bound is spent"),
+        }
+        // A step that works again starts its own count over, and only its own.
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(lost(
+                failing(&mut steps, SessionStep::Reports, storage()).await
+            ));
+        }
+        working(&mut steps, SessionStep::Resume).await;
+        assert!(matches!(
+            failing(&mut steps, SessionStep::Reports, storage()).await,
+            SessionEnd::StepHeld {
+                step: SessionStep::Reports,
+                ..
+            }
+        ));
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(lost(
+                failing(&mut steps, SessionStep::Resume, storage()).await
+            ));
+        }
+        // A lost connection, a refusal by the broker, an endpoint not yet admitted, and a fault
+        // outside every step are not the endpoint's storage failing a step: never counted.
+        let mut steps = StepAttempts::default();
+        for _ in 0..3 * MAX_APPLY_ATTEMPTS {
+            let faults = [
+                SdkError::Transport(rtk_proto::TransportError::Closed),
+                SdkError::Outcome(Outcome::NotAdmitted),
+                SdkError::Outcome(Outcome::TimedOut),
+            ];
+            for fault in faults {
+                let outcome = fault.outcome();
+                assert!(matches!(
+                    failing(&mut steps, SessionStep::Start, fault).await,
+                    SessionEnd::Lost(Some(got)) if got == outcome
+                ));
+            }
+            // The step it was in does not stay charged for what happens after it.
+            assert!(lost(steps.ended(storage())));
+        }
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            assert!(lost(
+                failing(&mut steps, SessionStep::Start, storage()).await
+            ));
+        }
+        assert!(matches!(
+            failing(&mut steps, SessionStep::Start, storage()).await,
+            SessionEnd::StepHeld {
+                step: SessionStep::Start,
+                ..
+            }
+        ));
+        // Corrupt state does not mend: the first failure holds.
+        let corrupt = SdkError::Store(rtk_store::StoreError::Invalid("does not decode".into()));
+        assert!(matches!(
+            failing(&mut StepAttempts::default(), SessionStep::Reports, corrupt).await,
+            SessionEnd::StepHeld {
+                step: SessionStep::Reports,
+                ..
+            }
         ));
     }
 

@@ -157,6 +157,7 @@ pub use ceremony::{
 };
 pub use client::{
     BrokerClient, ClientStatus, Connector, MAX_APPLY_ATTEMPTS, SESSION_BATCH_OP, SessionBatch,
+    SessionStep,
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
