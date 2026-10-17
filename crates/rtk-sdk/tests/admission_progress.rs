@@ -101,7 +101,7 @@ async fn unauthorized_carrier(erin_known: bool) {
             thread,
             rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                 name: "rtk-sdk.admission".into(),
-                body: rtk_codec::to_vec(&forged).unwrap(),
+                body: rtk_codec::to_vec(&(rtk_codec::RECORD_VERSION, &forged)).unwrap(),
             }),
         ))
         .await
@@ -259,7 +259,7 @@ async fn admission_retry(send_earlier: bool, change_policy: bool) {
                 thread,
                 rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                     name: "rtk-sdk.admission".into(),
-                    body: rtk_codec::to_vec(&earlier).unwrap(),
+                    body: rtk_codec::to_vec(&(rtk_codec::RECORD_VERSION, &earlier)).unwrap(),
                 }),
             ))
             .await
