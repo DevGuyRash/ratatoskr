@@ -19,9 +19,11 @@
 //! reader with its own principal and admitted key, and a device of the principal. A member homed
 //! at a peer reaches the sequencer through the federation link like any request for the space
 //! (§18.1). When a peer homes the principal, the sequencer asks that peer, the one pinned for the
-//! org the read names, for the page over the same link; the peer serves a principal it homes on
-//! the sequencer's word that its roster holds both, and signs the receipts itself. A broker's
-//! endpoints verify those receipts with the peer keys it signs in its peer directory.
+//! org the read names, for the page over the same link. The peer serves a principal it homes
+//! only for a space one of the principal's devices reached through the asking peer, which it
+//! remembers as their home broker when it forwards their requests (§18.7); then it takes the
+//! sequencer's word that its roster holds both, and signs the receipts and the page itself. A
+//! broker's endpoints verify those with the peer keys it signs in its peer directory.
 //!
 //! KT publications come from the principal's org identity authority: a KT entry signed by an
 //! identity-authority key the pinned org root certifies, replacing exactly the entry it names
@@ -322,8 +324,8 @@ where
 /// A member's read of `principal`'s journal through `space`, which this broker sequences, when
 /// a peer homes the principal: its journal is at that peer, the one pinned for the org the read
 /// names, which serves it for the member on this broker's word that the space's roster holds
-/// both (§4.6, §18.1, §18.2). Refused as unavailable when no peer homes that org or none
-/// answers, rather than answered with an empty page.
+/// both (§4.6, §18.1, §18.2), or refuses it. Refused as unavailable when no peer homes that org
+/// or none answers, rather than answered with an empty page.
 async fn from_home<P, J>(
     shared: &Arc<Shared<P, J>>,
     read: &IdentityLogRead,
@@ -343,21 +345,91 @@ where
     federation
         .journal_read(home, read.principal, read.after, space, reader)
         .await
-        .ok_or_else(unavailable)
 }
 
-/// A page of the journal of `principal`, when this broker homes it: for a peer that sequences a
-/// space the principal and a member share.
+/// Where this broker stores the peers a device of `principal` homed here reached `space`
+/// through.
+fn remote_space_key(space: rtk_types::SpaceId) -> rtk_proto::DedupKey {
+    crate::wire::state_key("remote-space", space.as_bytes())
+}
+
+/// Remember, durably, that a device of `principal`, homed here, reached `space` through `peer`
+/// and the peer answered it: what this broker, as the device's home broker, sees of its traffic
+/// (§18.7), and the evidence that ties the peer to a space of the principal. A peer reads the
+/// journal of a principal homed here only for a space so remembered ([`homed_page`]).
+pub(crate) async fn note_remote_space<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    space: rtk_types::SpaceId,
+    peer: rtk_proto::BrokerId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(federation) = shared.federation.as_ref() else {
+        return Ok(());
+    };
+    if federation.noted(principal, space, peer) {
+        return Ok(());
+    }
+    let scope = Scope::Principal(principal);
+    let lock = shared.scope_lock(scope);
+    let _guard = lock.lock().await;
+    let mut tx = shared
+        .journals
+        .primary
+        .begin_apply(JournalKind::Authority, scope, None)
+        .await?;
+    let mut peers: Vec<rtk_proto::BrokerId> = tx
+        .get(remote_space_key(space))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    if !peers.contains(&peer) {
+        peers.push(peer);
+        peers.sort();
+        tx.put(remote_space_key(space), rtk_codec::to_vec(&peers)?)
+            .await?;
+        tx.commit().await?;
+    }
+    federation.note(principal, space, peer);
+    Ok(())
+}
+
+/// A page of the journal of `principal`, when this broker homes it, for `peer`, which sequences
+/// `space`, a space the principal and a member share. Only when a device of the principal
+/// reached `space` through `peer` ([`note_remote_space`]) does this broker take the peer's word
+/// for its roster; any other read gets the uniform `not-found` (§18.2, §18.7), whatever the
+/// space and reader it names.
 pub(crate) async fn homed_page<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
     after: u64,
+    space: rtk_types::SpaceId,
+    peer: rtk_proto::BrokerId,
 ) -> BrokerResult<Option<IdentityLog>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
+    let reached = shared
+        .journals
+        .primary
+        .state(
+            JournalKind::Authority,
+            Scope::Principal(principal),
+            remote_space_key(space),
+        )
+        .await?
+        .map(|bytes| decode::<Vec<rtk_proto::BrokerId>>(&bytes))
+        .transpose()?
+        .is_some_and(|peers| peers.contains(&peer));
+    if !reached {
+        return Err(BrokerError::not_found());
+    }
     if !journal_homed_here(shared, principal).await? {
         return Ok(None);
     }

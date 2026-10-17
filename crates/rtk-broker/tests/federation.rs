@@ -46,6 +46,7 @@ on_both! {
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
     a_member_homed_at_a_peer_reads_a_principals_journal_at_the_spaces_sequencer => member_journal_reads;
     a_member_reads_a_journal_homed_at_neither_its_broker_nor_the_spaces_sequencer => member_journal_reads_across_three_brokers;
+    a_peer_reads_a_homed_journal_only_through_a_space_the_principal_reached_through_it => journal_reads_need_a_reached_space;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
@@ -1367,7 +1368,8 @@ async fn member_journal_reads(env: Env) {
 /// share. Bob's read of Alice's journal goes from B to C, which holds the roster; C asks A,
 /// which homes Alice; A's receipts reach Bob, and the peer directory B signs names A's key for
 /// Alice's org. Carol, homed at the sequencer, reads it the same way, and Dave, homed at B
-/// outside the space, reads nothing. Alice has no device connected.
+/// outside the space, reads nothing. Alice has no device connected, and A restarted after her
+/// device reached the space through C: A keeps what it saw of her traffic.
 async fn member_journal_reads_across_three_brokers(env: Env) {
     let ca = PeerCa::new();
     let b_org = Org::new(false);
@@ -1423,6 +1425,22 @@ async fn member_journal_reads_across_three_brokers(env: Env) {
     let own = journaled(&env, &mut alice, &alice_id).await;
     let (space, _) = space_with(&mut carol, &mut [&mut alice, &mut bob]).await;
     alice.close().await;
+    a.stop().await;
+    let a = a_site
+        .start(
+            &env,
+            vec![b_site.as_peer(&ca), c_site.as_peer(&ca)],
+            options(),
+        )
+        .await;
+    for (broker, peer) in [
+        (&a, b_site.id()),
+        (&a, c_site.id()),
+        (&b, a_site.id()),
+        (&c, a_site.id()),
+    ] {
+        wait_peered(broker, peer).await;
+    }
 
     let a_key = directory_key(&mut bob, &b.key, env.org.id).await;
     assert_eq!(a_key, a.key);
@@ -1453,6 +1471,122 @@ async fn member_journal_reads_across_three_brokers(env: Env) {
     a.stop().await;
     b.stop().await;
     c.stop().await;
+}
+
+/// A pinned, current peer reads the journal of a principal a broker homes only through a space
+/// one of the principal's devices reached through that peer, as its home broker saw (§18.2,
+/// §18.7): before trusting the peer's word for the space's roster, the home broker needs that
+/// evidence. F, a scripted peer of an unrelated org, asks A for Alice's journal through a space
+/// it invented, for a reader that does not exist, and gets the uniform not-found. Alice's device
+/// then resumes a space F sequences, through A, and F gets her page, its progress signed by A;
+/// through the invented space, or for Erin, homed at A, who never reached F's space, it still
+/// gets not-found.
+async fn journal_reads_need_a_reached_space(env: Env) {
+    let f_org = Org::new(false);
+    let (_a_site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let alice_id = env.org.identity();
+    let erin_id = env.org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
+    let own = journaled(&env, &mut alice, &alice_id).await;
+    journaled(&env, &mut erin, &erin_id).await;
+    let invented = SpaceId::from_bytes(random16());
+    let nobody = f_org.identity().principal;
+    async fn ask(
+        fake: &mut FakePeer,
+        id: u64,
+        principal: rtk_types::PrincipalId,
+        space: SpaceId,
+        reader: rtk_types::PrincipalId,
+    ) -> PeerMessage {
+        fake.send(&PeerMessage::JournalRead {
+            id,
+            principal,
+            after: 0,
+            space,
+            reader,
+        })
+        .await;
+        loop {
+            match fake.recv(WAIT).await.expect("A answers") {
+                answer @ PeerMessage::Journal { id: answered, .. } if answered == id => {
+                    return answer;
+                }
+                _ => {}
+            }
+        }
+    }
+    let not_found = |id| PeerMessage::Journal {
+        id,
+        page: None,
+        refused: Some(Outcome::NotFound),
+    };
+    assert_eq!(
+        ask(&mut fake, 1, alice_id.principal, invented, nobody).await,
+        not_found(1)
+    );
+
+    // Alice's device resumes a space F sequences; A forwards it to F, which accepts it.
+    let reached = SpaceId::from_bytes(random16());
+    let resume = SessionResume {
+        cursors: vec![Cursor {
+            space: reached,
+            after: Seq(0),
+        }],
+    };
+    let (reply, ()) = tokio::join!(alice.call(&resume), async {
+        loop {
+            match fake.recv(WAIT).await.expect("A asks F") {
+                PeerMessage::Locate { id, .. } => {
+                    fake.send(&PeerMessage::Located {
+                        id,
+                        relays: Some(0),
+                    })
+                    .await;
+                }
+                PeerMessage::Request { id, frame, .. } => {
+                    let accepted = Frame::wrap(
+                        frame.corr,
+                        &Accepted {
+                            seq: None,
+                            data: None,
+                        },
+                    )
+                    .unwrap();
+                    fake.send(&PeerMessage::Response {
+                        id,
+                        frames: vec![accepted],
+                    })
+                    .await;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    });
+    open_or_refusal::<Accepted>(&reply).unwrap();
+    match ask(&mut fake, 2, alice_id.principal, reached, nobody).await {
+        PeerMessage::Journal {
+            id: 2,
+            page: Some(page),
+            refused: None,
+        } => {
+            assert_eq!(*page, own);
+            page.progress.unwrap().verify(&a.key).unwrap();
+        }
+        other => panic!("expected Alice's page: {other:?}"),
+    }
+    assert_eq!(
+        ask(&mut fake, 3, alice_id.principal, invented, nobody).await,
+        not_found(3)
+    );
+    assert_eq!(
+        ask(&mut fake, 4, erin_id.principal, reached, nobody).await,
+        not_found(4)
+    );
+    alice.close().await;
+    erin.close().await;
+    a.stop().await;
 }
 
 /// `bob@b.example` asked of A resolves through B's KT (FED-18.1-HANDLE-RESOLVE): the answer

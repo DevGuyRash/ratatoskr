@@ -93,6 +93,9 @@ const SEEN: usize = 8_192;
 const ROUTES: usize = 65_536;
 /// Devices whose requests one broker relays at once.
 const RELAYS: usize = 65_536;
+/// The spaces remembered without a store read, as `(principal, space, peer)`, before the memory
+/// starts again (each is also stored).
+const NOTED: usize = 65_536;
 /// The largest encoded link message.
 const MAX_MESSAGE: usize = 8 << 20;
 /// Requests, locate queries and lookups one link runs at once.
@@ -311,7 +314,8 @@ pub enum PeerMessage {
     },
     /// A page of the identity journal of a principal the receiver homes, for a member of
     /// `space` (§4.6, §18.1): the sender sequences `space`, and its roster holds `reader` and
-    /// a device of the principal.
+    /// a device of the principal. The receiver answers only when a device of the principal
+    /// reached `space` through the sender.
     JournalRead {
         /// The query.
         id: u64,
@@ -324,13 +328,15 @@ pub enum PeerMessage {
         /// The member.
         reader: rtk_types::PrincipalId,
     },
-    /// The answer to a journal read: the page with the receiver's receipts, or nothing when
-    /// it does not home the principal.
+    /// The answer to a journal read: the page with the receiver's receipts, or the outcome it
+    /// is refused with (nothing at all when the receiver does not home the principal).
     Journal {
         /// The query.
         id: u64,
         /// The page.
         page: Option<Box<crate::wire::IdentityLog>>,
+        /// Why there is none: the outcome the read is refused with.
+        refused: Option<rtk_types::Outcome>,
     },
     /// A heartbeat.
     Ping,
@@ -461,6 +467,9 @@ pub(crate) struct Federation {
     creating: tokio::sync::Mutex<()>,
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
+    /// The spaces a homed principal's devices reached through a peer that are stored already
+    /// (`crate::identity::note_remote_space`).
+    noted: Mutex<std::collections::HashSet<(rtk_types::PrincipalId, SpaceId, BrokerId)>>,
     seen: Mutex<Seen>,
 }
 
@@ -580,8 +589,32 @@ impl Federation {
             proxied: Mutex::new(HashMap::new()),
             creating: tokio::sync::Mutex::new(()),
             forwarded: Mutex::new(HashMap::new()),
+            noted: Mutex::new(std::collections::HashSet::new()),
             seen: Mutex::new(Seen::default()),
         })
+    }
+
+    /// Whether this broker stored already that a device of `principal` reached `space` through
+    /// `peer`.
+    pub(crate) fn noted(
+        &self,
+        principal: rtk_types::PrincipalId,
+        space: SpaceId,
+        peer: BrokerId,
+    ) -> bool {
+        self.noted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(principal, space, peer))
+    }
+
+    /// Remember that it is stored.
+    pub(crate) fn note(&self, principal: rtk_types::PrincipalId, space: SpaceId, peer: BrokerId) {
+        let mut noted = self.noted.lock().unwrap_or_else(|e| e.into_inner());
+        if noted.len() >= NOTED {
+            noted.clear();
+        }
+        noted.insert((principal, space, peer));
     }
 
     /// Whether `peer` is pinned to speak for `org` (it homes the org's principals, or relays
@@ -990,8 +1023,9 @@ impl Federation {
     }
 
     /// Ask `peer`, which homes `principal`, for a page of its identity journal after `after`,
-    /// for `reader`, a member of `space` this broker sequences; `None` when there is no answer
-    /// or it does not home the principal.
+    /// for `reader`, a member of `space` this broker sequences: the page, the outcome `peer`
+    /// refuses it with, or `target-unavailable` when there is no answer or it does not home the
+    /// principal.
     pub(crate) async fn journal_read(
         &self,
         peer: BrokerId,
@@ -999,8 +1033,9 @@ impl Federation {
         after: u64,
         space: SpaceId,
         reader: rtk_types::PrincipalId,
-    ) -> Option<crate::wire::IdentityLog> {
-        self.require_trust(peer).ok()?;
+    ) -> BrokerResult<crate::wire::IdentityLog> {
+        let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+        self.require_trust(peer).map_err(|_| unavailable())?;
         match self
             .ask(peer, |id| PeerMessage::JournalRead {
                 id,
@@ -1011,8 +1046,14 @@ impl Federation {
             })
             .await
         {
-            Some(PeerMessage::Journal { page, .. }) => page.map(|page| *page),
-            _ => None,
+            Some(PeerMessage::Journal {
+                page: Some(page), ..
+            }) => Ok(*page),
+            Some(PeerMessage::Journal {
+                refused: Some(outcome),
+                ..
+            }) => Err(BrokerError::refused(outcome)),
+            _ => Err(unavailable()),
         }
     }
 
@@ -2080,7 +2121,8 @@ where
             reader,
         } => {
             // A page of a principal homed here, for a member of a space the asking peer
-            // sequences: the peer is pinned and its roster decides membership (§18.1, §18.2).
+            // sequences: once a device of the principal reached the space through the peer, the
+            // peer's roster decides membership (§18.1, §18.2).
             let Ok(permit) = budget.clone().try_acquire_owned() else {
                 return true;
             };
@@ -2088,12 +2130,13 @@ where
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
-                let page = crate::identity::homed_page(&shared, principal, after)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(Box::new);
-                federation.notify(peer, PeerMessage::Journal { id, page });
+                let (page, refused) =
+                    match crate::identity::homed_page(&shared, principal, after, space, peer).await
+                    {
+                        Ok(page) => (page.map(Box::new), None),
+                        Err(error) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
+                    };
+                federation.notify(peer, PeerMessage::Journal { id, page, refused });
                 drop(permit);
             });
         }

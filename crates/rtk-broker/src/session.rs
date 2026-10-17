@@ -1551,12 +1551,8 @@ where
     }
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
-    if let Some((peer, space)) = remote_target(shared, session, &frame).await
-        && let Some(federation) = &shared.federation
-    {
-        return federation
-            .forward(peer, space, session, frame, caller.probationary)
-            .await;
+    if let Some((peer, space)) = remote_target(shared, session, &frame).await {
+        return forward(shared, peer, space, session, frame, caller.probationary).await;
     }
     match (cap.as_str(), op.as_str()) {
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
@@ -1716,13 +1712,9 @@ where
                 }
             }
             for (space, receipts) in by_space {
-                if let Some(peer) = remote_space(shared, session, space).await
-                    && let Some(federation) = &shared.federation
-                {
+                if let Some(peer) = remote_space(shared, session, space).await {
                     let frame = Frame::wrap(frame.corr, &Receipts { receipts })?;
-                    federation
-                        .forward(peer, space, session, frame, caller.probationary)
-                        .await?;
+                    forward(shared, peer, space, session, frame, caller.probationary).await?;
                     continue;
                 }
                 let handle = handle(shared, space);
@@ -1772,25 +1764,22 @@ where
                     None => local.push(cursor),
                 }
             }
-            if let Some(federation) = &shared.federation {
-                for (peer, cursor) in remote {
-                    // A remote resume opens a live stream. During recovery use explicit
-                    // cursor reads; only local resumes can limit catch-up to stored data.
-                    shared.journals.require_not_fail_closed()?;
-                    let space = cursor.space;
-                    let frame = Frame::wrap(
-                        frame.corr,
-                        &SessionResume {
-                            cursors: vec![cursor],
-                        },
-                    )?;
-                    for answer in federation
-                        .forward(peer, space, session, frame, caller.probationary)
-                        .await?
-                    {
-                        if answer.open::<wire::Accepted>().is_err() {
-                            return Ok(vec![answer]);
-                        }
+            for (peer, cursor) in remote {
+                // A remote resume opens a live stream. During recovery use explicit cursor
+                // reads; only local resumes can limit catch-up to stored data.
+                shared.journals.require_not_fail_closed()?;
+                let space = cursor.space;
+                let frame = Frame::wrap(
+                    frame.corr,
+                    &SessionResume {
+                        cursors: vec![cursor],
+                    },
+                )?;
+                for answer in
+                    forward(shared, peer, space, session, frame, caller.probationary).await?
+                {
+                    if answer.open::<wire::Accepted>().is_err() {
+                        return Ok(vec![answer]);
                     }
                 }
             }
@@ -2204,6 +2193,37 @@ where
 /// The peer through which this broker reaches `space`'s sequencer, when this broker does not
 /// sequence it and a peer reaches it (never for a proxied session: a forwarding broker relays
 /// below sessions).
+/// Forward `frame` of `session`'s device for `space` to `peer`, the next broker toward the
+/// space's sequencer, and, when the peer answers without refusing it, remember that the device's
+/// principal reached the space through the peer (`identity::note_remote_space`).
+async fn forward<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    peer: rtk_proto::BrokerId,
+    space: SpaceId,
+    session: &Session,
+    frame: Frame,
+    probationary: bool,
+) -> BrokerResult<Vec<Frame>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let federation = shared
+        .federation
+        .as_ref()
+        .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
+    let answer = federation
+        .forward(peer, space, session, frame, probationary)
+        .await?;
+    if answer.iter().all(|frame| frame.open::<Refused>().is_err())
+        && let Err(error) =
+            crate::identity::note_remote_space(shared, session.caller.principal, space, peer).await
+    {
+        tracing::warn!(outcome = %HasOutcome::outcome(&error), "a homed principal's remote space was not remembered");
+    }
+    Ok(answer)
+}
+
 async fn remote_space<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
