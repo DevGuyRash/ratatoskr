@@ -2226,15 +2226,46 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
         1,
         "the broker's held body is erased at the deadline"
     );
-    let journal = rtk_store::SqliteJournalStore::open(env.path("authority.db")).unwrap();
-    let entries =
-        rtk_store::JournalStore::read_from(&journal, before.scope, before.position + 1, 1)
-            .await
-            .unwrap();
-    let burn: rtk_proto::AuthorityEvent = rtk_codec::from_slice(entries[0].body()).unwrap();
+    // Only after observing dormant deletion, reconnect to read the broker's journal
+    // through its owning public projection instead of decoding its private envelope.
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let frame = owner.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "burn.sync".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(
+            &Signed::sign(
+                rtk_broker::burn_feed::Query {
+                    space,
+                    after: before.position,
+                    nonce: [36; 32],
+                },
+                &id.key,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    });
+    let response = owner.call_frame(frame).await;
+    let page: Signed<rtk_broker::burn_feed::Page> = rtk_codec::from_slice(&response.body).unwrap();
     assert!(
-        matches!(burn, rtk_proto::AuthorityEvent::Burn(notice) if notice.seq == accepted.annotation.statement.seq)
+        page.verify(&broker.key)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| {
+                entry
+                    .verify(&broker.key)
+                    .unwrap()
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| {
+                        notice.seq == accepted.annotation.statement.seq
+                            && notice.header_digest == accepted.annotation.statement.header_digest
+                    })
+            })
     );
+    owner.close().await;
     broker.stop().await;
 }
 
