@@ -38,6 +38,10 @@
 //!   the broker holds for the orgs the peer does not speak for.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
+//! - **Identity journals.** A member reads the identity journal of a principal of its space at
+//!   the space's sequencer (§4.6). When a peer homes the principal, the sequencer asks that peer,
+//!   pinned for the principal's org, for the page over the link; the peer serves a principal it
+//!   homes, on the sequencer's word that its roster holds both, with its own receipts.
 //!
 //! Every queue here is bounded: a link's lanes, the work a link runs at once (a request past it
 //! is answered `overloaded`), the pending-request table (requests time out), the located-space
