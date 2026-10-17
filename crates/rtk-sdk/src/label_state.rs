@@ -21,16 +21,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ADMISSION: &str = "label-admission";
+pub(crate) const MEMBER_HOST_PARTIES: &str = "label-member-host-parties";
 /// Prior label ranges and admission facts authenticated by an inviting device's signature.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelStateSnapshot {
     pub history: LabelHistory,
     pub admissions: BTreeMap<DeviceId, AdmissionProvenance>,
-    /// Host identities observed by the inviter; member assertions do not become permanent authority.
-    pub host_parties: BTreeSet<rtk_types::OperatingParty>,
+    /// Inviter-declared observations by member; only fresh sequenced declarations replace them.
+    pub host_parties: BTreeMap<DeviceId, BTreeSet<rtk_types::OperatingParty>>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
-    /// Current member assertions retain their own signatures and remain replaceable.
-    pub gateway_inventories: Vec<Signed<crate::GatewayInventory>>,
     pub paths: Vec<crate::StandingPath>,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -122,6 +121,41 @@ fn admission_policy(policy: &SpacePolicy) -> AdmissionPolicy {
         policy.labels.admission
     }
 }
+// PRD §3.5/§7.5: per-member current assertions are replaced by authenticated
+// sequenced publications. A rejoin snapshot can add observations, never retract local ones.
+fn member_host_parties(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<DeviceId, BTreeSet<rtk_types::OperatingParty>>> {
+    let present: Option<BTreeSet<DeviceId>> =
+        ctx.tx.get("label-current-devices", space.as_bytes())?;
+    let mut parties: BTreeMap<_, _> = crate::gateway_inventory::records(ctx, space)?
+        .into_iter()
+        .map(|inventory| {
+            (
+                inventory.statement.declaration.statement.device,
+                inventory.statement.host_parties,
+            )
+        })
+        .collect();
+    for (key, value) in ctx
+        .tx
+        .scan::<BTreeSet<rtk_types::OperatingParty>>(MEMBER_HOST_PARTIES, space.as_bytes())?
+    {
+        let device: [u8; 16] = key
+            .get(16..)
+            .ok_or(SdkError::from(Outcome::Malformed))?
+            .try_into()
+            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+        parties.insert(DeviceId::from_bytes(device), value);
+    }
+    parties.retain(|device, _| {
+        present
+            .as_ref()
+            .is_none_or(|devices| devices.contains(device))
+    });
+    Ok(parties)
+}
 pub(crate) fn host_parties(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -138,18 +172,9 @@ pub(crate) fn host_parties(
             .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", b"broker")?
             .unwrap_or_default(),
     );
-    let present: Option<BTreeSet<DeviceId>> =
-        ctx.tx.get("label-current-devices", space.as_bytes())?;
-    parties.extend(
-        crate::gateway_inventory::records(ctx, space)?
-            .iter()
-            .filter(|inventory| {
-                present.as_ref().is_none_or(|devices| {
-                    devices.contains(&inventory.statement.declaration.statement.device)
-                })
-            })
-            .flat_map(|i| i.statement.host_parties.iter().cloned()),
-    );
+    for observed in member_host_parties(ctx, space)?.into_values() {
+        parties.extend(observed);
+    }
     Ok(parties)
 }
 pub(crate) fn inputs(
@@ -294,7 +319,7 @@ pub(crate) fn history(tx: &Tx<'_>, space: SpaceId) -> Result<LabelHistory> {
         .map(|h| h.unwrap_or_default())
 }
 pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapshot> {
-    let record = space::load(ctx.tx, space)?;
+    space::load(ctx.tx, space)?;
     let admissions = ctx
         .tx
         .scan::<AdmissionProvenance>(ADMISSION, space.as_bytes())?
@@ -311,14 +336,13 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
     Ok(LabelStateSnapshot {
         history: ledger(ctx.tx, space)?.1,
         admissions,
-        host_parties: host_parties(ctx, space, &record.policy)?,
+        host_parties: member_host_parties(ctx, space)?,
         paths: ctx
             .tx
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
             .into_iter()
             .map(|(_, path)| path)
             .collect(),
-        gateway_inventories: crate::gateway_inventory::records(ctx, space)?,
         declarations: ctx
             .tx
             .scan("egress-sequenced", space.as_bytes())?
@@ -337,7 +361,16 @@ pub(crate) fn accept_snapshot(
         || snapshot.history.ranges().len() > 100_000
         || snapshot.declarations.len() > 4096
         || snapshot.paths.len() > 4096
-        || snapshot.gateway_inventories.len() > 4096
+        || snapshot
+            .host_parties
+            .values()
+            .any(|parties| parties.len() > 4096)
+        || snapshot
+            .host_parties
+            .values()
+            .map(BTreeSet::len)
+            .sum::<usize>()
+            > 4096
         || snapshot.history.exposures().len() > 100_000
     {
         return Err(Outcome::Overloaded.into());
@@ -373,8 +406,18 @@ pub(crate) fn accept_snapshot(
             &(*seq, d),
         )?;
     }
-    for inventory in &snapshot.gateway_inventories {
-        crate::gateway_inventory::record_declared_snapshot(ctx, space, inventory)?;
+    let mut known_parties = member_host_parties(ctx, space)?;
+    for (device, observed) in &snapshot.host_parties {
+        if !record.acknowledged_devices.contains(device) {
+            continue;
+        }
+        let known = known_parties.entry(*device).or_default();
+        known.extend(observed.iter().cloned());
+        if known.len() > 4096 {
+            return Err(Outcome::Overloaded.into());
+        }
+        ctx.tx
+            .put(MEMBER_HOST_PARTIES, &admission_key(space, *device), known)?;
     }
     for path in &snapshot.paths {
         let object = rtk_codec::to_vec(&path.id)?;
