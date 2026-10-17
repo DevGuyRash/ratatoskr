@@ -188,9 +188,15 @@ impl OutputCollector {
                 "tool output",
                 session.tier_l,
                 || {
-                    session
-                        .output_scrubber
-                        .found_outside(&captured, placeholder)
+                    if session.tier_l {
+                        session
+                            .output_scrubber
+                            .found_whole(&[&captured], placeholder)
+                    } else {
+                        session
+                            .output_scrubber
+                            .found_outside(&captured, placeholder)
+                    }
                 },
             )
             .await?;
@@ -863,9 +869,13 @@ async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> 
     let checked = session
         .custodian
         .check_value(session.handle, use_name, "tool request", false, || {
-            fields
-                .iter()
-                .any(|field| session.output_scrubber.found_outside(field, placeholder))
+            if session.tier_l {
+                session.output_scrubber.found_whole(fields, placeholder)
+            } else {
+                fields
+                    .iter()
+                    .any(|field| session.output_scrubber.found_outside(field, placeholder))
+            }
         })
         .await?;
     match checked {

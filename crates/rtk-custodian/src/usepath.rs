@@ -1821,7 +1821,8 @@ pub(crate) struct WholeRelease {
 impl Release {
     /// What is released and whether it held the value, decided inside the transaction that
     /// records the release. Once the lineage's comparisons ended, a Tier L release is withheld
-    /// uncompared; otherwise it is checked, and a match ends them in this same transaction.
+    /// uncompared; otherwise it is checked, as one comparison made with the same work wherever
+    /// and whether it matches, and a match ends them in this same transaction.
     pub(crate) fn decide(
         &self,
         txn: &mut Txn<'_>,
@@ -1834,11 +1835,8 @@ impl Release {
         if comparisons_ended(txn, lineage) {
             return (whole.withheld.clone(), false);
         }
-        let found = whole.adapter_echo
-            || whole
-                .checked
-                .iter()
-                .any(|part| whole.scrubber.found_outside(part, &whole.opaque));
+        let checked: Vec<&[u8]> = whole.checked.iter().map(Vec::as_slice).collect();
+        let found = whole.adapter_echo | whole.scrubber.found_whole(&checked, &whole.opaque);
         if found {
             end_comparisons(txn, lineage);
             (whole.withheld.clone(), true)
