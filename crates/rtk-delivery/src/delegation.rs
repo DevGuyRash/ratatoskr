@@ -317,13 +317,11 @@ impl Workflow {
                 continue;
             }
             let prior = self.state(*id).ok_or(Outcome::NotFound)?;
-            let state = if prior == WorkflowStepState::OutcomeUnknown {
-                WorkflowStepState::OutcomeUnknown
-            } else if prior == WorkflowStepState::Executing
-                && self.steps.get(id).is_some_and(|step| {
-                    matches!(step.effect_class, EffectClass::E2 | EffectClass::E3)
-                })
-            {
+            let state = if prior == WorkflowStepState::OutcomeUnknown
+                || (prior == WorkflowStepState::Executing
+                    && self.steps.get(id).is_some_and(|step| {
+                        matches!(step.effect_class, EffectClass::E2 | EffectClass::E3)
+                    })) {
                 WorkflowStepState::OutcomeUnknown
             } else if !self.started.contains(id) || self.compensation(*id).is_none() {
                 WorkflowStepState::Cancelled
