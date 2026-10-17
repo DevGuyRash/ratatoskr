@@ -23,9 +23,11 @@ use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
     Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, HistoryStatus,
-    InboxState, MAX_APPLY_ATTEMPTS, OutboxStatus, SpaceKind, SpaceState,
+    InboxState, MAX_APPLY_ATTEMPTS, OutboxStatus, RoleMutation, SpaceKind, SpaceState,
 };
-use rtk_types::{DurationMs, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId};
+use rtk_types::{
+    DurationMs, Generation, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
+};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1044,6 +1046,85 @@ async fn an_unreadable_delegate_record_does_not_fail_the_queued_message() {
     a.wait_accepted(id, WAIT).await.unwrap();
     assert_eq!(denials_queued(&alice), 0);
     assert_eq!(denials_queued(&bob), 0);
+    a.close().await;
+}
+
+/// A control whose effect cannot be applied is void: the message stays in the history without it.
+/// That is a verdict on the control. A control that meets a record this endpoint cannot read is
+/// not void, whatever it would have done: the delivery rolls back, the cursor stays before it, and
+/// when it comes again the control takes effect, instead of leaving this member for good on the
+/// version of the role it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_that_meets_unreadable_state_is_not_void() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(137).await;
+    let worker = || "worker".to_owned();
+
+    // Bob holds version 1 of a role.
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let created = alice
+        .endpoint
+        .write_role(
+            space,
+            worker(),
+            Generation(0),
+            BTreeSet::from([Right::new("send").unwrap()]),
+            Vec::new(),
+            None,
+            RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(created, WAIT).await.unwrap();
+    let first = items_after(&broker, space, cursor).await.remove(0);
+    bob.endpoint.process_delivery(first).await.unwrap();
+    assert_eq!(
+        bob.endpoint
+            .role_record(space, worker())
+            .await
+            .unwrap()
+            .version,
+        Generation(1)
+    );
+
+    // Its record stops reading when the edit that replaces it reaches him.
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let edited = alice
+        .endpoint
+        .write_role(
+            space,
+            worker(),
+            Generation(1),
+            BTreeSet::from([Right::new("send").unwrap(), Right::new("claim").unwrap()]),
+            Vec::new(),
+            None,
+            RoleMutation::Edit,
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(edited, WAIT).await.unwrap();
+    let edit = items_after(&broker, space, cursor).await.remove(0);
+    let damage = Damage::undecodable(&bob, "role");
+    assert!(
+        bob.endpoint.process_delivery(edit.clone()).await.is_err(),
+        "the delivery reports the endpoint's fault"
+    );
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert_eq!(denials_queued(&bob), 0);
+    damage.lift();
+
+    // It comes again, and the edit takes effect.
+    bob.endpoint.process_delivery(edit).await.unwrap();
+    let role = bob.endpoint.role_record(space, worker()).await.unwrap();
+    assert_eq!(role.version, Generation(2));
+    assert_eq!(role.rights.len(), 2);
     a.close().await;
 }
 

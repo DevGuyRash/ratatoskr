@@ -283,6 +283,19 @@ fn register_state(log: &RegisterLog, name: &str) -> Register {
     register
 }
 
+/// Why a control's effect is void: it does not verify, names what is not there, or is not its
+/// sender's to make. The message stays in the history without effect, and the outcome goes to the
+/// sender's own entry. A fault of this endpoint's own storage or runtime is no such reason: it
+/// says nothing about the control, so it comes back as the error, the delivery rolls back whole,
+/// and the item comes again.
+fn void(error: SdkError) -> Result<Outcome> {
+    if receive::item_error(&error) {
+        Ok(error.outcome())
+    } else {
+        Err(error)
+    }
+}
+
 /// Apply the local effects of a sequenced message that passed validation (or this device's own
 /// accepted message). Returns a typed outcome for the sender's own entry when the effect was
 /// void (a lost conditional register write is `cas-conflict`).
@@ -325,7 +338,7 @@ pub(crate) fn apply_sequenced(
             crate::space_management::CONTROL if !history_only => {
                 if let Err(error) = crate::space_management::apply(ctx, record.space, sender, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::consent::PUBLISHED_CONTROL if !history_only => {
@@ -378,7 +391,7 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) =
                     crate::admission_key::apply(ctx, record.space, sender, name, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::reporting::CONTROL if !history_only => {
@@ -395,7 +408,7 @@ pub(crate) fn apply_sequenced(
             }
             crate::authority::CONTROL if !history_only => {
                 if let Err(error) = crate::authority::check_update(ctx, record, bytes) {
-                    return Ok(Some(error.outcome()));
+                    return Ok(Some(void(error)?));
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
@@ -409,7 +422,7 @@ pub(crate) fn apply_sequenced(
                     message,
                     history_only,
                 ) {
-                    return Ok(Some(error.outcome()));
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::governance::NARROWING_CONTROL if !history_only => {
@@ -420,20 +433,20 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 ) {
-                    return Ok(Some(error.outcome()));
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::governance::ROLE_CONTROL if !history_only => {
                 if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
                 if let Err(error) =
                     crate::governance::apply_grant_revocation(ctx, record, sender, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return Ok(Some(void(error)?));
                 }
             }
             space::ADMISSION_CONTROL if !history_only => space::record_admission_data(
@@ -491,7 +504,8 @@ pub(crate) fn apply_sequenced(
             crate::effect::RECONCILIATION_CONTROL if !history_only => {
                 // A resolution that does not verify is not one; the message stays history.
                 if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes) {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a reconciliation");
+                    let outcome = void(error)?;
+                    tracing::info!(target: "rtk_sdk", outcome = %outcome, "ignored a reconciliation");
                 }
             }
             _ => {}
@@ -570,8 +584,9 @@ pub(crate) fn apply_sequenced(
             {
                 // A request ID already held for another message is a conflicting identity:
                 // the first stands and this one is not executable.
-                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "refused a conflicting request identity");
-                return Ok(own.then(|| error.outcome()));
+                let outcome = void(error)?;
+                tracing::warn!(target: "rtk_sdk", outcome = %outcome, "refused a conflicting request identity");
+                return Ok(own.then_some(outcome));
             }
             if let Some(key) = &body.effect_key
                 && !history_only
