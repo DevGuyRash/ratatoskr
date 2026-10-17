@@ -55,7 +55,9 @@ fn original_policy_layout_remains_readable_and_byte_stable() {
     let bytes: Vec<u8> = include_str!("fixtures/space-policy-ca52d187.hex")
         .trim()
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect();
     let policy: SpacePolicy = rtk_codec::from_slice(&bytes).unwrap();
