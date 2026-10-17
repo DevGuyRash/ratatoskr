@@ -65,29 +65,49 @@ pub struct DaemonRequest {
 pub struct DaemonStatus {
     pub running: Vec<DaemonRole>,
     pub classes: ClassReport,
-    /// The sequenced item the endpoint's broker client stopped at because it could not apply it.
-    /// Absent while no item is held.
+    /// What the endpoint's broker client stopped at because it could not handle it. Absent while
+    /// nothing is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held: Option<HeldDelivery>,
+    pub held: Option<Held>,
 }
 
-/// A sequenced item this endpoint could not apply. Applying it failed in the endpoint's own
-/// storage or runtime in every one of the broker client's bounded attempts (§10.1), or its MLS
-/// state or a record it stored is corrupt, so the client stopped reconnecting. A failure to
-/// apply is never silent (P8, §21.3: no message is lost silently). The cursor stays before the
-/// item: neither it nor anything after it in the space is applied, nothing is denied, and a
-/// mandatory control such as an andon is never skipped. A broker client started again resumes
-/// from the cursor and tries the item again.
+/// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own
+/// storage or runtime in every one of the client's bounded attempts (§10.1), or its MLS state or
+/// a record it stored is corrupt, so the client stopped reconnecting. A failure to handle an
+/// item is never silent (P8, §21.3: no message is lost silently). Nothing is denied, failed or
+/// skipped, and a broker client started again resumes and tries the item again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct HeldDelivery {
-    #[schemars(with = "Via<SpaceId>")]
-    pub space: SpaceId,
-    /// The item's position in the space's sequence.
-    #[schemars(with = "Via<Seq>")]
-    pub seq: Seq,
-    /// The typed outcome of the last failed attempt.
-    #[schemars(with = "Via<Outcome>")]
-    pub outcome: Outcome,
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Held {
+    /// A sequenced item the endpoint could not apply. The cursor stays before it: neither it nor
+    /// anything after it in the space is applied, and a mandatory control such as an andon is
+    /// never skipped.
+    Delivery {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        /// The item's position in the space's sequence.
+        #[schemars(with = "Via<Seq>")]
+        seq: Seq,
+        /// The typed outcome of the last failed attempt.
+        #[schemars(with = "Via<Outcome>")]
+        outcome: Outcome,
+    },
+    /// A queued message the endpoint could not prepare for sending. It stays queued and durable,
+    /// with everything queued behind it in its space (a space's sends go in order), and is sent
+    /// when the client is started again and the endpoint can prepare it.
+    Send {
+        /// The message's space, when the failure was tied to one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<SpaceId>>")]
+        space: Option<SpaceId>,
+        /// The message, when the failure was tied to one; a failure of its space as a whole, or
+        /// of the outbox as a whole, names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<OutboxId>,
+        /// The typed outcome of the last failed attempt.
+        #[schemars(with = "Via<Outcome>")]
+        outcome: Outcome,
+    },
 }
 
 /// Inspect a registered, capability-identified space template.

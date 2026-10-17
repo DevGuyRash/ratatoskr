@@ -1891,13 +1891,13 @@
           "held": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/HeldDelivery"
+                "$ref": "#/components/schemas/Held"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "The sequenced item the endpoint's broker client stopped at because it could not apply it.\nAbsent while no item is held."
+            "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
           },
           "running": {
             "items": {
@@ -3476,27 +3476,77 @@
         "pattern": "^header:[a-z2-7]{51}[aq]$",
         "type": "string"
       },
-      "HeldDelivery": {
-        "description": "A sequenced item this endpoint could not apply. Applying it failed in the endpoint's own\nstorage or runtime in every one of the broker client's bounded attempts (§10.1), or its MLS\nstate or a record it stored is corrupt, so the client stopped reconnecting. A failure to\napply is never silent (P8, §21.3: no message is lost silently). The cursor stays before the\nitem: neither it nor anything after it in the space is applied, nothing is denied, and a\nmandatory control such as an andon is never skipped. A broker client started again resumes\nfrom the cursor and tries the item again.",
-        "properties": {
-          "outcome": {
-            "$ref": "#/components/schemas/Outcome",
-            "description": "The typed outcome of the last failed attempt."
+      "Held": {
+        "description": "What the endpoint's broker client stopped at. Handling it failed in the endpoint's own\nstorage or runtime in every one of the client's bounded attempts (§10.1), or its MLS state or\na record it stored is corrupt, so the client stopped reconnecting. A failure to handle an\nitem is never silent (P8, §21.3: no message is lost silently). Nothing is denied, failed or\nskipped, and a broker client started again resumes and tries the item again.",
+        "oneOf": [
+          {
+            "description": "A sequenced item the endpoint could not apply. The cursor stays before it: neither it nor\nanything after it in the space is applied, and a mandatory control such as an andon is\nnever skipped.",
+            "properties": {
+              "kind": {
+                "const": "delivery",
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome",
+                "description": "The typed outcome of the last failed attempt."
+              },
+              "seq": {
+                "$ref": "#/components/schemas/Seq",
+                "description": "The item's position in the space's sequence."
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              }
+            },
+            "required": [
+              "kind",
+              "space",
+              "seq",
+              "outcome"
+            ],
+            "type": "object"
           },
-          "seq": {
-            "$ref": "#/components/schemas/Seq",
-            "description": "The item's position in the space's sequence."
-          },
-          "space": {
-            "$ref": "#/components/schemas/SpaceId"
+          {
+            "description": "A queued message the endpoint could not prepare for sending. It stays queued and durable,\nwith everything queued behind it in its space (a space's sends go in order), and is sent\nwhen the client is started again and the endpoint can prepare it.",
+            "properties": {
+              "entry": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OutboxId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The message, when the failure was tied to one; a failure of its space as a whole, or\nof the outbox as a whole, names none."
+              },
+              "kind": {
+                "const": "send",
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome",
+                "description": "The typed outcome of the last failed attempt."
+              },
+              "space": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SpaceId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The message's space, when the failure was tied to one."
+              }
+            },
+            "required": [
+              "kind",
+              "outcome"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "space",
-          "seq",
-          "outcome"
-        ],
-        "type": "object"
+        ]
       },
       "HistoryPolicy": {
         "enum": [
@@ -4685,6 +4735,11 @@
       },
       "OrgId": {
         "pattern": "^org:[a-z2-7]{25}[aeimquy4]$",
+        "type": "string"
+      },
+      "OutboxId": {
+        "description": "Lowercase hexadecimal text for the 16-byte ID of an entry in the endpoint's outbox, which is\nalso the idempotency key its send carries on the wire.",
+        "pattern": "^[0-9a-f]{32}$",
         "type": "string"
       },
       "Outcome": {

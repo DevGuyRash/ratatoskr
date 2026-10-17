@@ -1,6 +1,7 @@
 #![cfg(unix)]
 //! Daemon explain and preflight contracts over a native broker (PRD §21.1, §21.5), and the
-//! daemon status that makes a delivery its broker client could not apply visible (P8, §21.3).
+//! daemon status that makes an item its broker client could not handle visible: a delivery it
+//! could not apply, or a queued message it could not prepare (P8, §21.3).
 #[path = "support/governance.rs"]
 mod governance;
 #[path = "support/ops_l_api.rs"]
@@ -577,8 +578,20 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     fixture.close().await;
 }
 
-async fn held_delivery(api: &Api) -> Option<HeldDelivery> {
+async fn held(api: &Api) -> Option<Held> {
     completed(api.call::<ops::DaemonStatus>(&Empty {}).await).held
+}
+
+/// Corrupt the MLS state stored in the endpoint database of a daemon (a medium that returns the
+/// wrong bytes), which no retry mends.
+fn corrupt_mls_state(state: &std::path::Path) {
+    rtk_store::EndpointStore::open(state.join("endpoint.db"))
+        .expect("the endpoint database")
+        .with_txn(|tx| {
+            tx.execute_batch("UPDATE mls_kv SET v = x'7b'")
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
+        })
+        .expect("corrupt the MLS state");
 }
 
 /// The broker client of an endpoint that cannot apply a sequenced item stops after its bounded
@@ -592,19 +605,12 @@ async fn daemon_status_reports_the_delivery_its_broker_client_holds() {
     let (alice, bob) = (fixture.members[0].clone(), fixture.members[1].clone());
     let a = Api::start(fixture.dirs[0].path(), alice.clone()).await;
     let b = Api::start(fixture.dirs[1].path(), bob.clone()).await;
-    assert_eq!(held_delivery(&a).await, None);
-    assert_eq!(held_delivery(&b).await, None);
+    assert_eq!(held(&a).await, None);
+    assert_eq!(held(&b).await, None);
 
     // Bob's stored MLS state stops being readable (a medium that returns the wrong bytes). The
     // next message Alice sends is one his endpoint cannot apply, and retrying cannot mend it.
-    let database = rtk_store::EndpointStore::open(fixture.dirs[1].path().join("endpoint.db"))
-        .expect("Bob's endpoint database");
-    database
-        .with_txn(|tx| {
-            tx.execute_batch("UPDATE mls_kv SET v = x'7b'")
-                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
-        })
-        .expect("corrupt Bob's MLS state");
+    corrupt_mls_state(fixture.dirs[1].path());
     let thread = alice
         .endpoint()
         .space_info(space)
@@ -627,7 +633,7 @@ async fn daemon_status_reports_the_delivery_its_broker_client_holds() {
 
     let reported = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         loop {
-            if let Some(reported) = held_delivery(&b).await {
+            if let Some(reported) = held(&b).await {
                 break reported;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -637,7 +643,7 @@ async fn daemon_status_reports_the_delivery_its_broker_client_holds() {
     .expect("the daemon status reports the held delivery");
     assert_eq!(
         reported,
-        HeldDelivery {
+        Held::Delivery {
             space,
             seq: sent.seq,
             outcome: Outcome::Failed,
@@ -645,10 +651,71 @@ async fn daemon_status_reports_the_delivery_its_broker_client_holds() {
     );
     // It stays reported, only Bob's status carries it, and the item was neither applied nor
     // denied: his cursor is still before it.
-    assert_eq!(held_delivery(&b).await, Some(reported));
-    assert_eq!(held_delivery(&a).await, None);
+    assert_eq!(held(&b).await, Some(reported));
+    assert_eq!(held(&a).await, None);
     assert!(bob.endpoint().space_info(space).await.unwrap().cursor < sent.seq);
     assert!(bob.endpoint().history_entry(sent).await.unwrap().is_none());
+    a.close().await;
+    b.close().await;
+    drop((alice, bob));
+    fixture.close().await;
+}
+
+/// The same holds on the sending side: the broker client of an endpoint that cannot prepare a
+/// queued message stops after its bounded retries (§10.1), and the daemon status says which
+/// message and why, only for the member that holds it. The message is neither failed nor lost:
+/// it stays queued and durable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_status_reports_the_message_its_broker_client_cannot_prepare() {
+    let fixture = governance::Fixture::new().await;
+    let space = fixture.space;
+    let (alice, bob) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let a = Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let b = Api::start(fixture.dirs[1].path(), bob.clone()).await;
+    assert_eq!(held(&a).await, None);
+    assert_eq!(held(&b).await, None);
+    let thread = alice
+        .endpoint()
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+
+    // Alice's stored MLS state stops being readable, so no message of hers can be sealed for the
+    // group, and retrying cannot mend it.
+    corrupt_mls_state(fixture.dirs[0].path());
+    let id = alice
+        .endpoint()
+        .send_text(space, thread, "Alice cannot prepare this".into())
+        .await
+        .expect("queueing reads no group state");
+
+    let reported = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            if let Some(reported) = held(&a).await {
+                break reported;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the daemon status reports the held message");
+    assert_eq!(
+        reported,
+        Held::Send {
+            space: Some(space),
+            entry: Some(OutboxId(id.0)),
+            outcome: Outcome::Failed,
+        }
+    );
+    // It stays reported and only Alice's status carries it; the message is still queued, not
+    // failed, and nothing reached the broker.
+    assert_eq!(held(&a).await, Some(reported));
+    assert_eq!(held(&b).await, None);
+    assert_eq!(
+        alice.endpoint().outbox_status(id).await.unwrap(),
+        rtk_sdk::OutboxStatus::Queued
+    );
     a.close().await;
     b.close().await;
     drop((alice, bob));

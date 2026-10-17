@@ -195,20 +195,30 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         if endpoint.sequencer().await.is_ok() {
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
-        // A broker client that stopped at an item it could not apply is the operator's to see
-        // (PRD P8, §21.3): the retry is bounded, and the bound ends in this report, not in silence.
-        if let Some(rtk_sdk::ClientStatus::DeliveryHeld {
-            space,
-            seq,
-            outcome,
-        }) = endpoint.broker_status().await
-        {
-            held = Some(rtk_api::dto::HeldDelivery {
+        // A broker client that stopped at an item it could not handle, a delivery it could not
+        // apply or a queued message it could not prepare, is the operator's to see (PRD P8,
+        // §21.3): the retry is bounded, and the bound ends in this report, not in silence.
+        held = match endpoint.broker_status().await {
+            Some(rtk_sdk::ClientStatus::DeliveryHeld {
                 space,
                 seq,
                 outcome,
-            });
-        }
+            }) => Some(rtk_api::dto::Held::Delivery {
+                space,
+                seq,
+                outcome,
+            }),
+            Some(rtk_sdk::ClientStatus::SendHeld {
+                space,
+                entry,
+                outcome,
+            }) => Some(rtk_api::dto::Held::Send {
+                space,
+                entry: entry.map(|entry| rtk_api::dto::OutboxId(entry.0)),
+                outcome,
+            }),
+            _ => None,
+        };
     }
     crate::api::completed(
         operation,
