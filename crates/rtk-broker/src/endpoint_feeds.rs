@@ -126,7 +126,8 @@ where
                 if let AuthorityEvent::Revocation {
                     target: rtk_proto::RevocationTarget::Secret { handle, .. },
                     ..
-                } = event {
+                } = event
+                {
                     revoked_secrets.insert(handle);
                 }
             }
