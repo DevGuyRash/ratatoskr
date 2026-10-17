@@ -707,6 +707,65 @@ impl Damage {
     }
 }
 
+/// The plaintext of a stored message, altered in Bob's database until the handle puts it back:
+/// the sealed body this endpoint kept after opening it, as a medium that returns it wrong.
+struct DamagedBody {
+    database: rusqlite::Connection,
+    key: Vec<u8>,
+    kept: Vec<u8>,
+}
+impl DamagedBody {
+    fn new(member: &Member, message: MessageRef, alter: impl FnOnce(&mut Vec<u8>)) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database.busy_timeout(Duration::from_secs(5)).unwrap();
+        let mut key = message.space.as_bytes().to_vec();
+        key.extend_from_slice(&message.seq.0.to_be_bytes());
+        let kept: Vec<u8> = database
+            .query_row(
+                "SELECT secret FROM sdk_records WHERE kind='message' AND key=?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut damaged = kept.clone();
+        alter(&mut damaged);
+        assert_ne!(damaged, kept, "a body to damage");
+        database
+            .execute(
+                "UPDATE sdk_records SET secret=?2 WHERE kind='message' AND key=?1",
+                rusqlite::params![key, damaged],
+            )
+            .unwrap();
+        Self {
+            database,
+            key,
+            kept,
+        }
+    }
+    fn lift(self) {
+        self.database
+            .execute(
+                "UPDATE sdk_records SET secret=?2 WHERE kind='message' AND key=?1",
+                rusqlite::params![self.key, self.kept],
+            )
+            .unwrap();
+    }
+}
+
+/// The denials Bob's endpoint holds for his clients to report to the senders, and has reported:
+/// none while nothing was refused.
+fn denials_queued(member: &Member) -> i64 {
+    let database = rusqlite::Connection::open(&member.db).unwrap();
+    database.busy_timeout(Duration::from_secs(5)).unwrap();
+    database
+        .query_row(
+            "SELECT COUNT(*) FROM sdk_records WHERE kind IN ('denial-out','denial-sent')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 /// An andon row that no longer decodes is a fault of the endpoint holding it, not a verdict on
 /// the control that meets it (§14.5: both controls are mandatory restrictions; §5: a session
 /// resumes from the cursor). The control is not denied and not skipped: the cursor stays before
@@ -874,6 +933,51 @@ async fn a_dispatch_that_meets_unreadable_facts_leaves_the_message_pending() {
         text_of(&bob, message).await,
         "dispatched when the facts are"
     );
+    a.close().await;
+}
+
+/// The body Bob stored after opening a message is his own copy: when it no longer opens, that is
+/// his storage failing, not the sender's message being malformed. Dispatch does not hold the
+/// message, does not tell its sender anything, and leaves it pending; once the copy reads again
+/// the message dispatches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_body_that_no_longer_opens_does_not_deny_the_message() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(127).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let text = "dispatched when the stored copy opens";
+    let id = alice
+        .endpoint
+        .send_text(space, thread, text.into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, cursor).await.remove(0);
+    bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert_eq!(denials_queued(&bob), 0);
+
+    // The stored bytes stop decoding.
+    let damage = DamagedBody::new(&bob, message, |bytes| *bytes = vec![0xff, 0xff]);
+    assert!(
+        bob.endpoint.dispatch(message).await.is_err(),
+        "the dispatch reports the endpoint's fault"
+    );
+    let entry = bob.endpoint.inbox_entry(message).await.unwrap().unwrap();
+    assert_eq!(entry.state, InboxState::Pending);
+    assert_eq!(denials_queued(&bob), 0, "nothing goes to the sender");
+    damage.lift();
+
+    assert_eq!(text_of(&bob, message).await, text);
+    assert_eq!(denials_queued(&bob), 0);
     a.close().await;
 }
 

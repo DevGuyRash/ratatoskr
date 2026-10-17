@@ -427,6 +427,8 @@ pub(crate) fn roster(tx: &Tx<'_>, now: rtk_types::Timestamp) -> Result<DeviceRos
 /// header binding are verified again, then admission, honesty, request authority and consent.
 /// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
 /// storage or runtime, which says nothing about the message and must not be recorded as one.
+/// A held copy that no longer opens is such a fault: this endpoint opened, verified and stored
+/// it, so what fails now is its own storage, not what the sender sent.
 pub(crate) fn revalidated(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
@@ -444,14 +446,11 @@ pub(crate) fn revalidated(
     let Some(plaintext) = receive::message_body(ctx.tx, message.space, message.seq)? else {
         return Ok(Err(Outcome::TargetBurned));
     };
-    let Some(sender) = held.sender_certificate.clone() else {
-        return Ok(Err(Outcome::NotAdmitted));
-    };
-    let aad = match held.header.aad() {
-        Ok(aad) => aad,
-        Err(error) => return Ok(Err(error.outcome())),
-    };
-    let opened = match UnvalidatedMessage::new(
+    let damaged = || crate::store::undecodable("held message");
+    // Every validated or own message is stored with its sender's certificate.
+    let sender = held.sender_certificate.clone().ok_or_else(damaged)?;
+    let aad = held.header.aad().map_err(|_| damaged())?;
+    let opened = UnvalidatedMessage::new(
         held.annotation.clone(),
         held.header.clone(),
         held.mls.clone(),
@@ -461,10 +460,8 @@ pub(crate) fn revalidated(
         &sender.device_key,
         &aad,
         &plaintext,
-    ) {
-        Ok(opened) => opened,
-        Err(error) => return Ok(Err(error.outcome())),
-    };
+    )
+    .map_err(|_| damaged())?;
     receive::validate_opened(ctx, record, opened, &sender)
 }
 
