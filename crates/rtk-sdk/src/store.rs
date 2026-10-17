@@ -14,7 +14,7 @@
 use rtk_codec::Limits;
 use rtk_mls::{KvError, MlsKv};
 use rtk_store::{EndpointStore, StoreError};
-use rtk_types::{Seq, SpaceId};
+use rtk_types::{Outcome, Seq, SpaceId};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -171,6 +171,19 @@ impl Db {
         };
         db.txn(|tx| {
             tx.raw().execute_batch(SCHEMA)?;
+            // PRD §4.2/§22.8: old signed/persisted layouts require an explicit migration.
+            // Refuse before loading MLS or partially opening a legacy space collection.
+            let version: Option<u32> = tx.get(kind::SINGLETON, b"sdk-record-version")?;
+            match version {
+                Some(rtk_codec::RECORD_VERSION) => {},
+                Some(_) => return Err(Outcome::CapabilityAbsent.into()),
+                None => {
+                    let legacy: bool = tx.raw().query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind IN ('space','join','airlock','gateway-inventory','admission-data'))", [], |row| row.get(0))?;
+                    if legacy { return Err(Outcome::CapabilityAbsent.into()); }
+                    tx.put(kind::SINGLETON, b"sdk-record-version", &rtk_codec::RECORD_VERSION)?;
+                }
+            }
             Ok(())
         })?;
         Ok(db)

@@ -47,7 +47,7 @@ pub enum AdmissionPolicy {
 /// Sequenced label and egress policy (§3.4–3.5, §7.5). Host parties include parties
 /// controlled by the broker operator; member declarations cannot remove them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceLabelPolicy {
     pub admission: AdmissionPolicy,
     pub host_parties: BTreeSet<OperatingParty>,

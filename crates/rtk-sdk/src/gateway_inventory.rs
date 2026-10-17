@@ -9,13 +9,70 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.gateway-inventory";
 const RECORD: &str = "gateway-inventory";
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct GatewayInventory {
     pub declaration: Signed<EgressDeclaration>,
     pub host_parties: BTreeSet<OperatingParty>,
-    #[serde(default)]
+
     pub org_attestation: Option<Signed<rtk_labels::inventory::OrgEgressAttestation>>,
 }
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "GatewayInventory")]
+struct GatewayInventoryFieldsV2 {
+    declaration: Signed<EgressDeclaration>,
+    host_parties: BTreeSet<OperatingParty>,
+    org_attestation: Option<Signed<rtk_labels::inventory::OrgEgressAttestation>>,
+}
+#[derive(Serialize)]
+struct GatewayInventoryRef<'a>(#[serde(with = "GatewayInventoryFieldsV2")] &'a GatewayInventory);
+#[derive(Deserialize)]
+struct GatewayInventoryOwned(#[serde(with = "GatewayInventoryFieldsV2")] GatewayInventory);
+impl Serialize for GatewayInventory {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&GatewayInventoryRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for GatewayInventory {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = GatewayInventory;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned GatewayInventory")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: GatewayInventoryOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
+}
+
 impl Statement for GatewayInventory {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.gateway-inventory/1", KeyClass::Device)

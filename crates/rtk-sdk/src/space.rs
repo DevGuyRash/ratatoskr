@@ -81,16 +81,13 @@ pub enum SpaceState {
 /// The policy bundle every member holds (§6.1): the template's full policy, the space's label,
 /// retention envelope, default burn class, size buckets, its capability root and its members'
 /// rights. Its generation is the header's `policy_generation`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpacePolicy {
     /// Sequenced admission and destination policy, PRD §3.5 and §7.5.
-    #[serde(default)]
     pub labels: rtk_labels::labels::SpaceLabelPolicy,
     /// Member-visible name, covered by the creator's policy statement and sealed invitation.
-    #[serde(default)]
     pub name: String,
     /// Complete retention disclosure, including permitted triggers and audit policy.
-    #[serde(default)]
     pub retention_options: Option<crate::space_management::RetentionOptions>,
     /// The template it was created from.
     pub template: SpaceTemplate,
@@ -123,12 +120,104 @@ pub struct SpacePolicy {
     /// How many distinct named approvers an operation needing approval requires (§6.9).
     pub approval_threshold: usize,
     /// The declared auditor member, visible to everyone (§8.9); `incident` requires one.
-    #[serde(default)]
     pub auditor: Option<PrincipalId>,
     /// Signed current authority revisions, carried in invitations and sequenced controls.
     pub authority: BTreeMap<PrincipalId, Signed<crate::authority::AuthoritySnapshot>>,
-    #[serde(default)]
+
     pub recovery: Option<crate::RecoveryMembership>,
+}
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SpacePolicy")]
+struct SpacePolicyFieldsV2 {
+    labels: rtk_labels::labels::SpaceLabelPolicy,
+
+    name: String,
+
+    retention_options: Option<crate::space_management::RetentionOptions>,
+
+    template: SpaceTemplate,
+
+    policy: TemplatePolicy,
+
+    label: ConfidentialityLabel,
+
+    kind: SpaceKind,
+
+    generation: Generation,
+
+    retention_floor: DurationMs,
+
+    retention_ceiling: Option<DurationMs>,
+
+    default_burn: HeaderBurnClass,
+
+    buckets: Vec<u32>,
+
+    capability_root: CapabilityRoot,
+
+    rights: BTreeMap<PrincipalId, BTreeSet<Right>>,
+
+    kt_max_staleness: DurationMs,
+
+    witness_k: u64,
+
+    creator: PrincipalId,
+
+    approval_threshold: usize,
+
+    auditor: Option<PrincipalId>,
+
+    authority: BTreeMap<PrincipalId, Signed<crate::authority::AuthoritySnapshot>>,
+    recovery: Option<crate::RecoveryMembership>,
+}
+#[derive(Serialize)]
+struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
+#[derive(Deserialize)]
+struct SpacePolicyOwned(#[serde(with = "SpacePolicyFieldsV2")] SpacePolicy);
+impl Serialize for SpacePolicy {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&SpacePolicyRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for SpacePolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = SpacePolicy;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned SpacePolicy")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: SpacePolicyOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
 }
 
 impl SpacePolicy {
@@ -290,7 +379,6 @@ pub(crate) struct SpaceRecord {
     pub invitation: Option<Signed<Invitation>>,
     /// When this endpoint created or joined the space: `rtk dm` reuses the pair's most
     /// recent direct space.
-    #[serde(default)]
     pub opened_at: Timestamp,
     /// The creator's statement of the policy, passed on in every invitation.
     pub policy_statement: Signed<PolicyStatement>,
@@ -381,7 +469,6 @@ pub(crate) enum CommitPurpose {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyStatement {
     /// The last sequenced policy revision, distinct from mutable per-member authority.
-    #[serde(default)]
     pub generation: Generation,
     /// The space.
     pub space: SpaceId,
@@ -460,10 +547,9 @@ pub(crate) fn verify_policy(
 
 /// An invitation into a space, signed by the inviting device (§4.3): what the invitee's
 /// consent manifest is evaluated against.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
     /// Inviter-authenticated prior ranges and admission facts; expiry never erases them.
-    #[serde(default)]
     pub label_snapshot: crate::LabelStateSnapshot,
     /// The space.
     pub space: SpaceId,
@@ -490,14 +576,91 @@ pub struct Invitation {
     /// Capability revocation identifiers known before this invitation was signed. They are
     /// carried into a later member's local authority marks before that member can authorize a
     /// request (§4.10, §13.9).
-    #[serde(default)]
     pub revoked_grants: Vec<Vec<u8>>,
     /// A native broker fence; the Welcome's authenticated header confirms it for the newcomer.
-    #[serde(default)]
     pub broker_generation: Option<Generation>,
     /// A signed request when the approver holds admit rather than initiating an invitation.
-    #[serde(default)]
     pub join_intent: Option<Signed<crate::JoinIntent>>,
+}
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Invitation")]
+struct InvitationFieldsV2 {
+    label_snapshot: crate::LabelStateSnapshot,
+
+    space: SpaceId,
+
+    inviter: PrincipalId,
+
+    inviter_device: DeviceId,
+
+    invitee: PrincipalId,
+
+    policy: SpacePolicy,
+
+    group: GroupPolicy,
+
+    main_thread: ThreadId,
+
+    expires: Timestamp,
+
+    note: Option<String>,
+
+    policy_statement: Signed<PolicyStatement>,
+
+    revoked_grants: Vec<Vec<u8>>,
+
+    broker_generation: Option<Generation>,
+
+    join_intent: Option<Signed<crate::JoinIntent>>,
+}
+#[derive(Serialize)]
+struct InvitationRef<'a>(#[serde(with = "InvitationFieldsV2")] &'a Invitation);
+#[derive(Deserialize)]
+struct InvitationOwned(#[serde(with = "InvitationFieldsV2")] Invitation);
+impl Serialize for Invitation {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&InvitationRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for Invitation {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = Invitation;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned Invitation")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: InvitationOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
 }
 
 const INVITATION: StatementClass =
@@ -511,19 +674,80 @@ impl Statement for Invitation {
 
 /// The invitee's answer when its manifest allows the join: a fresh KeyPackage and a
 /// join-consent bound to it, signed before any commit or Welcome exists.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinOffer {
-    #[serde(default)]
     pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     /// The invitation answered.
     pub invitation: Signed<Invitation>,
     /// The KeyPackage, TLS-encoded.
-    #[serde(with = "serde_bytes")]
     pub key_package: Vec<u8>,
     /// The join-consent.
     pub consent: Signed<JoinConsent>,
     /// The invitee device's certificate.
     pub certificate: Signed<DeviceCertificate>,
+}
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "JoinOffer")]
+struct JoinOfferFieldsV2 {
+    egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
+
+    invitation: Signed<Invitation>,
+
+    #[serde(with = "serde_bytes")]
+    key_package: Vec<u8>,
+
+    consent: Signed<JoinConsent>,
+
+    certificate: Signed<DeviceCertificate>,
+}
+#[derive(Serialize)]
+struct JoinOfferRef<'a>(#[serde(with = "JoinOfferFieldsV2")] &'a JoinOffer);
+#[derive(Deserialize)]
+struct JoinOfferOwned(#[serde(with = "JoinOfferFieldsV2")] JoinOffer);
+impl Serialize for JoinOffer {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&JoinOfferRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for JoinOffer {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = JoinOffer;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned JoinOffer")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: JoinOfferOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
 }
 
 /// What `rtk dm` opened.
@@ -701,15 +925,72 @@ pub(crate) const ADMISSION_CONTROL: &str = "rtk-sdk.admission";
 pub(crate) const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 
 /// What a committer sends the members before an Add so each can run checks (a)–(f).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionData {
-    #[serde(default)]
     pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     pub consent: Signed<JoinConsent>,
     pub certificate: Signed<DeviceCertificate>,
     pub committer: Signed<rtk_identity::CommitterAdmission>,
-    #[serde(default)]
+
     pub join_intent: Option<Signed<crate::JoinIntent>>,
+}
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AdmissionData")]
+struct AdmissionDataFieldsV2 {
+    egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
+    consent: Signed<JoinConsent>,
+    certificate: Signed<DeviceCertificate>,
+    committer: Signed<rtk_identity::CommitterAdmission>,
+    join_intent: Option<Signed<crate::JoinIntent>>,
+}
+#[derive(Serialize)]
+struct AdmissionDataRef<'a>(#[serde(with = "AdmissionDataFieldsV2")] &'a AdmissionData);
+#[derive(Deserialize)]
+struct AdmissionDataOwned(#[serde(with = "AdmissionDataFieldsV2")] AdmissionData);
+impl Serialize for AdmissionData {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&AdmissionDataRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for AdmissionData {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = AdmissionData;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned AdmissionData")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: AdmissionDataOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
 }
 
 fn label_for(policy: &TemplatePolicy) -> ConfidentialityLabel {
@@ -1955,7 +2236,6 @@ pub(crate) struct PendingJoin {
     #[serde(with = "serde_bytes")]
     pub key_package: Vec<u8>,
     /// Accepted from the airlock in a ceremony: an `ask` the controller answered.
-    #[serde(default)]
     pub accepted_in_ceremony: bool,
 }
 

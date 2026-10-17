@@ -269,13 +269,74 @@ impl Statement for EgressDeclaration {
         StatementClass::new("ratatoskr.egress-declaration", KeyClass::Device)
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrgEgressAttestation {
     /// The org attests that it manages the endpoint's egress policy (§7.5).
     pub org_managed_policy: bool,
     pub org: OrgId,
     pub declaration_digest: [u8; 32],
 }
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "OrgEgressAttestation")]
+struct OrgEgressAttestationFieldsV2 {
+    org_managed_policy: bool,
+    org: OrgId,
+    declaration_digest: [u8; 32],
+}
+#[derive(Serialize)]
+struct OrgEgressAttestationRef<'a>(
+    #[serde(with = "OrgEgressAttestationFieldsV2")] &'a OrgEgressAttestation,
+);
+#[derive(Deserialize)]
+struct OrgEgressAttestationOwned(
+    #[serde(with = "OrgEgressAttestationFieldsV2")] OrgEgressAttestation,
+);
+impl Serialize for OrgEgressAttestation {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&OrgEgressAttestationRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for OrgEgressAttestation {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = OrgEgressAttestation;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned OrgEgressAttestation")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: OrgEgressAttestationOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
+}
+
 impl Statement for OrgEgressAttestation {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.egress-org-attestation", KeyClass::OrgRoot)

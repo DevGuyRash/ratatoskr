@@ -105,10 +105,31 @@ struct RawConfig {
     broker_endpoint: Option<String>,
     credentials: BTreeMap<String, SecretHandleId>,
     bounds: BTreeMap<Param, String>,
+    #[serde(deserialize_with = "operational_settings")]
     operational: rtk_types::OperationalDefaults,
     loopback: LoopbackConfig,
     agent: Option<AgentConfig>,
     trust: TrustConfig,
+}
+// PRD §25 C1 / Appendix I: omission defaults belong to the human-readable config,
+// not persisted RCE records, whose complete field layouts are canonical.
+fn operational_settings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<rtk_types::OperationalDefaults, D::Error> {
+    let supplied = serde_json::Value::deserialize(deserializer)?;
+    let fields = supplied
+        .as_object()
+        .ok_or_else(|| serde::de::Error::custom("operational table"))?;
+    let mut full = serde_json::to_value(rtk_types::OperationalDefaults::default())
+        .map_err(serde::de::Error::custom)?;
+    for (name, value) in fields {
+        if full.get(name).is_none() {
+            return Err(serde::de::Error::custom("unknown operational setting"));
+        }
+        full[name] = value.clone();
+    }
+    serde_json::from_value(full)
+        .map_err(|_| serde::de::Error::custom("invalid operational setting"))
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -133,28 +154,44 @@ impl<'de> Deserialize<'de> for DaemonConfig {
 impl TryFrom<RawConfig> for DaemonConfig {
     type Error = Error;
     fn try_from(mut raw: RawConfig) -> Result<Self> {
-        let mut settings = serde_json::to_value(&raw.operational).map_err(|_| Error::malformed("operational settings"))?;
+        let mut settings = serde_json::to_value(&raw.operational)
+            .map_err(|_| Error::malformed("operational settings"))?;
         let mut aliases = Vec::new();
         for (parameter, text) in &raw.bounds {
-            if parameter.spec().kind != rtk_types::defaults::BoundKind::Operational { continue; }
+            if parameter.spec().kind != rtk_types::defaults::BoundKind::Operational {
+                continue;
+            }
             let value = bound_value(*parameter, text)?;
-            parameter.check(value).map_err(|outcome| Error::refused(outcome, "configured operational setting"))?;
+            parameter
+                .check(value)
+                .map_err(|outcome| Error::refused(outcome, "configured operational setting"))?;
             tracing::warn!(parameter = %parameter, "legacy operational setting in [bounds]; prefer [operational] where supported");
             // Backup retention is an operator-declared duration (§3.9), kept in the
             // original table until its owner consumes a typed operational field.
-            if *parameter == Param::BackupRetention { continue; }
+            if *parameter == Param::BackupRetention {
+                continue;
+            }
             let key = parameter.to_string();
-            if settings.get(&key).is_none() { return Err(Error::malformed("operational parameter")); }
+            if settings.get(&key).is_none() {
+                return Err(Error::malformed("operational parameter"));
+            }
             settings[&key] = match value {
                 Value::Duration(duration) => serde_json::json!(duration.as_millis()),
-                Value::Count(count) | Value::Bytes(count) | Value::Bits(count) => serde_json::json!(count),
-                Value::Rate { count, per } => serde_json::json!({"count": count, "per": per.as_millis()}),
+                Value::Count(count) | Value::Bytes(count) | Value::Bits(count) => {
+                    serde_json::json!(count)
+                }
+                Value::Rate { count, per } => {
+                    serde_json::json!({"count": count, "per": per.as_millis()})
+                }
                 Value::Coverage(_) => return Err(Error::malformed("operational parameter unit")),
             };
             aliases.push(*parameter);
         }
-        raw.operational = serde_json::from_value(settings).map_err(|_| Error::malformed("operational settings"))?;
-        for parameter in aliases { raw.bounds.remove(&parameter); }
+        raw.operational = serde_json::from_value(settings)
+            .map_err(|_| Error::malformed("operational settings"))?;
+        for parameter in aliases {
+            raw.bounds.remove(&parameter);
+        }
         let config = Self(raw);
         config.validate()?;
         Ok(config)

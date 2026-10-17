@@ -68,6 +68,10 @@ use serde::{Deserialize, Serialize};
 
 pub use de::{read_bytes, read_uvarint};
 pub use error::Error;
+/// PRD §4.2 / §22.8: explicit incompatible record revision, prefixed before its payload.
+pub const RECORD_VERSION: u32 = 0x5254_4b02;
+/// Stable refusal raised by a record deserializer before it reads an unsupported layout.
+pub const UNSUPPORTED_RECORD_VERSION: &str = "unsupported-rce-record-version";
 pub use ser::{write_bytes, write_uvarint};
 
 /// Decoding limits applied to untrusted input before and during parsing.

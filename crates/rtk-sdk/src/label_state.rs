@@ -10,8 +10,7 @@ use crate::{
 use rtk_labels::{
     LabelHistory,
     inventory::{
-        AdmissionProvenance, CryptographicMembershipInventory, Member,
-        PlaintextInventory,
+        AdmissionProvenance, CryptographicMembershipInventory, Member, PlaintextInventory,
     },
     labels::{AdmissionPolicy, LabelInputs, Position},
 };
@@ -28,11 +27,8 @@ pub struct LabelStateSnapshot {
     pub history: LabelHistory,
     pub admissions: BTreeMap<DeviceId, AdmissionProvenance>,
     /// Host identities observed by the inviter; member assertions do not become permanent authority.
-    #[serde(default)]
     pub host_parties: BTreeSet<rtk_types::OperatingParty>,
-    #[serde(default)]
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
-    #[serde(default)]
     pub paths: Vec<crate::StandingPath>,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -272,7 +268,9 @@ fn append<T: Serialize>(
     Ok(())
 }
 pub(crate) fn history(tx: &Tx<'_>, space: SpaceId) -> Result<LabelHistory> {
-    if let Some(current) = tx.get("label-current-history", space.as_bytes())? { return Ok(current); }
+    if let Some(current) = tx.get("label-current-history", space.as_bytes())? {
+        return Ok(current);
+    }
     let bytes: Option<Vec<u8>> = tx
         .raw()
         .query_row(
@@ -348,7 +346,8 @@ pub(crate) fn accept_snapshot(
     if imported.current().is_some() {
         let key = rtk_crypto::sha256(&rtk_codec::to_vec(snapshot)?);
         append(ctx.tx, "label_history", space, &key, &imported)?;
-        ctx.tx.put("label-current-history", space.as_bytes(), &imported)?;
+        ctx.tx
+            .put("label-current-history", space.as_bytes(), &imported)?;
     }
     for (seq, d) in &snapshot.declarations {
         let record = space::load(ctx.tx, space)?;
@@ -469,12 +468,20 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         )
         .map_err(refused)?;
     if previous.ranges() != history.ranges()
-        || previous.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch)) != history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
+        || previous.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
+            != history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
     {
-        append(ctx.tx, "label_history", space, &record.cursor.0.to_be_bytes(), &history)?;
+        append(
+            ctx.tx,
+            "label_history",
+            space,
+            &record.cursor.0.to_be_bytes(),
+            &history,
+        )?;
     }
     // The per-item cursor is mutable; immutable storage grows only with actual transitions.
-    ctx.tx.put("label-current-history", space.as_bytes(), &history)?;
+    ctx.tx
+        .put("label-current-history", space.as_bytes(), &history)?;
     if history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
         && rtk_labels::labels::evaluate(&input, ctx.now).label
             == rtk_types::ConfidentialityLabel::HostConfidential

@@ -106,9 +106,8 @@ pub enum State {
     Lapsed,
     Removed,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Registration {
-    #[serde(default)]
     operational: rtk_types::OperationalDefaults,
     config: Config,
     declared: bool,
@@ -118,6 +117,68 @@ pub struct Registration {
     rotation_due: bool,
     internal_exception: Option<String>,
 }
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Registration")]
+struct RegistrationFieldsV2 {
+    operational: rtk_types::OperationalDefaults,
+    config: Config,
+    declared: bool,
+    verified_at: Option<Timestamp>,
+    pending: Option<Challenge>,
+    removed: bool,
+    rotation_due: bool,
+    internal_exception: Option<String>,
+}
+#[derive(Serialize)]
+struct RegistrationRef<'a>(#[serde(with = "RegistrationFieldsV2")] &'a Registration);
+#[derive(Deserialize)]
+struct RegistrationOwned(#[serde(with = "RegistrationFieldsV2")] Registration);
+impl Serialize for Registration {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&RegistrationRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for Registration {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = Registration;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned Registration")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: RegistrationOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
+}
+
 /// PRD §10.2 and §25 C1: qualification must cover every window the driver can use.
 /// OutboundMachine still implements the fixed C1 lifetime/redrive windows. Requested
 /// shorter windows cannot reduce sink retention until that owner accepts timing inputs.

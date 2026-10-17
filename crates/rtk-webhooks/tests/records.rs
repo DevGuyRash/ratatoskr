@@ -37,3 +37,46 @@ fn webhook_control_bodies_have_stable_rce_encodings() {
         ]
     );
 }
+
+/// PRD §4.2/§22.8: ca52d187 registrations need an explicit migration, never inert defaults.
+#[test]
+fn legacy_registration_encoding_has_a_typed_version_refusal() {
+    use rtk_types::{HasOutcome, Timestamp};
+    use rtk_webhooks::registration::{Challenge, Config, Registration};
+    use serde::{Deserialize, Serialize};
+    #[derive(Serialize, Deserialize)]
+    struct LegacyRegistration {
+        config: Config,
+        declared: bool,
+        verified_at: Option<Timestamp>,
+        pending: Option<Challenge>,
+        removed: bool,
+        rotation_due: bool,
+        internal_exception: Option<String>,
+    }
+    let legacy = LegacyRegistration {
+        config: common::driver::config("https://sink.example/hook", Kind::Ping, 1),
+        declared: false,
+        verified_at: None,
+        pending: None,
+        removed: false,
+        rotation_due: false,
+        internal_exception: None,
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ca52d187-registration.rce");
+    if std::env::var_os("RTK_BLESS_GOLDEN").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, rtk_codec::to_vec(&legacy).unwrap()).unwrap();
+    }
+    let old = std::fs::read(path).unwrap();
+    let decoded: LegacyRegistration = rtk_codec::from_slice(&old).unwrap();
+    assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), old);
+    assert_eq!(
+        rtk_codec::from_slice::<Registration>(&old)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+}
