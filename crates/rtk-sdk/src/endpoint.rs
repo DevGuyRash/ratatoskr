@@ -96,6 +96,10 @@ pub(crate) const IDENTITY: &[u8] = b"identity";
 // startup distinguish an unpublished key from a lost database belonging to a live device.
 const CREATING_KEY: &str = "rtk-sdk.creating-device";
 
+/// Verified §7.5 declarations, keyed by member and their authenticated input digest.
+type VerifiedEgressCache =
+    BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>;
+
 pub(crate) struct Inner {
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
@@ -113,9 +117,7 @@ pub(crate) struct Inner {
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
-    pub verified_egress: Mutex<
-        BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>,
-    >,
+    pub verified_egress: Mutex<VerifiedEgressCache>,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
