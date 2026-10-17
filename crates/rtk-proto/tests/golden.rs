@@ -169,6 +169,16 @@ fn all_vectors() -> Vectors {
     }
 
     // Authority journal.
+    v.add(
+        "authority-request-force-close",
+        &AuthorityEvent::RequestForceClose {
+            space: space(),
+            request: request(),
+            operator: principal(),
+            device: device(),
+            report: vec![1, 2, 3],
+        },
+    );
     for (name, event) in authority_events(&keys) {
         v.add(&format!("authority-{name}"), &event);
     }
