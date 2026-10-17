@@ -92,9 +92,10 @@ pub enum Held {
         #[schemars(with = "Via<Outcome>")]
         outcome: Outcome,
     },
-    /// A queued message the endpoint could not prepare for sending. It stays queued and durable,
-    /// with everything queued behind it in its space (a space's sends go in order), and is sent
-    /// when the client is started again and the endpoint can prepare it.
+    /// A queued message the endpoint could not prepare for sending, or could not record the
+    /// broker's refusal of. It stays queued and durable, with everything queued behind it in its
+    /// space (a space's sends go in order), and is sent when the client is started again and the
+    /// endpoint can prepare it, and its refusal recorded if the broker refuses it again.
     Send {
         /// The message's space, when the failure was tied to one.
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -3507,7 +3507,7 @@
             "type": "object"
           },
           {
-            "description": "A queued message the endpoint could not prepare for sending. It stays queued and durable,\nwith everything queued behind it in its space (a space's sends go in order), and is sent\nwhen the client is started again and the endpoint can prepare it.",
+            "description": "A queued message the endpoint could not prepare for sending, or could not record the\nbroker's refusal of. It stays queued and durable, with everything queued behind it in its\nspace (a space's sends go in order), and is sent when the client is started again and the\nendpoint can prepare it, and its refusal recorded if the broker refuses it again.",
             "properties": {
               "entry": {
                 "anyOf": [

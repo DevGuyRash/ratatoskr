@@ -446,9 +446,9 @@ impl EndpointRuntime {
     /// The attached broker session's client status, or `None` while no session is attached.
     /// A client that stopped at something it could not handle reports
     /// [`rtk_sdk::ClientStatus::DeliveryHeld`] (a delivery it could not apply),
-    /// [`rtk_sdk::ClientStatus::SendHeld`] (a queued message it could not prepare) or
-    /// [`rtk_sdk::ClientStatus::SessionHeld`] (a step of its session it could not take) here until
-    /// the daemon attaches a new one.
+    /// [`rtk_sdk::ClientStatus::SendHeld`] (a queued message it could not prepare, or record the
+    /// refusal of) or [`rtk_sdk::ClientStatus::SessionHeld`] (a step of its session it could not
+    /// take) here until the daemon attaches a new one.
     pub async fn broker_status(&self) -> Option<rtk_sdk::ClientStatus> {
         let broker = self.broker.lock().await;
         let status = broker.as_ref()?.client.status();

@@ -260,19 +260,19 @@
   "daemon.start": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
     "request": "26391cb0d1d8fa0f1c5447c4a0994ab77e66a27ca5280b0a1b262d4ab3f69bec",
-    "response": "c12c1677ece844b049770ebcdb45424a192f6c77a61ac5bcfc0298205f77e4ae",
+    "response": "2d52a8043646d1ac39702363691a862413480367f1e6cc8c35b0c26b59b34acd",
     "schema": "cli.json.daemon.start/3"
   },
   "daemon.status": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "9684a2ad48b98561dc1e60fbc4c8357ea5bf979bd12cac12752a70c5d7293e14",
-    "response": "63fcb28930ea103b0172d8321a12c3890877f76cf7669ecfb108c2a5f8d923aa",
+    "response": "347415b46ac5ef2a72117e88309174f6a7e83a6aa68f134b8d91490f25653315",
     "schema": "cli.json.daemon.status/3"
   },
   "daemon.stop": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
     "request": "f8e5a4d5e84a886444c3ca2df3d29854dee48572f289fc100abc7a40178b8211",
-    "response": "140f255b49dc16f111c9310d9d5acea721b1d12f98d09556abfb3d0af2ac06bf",
+    "response": "41b610cbde2547979bd4d563ab76b37a01bcfda2f77d282cc8382c4a6a95a326",
     "schema": "cli.json.daemon.stop/3"
   },
   "delegate.create": {
