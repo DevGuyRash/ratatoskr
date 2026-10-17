@@ -1,4 +1,4 @@
-//! The typed configurable registry must cover C1 without weakening its independent bounds.
+//! PRD §25 C1 and Appendix I: the configurable registry preserves the independent §3.9 bounds.
 use rtk_types::defaults::{BoundKind, DefaultValue};
 use rtk_types::{DurationMs, OperationalDefaults, Outcome, Param};
 use std::collections::BTreeSet;
