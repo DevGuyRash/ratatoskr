@@ -123,7 +123,6 @@ fn a_peer_cannot_regress_observed_positions_or_discharge_an_epoch_barrier() {
             Timestamp::from_millis(3),
         ),
         (position, Generation(0), Timestamp::from_millis(3)),
-        (position, Generation(1), Timestamp::from_millis(2)),
     ] {
         assert_eq!(
             local

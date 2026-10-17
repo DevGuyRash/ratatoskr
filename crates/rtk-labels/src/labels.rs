@@ -429,20 +429,13 @@ impl LabelHistory {
     /// §7.10). Existing ranges and exposure records remain; new peer marks can only add exposure.
     /// Retractions are accepted only by the driver's verified journal/reconciler path.
     pub fn merge_declared_snapshot(&self, snapshot: &Self) -> Result<Self, Error> {
-        if !snapshot.ranges.starts_with(&self.ranges) {
-            return Err(Error::new(
-                Outcome::Fenced,
-                "label snapshot changes known history",
-            ));
-        }
-        if self.last_advance.is_some_and(|(position, generation, at)| {
+        if self.last_advance.is_some_and(|(position, generation, _)| {
             snapshot
                 .last_advance
-                .is_none_or(|(next, next_generation, next_at)| {
+                .is_none_or(|(next, next_generation, _)| {
                     next.seq < position.seq
                         || next.epoch < position.epoch
                         || next_generation < generation
-                        || next_at < at
                 })
         }) {
             return Err(Error::new(
@@ -451,6 +444,26 @@ impl LabelHistory {
             ));
         }
         let mut merged = snapshot.clone();
+        // Ranges describe this observer's evidence and observation time. Another endpoint
+        // can disagree about either without contradicting the sequenced position (§3.5).
+        // Keep every local range; the inviter can supply only previously unobserved ranges.
+        if let Some((position, _, at)) = self.last_advance {
+            merged.ranges = self.ranges.clone();
+            merged.ranges.extend(
+                snapshot
+                    .ranges
+                    .iter()
+                    .filter(|range| range.from.seq > position.seq)
+                    .cloned()
+                    .map(|mut range| {
+                        range.at = range.at.max(at);
+                        range
+                    }),
+            );
+            if let Some((_, _, next_at)) = &mut merged.last_advance {
+                *next_at = (*next_at).max(at);
+            }
+        }
         // Only a subsequent, observed MLS epoch can discharge a known regain barrier.
         merged.regain_after_epoch = self.regain_after_epoch.max(snapshot.regain_after_epoch);
         merged.exposures = self.exposures.clone();
@@ -480,17 +493,19 @@ impl LabelHistory {
         facts: Option<&crate::ConfigFacts>,
         now: Timestamp,
     ) -> Result<&HistoryRecord, Error> {
+        // Wall clocks can step backwards and peers can be within the allowed skew (§17.3).
+        // Sequence/epoch/generation fence the history; observation time only qualifies it.
+        let now = self.last_advance.map_or(now, |(_, _, at)| now.max(at));
         let mut decision = evaluate(input, now);
         if let Some(facts) = facts {
             crate::combinations::apply_reductions(&mut decision, facts);
         }
         let weakening_devices = weakening_devices(input);
         let mut regain_after_epoch = self.regain_after_epoch.filter(|epoch| from.epoch <= *epoch);
-        if let Some((position, previous_generation, at)) = self.last_advance {
+        if let Some((position, previous_generation, _)) = self.last_advance {
             if from.seq <= position.seq
                 || from.epoch < position.epoch
                 || generation < previous_generation
-                || now < at
             {
                 return Err(Error::new(
                     Outcome::Fenced,

@@ -726,3 +726,78 @@ async fn external_key_observations_require_a_live_role_at_a_fresh_witnessed_head
         "a current revocation wins over an earlier live binding"
     );
 }
+
+/// PRD §3.9/§17.3: a backwards wall-clock correction cannot hold a sequenced item in AHEAD.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_step_back_does_not_stall_sequenced_content() {
+    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_800_000_000_000,
+    )));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10901, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(60));
+    let first = alice
+        .endpoint
+        .send_text(space, info.main_thread, "before correction".into())
+        .await
+        .unwrap();
+    let first_seq = a.wait_accepted(first, WAIT).await.unwrap();
+    clock.set(Timestamp::from_millis(pki.now().as_millis() - 30_000));
+    let second = alice
+        .endpoint
+        .send_text(space, info.main_thread, "after correction".into())
+        .await
+        .unwrap();
+    let second_seq = a.wait_accepted(second, WAIT).await.unwrap();
+    assert!(second_seq > first_seq);
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().cursor,
+        second_seq
+    );
+    a.close().await;
+}
+
+/// PRD §3.9/§17.3: an invitee behind the inviter within permitted skew can apply the Welcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lagging_joiner_can_accept_the_inviters_label_history() {
+    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_800_000_000_000,
+    )));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10902, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 10903, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&bob, space).await,
+        other => panic!("unexpected decision: {other:?}"),
+    };
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    clock.set(Timestamp::from_millis(pki.now().as_millis() - 30_000));
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    a.close().await;
+}
