@@ -221,8 +221,10 @@ impl Custodian {
         let custodian = Self { inner };
         if restored && !halted {
             // The database is older than the key store's counter: it was restored from an
-            // earlier state. Every partitioned slice held here may already be spent, and every
-            // passport, reservation preflight and sequenced winner it holds may already have
+            // earlier state. Every partitioned slice held here may already be spent, and so may
+            // one received again since from a message the restored state predates: both are
+            // discarded, the second when it is accepted under the durable mark this sets. Every
+            // passport, reservation preflight and sequenced winner held here may already have
             // been used: their cells end, and the count commands of a new epoch match no winner
             // proved before, so a new execution spends new allowance. An E3 effect admitted and
             // not finished in the restored state may have been performed since: with no

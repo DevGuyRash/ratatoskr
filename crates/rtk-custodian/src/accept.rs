@@ -388,7 +388,7 @@ impl Custodian {
                         };
                         ledger.allocate(slice, my_id, bits.min(ledger.unallocated_bits()))?;
                     }
-                    let record = match existing {
+                    let mut record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
                             let mut state = old.state.clone();
                             if let Err(e) = state.rotate_policy(&policy, now) {
@@ -463,6 +463,13 @@ impl Custodian {
                             revoked: false,
                         },
                     };
+                    if txn.meta().restored_at.is_some() {
+                        // After a detected restore no partitioned count held here can be shown
+                        // unspent, including one received again from a message the restored
+                        // state predates: its slices are discarded as the restore discarded the
+                        // others, so it spends nothing (§7.11: restoration cannot re-spend).
+                        record.state.discard_restored_slices(my_id);
+                    }
                     txn.put_handle(policy.handle, record.clone());
                     // Twin gating: arm the primary's MRA-2 read when both halves are held here.
                     let pair = match facts.twin_of {
