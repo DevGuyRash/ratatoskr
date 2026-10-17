@@ -644,6 +644,12 @@ pub(crate) fn apply_sequenced(
                         }
                     }
                     for (seq, _) in machine.replacement_burns() {
+                        if ctx
+                            .tx
+                            .exists("register-replacement-burn", &seq_key(record.space, *seq))?
+                        {
+                            continue;
+                        }
                         ctx.tx.put(
                             "register-replacement-burn",
                             &seq_key(record.space, *seq),

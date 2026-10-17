@@ -548,6 +548,7 @@ async fn latest_only_register_fallback_lasts_until_its_replacement_trigger() {
         .await
         .unwrap();
     let first = client.wait_accepted(id, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(1));
     let id = member
         .endpoint
         .write_register(
@@ -559,7 +560,22 @@ async fn latest_only_register_fallback_lasts_until_its_replacement_trigger() {
         )
         .await
         .unwrap();
+    let second = client.wait_accepted(id, WAIT).await.unwrap();
+    let second_ref = member.endpoint.sent_ref(id).await.unwrap();
+    clock.advance(DurationMs::from_secs(5));
+    let id = member
+        .endpoint
+        .write_register(
+            space,
+            thread,
+            "plan".into(),
+            b"third".to_vec(),
+            Some(second),
+        )
+        .await
+        .unwrap();
     client.wait_accepted(id, WAIT).await.unwrap();
+    member.endpoint.burn_local(second_ref).await.unwrap();
     member
         .endpoint
         .burn_local(member.endpoint.sent_ref(id).await.unwrap())
@@ -575,7 +591,7 @@ async fn latest_only_register_fallback_lasts_until_its_replacement_trigger() {
             .value,
         b"first"
     );
-    clock.advance(DurationMs::from_secs(10));
+    clock.advance(DurationMs::from_millis(5500));
     assert!(
         member
             .endpoint
