@@ -59,6 +59,15 @@ fn store(ctx: &Ctx<'_>, ledger: &mut BudgetLedger) -> Result<()> {
 fn binding_key(id: BudgetId, request: RequestId) -> Vec<u8> {
     [id.0.as_slice(), request.as_bytes()].concat()
 }
+// Both an imminent call and a reported ambiguous call invalidate a no-call proof (§4.6, §14.3).
+fn mark_started(ctx: &Ctx<'_>, ledger: BudgetId, request: RequestId) -> Result<()> {
+    let key = binding_key(ledger, request);
+    if !ctx.tx.exists(STARTED, &key)? {
+        ctx.next_generation()?;
+        ctx.tx.put(STARTED, &key, &())?;
+    }
+    Ok(())
+}
 fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
     let (reserved, settled, disputed) = ledger.totals();
     let amount = |n: u128| u64::try_from(n).map_err(|_| SdkError::Outcome(Outcome::BudgetDenied));
@@ -212,12 +221,18 @@ impl Endpoint {
                 } => {
                     let mut ledger = load(ctx, id)?;
                     let attempt = AttemptId::from_bytes(*request.as_bytes());
-                    if ledger
-                        .reservation(attempt)
-                        .is_some_and(|r| r.state == rtk_delivery::ReservationState::Reserved)
-                    {
-                        ctx.tx.put(STARTED, &binding_key(id, request), &())?;
-                        ledger.settle_ambiguous(attempt)?;
+                    let state = ledger.reservation(attempt).map(|row| row.state);
+                    if matches!(
+                        state,
+                        Some(
+                            rtk_delivery::ReservationState::Reserved
+                                | rtk_delivery::ReservationState::Disputed
+                        )
+                    ) {
+                        mark_started(ctx, id, request)?;
+                        if state == Some(rtk_delivery::ReservationState::Reserved) {
+                            ledger.settle_ambiguous(attempt)?;
+                        }
                     }
                     store(ctx, &mut ledger)?;
                     id
@@ -396,12 +411,7 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if !ctx.tx.exists(STARTED, &binding_key(ledger, request))? {
-                // Absence after a rollback is not proof of an unstarted call (§4.6).
-                ctx.next_generation()?;
-                ctx.tx.put(STARTED, &binding_key(ledger, request), &())?;
-            }
-            Ok(())
+            mark_started(ctx, ledger, request)
         })
         .await
     }

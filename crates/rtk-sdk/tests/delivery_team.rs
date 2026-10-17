@@ -1494,3 +1494,82 @@ async fn only_the_workflow_owner_can_attest_completed_compensation() {
     assert_eq!(graph.state(root), Some(WorkflowStepState::Compensated));
     team.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambiguity_report_after_recovery_prevents_refund_and_survives_restore() {
+    let mut team = Team::new(7810).await;
+    let request = team.submit().await;
+    let ledger = BudgetId([81; 16]);
+    for command in [
+        Budget::Create {
+            ledger,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 100,
+            concurrency: 1,
+        },
+        Budget::Prices {
+            ledger,
+            prices: rtk_delivery::PriceTable {
+                version: Generation(1),
+                input_price: 1,
+                output_price: 1,
+            },
+        },
+        Budget::Reserve {
+            ledger,
+            space: team.space,
+            request,
+            input: rtk_delivery::CostInput {
+                max_input: Some(10),
+                max_output: Some(1),
+                provider_output_cap: true,
+                tool_cost: Some(0),
+            },
+        },
+    ] {
+        team.alice.endpoint.monetary_budget(command).await.unwrap();
+    }
+    team.a.close().await;
+    team.alice.reopen(&team.pki).await;
+    let before_report = team.alice.snapshot();
+    for _ in 0..2 {
+        let view = team
+            .alice
+            .endpoint
+            .monetary_budget(Budget::Ambiguous { ledger, request })
+            .await
+            .unwrap();
+        assert_eq!(
+            (view.reserved, view.settled, view.disputed, view.headroom),
+            (0, 11, 11, 89)
+        );
+    }
+    let view = team
+        .alice
+        .endpoint
+        .monetary_budget(Budget::Cancel { ledger, request })
+        .await
+        .unwrap();
+    assert_eq!((view.settled, view.disputed, view.headroom), (11, 11, 89));
+    // Restoring the pre-report database must not erase the trusted ambiguity statement.
+    team.alice.restore(&team.pki, &before_report).await;
+    assert_eq!(
+        team.alice
+            .endpoint
+            .monetary_budget(Budget::Cancel { ledger, request })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    let view = team
+        .alice
+        .endpoint
+        .monetary_budget_view(ledger)
+        .await
+        .unwrap();
+    assert_eq!((view.settled, view.disputed, view.headroom), (11, 11, 89));
+    team.a = BrokerClient::start(team.alice.endpoint.clone(), team.broker.connector());
+    team.close().await;
+}
