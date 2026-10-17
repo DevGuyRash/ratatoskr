@@ -8,6 +8,8 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub const ACCEPTANCE_DEADLINE: DurationMs = rtk_types::defaults::ACCEPTANCE_DEADLINE;
+/// Tolerate bounded signer clock skew; lifecycle deadlines still use sequenced time (§6.5).
+pub const ACCEPTANCE_CLOCK_SKEW: DurationMs = DurationMs::from_mins(5);
 pub const DISPUTE_WINDOW: DurationMs = rtk_types::defaults::DISPUTE_WINDOW;
 #[derive(Clone, Copy, Debug)]
 pub struct RequestAdmission {
@@ -216,8 +218,10 @@ impl RequestLifecycle {
             || a.authority != principal
             || !eligible.contains(&principal)
             || a.evidence.is_empty()
-            || a.at > now
-            || self.closed_at.is_none_or(|at| a.at < at)
+            || a.at > now.saturating_add(ACCEPTANCE_CLOCK_SKEW)
+            || self
+                .closed_at
+                .is_none_or(|at| a.at.saturating_add(ACCEPTANCE_CLOCK_SKEW) < at)
         {
             return Err(Outcome::PolicyDenied.into());
         }

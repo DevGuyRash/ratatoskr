@@ -102,6 +102,23 @@ pub(crate) fn apply(
         return Err(Outcome::PolicyDenied.into());
     }
     match command {
+        Command::AcceptanceAuthority { request, authority } => {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            if sender != held.requester || crate::request_lifecycle::load(ctx, &held)?.terminal() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if !crate::space::roster(ctx, space)?
+                .iter()
+                .any(|member| member.principal == authority)
+            {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            ctx.tx.put(
+                "request-acceptance-authority",
+                &key(space, request),
+                &authority,
+            )?;
+        }
         Command::HandlingPolicy {
             max_attempts,
             poison_after,

@@ -712,10 +712,33 @@ pub async fn dispatch(
         | (OperationId::RequestResolve, Request::RequestResolve(input)) => {
             let outbox = endpoint
                 .endpoint()
-                .dispute_request(
+                .dispute_request_with_evidence(
                     input.space,
                     input.request,
                     input.reason,
+                    input
+                        .evidence
+                        .into_iter()
+                        .map(|evidence| {
+                            Ok(match evidence {
+                                rtk_api::dto::EvidenceRef::Message(m) => {
+                                    rtk_delivery::AcceptanceEvidence::Message(m)
+                                }
+                                rtk_api::dto::EvidenceRef::ArtifactHash(h) => {
+                                    rtk_delivery::AcceptanceEvidence::ArtifactHash(h)
+                                }
+                                rtk_api::dto::EvidenceRef::Locator(l) => {
+                                    rtk_delivery::AcceptanceEvidence::Locator(
+                                        l.decode()
+                                            .map_err(|_| Error::malformed("dispute locator"))?,
+                                    )
+                                }
+                                rtk_api::dto::EvidenceRef::TestOutput(m) => {
+                                    rtk_delivery::AcceptanceEvidence::TestOutput(m)
+                                }
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                     operation == OperationId::RequestResolve,
                 )
                 .await

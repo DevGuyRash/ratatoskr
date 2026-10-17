@@ -176,17 +176,21 @@ impl Endpoint {
             let mut queue = queue(ctx, message)?;
             if let Some(reason) = failure {
                 let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
-                if matches!(decision, RetryDecision::DeadLetter) {
-                    let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
-                    lifecycle.record_outcome(reason)?;
-                    lifecycle.apply(
-                        rtk_delivery::LifecycleEvent::OperationalClose {
-                            reason: rtk_delivery::CloseReason::DeadLettered,
-                            at: ctx.now,
+                if matches!(
+                    decision,
+                    RetryDecision::DeadLetter | RetryDecision::Quarantine
+                ) && crate::request_lifecycle::load(ctx, &held)?.state()
+                    == rtk_delivery::RequestState::Submitted
+                {
+                    crate::request_lifecycle::queue(
+                        ctx,
+                        space,
+                        crate::request_lifecycle::Change::DeadLetter {
+                            request,
+                            generation,
+                            reason,
                         },
-                        Ok(()),
                     )?;
-                    crate::request_lifecycle::store(ctx, space, &lifecycle)?;
                 }
                 if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
                     inbox.state = if matches!(decision, RetryDecision::RetryAt(_)) {

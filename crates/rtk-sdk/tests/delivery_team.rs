@@ -1,0 +1,239 @@
+//! Multi-principal lifecycle authority and automatic delivery recovery (PRD §6.5–§6.6, §10.1, §14.3–§14.4).
+mod common;
+
+use common::{Member, Pki, SqliteBroker, WAIT, eventually, introduce, join};
+use rtk_delivery::{AcceptanceEvidence, RequestState};
+use rtk_proto::{Audience, PrincipalKind, ResultStatus};
+use rtk_sdk::{BrokerClient, EffectRunner, RequestSpec, SpaceKind};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, Outcome, RequestId, Seq, SpaceId, WakeLevel,
+};
+use std::sync::Arc;
+
+struct Team {
+    pki: Pki,
+    clock: rtk_env::ManualClock,
+    broker: SqliteBroker,
+    alice: Member,
+    bob: Member,
+    carol: Member,
+    a: BrokerClient,
+    b: BrokerClient,
+    c: BrokerClient,
+    space: SpaceId,
+}
+impl Team {
+    async fn new(seed: u64) -> Self {
+        let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+        let pki = Pki::new(Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+        let carol = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        introduce(&alice, &carol).await;
+        introduce(&bob, &carol).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+        for client in [&a, &b, &c] {
+            client.connected(WAIT).await.unwrap();
+        }
+        let space = alice
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        join(&pki, &alice, &a, &bob, space).await;
+        join(&pki, &alice, &a, &carol, space).await;
+        let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+        eventually(&bob.endpoint, || async { bob.endpoint.space_info(space).await.unwrap().epoch == epoch }).await;
+        let changes = bob.endpoint.membership_changes(space).await.unwrap();
+        if let Some(proposal) = changes.proposal {
+            let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY).unwrap().unwrap();
+            let confirmation = rtk_proto::Signed::sign(rtk_proto::CeremonyConfirmation {
+                proposal: proposal.id, class: rtk_proto::CeremonyClass::DestinationGrowth,
+                decision: rtk_proto::CeremonyDecision::Confirm,
+                rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
+                channel: rtk_proto::CeremonyChannel::SeparateDevice, device: bob.device,
+                confirmed_at: bob.endpoint.now(),
+            }, &key).unwrap();
+            bob.endpoint.acknowledge_membership(space, Some(confirmation)).await.unwrap();
+        }
+
+        let id = alice
+            .endpoint
+            .publish_authority(
+                space,
+                carol.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(
+                        ["read", "send", "claim", "wake:normal"]
+                            .into_iter()
+                            .map(|r| rtk_policy::Right::new(r).unwrap())
+                            .collect(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        through(&bob, space, seq).await;
+        through(&carol, space, seq).await;
+        Self {
+            pki,
+            clock,
+            broker,
+            alice,
+            bob,
+            carol,
+            a,
+            b,
+            c,
+            space,
+        }
+    }
+    async fn through(&self, seq: Seq) {
+        for member in [&self.alice, &self.bob, &self.carol] {
+            through(member, self.space, seq).await;
+        }
+    }
+    async fn submit(&self) -> RequestId { self.submit_as(&self.alice, &self.a).await }
+    async fn submit_as(&self, author: &Member, client: &BrokerClient) -> RequestId {
+        let thread = author
+            .endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let capability = self.alice.endpoint.grant_capability(self.space, author.endpoint.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(), DurationMs::from_hours(2)).await.unwrap();
+        let (outbox, request) = author
+            .endpoint
+            .request(RequestSpec {
+                space: self.space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: self.pki.now().saturating_add(DurationMs::from_hours(2)),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::Normal,
+                wake_targets: [self.bob.principal].into_iter().collect(),
+            })
+            .await
+            .unwrap();
+        self.through(client.wait_accepted(outbox, WAIT).await.unwrap())
+            .await;
+        request
+    }
+    async fn close(self) {
+        self.a.close().await;
+        self.b.close().await;
+        self.c.close().await;
+    }
+}
+async fn through(member: &Member, space: SpaceId, seq: Seq) {
+    eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_executor_cannot_accept_work_without_the_requesters_nomination() {
+    let team = Team::new(7770).await;
+    let request = team.submit_as(&team.bob, &team.b).await;
+    EffectRunner::new(team.alice.endpoint.clone()).claim(&team.a, team.space, request, Generation(1)).await.unwrap();
+    let thread = team.alice.endpoint.space_info(team.space).await.unwrap().main_thread;
+    let id = team.alice.endpoint.send_result(team.space, thread, request, ResultStatus::Completed, Vec::new()).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap()).await;
+    let evidence = vec![AcceptanceEvidence::ArtifactHash([78;32])];
+    assert_eq!(team.alice.endpoint.accept_request(team.space, request, evidence.clone()).await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let id = team.bob.endpoint.accept_request(team.space, request, evidence).await.unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap()).await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock() {
+    let mut team = Team::new(7720).await;
+    let space = team.space;
+    let request = team.submit().await;
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    team.through(team.bob.endpoint.space_info(space).await.unwrap().cursor)
+        .await;
+    team.c.close().await;
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = team
+        .bob
+        .endpoint
+        .send_result(space, thread, request, ResultStatus::Completed, Vec::new())
+        .await
+        .unwrap();
+    let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
+    through(&team.alice, space, seq).await;
+    // An old endpoint has the result record but no lifecycle projection (§19 upgrade).
+    let db = rusqlite::Connection::open(&team.bob.db).unwrap();
+    let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+    db.execute(
+        "DELETE FROM sdk_records WHERE kind='request-lifecycle' AND key=?1",
+        [key],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(
+        team.bob
+            .endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        RequestState::OperationallyClosed
+    );
+    team.clock.advance(DurationMs::from_mins(5));
+    let id = team
+        .alice
+        .endpoint
+        .accept_request(
+            space,
+            request,
+            vec![AcceptanceEvidence::ArtifactHash([76; 32])],
+        )
+        .await
+        .unwrap();
+    let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
+    through(&team.bob, space, seq).await;
+    team.clock.advance(DurationMs::from_mins(40));
+    team.c = BrokerClient::start(team.carol.endpoint.clone(), team.broker.connector());
+    team.c.connected(WAIT).await.unwrap();
+    team.through(seq).await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        let snapshot = member
+            .endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (snapshot.state, snapshot.accepted),
+            (RequestState::Accepted, true)
+        );
+    }
+    team.close().await;
+}

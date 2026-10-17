@@ -718,7 +718,13 @@ pub(crate) fn apply_sequenced(
             }
         }
         Payload::Result(result) if !history_only => {
-            crate::request::close(ctx.tx, &header.statement, result, message, ctx.now)?;
+            crate::request::close(
+                ctx.tx,
+                &header.statement,
+                result,
+                message,
+                annotation.statement.delivered_at,
+            )?;
         }
         Payload::Approval(approval) if !history_only => {
             crate::approval::record(

@@ -619,3 +619,60 @@ fn restored_budget_projection_keeps_ambiguous_charge() {
     assert_eq!(restored.headroom(), 0);
     assert_eq!(restored.totals(), (0, 10, 10));
 }
+
+#[test]
+fn acceptance_tolerates_bounded_signer_skew_but_uses_sequenced_deadlines() {
+    let now = t(1_000_000);
+    let mut base = RequestLifecycle::submit(
+        r(91),
+        Generation(1),
+        t(1),
+        now.saturating_add(DurationMs::from_hours(1)),
+    )
+    .unwrap();
+    base.apply(
+        LifecycleEvent::OperationalClose {
+            reason: CloseReason::Completed,
+            at: now,
+        },
+        Ok(()),
+    )
+    .unwrap();
+    let key = signer(91);
+    for (at, allowed) in [
+        (now.saturating_add(DurationMs::from_mins(4)), true),
+        (
+            now.saturating_add(DurationMs::from_mins(5))
+                .saturating_add(DurationMs::from_millis(1)),
+            false,
+        ),
+        (t(1), false),
+    ] {
+        let signed = Signed::sign(
+            AcceptanceStatement {
+                request: r(91),
+                generation: Generation(1),
+                authority: p(91),
+                evidence: vec![AcceptanceEvidence::ArtifactHash([91; 32])],
+                at,
+            },
+            &key,
+        )
+        .unwrap();
+        let mut request = base.clone();
+        let result = request.accept(
+            signed,
+            &key.verifying_key(),
+            p(91),
+            &BTreeSet::from([p(91)]),
+            now,
+        );
+        assert_eq!(result.is_ok(), allowed);
+        if allowed {
+            assert_eq!(
+                request.dispute_deadline(),
+                Some(now.saturating_add(DISPUTE_WINDOW))
+            );
+        }
+    }
+}

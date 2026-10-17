@@ -7,9 +7,9 @@ use rtk_proto::{ControlPayload, Payload, Signed};
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::Result;
 use crate::endpoint::{Ctx, Endpoint};
 use crate::outbox::{self, Compose, OutboxId};
-use crate::Result;
 
 pub(crate) const CONTROL: &str = "rtk-sdk.request-lifecycle";
 const LIFECYCLE: &str = "request-lifecycle";
@@ -17,14 +17,39 @@ const LIFECYCLE: &str = "request-lifecycle";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Change {
     Accept(Signed<AcceptanceStatement>),
-    Dispute { request: RequestId, reason: String },
-    Resolve { request: RequestId, reason: String },
+    Dispute {
+        request: RequestId,
+        reason: String,
+    },
+    Resolve {
+        request: RequestId,
+        reason: String,
+    },
+    DisputeEvidence {
+        request: RequestId,
+        reason: String,
+        evidence: Vec<AcceptanceEvidence>,
+        resolve: bool,
+    },
+    Redrive {
+        request: RequestId,
+        generation: Generation,
+    },
+    DeadLetter {
+        request: RequestId,
+        generation: Generation,
+        reason: Outcome,
+    },
 }
 impl Change {
     fn request(&self) -> RequestId {
         match self {
             Self::Accept(a) => a.statement.request,
-            Self::Dispute { request, .. } | Self::Resolve { request, .. } => *request,
+            Self::Dispute { request, .. }
+            | Self::Resolve { request, .. }
+            | Self::DisputeEvidence { request, .. }
+            | Self::DeadLetter { request, .. }
+            | Self::Redrive { request, .. } => *request,
         }
     }
 }
@@ -102,6 +127,37 @@ pub(crate) fn submit(
     )
 }
 
+fn authorize(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    sender: PrincipalId,
+    device: DeviceId,
+    change: &Change,
+    at: Timestamp,
+) -> Result<()> {
+    if held.history_only {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if let Change::DeadLetter { generation, .. } | Change::Redrive { generation, .. } = change {
+        if held.claim.is_none_or(|claim| {
+            claim.principal != sender
+                || claim.device != device
+                || claim.generation != *generation
+                || claim.at.saturating_add(crate::CLAIM_LEASE) <= at
+        }) {
+            return Err(Outcome::Fenced.into());
+        }
+    } else if held.requester != sender
+        && ctx.tx.get::<PrincipalId>(
+            "request-acceptance-authority",
+            &crate::request::key(held.space, held.request_id()),
+        )? != Some(sender)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
 fn apply(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -114,14 +170,18 @@ fn apply(
     if held.history_only {
         return Err(Outcome::PolicyDenied.into());
     }
-    let policy = crate::space::load(ctx.tx, space)?;
-    let admin = policy.policy.holds(sender, "space:admin");
-    let authorized = sender == held.requester || admin;
-    if !authorized {
-        return Err(Outcome::PolicyDenied.into());
-    }
+    authorize(ctx, &held, sender, device, &change, at)?;
     let mut lifecycle = load(ctx, &held)?;
     match change {
+        Change::Redrive { .. } => {
+            if lifecycle.state() != rtk_delivery::RequestState::Submitted {
+                lifecycle.redrive(at)?;
+            }
+            ctx.tx.delete(
+                "handling-redrive-pending",
+                &crate::store::seq_key(held.message().space, held.message().seq),
+            )?;
+        }
         Change::Accept(statement) => {
             let key = crate::facts::device_key(ctx.tx, ctx.now, sender, device)?;
             lifecycle.accept(statement, &key, sender, &BTreeSet::from([sender]), at)?;
@@ -130,6 +190,43 @@ fn apply(
             if reason.trim().is_empty() || reason.len() > 4096 =>
         {
             return Err(Outcome::Malformed.into());
+        }
+        Change::DeadLetter { reason, .. } => {
+            lifecycle.apply(
+                LifecycleEvent::OperationalClose {
+                    reason: rtk_delivery::CloseReason::DeadLettered,
+                    at,
+                },
+                Ok(()),
+            )?;
+            lifecycle.record_outcome(reason)?;
+        }
+        Change::DisputeEvidence {
+            reason,
+            evidence,
+            resolve,
+            ..
+        } => {
+            if reason.trim().is_empty() || reason.len() > 4096 || evidence.len() > 1024 {
+                return Err(Outcome::Malformed.into());
+            }
+            lifecycle.apply(
+                if resolve {
+                    LifecycleEvent::ResolveDispute { at }
+                } else {
+                    LifecycleEvent::Dispute { at }
+                },
+                Ok(()),
+            )?;
+            ctx.tx.put(
+                if resolve {
+                    "request-resolution-evidence"
+                } else {
+                    "request-dispute-evidence"
+                },
+                &crate::request::key(space, held.request_id()),
+                &(sender, reason, evidence, at),
+            )?;
         }
         Change::Dispute { .. } => {
             lifecycle.apply(LifecycleEvent::Dispute { at }, Ok(()))?;
@@ -192,32 +289,65 @@ impl Endpoint {
         reason: String,
         resolve: bool,
     ) -> Result<OutboxId> {
+        self.dispute_request_with_evidence(space, request, reason, Vec::new(), resolve)
+            .await
+    }
+    /// Retain dispute and resolution evidence with the authenticated sequenced statement (§6.5).
+    pub async fn dispute_request_with_evidence(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        reason: String,
+        evidence: Vec<AcceptanceEvidence>,
+        resolve: bool,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             queue(
                 ctx,
                 space,
-                if resolve {
-                    Change::Resolve { request, reason }
-                } else {
-                    Change::Dispute { request, reason }
+                Change::DisputeEvidence {
+                    request,
+                    reason,
+                    evidence,
+                    resolve,
                 },
             )
         })
         .await
     }
+    pub async fn request_dispute_evidence(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        resolve: bool,
+    ) -> Result<Vec<AcceptanceEvidence>> {
+        self.run(move |ctx| {
+            let row: Option<(PrincipalId, String, Vec<AcceptanceEvidence>, Timestamp)> =
+                ctx.tx.get(
+                    if resolve {
+                        "request-resolution-evidence"
+                    } else {
+                        "request-dispute-evidence"
+                    },
+                    &crate::request::key(space, request),
+                )?;
+            Ok(row.map(|(_, _, evidence, _)| evidence).unwrap_or_default())
+        })
+        .await
+    }
 }
-fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result<OutboxId> {
+pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result<OutboxId> {
     // Validate against the same machine without changing the projection until sequencing.
     let held = crate::request::require(ctx.tx, space, change.request())?;
     let principal = ctx.principal()?;
-    let policy = crate::space::load(ctx.tx, space)?;
-    if held.history_only
-        || (held.requester != principal && !policy.policy.holds(principal, "space:admin"))
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
+    authorize(ctx, &held, principal, ctx.inner.device, &change, ctx.now)?;
     let mut lifecycle = load(ctx, &held)?;
     match &change {
+        Change::Redrive { .. } => {
+            if lifecycle.state() != rtk_delivery::RequestState::Submitted {
+                lifecycle.redrive(ctx.now)?;
+            }
+        }
         Change::Accept(a) => lifecycle.accept(
             a.clone(),
             &ctx.inner.keys.signing().verifying_key(),
@@ -229,6 +359,34 @@ fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result<OutboxId> 
             if reason.trim().is_empty() || reason.len() > 4096 =>
         {
             return Err(Outcome::Malformed.into());
+        }
+        Change::DeadLetter { reason, .. } => {
+            lifecycle.apply(
+                LifecycleEvent::OperationalClose {
+                    reason: rtk_delivery::CloseReason::DeadLettered,
+                    at: ctx.now,
+                },
+                Ok(()),
+            )?;
+            lifecycle.record_outcome(reason.clone())?;
+        }
+        Change::DisputeEvidence {
+            reason,
+            evidence,
+            resolve,
+            ..
+        } => {
+            if reason.trim().is_empty() || reason.len() > 4096 || evidence.len() > 1024 {
+                return Err(Outcome::Malformed.into());
+            }
+            lifecycle.apply(
+                if *resolve {
+                    LifecycleEvent::ResolveDispute { at: ctx.now }
+                } else {
+                    LifecycleEvent::Dispute { at: ctx.now }
+                },
+                Ok(()),
+            )?;
         }
         Change::Dispute { .. } => {
             lifecycle.apply(LifecycleEvent::Dispute { at: ctx.now }, Ok(()))?;

@@ -7,6 +7,11 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CoordinationCommand {
+    /// The requester names one acceptance authority for this request (§6.5).
+    AcceptanceAuthority {
+        request: RequestId,
+        authority: PrincipalId,
+    },
     /// Operator-selected handling bounds for this space (§10.1).
     HandlingPolicy {
         max_attempts: u32,
