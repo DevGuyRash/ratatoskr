@@ -229,6 +229,17 @@ fn entries(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<Journal
     Ok(entries)
 }
 
+/// The entries of `principal`'s identity journal held here, each authenticated by its receipt
+/// when it was recorded, in position order: this endpoint's own journal for its own principal
+/// (`own`), the entries read or received for any other.
+pub(crate) fn journal_entries(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    own: bool,
+) -> Result<Vec<JournaledIdentity>> {
+    entries(tx, principal, own)
+}
+
 /// `facts` with only the device-key rotations its principal's identity journal holds here
 /// (this endpoint's own journal for its own principal, the entries read or received for any
 /// other): what KT publishes follows the journal, so a rotation members learned in a space ahead
