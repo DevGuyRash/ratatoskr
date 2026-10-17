@@ -787,12 +787,15 @@ impl Endpoint {
 }
 
 impl Inner {
+    pub(crate) fn maintain_disclosure_details(&self) -> Result<()> {
+        let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
+    }
     pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
         let now = self.clock.now();
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
-        crate::ledger_retention::maintain(self, now, &mut **rng)?;
         let result = self.db.txn(|tx| {
             let mut ctx = Ctx {
                 inner: self,

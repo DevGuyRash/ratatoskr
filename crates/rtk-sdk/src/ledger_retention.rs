@@ -259,9 +259,13 @@ impl Endpoint {
     /// Run the idempotent C1 maintenance pass. The daemon calls this at UTC day boundaries
     /// even when no API request arrives. An admitted compute-pool pass runs to completion.
     pub async fn maintain_disclosure_details(&self) -> Result<()> {
-        self.run(|_| Ok(())).await
+        let inner = self.inner.clone();
+        self.pool
+            .submit(move || inner.maintain_disclosure_details())?
+            .await?
     }
     pub async fn disclosure_detail(&self, space: SpaceId, ledger: LedgerId) -> Result<DetailView> {
+        self.maintain_disclosure_details().await?;
         self.run(move |ctx| {
             let (book, _) = crate::label_state::ledger(ctx.tx, space)?;
             let entry = book

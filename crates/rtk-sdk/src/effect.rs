@@ -893,7 +893,9 @@ impl EffectRunner {
     ) -> Result<EffectOutcome> {
         // The runner composes a generic adapter's crypto/storage futures. Keep that large
         // state off each caller's poll stack instead of requiring a larger runtime stack.
-        Box::pin(self.execute(client, space, request, system)).await
+        let result = Box::pin(self.execute(client, space, request, system)).await?;
+        self.endpoint.maintain_disclosure_details().await?;
+        Ok(result)
     }
 
     async fn execute<S: ExternalSystem>(
