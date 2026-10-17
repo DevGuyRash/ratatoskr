@@ -8,10 +8,13 @@ use rtk_labels::inventory::{
 };
 use rtk_labels::labels::{AdmissionPolicy, SpaceLabelPolicy};
 use rtk_policy::{Right, SpaceTemplate};
-use rtk_proto::{PrincipalKind, Signed};
-use rtk_sdk::{BrokerClient, SpaceKind};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome};
-use std::{collections::BTreeSet, sync::Arc};
+use rtk_proto::{Audience, DisclosedObject, DisclosurePath, PrincipalKind, RecipientClass, Signed};
+use rtk_sdk::{BrokerClient, EffectRunner, ExternalSystem, RequestSpec, SpaceKind};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, Timestamp, WakeLevel};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn destination(name: &str) -> Destination {
     let mut d = Destination {
@@ -302,6 +305,230 @@ async fn admission_provenance_and_custody_are_real_and_closing_policy_preserves_
     a.close().await;
     b.close().await;
 }
+struct DisclosingSystem {
+    inner: rtk_sdk::HttpSystem,
+    ledger: Arc<Mutex<Option<rtk_proto::LedgerId>>>,
+    database: std::path::PathBuf,
+    snapshot: Arc<Mutex<Option<Vec<u8>>>>,
+    host: bool,
+}
+impl ExternalSystem for DisclosingSystem {
+    fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
+        self.inner.declaration()
+    }
+    fn target(&self) -> &str {
+        self.inner.target()
+    }
+    fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+        Some(rtk_sdk::Disclosure {
+            object: DisclosedObject::Space,
+            path: DisclosurePath::Webhook,
+            recipient_class: RecipientClass::NamedSink,
+            host_operated: self.host,
+            expiry: None,
+        })
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        *self.ledger.lock().unwrap() = permit.disclosure;
+        *self.snapshot.lock().unwrap() = Some(std::fs::read(&self.database).unwrap());
+        self.inner.call(permit, op, args).await
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.inner.lookup(permit).await
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_structural_evidence() {
+    let _serial = SERIAL.lock().await;
+    let start = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let clock = rtk_env::ManualClock::new(start);
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10821, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 10822, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    let authority = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            rtk_sdk::AuthorityRules {
+                host_exports: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(authority, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    bob.endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            ledger_detail_retention: DurationMs::from_secs(10),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(common::NOTIFY_E3).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, request) = alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread: info.main_thread,
+            op: common::NOTIFY_E3.into(),
+            args: rtk_codec::to_vec(&7u32).unwrap(),
+            capability,
+            deadline: start.saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([bob.principal]),
+        })
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .inbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.message.seq == seq)
+    })
+    .await;
+    let runner = EffectRunner::new(bob.endpoint.clone());
+    runner
+        .claim(&b, space, request, Generation(1))
+        .await
+        .unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let fake =
+        rtk_testkit::ExternalFake::start(&ca, rtk_testkit::ExternalMode::NonConforming).await;
+    let target = rtk_sdk::EffectTarget {
+        effect_url: fake.effect_url(),
+        lookup_url: None,
+        declaration: rtk_sdk::ExternalDeclaration {
+            durable_external_keys: false,
+            external_lookup: false,
+            external_retention: DurationMs::ZERO,
+            duplicate_tolerant: false,
+        },
+    };
+    let capture = Arc::new(Mutex::new(None));
+    let snapshot = Arc::new(Mutex::new(None));
+    let system = DisclosingSystem {
+        inner: rtk_sdk::HttpSystem::new(
+            common::loopback_network(
+                &ca,
+                pki.clock.clone(),
+                &[common::port_of(&fake.effect_url())],
+            ),
+            rtk_net::Limits::default(),
+            target,
+        ),
+        ledger: capture.clone(),
+        database: bob.db.clone(),
+        snapshot: snapshot.clone(),
+        host: true,
+    };
+    rtk_env::failpoints::set(
+        "ledger.retention.after_rewrap",
+        rtk_env::failpoints::Action::Error,
+    );
+    assert!(runner.run(&b, space, request, &system).await.is_err());
+    let id = capture
+        .lock()
+        .unwrap()
+        .expect("effect ran after its disclosure was durable");
+    let name = format!(
+        "rtk-sdk.ledger-entry.{}",
+        id.as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert!(
+        bob.keystore.agreement_key(&name).unwrap().is_some(),
+        "a failed post-commit boundary must leave the independent unwrap key until retry"
+    );
+    b.close().await;
+    rtk_env::failpoints::remove("ledger.retention.after_rewrap");
+    bob.reopen(&pki).await;
+    assert!(matches!(
+        bob.endpoint.disclosure_detail(space, id).await.unwrap(),
+        rtk_labels::ledger::DetailView::Full(_)
+    ));
+    assert!(
+        bob.keystore.agreement_key(&name).unwrap().is_none(),
+        "durably rewrapped keys must lose their independent unwrap key"
+    );
+    let before = bob.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(before.exported.host_readable_disclosures, 1);
+    let cohort = start.saturating_add(DurationMs::from_secs(10)).as_millis()
+        / DurationMs::from_days(1).as_millis();
+    let cohort_name = format!("rtk-sdk.ledger-cohort.{cohort}");
+    assert!(bob.keystore.agreement_key(&cohort_name).unwrap().is_some());
+    clock.set(Timestamp::from_millis(
+        (cohort + 1) * DurationMs::from_days(1).as_millis(),
+    ));
+    assert!(matches!(
+        bob.endpoint.disclosure_detail(space, id).await.unwrap(),
+        rtk_labels::ledger::DetailView::Reduced
+    ));
+    assert!(bob.keystore.agreement_key(&cohort_name).unwrap().is_none());
+    let after = bob.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(after.history.exposures(), before.history.exposures());
+    assert_eq!(after.exported.host_readable_disclosures, 1);
+    assert_eq!(fake.counts().requests, 1);
+    let old = snapshot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("pre-call database snapshot");
+    bob.restore(&pki, &old).await;
+    assert_eq!(
+        bob.endpoint
+            .disclosures(space, None, 128)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "old database wraps cannot make structural evidence unavailable"
+    );
+    broker.replay_evidence(&bob.endpoint, space).await;
+    assert!(matches!(
+        bob.endpoint.disclosure_detail(space, id).await.unwrap(),
+        rtk_labels::ledger::DetailView::Reduced
+    ));
+    assert!(
+        bob.keystore.agreement_key(&cohort_name).unwrap().is_none(),
+        "restore must never recreate a destroyed cohort key"
+    );
+    a.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn approved_destinations_are_checked_before_add_and_forged_join_declarations_never_create_membership()
  {

@@ -114,6 +114,7 @@ mod join_flow;
 pub use introduction::Introduction;
 mod keys;
 mod label_state;
+mod ledger_retention;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
 mod mention;

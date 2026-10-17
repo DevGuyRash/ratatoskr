@@ -792,6 +792,7 @@ impl Inner {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
+        crate::ledger_retention::maintain(self, now, &mut **rng)?;
         let result = self.db.txn(|tx| {
             let mut ctx = Ctx {
                 inner: self,

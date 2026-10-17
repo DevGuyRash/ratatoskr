@@ -1786,6 +1786,18 @@ impl<S: ExternalSystem> Run<'_, S> {
                 Ok(saved.revision)
             })
             .await?;
+        if let Some(intent) = &log.disclosure {
+            self.endpoint()
+                .retain_disclosure_detail(
+                    log.space,
+                    intent.statement.ledger_id,
+                    rtk_labels::ledger::SinkDetail {
+                        identity: self.system.target().to_owned(),
+                        url: self.system.target().to_owned(),
+                    },
+                )
+                .await?;
+        }
         self.emit_attempt_copy(&log, record).await?;
         rtk_env::failpoint!("executor.pb2")?;
         self.call(log, machine).await
