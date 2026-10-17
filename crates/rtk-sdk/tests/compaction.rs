@@ -6,6 +6,109 @@ use rtk_proto::{Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};
 use rtk_types::{Generation, HasOutcome, Outcome};
 
+/// Policy history changes with the policy generation, never ordinary send/receive state (§8.3).
+#[tokio::test]
+async fn envelope_history_is_written_only_when_the_policy_generation_changes() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19112, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "initial generation".into())
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let store = rtk_store::EndpointStore::open(&alice.db).unwrap();
+    store.with_txn(|tx| {
+        tx.execute_batch("CREATE TABLE envelope_writes(value INTEGER); CREATE TRIGGER envelope_insert AFTER INSERT ON sdk_records WHEN NEW.kind='retention-envelope-history' BEGIN INSERT INTO envelope_writes VALUES(1); END; CREATE TRIGGER envelope_update AFTER UPDATE ON sdk_records WHEN NEW.kind='retention-envelope-history' BEGIN INSERT INTO envelope_writes VALUES(1); END;").unwrap();
+        Ok(())
+    }).unwrap();
+    let writes = || {
+        store
+            .with_txn(|tx| {
+                Ok(tx
+                    .query_row("SELECT count(*) FROM envelope_writes", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap())
+            })
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, "unchanged policy".into())
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        alice
+            .endpoint
+            .body(alice.endpoint.sent_ref(id).await.unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        writes(),
+        0,
+        "ordinary space state writes must not rewrite envelope history"
+    );
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                retention: Some(
+                    rtk_types::RetentionClass::new(
+                        rtk_types::DurationMs::ZERO,
+                        Some(rtk_types::DurationMs::from_days(7)),
+                    )
+                    .unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation
+            == generation
+    })
+    .await;
+    assert_eq!(
+        writes(),
+        2,
+        "a generation change preserves the old and new authenticated envelopes"
+    );
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "new generation".into())
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(writes(), 2);
+    let generations = store.with_txn(|tx| {
+        let mut query = tx.prepare("SELECT value FROM sdk_records WHERE kind='retention-envelope-history' ORDER BY key").unwrap();
+        Ok(query.query_map([], |row| row.get::<_, Vec<u8>>(0)).unwrap().map(|bytes| rtk_codec::from_slice::<rtk_retention::policy::Envelope>(&bytes.unwrap()).unwrap().generation).collect::<Vec<_>>())
+    }).unwrap();
+    assert_eq!(generations, vec![Generation(1), generation]);
+    client.close().await;
+}
+
 #[tokio::test]
 async fn ceiling_proofs_wait_for_missing_policy_but_impossible_generations_contradict() {
     let pki = common::system_pki();

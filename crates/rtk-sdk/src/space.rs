@@ -320,10 +320,15 @@ pub(crate) fn find(tx: &Tx<'_>, space: SpaceId) -> Result<Option<SpaceRecord>> {
 
 pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
     // Preserve authenticated policy generations for offline burn verification (PRD §8.5).
-    if let Some(old) = find(tx, record.space)? {
-        store_retention_envelope(tx, old.space, &old.policy.envelope()?)?;
+    match find(tx, record.space)? {
+        Some(old) if old.policy.generation == record.policy.generation => {}
+        old => {
+            if let Some(old) = old {
+                store_retention_envelope(tx, old.space, &old.policy.envelope()?)?;
+            }
+            store_retention_envelope(tx, record.space, &record.policy.envelope()?)?;
+        }
     }
-    store_retention_envelope(tx, record.space, &record.policy.envelope()?)?;
     tx.put(kind::SPACE, record.space.as_bytes(), record)
 }
 
