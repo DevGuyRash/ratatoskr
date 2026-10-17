@@ -121,6 +121,9 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return;
+    }
     let outcome = rtk_types::HasOutcome::outcome(error);
     tracing::warn!(%outcome, "retention maintenance refused");
     // A deposed sequencer leaves maintenance to its successor; transient load/store
