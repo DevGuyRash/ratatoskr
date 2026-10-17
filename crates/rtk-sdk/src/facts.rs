@@ -165,19 +165,21 @@ impl PrincipalFacts {
             }
             _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
         }
-        let mut set = if matches!(
-            first.certificate.statement.admitted_by,
-            rtk_proto::Admitter::OrgEnrollment(_)
-        ) {
+        // Trust-aware callers can validate org enrollment through its existing owner.
+        // Callers without a root retain the original device-chain contract and refusal.
+        let mut set = if let Some(trust) = trust.filter(|_| {
+            matches!(
+                first.certificate.statement.admitted_by,
+                rtk_proto::Admitter::OrgEnrollment(_)
+            )
+        }) {
             if first.signer != self.authority.key {
                 return Err(Outcome::NotAdmitted.into());
             }
             DeviceSet::from_initial_org(
                 first.certificate.clone(),
                 &self.authority,
-                trust
-                    .ok_or(SdkError::from(Outcome::NotAdmitted))?
-                    .root(self.credential.statement.org)?,
+                trust.root(self.credential.statement.org)?,
                 now,
                 self.credential.statement.kind,
                 self.recovery_key,
