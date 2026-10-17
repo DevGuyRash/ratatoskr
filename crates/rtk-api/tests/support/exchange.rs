@@ -7,6 +7,33 @@ pub fn exchange(
     request: Request,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + '_>> {
     match request {
+        Request::InterruptReports(args) => Box::pin(unary::<ops::InterruptReports>(client, args)),
+        Request::MessageLineage(args) => Box::pin(unary::<ops::MessageLineage>(client, args)),
+        Request::BudgetApply(args) => Box::pin(unary::<ops::BudgetApply>(client, args)),
+        Request::BudgetGet(args) => Box::pin(unary::<ops::BudgetGet>(client, args)),
+        Request::BudgetBinding(args) => Box::pin(unary::<ops::BudgetBinding>(client, args)),
+        Request::SafetyApply(args) => Box::pin(unary::<ops::SafetyApply>(client, args)),
+        Request::SafetyGet(args) => Box::pin(unary::<ops::SafetyGet>(client, args)),
+        Request::RequestForceClose(args) => Box::pin(unary::<ops::RequestForceClose>(client, args)),
+        Request::RequestForceCloseGet(args) => {
+            Box::pin(unary::<ops::RequestForceCloseGet>(client, args))
+        }
+        Request::RequestConstraintsAdd(args) => {
+            Box::pin(unary::<ops::RequestConstraintsAdd>(client, args))
+        }
+        Request::RequestConstraintsGet(args) => {
+            Box::pin(unary::<ops::RequestConstraintsGet>(client, args))
+        }
+        Request::MessageDerived(args) => Box::pin(unary::<ops::MessageDerived>(client, args)),
+        Request::Summarize(args) => Box::pin(unary::<ops::Summarize>(client, args)),
+        Request::Floor(args) => Box::pin(unary::<ops::Floor>(client, args)),
+        Request::CoordinationApply(args) => Box::pin(unary::<ops::CoordinationApply>(client, args)),
+        Request::CoordinationGet(args) => Box::pin(unary::<ops::CoordinationGet>(client, args)),
+        Request::WaitFor(args) => Box::pin(unary::<ops::WaitFor>(client, args)),
+        Request::HandlingBegin(args) => Box::pin(unary::<ops::HandlingBegin>(client, args)),
+        Request::HandlingReport(args) => Box::pin(unary::<ops::HandlingReport>(client, args)),
+        Request::HandlingGet(args) => Box::pin(unary::<ops::HandlingGet>(client, args)),
+
         Request::ConfigGet(args) => Box::pin(unary::<ops::ConfigGet>(client, args)),
         Request::ConfigSet(args) => Box::pin(unary::<ops::ConfigSet>(client, args)),
         Request::Evidence(args) => Box::pin(unary::<ops::Evidence>(client, args)),
