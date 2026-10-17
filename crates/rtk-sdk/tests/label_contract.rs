@@ -362,10 +362,18 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
             )
             .await
             .unwrap();
+        // Background MLS maintenance can complete between these independent reads.
+        // The decision is checked against the checkpoint carried by its own snapshot.
+        let epoch = preflight.labels.history.current_position().unwrap().epoch.0;
+        assert!(epoch >= inventory_info.epoch);
         assert_eq!(
             preflight.labels.decision.label,
-            ConfidentialityLabel::Sealed,
-            "preflight uses the same epoch barrier"
+            if epoch == inventory_info.epoch {
+                ConfidentialityLabel::Sealed
+            } else {
+                ConfidentialityLabel::HostConfidential
+            },
+            "preflight uses the epoch barrier of its own snapshot"
         );
     }
     common::eventually(&alice.endpoint, || async {
