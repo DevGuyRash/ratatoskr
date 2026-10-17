@@ -585,7 +585,8 @@ async fn a_tier_l_failure_to_project_is_decided_with_its_check() {
 /// check does the work of one public length bound, `WHOLE_VALUE_BOUND` (256 bytes) per
 /// component, never of the value's own length, so a Tier L value longer than that is never
 /// compared. A use whose release would compare one is refused `capability-absent` before the
-/// destination sees it.
+/// destination sees it: a bound use, a contained use, and the live session that would carry
+/// contained uses, which does not open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
     let env = Env::new();
@@ -641,6 +642,54 @@ async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
         ))
         .await;
     assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+    let (contained, header) =
+        pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
+    let other: Vec<u8> = b"battery staple correct horse "
+        .iter()
+        .copied()
+        .cycle()
+        .take(rtk_custodian::scrub::WHOLE_VALUE_BOUND + 44)
+        .collect();
+    import(&custodian, &creator, &contained, &other, env.now()).await;
+    let placeholder = "placeholder-for-the-bound-test";
+    let content = rtk_custodian::sidecar::HttpUse {
+        origin: fake.origin.clone(),
+        method: "GET".into(),
+        path: "/v1/orders/o1".into(),
+        headers: vec![("authorization".into(), placeholder.into())],
+        body: vec![],
+        placeholder: placeholder.into(),
+    }
+    .encode()
+    .unwrap();
+    let mut call = cell.call(
+        &creator,
+        &contained,
+        &header.name,
+        &content_params(&content, &[]),
+        effect(),
+        Some(&content),
+        env.now(),
+    );
+    call.facts.grant = Some(grant(&creator, &contained, &header, env.now()));
+    assert_eq!(
+        refusal(&custodian.use_secret(call).await),
+        Outcome::CapabilityAbsent
+    );
+    let (authorize, _pending) = rtk_custodian::sidecar::authorization_channel();
+    let session = rtk_custodian::sidecar::EgressProxy::new(
+        custodian.clone(),
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        contained.handle,
+        header.name.clone(),
+        cell.key.verifying_key(),
+        contained.expires,
+        authorize,
+    )
+    .await
+    .err()
+    .map(|error| error.outcome);
+    assert_eq!(session, Some(Outcome::CapabilityAbsent));
     assert!(fake.seen().is_empty());
 }
 

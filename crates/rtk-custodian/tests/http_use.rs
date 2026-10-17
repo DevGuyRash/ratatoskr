@@ -843,6 +843,70 @@ async fn a_restored_e3_binding_never_performs_its_effect_again() {
     assert_eq!(orders(), 1, "the destination received one call");
 }
 
+/// R7-B2 (§7.11 Tier L; H is conditional on everything public about the value): a Tier L value
+/// longer than the comparison bound is never compared, and a use resumed after a crash is no
+/// exception. Killed after admission, before anything was sent, the retry under the same key is
+/// refused `capability-absent`, and the destination never sees a request.
+#[tokio::test]
+async fn a_resumed_use_never_compares_a_tier_l_value_longer_than_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, acme(Arc::new(Mutex::new(Acme::default())))).await;
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(START));
+    let open = || async {
+        let mut config = child_config(dir.path(), clock.clone());
+        config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let creator = Creator::new(1);
+    let custodian = open().await;
+    // A long human-shaped passphrase: estimated at Tier L whatever its length.
+    let value: Vec<u8> = b"correct horse battery staple "
+        .iter()
+        .copied()
+        .cycle()
+        .take(rtk_custodian::scrub::WHOLE_VALUE_BOUND + 44)
+        .collect();
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![create_order(fake.destination())],
+        Some(10),
+        START,
+    );
+    import(&custodian, &creator, &policy, &value, START).await;
+    let cell = Cell::register(&custodian, START).await;
+    drop(custodian);
+    let effect = journaled();
+    let attempt = || {
+        cell.call(
+            &creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            effect,
+            None,
+            START,
+        )
+    };
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &ChildCall::Use(Box::new(attempt())),
+        "custodian.use.after_admit",
+    )
+    .await;
+    let custodian = open().await;
+    assert_eq!(
+        refusal(&custodian.use_secret(attempt()).await),
+        Outcome::CapabilityAbsent
+    );
+    assert!(fake.seen().is_empty());
+}
+
 /// The child process of the crash tests in this file.
 #[tokio::test]
 async fn crash_child() {
