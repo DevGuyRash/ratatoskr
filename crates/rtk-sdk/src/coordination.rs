@@ -401,12 +401,9 @@ impl Endpoint {
                         .get("round-withheld", &key(space, id))?
                         .unwrap_or_default()
                 } else {
-                    match round.close(ctx.now) {
-                        // Local expiry is a view: an opening sequenced before the deadline
-                        // may still arrive after this read and must remain applicable.
-                        Ok(withheld) => withheld,
-                        Err(_) => BTreeSet::new(),
-                    }
+                    // Local expiry is a view so timely openings can still arrive during
+                    // catch-up. Before the reveal deadline there is no withheld outcome.
+                    round.close(ctx.now).unwrap_or_default()
                 };
                 Ok(CoordinationView::Round { round, withheld })
             } else {

@@ -195,10 +195,10 @@ impl Endpoint {
                 queue.handled(message)?;
             }
             save(ctx, &queue, message)?;
-            Ok(queue
+            queue
                 .entry(message)
                 .cloned()
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))
         })
         .await
     }
