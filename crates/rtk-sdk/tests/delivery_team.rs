@@ -158,6 +158,15 @@ impl Team {
             .await;
         request
     }
+    async fn coordinate_as(&self, actor: &Member, client: &BrokerClient, command: Coordinate) {
+        let id = actor
+            .endpoint
+            .coordinate(self.space, command)
+            .await
+            .unwrap();
+        self.through(client.wait_accepted(id, WAIT).await.unwrap())
+            .await;
+    }
     async fn close(self) {
         self.a.close().await;
         self.b.close().await;
@@ -1317,5 +1326,143 @@ async fn a_clock_behind_the_sequencer_can_preview_and_accept_a_closed_request() 
             (RequestState::Accepted, true)
         );
     }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_workflow_owner_can_attest_completed_compensation() {
+    use rtk_delivery::{CoordinationView, WorkflowStep, WorkflowStepState};
+    let team = Team::new(7790).await;
+    let root = team.submit().await;
+    let undo = team.submit().await;
+    let workflow = RequestId::from_bytes([80; 16]);
+    team.coordinate_as(
+        &team.alice,
+        &team.a,
+        Coordinate::CreateWorkflow {
+            workflow,
+            steps: vec![
+                WorkflowStep {
+                    request: root,
+                    effect_class: rtk_types::EffectClass::E1,
+                    compensation: Some(undo),
+                    dependencies: Default::default(),
+                },
+                WorkflowStep {
+                    request: undo,
+                    effect_class: rtk_types::EffectClass::E1,
+                    compensation: None,
+                    dependencies: [root].into(),
+                },
+            ],
+        },
+    )
+    .await;
+    let runner = EffectRunner::new(team.bob.endpoint.clone());
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .main_thread;
+    for request in [root, undo] {
+        runner
+            .claim(&team.b, team.space, request, Generation(1))
+            .await
+            .unwrap();
+        team.coordinate_as(
+            &team.bob,
+            &team.b,
+            Coordinate::BeginStep {
+                workflow,
+                request,
+                generation: Generation(1),
+                resume: false,
+            },
+        )
+        .await;
+        let id = team
+            .bob
+            .endpoint
+            .send_result(
+                team.space,
+                thread,
+                request,
+                ResultStatus::Completed,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+            .await;
+        team.coordinate_as(
+            &team.bob,
+            &team.b,
+            Coordinate::FinishStep {
+                workflow,
+                request,
+                generation: Generation(1),
+                outcome: None,
+            },
+        )
+        .await;
+        if request == root {
+            team.coordinate_as(
+                &team.alice,
+                &team.a,
+                Coordinate::CancelWorkflow {
+                    workflow,
+                    request: root,
+                },
+            )
+            .await;
+        }
+    }
+    // The command is otherwise valid, so another request-owner guard cannot mask this one.
+    assert_eq!(
+        team.carol
+            .endpoint
+            .coordinate(
+                team.space,
+                Coordinate::Compensated {
+                    workflow,
+                    request: root
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let CoordinationView::Workflow(graph) = team
+        .carol
+        .endpoint
+        .coordination(team.space, workflow)
+        .await
+        .unwrap()
+    else {
+        panic!("workflow");
+    };
+    assert_eq!(graph.state(root), Some(WorkflowStepState::Cancelling));
+    team.coordinate_as(
+        &team.alice,
+        &team.a,
+        Coordinate::Compensated {
+            workflow,
+            request: root,
+        },
+    )
+    .await;
+    let CoordinationView::Workflow(graph) = team
+        .carol
+        .endpoint
+        .coordination(team.space, workflow)
+        .await
+        .unwrap()
+    else {
+        panic!("workflow");
+    };
+    assert_eq!(graph.state(root), Some(WorkflowStepState::Compensated));
     team.close().await;
 }
