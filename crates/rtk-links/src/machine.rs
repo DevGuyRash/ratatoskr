@@ -261,6 +261,26 @@ pub fn prepare(
     now: Timestamp,
     registry: &OperationRegistry,
 ) -> Result<CreationPlan> {
+    prepare_with_defaults(
+        spec,
+        authority,
+        now,
+        registry,
+        &OperationalDefaults::default(),
+    )
+}
+/// PRD §25 C1: use deployment lifetimes only for omitted expiry values. The ordinary
+/// creation evaluator still applies each level's maximum, source burns and remaining ceiling.
+pub fn prepare_with_defaults(
+    spec: CreateSpec,
+    authority: &CreationAuthority,
+    now: Timestamp,
+    registry: &OperationRegistry,
+    settings: &OperationalDefaults,
+) -> Result<CreationPlan> {
+    settings
+        .validate()
+        .map_err(|o| Error::new(o, "operational settings"))?;
     let name = format!("link:create:{:?}", spec.level);
     if !registry.contains(&name) {
         return Err(Error::denied());
@@ -361,7 +381,7 @@ pub fn prepare(
         }
         rtk_net::Origin::parse(shortener)?;
     }
-    let (parameter, default) = lifetime(spec.level, ticket);
+    let (parameter, default) = lifetime(spec.level, ticket, settings);
     let requested = spec
         .expiry
         .unwrap_or(now.checked_add(default).ok_or_else(Error::malformed)?);
@@ -494,16 +514,15 @@ pub fn prepare(
         declaration,
     })
 }
-fn lifetime(level: LinkLevel, ticket: bool) -> (Param, DurationMs) {
-    use rtk_types::defaults::*;
+fn lifetime(level: LinkLevel, ticket: bool, settings: &OperationalDefaults) -> (Param, DurationMs) {
     if ticket {
-        return (Param::TicketLifetime, TICKET_LIFETIME);
+        return (Param::TicketLifetime, settings.ticket_lifetime);
     }
     match level {
-        LinkLevel::L0 => (Param::LinkL0Lifetime, LINK_L0_LIFETIME),
-        LinkLevel::L1 => (Param::LinkL1Lifetime, LINK_L1_LIFETIME),
-        LinkLevel::L2 => (Param::LinkL2Lifetime, LINK_L2_LIFETIME),
-        LinkLevel::L3 => (Param::LinkL3Lifetime, LINK_L3_LIFETIME),
+        LinkLevel::L0 => (Param::LinkL0Lifetime, settings.link_l0_lifetime),
+        LinkLevel::L1 => (Param::LinkL1Lifetime, settings.link_l1_lifetime),
+        LinkLevel::L2 => (Param::LinkL2Lifetime, settings.link_l2_lifetime),
+        LinkLevel::L3 => (Param::LinkL3Lifetime, settings.link_l3_lifetime),
     }
 }
 pub(crate) fn check_ledger(
