@@ -238,9 +238,34 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
             rates(),
             true,
             NOW,
+            &rtk_types::OperationalDefaults::default(),
         )
         .unwrap()
     };
+    let configured = rtk_types::OperationalDefaults {
+        airlock_window: DurationMs::from_secs(30),
+        ..Default::default()
+    };
+    let shorter = Airlock::submit(
+        sealed.clone(),
+        Discoverability::Unlisted,
+        &policy,
+        rates(),
+        true,
+        NOW,
+        &configured,
+    )
+    .unwrap();
+    assert!(
+        shorter
+            .pending(NOW.saturating_add(DurationMs::from_secs(29)))
+            .is_ok()
+    );
+    assert!(
+        shorter
+            .pending(NOW.saturating_add(DurationMs::from_secs(30)))
+            .is_err()
+    );
     let arrived = NOW.saturating_add(DurationMs::from_days(3));
     let delayed = Airlock::submit(
         sealed.clone(),
@@ -249,6 +274,7 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
         rates(),
         true,
         arrived,
+        &rtk_types::OperationalDefaults::default(),
     )
     .unwrap();
     assert!(
@@ -279,7 +305,8 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
             &policy,
             rates(),
             true,
-            NOW
+            NOW,
+            &rtk_types::OperationalDefaults::default()
         )
         .is_ok()
     );
@@ -291,7 +318,8 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
             &policy,
             rates(),
             true,
-            NOW
+            NOW,
+            &rtk_types::OperationalDefaults::default()
         )
         .is_ok()
     );
@@ -303,7 +331,8 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
             &policy,
             rates(),
             true,
-            NOW
+            NOW,
+            &rtk_types::OperationalDefaults::default()
         )
         .is_err()
     );
@@ -380,10 +409,18 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
             _ => probation = false,
         };
         assert_eq!(
-            Airlock::submit(sealed.clone(), visibility, &policy, rates, probation, NOW)
-                .err()
-                .unwrap()
-                .outcome(),
+            Airlock::submit(
+                sealed.clone(),
+                visibility,
+                &policy,
+                rates,
+                probation,
+                NOW,
+                &rtk_types::OperationalDefaults::default()
+            )
+            .err()
+            .unwrap()
+            .outcome(),
             Outcome::NotAdmitted
         );
     }
@@ -730,7 +767,8 @@ async fn paste_stores_attributed_note_and_ledgers_before_exposing_url() {
             &pool(),
             NOW,
             rates(),
-            &rtk_policy::OperationRegistry::default()
+            &rtk_policy::OperationRegistry::default(),
+            &rtk_types::OperationalDefaults::default()
         )
         .await
         .is_err()
@@ -748,6 +786,7 @@ async fn paste_stores_attributed_note_and_ledgers_before_exposing_url() {
         NOW,
         rates(),
         &registry(),
+        &rtk_types::OperationalDefaults::default(),
     )
     .await
     .unwrap();

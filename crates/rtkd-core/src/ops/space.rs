@@ -87,6 +87,12 @@ pub async fn dispatch(
                     history,
                     input.archive_custodians.unwrap_or_default(),
                     input.retention,
+                    endpoint
+                        .endpoint()
+                        .operational_defaults()
+                        .await
+                        .map_err(domain)?
+                        .burn_ceiling,
                 )?;
             }
             let witness_k = if let Some(witnesses) = input.witnesses {
@@ -427,6 +433,7 @@ fn history_for(
     history: rtk_api::dto::HistoryPolicy,
     custodians: Vec<rtk_types::PrincipalId>,
     retention: Option<rtk_types::RetentionClass>,
+    burn_ceiling: rtk_types::DurationMs,
 ) -> Result<rtk_mls::HistoryPolicy> {
     Ok(match history {
         rtk_api::dto::HistoryPolicy::None => rtk_mls::HistoryPolicy::None,
@@ -435,7 +442,7 @@ fn history_for(
             custodians: custodians.into_iter().collect(),
             retention: retention
                 .and_then(|value| value.ceiling())
-                .unwrap_or(rtk_types::defaults::BURN_CEILING),
+                .unwrap_or(burn_ceiling),
         },
     })
 }
@@ -601,6 +608,12 @@ async fn creation_options(
             input.history_policy,
             input.archive_custodians,
             input.retention,
+            endpoint
+                .endpoint()
+                .operational_defaults()
+                .await
+                .map_err(domain)?
+                .burn_ceiling,
         )?,
         required: input.required_capabilities.into_iter().collect(),
         witness_keys,

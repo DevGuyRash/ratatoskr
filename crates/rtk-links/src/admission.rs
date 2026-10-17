@@ -154,7 +154,11 @@ impl Airlock {
         rates: RateDecision,
         probation_allows: bool,
         now: Timestamp,
+        operational: &rtk_types::OperationalDefaults,
     ) -> Result<Self> {
+        operational
+            .validate()
+            .map_err(|o| crate::Error::new(o, "operational settings"))?;
         if !rates.allowed()
             || !probation_allows
             || visibility == Discoverability::Private
@@ -166,7 +170,7 @@ impl Airlock {
             return Err(not_admitted());
         }
         let until = now
-            .checked_add(rtk_types::defaults::AIRLOCK_WINDOW)
+            .checked_add(operational.airlock_window)
             .ok_or_else(not_admitted)?;
         if now >= until {
             return Err(not_admitted());

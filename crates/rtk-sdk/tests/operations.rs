@@ -634,7 +634,8 @@ async fn replies_resolve_at_the_recipient_with_checked_quotes_and_the_replied_to
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable() {
-    let p = Pair::with_clock(Arc::new(SystemClock), 183, Some(())).await;
+    let clock = Arc::new(rtk_env::ManualClock::new(SystemClock.now()));
+    let p = Pair::with_clock(clock.clone(), 183, Some(())).await;
     let original = p.text(&p.alice, &p.bob, "before carol").await;
     // Carol joins under history `none`: she never holds the original.
     let carol = Member::enroll(&p.pki, 185, PrincipalKind::Human).await;
@@ -678,6 +679,37 @@ async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable
             depth_verified: false,
         })
     );
+    carol
+        .endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            unverified_depth_auto_replies: rtk_types::operational::RateLimit {
+                count: 1,
+                per: DurationMs::from_secs(10),
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    carol
+        .endpoint
+        .auto_reply(reply, p.thread, "first automatic reply".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        carol
+            .endpoint
+            .auto_reply(reply, p.thread, "over budget".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    clock.advance(DurationMs::from_secs(10));
+    carol
+        .endpoint
+        .auto_reply(reply, p.thread, "new window".into())
+        .await
+        .unwrap();
     c.close().await;
     p.close().await;
 }
@@ -1228,9 +1260,19 @@ async fn a_recipient_burn_is_local_and_erasure_is_reported_once_the_epoch_advanc
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_replies_stop_at_the_depth_cap() {
     let p = Pair::direct(199).await;
+    for member in [&p.alice, &p.bob] {
+        member
+            .endpoint
+            .configure_operational_defaults(rtk_types::OperationalDefaults {
+                max_auto_reply_depth: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
     let mut target = p.text(&p.alice, &p.bob, "ping").await;
-    // Chain depths 1..=8 are allowed; the endpoints alternate automatic replies.
-    for depth in 1..=8u32 {
+    // Chain depths 1..=2 are allowed; the endpoints alternate automatic replies.
+    for depth in 1..=2u32 {
         let (from, to) = if depth % 2 == 1 {
             (&p.bob, &p.alice)
         } else {
@@ -1243,11 +1285,11 @@ async fn automatic_replies_stop_at_the_depth_cap() {
             .unwrap();
         target = p.delivered(from, id, to).await;
     }
-    // At chain depth 8 the next automatic reply waits for the controller.
+    // At chain depth 2 the next automatic reply waits for the controller.
     let refused = p
         .alice
         .endpoint
-        .auto_reply(target, p.thread, "pong 9".into())
+        .auto_reply(target, p.thread, "pong 3".into())
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);

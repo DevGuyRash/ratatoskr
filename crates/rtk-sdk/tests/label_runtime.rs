@@ -1112,26 +1112,114 @@ async fn an_unsigned_custodian_class_cannot_suppress_the_sc3_reduction() {
 /// PRD §3.5/§15.3: ordinary content advances the cursor without copying immutable ranges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_messages_do_not_append_full_label_history_snapshots() {
-    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_800_000_000_000,
+    )));
     let pki = Pki::new(clock);
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 10931, PrincipalKind::Human).await;
-    let space = alice.endpoint.create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     let info = alice.endpoint.space_info(space).await.unwrap();
-    let rows = || rusqlite::Connection::open(&alice.db).unwrap()
-        .query_row("SELECT COUNT(*) FROM label_history WHERE space_id=?1", [space.as_bytes()], |r| r.get::<_, u64>(0)).unwrap();
+    let rows = || {
+        rusqlite::Connection::open(&alice.db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM label_history WHERE space_id=?1",
+                [space.as_bytes()],
+                |r| r.get::<_, u64>(0),
+            )
+            .unwrap()
+    };
     let before = rows();
-    let ranges = alice.endpoint.space_inventories(space).await.unwrap().history.ranges().to_vec();
+    let ranges = alice
+        .endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .history
+        .ranges()
+        .to_vec();
     let mut last = info.cursor;
     for i in 0..60 {
-        let id = alice.endpoint.send_text(space, info.main_thread, format!("ordinary content {i}")).await.unwrap();
+        let id = alice
+            .endpoint
+            .send_text(space, info.main_thread, format!("ordinary content {i}"))
+            .await
+            .unwrap();
         last = a.wait_accepted(id, WAIT).await.unwrap();
     }
-    let history = alice.endpoint.space_inventories(space).await.unwrap().history;
+    let history = alice
+        .endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .history;
     assert_eq!(history.current_position().unwrap().seq, last);
     assert_eq!(history.ranges(), ranges);
-    assert_eq!(rows(), before, "only changes to ranges or barriers need immutable rows");
+    assert_eq!(
+        rows(),
+        before,
+        "only changes to ranges or barriers need immutable rows"
+    );
+    a.close().await;
+}
+
+/// PRD §25 C1: enabling burns without a ceiling uses the configured operational ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enabling_burns_uses_the_configured_ceiling() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10941, PrincipalKind::Human).await;
+    alice
+        .endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            burn_ceiling: DurationMs::from_days(12),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                retention: Some(rtk_types::RetentionClass::new(DurationMs::ZERO, None).unwrap()),
+                retention_options: Some(rtk_sdk::space_management::RetentionOptions {
+                    allowed_triggers: BTreeSet::from([
+                        rtk_sdk::space_management::TriggerKind::ViewOnce,
+                    ]),
+                    compact_tombstones: false,
+                    force_mls_update: false,
+                    reporting: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .managed_policy(space)
+            .await
+            .unwrap()
+            .retention_ceiling,
+        Some(DurationMs::from_days(12))
+    );
     a.close().await;
 }

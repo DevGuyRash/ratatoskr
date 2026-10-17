@@ -1,7 +1,7 @@
 //! The endpoint: its key store, private database, clock, randomness and trust anchors (§4.1,
 //! §4.2, §4.4), and the one way work runs: a transaction on the compute pool.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rtk_crypto::{ComputePool, KeyStore, Rng, SigningKey, VerifyingKey};
@@ -13,7 +13,7 @@ use rtk_mls::{ApprovedProfiles, Provider, RustCrypto};
 use rtk_policy::OperationRegistry;
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalCredential, Signed};
 use rtk_store::EndpointStore;
-use rtk_types::{CapabilityId, DeviceId, Outcome, PrincipalId, Timestamp};
+use rtk_types::{CapabilityId, DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -113,7 +113,9 @@ pub(crate) struct Inner {
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
-    pub verified_egress: Mutex<BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>>,
+    pub verified_egress: Mutex<
+        BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>,
+    >,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.

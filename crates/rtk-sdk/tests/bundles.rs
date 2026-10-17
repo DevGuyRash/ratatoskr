@@ -98,6 +98,23 @@ async fn a_bundle_round_trip_applies_every_item_once_through_the_pipeline() {
     let stamp = UnverifiedBundle::decode(&bundles[0]).unwrap();
     assert_eq!(stamp.space(), space);
 
+    // Appendix I: a non-default byte limit changes the driver's actual export split.
+    let limit = bundles[0].len() as u64 - 1;
+    alice
+        .endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            bundle_max_size: limit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let bounded = alice
+        .endpoint
+        .export_bundle(space, Seq(0), rtk_proto::MAX_BUNDLE_LEN, 100_000)
+        .await
+        .unwrap();
+    assert!(bounded.len() > 1);
+    assert!(bounded.iter().all(|bytes| bytes.len() as u64 <= limit));
     let first = bob
         .endpoint
         .import_bundle(bundles[0].clone())
