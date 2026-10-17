@@ -24,10 +24,13 @@
 //! space from the sequencer, through the space, and records what it reads as it records a
 //! broadcast notice, each entry authenticated by its journal receipt and its own signatures. No
 //! member depends on another member, or on the identity authority sharing a space with the
-//! principal, to learn of it.
+//! principal, to learn of it. A principal whose org a peer of this endpoint's broker homes has
+//! its journal sequenced there, and its receipts signed with that peer's key, which this
+//! endpoint takes from the peer directory its own broker signs (§18.1).
 
 use rtk_broker::wire::{
     AuthorityAccess, IdentityLogRead, IdentityReceipt, IdentitySequenced, IdentitySubmit,
+    PeerDirectory, PeerDirectoryRead, PeerDirectoryResult,
 };
 use rtk_identity::{
     DeviceControllerVeto, DeviceSetChange, IdentityContext, IdentityEvent, IdentityRecord,
@@ -64,6 +67,8 @@ const MAX_LOG_PAGES: usize = 64;
 const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
 /// The principal after which the next round's member reads start.
 const MEMBER_NEXT: &[u8] = b"member-identity-next";
+/// The peer directory this endpoint's broker signed last.
+const PEER_DIRECTORY: &[u8] = b"peer-directory";
 
 /// A journaled identity event and the sequencer's signed receipt for it: the copy each device
 /// keeps and the body of a broadcast notice.
@@ -96,8 +101,36 @@ pub fn proposal_id(digest: &[u8; 32]) -> ProposalId {
     ProposalId::from_bytes(id)
 }
 
+/// The key of the broker that sequences `principal`'s identity journal, its home broker: this
+/// endpoint's own broker, unless the peer directory that broker signed names a peer homing the
+/// principal's org, whose key then signs every receipt of that journal (§18.1).
+fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::VerifyingKey> {
+    let home = ctx.inner.trust.broker;
+    if principal == ctx.principal()? {
+        return Ok(home);
+    }
+    let Some(org) =
+        crate::facts::load(ctx.tx, principal)?.map(|facts| facts.credential.statement.org)
+    else {
+        return Ok(home);
+    };
+    Ok(ctx
+        .tx
+        .get::<Signed<PeerDirectory>>(kind::SINGLETON, PEER_DIRECTORY)?
+        .and_then(|directory| {
+            directory
+                .statement
+                .peers
+                .into_iter()
+                .find(|peer| peer.orgs.contains(&org))
+        })
+        .map_or(home, |peer| peer.key))
+}
+
 fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
-    notice.receipt.verify(&ctx.inner.trust.broker)?;
+    notice
+        .receipt
+        .verify(&journal_key(ctx, notice.receipt.statement.principal)?)?;
     let event = IdentityEvent::from_authority(&notice.event)?
         .ok_or(SdkError::Outcome(Outcome::Malformed))?;
     if notice.receipt.statement.event != notice.event.dedup_key()?.0
@@ -1214,6 +1247,11 @@ impl Endpoint {
                 Ok((members, from))
             })
             .await?;
+        // The broker's peer directory, for the receipts of principals its peers home; without
+        // a fresh one, the one held still serves.
+        if let Err(error) = self.read_peer_directory(client).await {
+            tracing::info!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "the broker's peer directory was not read");
+        }
         let mut turn = member_turns(&members, from);
         let mut last = None;
         for _ in 0..MEMBER_READ_PAGES {
@@ -1236,20 +1274,39 @@ impl Endpoint {
         Ok(())
     }
 
+    /// Read and keep the directory of the brokers this endpoint's broker federates with, signed
+    /// with the broker key it pins.
+    async fn read_peer_directory(&self, client: &BrokerClient) -> Result<()> {
+        let result: PeerDirectoryResult = client
+            .request(&PeerDirectoryRead {}, SUBMIT_TIMEOUT)
+            .await?;
+        self.run_changed(move |ctx| {
+            result.directory.verify(&ctx.inner.trust.broker)?;
+            ctx.tx
+                .put(kind::SINGLETON, PEER_DIRECTORY, &result.directory)
+        })
+        .await
+    }
+
     /// Read one page of `principal`'s identity journal after where this endpoint read it
-    /// through, as a member of `space`; `true` when more may follow it.
+    /// through, as a member of `space`; `true` when more may follow it. The read names the
+    /// principal's org, so a space's sequencer that does not home the principal reaches the
+    /// broker that does (§18.1).
     async fn read_member_page(
         &self,
         client: &BrokerClient,
         principal: PrincipalId,
         space: SpaceId,
     ) -> Result<bool> {
-        let after = self
+        let (after, org) = self
             .run(move |ctx| {
-                Ok(ctx
-                    .tx
-                    .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
-                    .unwrap_or(0))
+                Ok((
+                    ctx.tx
+                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
+                        .unwrap_or(0),
+                    crate::facts::load(ctx.tx, principal)?
+                        .map(|facts| facts.credential.statement.org),
+                ))
             })
             .await?;
         let page: rtk_broker::wire::IdentityLog = client
@@ -1259,7 +1316,7 @@ impl Endpoint {
                     after,
                     authority: None,
                     space: Some(space),
-                    org: None,
+                    org,
                 },
                 SUBMIT_TIMEOUT,
             )
