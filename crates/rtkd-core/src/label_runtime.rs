@@ -1,7 +1,32 @@
 //! Fetch signed broker operator declarations for live labels (PRD §3.5 input 3 and §3.8).
 use crate::{Result, endpoint::EndpointRuntime, ops::domain};
 use rtk_types::SpaceId;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
+
+/// Wait for the next PRD §7.10 / §25 C1 retirement pass while observing operator facts (§3.8).
+/// Observation never extends the fixed deadline; an unfinished read is dropped at the tick.
+/// The caller runs durable retirement outside this cancellable observation phase.
+pub async fn wait_for_label_maintenance_tick<S: Future>(
+    observation: impl Future<Output = ()>,
+    deadline: tokio::time::Instant,
+    shutdown: S,
+) -> Option<S::Output> {
+    let tick = tokio::time::sleep_until(deadline);
+    tokio::pin!(observation, tick, shutdown);
+    tokio::select! {
+        biased;
+        result = &mut shutdown => Some(result),
+        _ = &mut tick => None,
+        _ = &mut observation => {
+            tokio::select! {
+                biased;
+                result = shutdown => Some(result),
+                _ = tick => None,
+            }
+        }
+    }
+}
+
 impl EndpointRuntime {
     pub async fn refresh_operator_labels(&self, space: SpaceId) -> Result<()> {
         self.endpoint().space_info(space).await.map_err(domain)?;

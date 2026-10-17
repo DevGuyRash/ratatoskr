@@ -469,14 +469,13 @@ async fn run(
                 let signal = shutdown_signal();
                 tokio::pin!(signal);
                 loop {
-                    let day = rtk_types::DurationMs::from_days(1).as_millis();
-                    let now = retention_endpoint.now().as_millis();
-                    let delay = (day - now % day).min(60_000);
+                    // Register the OS signal before admitting work, and stop admission when
+                    // shutdown is already requested. An admitted durable pass still finishes.
                     tokio::select! {
                         biased;
                         result = &mut signal => { signal_result = result; break; },
                         _ = context.lifecycle.shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {},
+                        _ = std::future::ready(()) => {},
                     }
                     // Once admitted, the durable rewrap/removal pass finishes before shutdown
                     // releases its endpoint, key store or compute pool (PRD §7.10, §25 C1).
@@ -488,6 +487,11 @@ async fn run(
                         retention_result = Err(error);
                         break;
                     }
+                    let day = rtk_types::DurationMs::from_days(1).as_millis();
+                    let now = retention_endpoint.now().as_millis();
+                    let delay = (day - now % day).min(60_000);
+                    let deadline = tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(delay);
                     // Monitor without requiring an inventory read. Failed reads retain the
                     // last authenticated statement; they never improve a label (PRD §3.8).
                     let monitor = async {
@@ -496,13 +500,18 @@ async fn run(
                         }
                         context.agents.refresh_operator_labels().await;
                     };
-                    // Dropping a read closes its connection. Recording an already verified
-                    // statement is idempotent and owns its endpoint transaction on the pool.
-                    tokio::select! {
-                        biased;
-                        result = &mut signal => { signal_result = result; break; },
-                        _ = context.lifecycle.shutdown.cancelled() => break,
-                        _ = monitor => {},
+                    let stopped = async {
+                        tokio::select! {
+                            biased;
+                            result = &mut signal => result,
+                            _ = context.lifecycle.shutdown.cancelled() => Ok(()),
+                        }
+                    };
+                    if let Some(result) = rtkd_core::wait_for_label_maintenance_tick(
+                        monitor, deadline, stopped,
+                    ).await {
+                        signal_result = result;
+                        break;
                     }
                 }
             })
