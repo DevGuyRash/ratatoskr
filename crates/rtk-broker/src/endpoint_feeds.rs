@@ -123,14 +123,11 @@ where
                     .checked_add(1)
                     .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
                 let (event, _) = crate::journal::authority_record(entry.body())?;
-                match event {
-                    AuthorityEvent::Revocation {
-                        target: rtk_proto::RevocationTarget::Secret { handle, .. },
-                        ..
-                    } => {
-                        revoked_secrets.insert(handle);
-                    }
-                    _ => {}
+                if let AuthorityEvent::Revocation {
+                    target: rtk_proto::RevocationTarget::Secret { handle, .. },
+                    ..
+                } = event {
+                    revoked_secrets.insert(handle);
                 }
             }
         }
