@@ -2217,7 +2217,7 @@ fn coalesced_ranges_keep_the_latest_sequence_generation_and_time() {
             .outcome(),
         rtk_types::Outcome::Fenced
     );
-    for (epoch, seq, generation, time) in [(2, 2, 2, 4), (1, 4, 2, 4), (2, 4, 1, 4), (2, 4, 2, 2)] {
+    for (epoch, seq, generation, time) in [(2, 2, 2, 4), (1, 4, 2, 4), (2, 4, 1, 4)] {
         assert_eq!(
             history
                 .advance(
@@ -2234,6 +2234,23 @@ fn coalesced_ranges_keep_the_latest_sequence_generation_and_time() {
             rtk_types::Outcome::Fenced
         );
     }
+    // PRD §17.3: observation time can regress while the authenticated position advances.
+    // The new range keeps the last observed time instead of fencing sequenced content.
+    let mut changed = input;
+    changed.admission = AdmissionPolicy::Open;
+    let next = history
+        .advance(
+            Position {
+                epoch: Epoch(2),
+                seq: Seq(4),
+            },
+            Generation(2),
+            &changed,
+            Timestamp::from_millis(2),
+        )
+        .unwrap();
+    assert_eq!(next.at, Timestamp::from_millis(3));
+    assert_eq!(next.decision.label, ConfidentialityLabel::OpenSealed);
 }
 
 #[test]
