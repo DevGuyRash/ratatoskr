@@ -6,7 +6,7 @@ mod common;
 mod inputs;
 use common::*;
 use rtk_net::{
-    Destination, HttpRequest, Limits,
+    HttpRequest, Limits,
     fetch::FetchProtection,
     oblivious::{Gateway, GatewaySeed, UtcDay},
 };
@@ -18,22 +18,24 @@ use std::sync::{
 };
 use zeroize::Zeroizing;
 
-fn request() -> HttpRequest {
-    HttpRequest::new(
-        http::Method::GET,
-        Destination::parse("https://sink.test/r").unwrap(),
-        Zeroizing::new(Vec::new()),
-    )
-}
 #[tokio::test]
 async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspension_across_restart()
 {
     let pki = Ca::new();
     let state = tempfile::tempdir().unwrap();
+    let direct_listener = listener().await;
+    let target = destination(&direct_listener, "https", "/r");
+    let request = || {
+        HttpRequest::new(
+            http::Method::GET,
+            target.clone(),
+            Zeroizing::new(Vec::new()),
+        )
+    };
     let listener = listener().await;
     let relay_url = format!("https://{}/relay", listener.local_addr().unwrap());
-    let gateway_url = "https://sink.test/v1/ohttp";
-    let origin = rtk_net::Origin::parse("https://sink.test").unwrap();
+    let gateway_url = format!("{}/v1/ohttp", target.origin().as_str());
+    let origin = target.origin().clone();
     let gateway = Gateway::new(
         UtcDay::at(NOW),
         origin.clone(),
@@ -44,7 +46,7 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     let now =
         rtk_types::Timestamp::from_millis(NOW.as_millis() / 86_400_000 * 86_400_000 + 600_000);
     pki.clock.set(now);
-    let operator = inputs::operator([7; 32], gateway_url, gateway.configuration(), now);
+    let operator = inputs::operator([7; 32], &gateway_url, gateway.configuration(), now);
     let good = inputs::proof(
         operator,
         gateway.configuration(),
@@ -65,6 +67,7 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
         let failed = relay_failed.clone();
         let stop = stop.clone();
         let count = received.clone();
+        let target_url = target.url().to_owned();
         let acceptor = tokio_rustls::TlsAcceptor::from(pki.server());
         tokio::spawn(async move {
             loop {
@@ -81,7 +84,7 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
                     }
                     let (request, response) =
                         gateway.decapsulate_public_request(&body, now).unwrap();
-                    assert_eq!(request.destination.url(), "https://sink.test/r");
+                    assert_eq!(request.destination.url(), target_url);
                     let body = response
                         .encapsulate(http::StatusCode::OK, b"public instruction page")
                         .unwrap();
@@ -120,6 +123,15 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
             .unwrap()
             .outcome(),
         Outcome::TargetUnavailable
+    );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            direct_listener.accept()
+        )
+        .await
+        .is_err(),
+        "a failed relay never reaches the listening target origin"
     );
     relay_failed.store(false, Ordering::SeqCst);
     let count = received.load(Ordering::SeqCst);
@@ -266,7 +278,7 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
                 rtk_kt::RelayRegistration {
                     broker: [7; 32],
                     relay_endpoint: good.release_relays[0].endpoint.clone(),
-                    gateway: gateway_url.into(),
+                    gateway: gateway_url.clone(),
                 },
                 &registration_key,
             )
@@ -305,7 +317,7 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     )
     .unwrap();
     let changed = inputs::proof(
-        inputs::operator([7; 32], gateway_url, second.configuration(), now),
+        inputs::operator([7; 32], &gateway_url, second.configuration(), now),
         second.configuration(),
         &good.release_relays[0].endpoint,
         now,
@@ -352,7 +364,7 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     let revoked_state = tempfile::tempdir().unwrap();
     inputs::install(
         revoked_state.path(),
-        "https://sink.test",
+        target.origin().as_str(),
         settings.operator_key,
         &good,
         &pki.issuer.pem(),
@@ -445,24 +457,82 @@ async fn rejected_daily_configs_fetch_directly_only_after_one_notice() {
         &pki.issuer.pem(),
     );
     let acceptor = tokio_rustls::TlsAcceptor::from(pki.server());
-    let server = tokio::spawn(async move {
-        for _ in 0..3 {
-            let mut tls = acceptor
-                .accept(listener.accept().await.unwrap().0)
-                .await
-                .unwrap();
-            let (headers, _) = read_http(&mut tls).await;
-            assert!(
-                headers.starts_with("GET /r "),
-                "no relay request on rejected config"
-            );
-            write_http(&mut tls, 200, &[], b"disclosed public page").await;
-        }
-    });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let received = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let stop = stop.clone();
+        let received = received.clone();
+        tokio::spawn(async move {
+            loop {
+                let socket = tokio::select! { () = stop.cancelled() => break, value = listener.accept() => value.unwrap().0 };
+                received.fetch_add(1, Ordering::SeqCst);
+                let operation = async {
+                    let mut tls = acceptor.accept(socket).await.unwrap();
+                    let (headers, _) = read_http(&mut tls).await;
+                    assert!(
+                        headers.starts_with("GET /r "),
+                        "no relay request on rejected config"
+                    );
+                    write_http(&mut tls, 200, &[], b"disclosed public page").await;
+                };
+                tokio::select! { () = stop.cancelled() => break, () = operation => {} }
+            }
+        })
+    };
     let network = network(&pki, &[target.origin().clone()], FakeDns::loopback());
     let fetcher = PublicFetcher::new(network, state.path().to_owned(), pki.clock.clone()).unwrap();
     let mut late = good.clone();
     late.publication = late.current.clone();
+    let other_log =
+        rtk_kt::TransparencySigningKey::from_seed("other-log", rtk_kt::NoteRole::Log, &[7; 32])
+            .unwrap();
+    let mut forged_current = late.clone();
+    forged_current.current =
+        rtk_kt::CheckpointNote::sign(late.current.head().clone(), &other_log).unwrap();
+    let mut malformed_consistency = late.clone();
+    malformed_consistency.consistency = vec![1, 2, 3];
+    let mut tampered_statement = late.clone();
+    tampered_statement.operator.statement.jurisdiction = "ZZ".into();
+    let mut tampered_inclusion = late.clone();
+    tampered_inclusion.inclusion = vec![0; 32];
+    for (name, proof, outcome) in [
+        (
+            "current log signature",
+            forged_current,
+            Outcome::SignatureInvalid,
+        ),
+        ("consistency", malformed_consistency, Outcome::Malformed),
+        (
+            "operator statement",
+            tampered_statement,
+            Outcome::SignatureInvalid,
+        ),
+        ("inclusion", tampered_inclusion, Outcome::SignatureInvalid),
+    ] {
+        inputs::refresh(state.path(), &proof);
+        let mut notices = 0;
+        let result = fetcher
+            .send(
+                HttpRequest::new(
+                    http::Method::GET,
+                    target.clone(),
+                    Zeroizing::new(Vec::new()),
+                ),
+                Limits::default(),
+                |notice| {
+                    notices += 1;
+                    Ok(notice.displayed())
+                },
+            )
+            .await;
+        assert_eq!(notices, 0, "forged {name} must refuse without disclosure");
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            0,
+            "forged {name} must not reach the target"
+        );
+        assert_eq!(result.err().unwrap().outcome(), outcome, "forged {name}");
+    }
     let stale_at = rtk_types::Timestamp::from_millis(NOW.as_millis() - 7_200_000);
     let stale = inputs::proof(
         good.operator.clone(),
@@ -500,5 +570,7 @@ async fn rejected_daily_configs_fetch_directly_only_after_one_notice() {
         assert_eq!(response.protection, FetchProtection::Direct);
         assert_eq!(response.response.body.as_slice(), b"disclosed public page");
     }
+    assert_eq!(received.load(Ordering::SeqCst), 3);
+    stop.cancel();
     server.await.unwrap();
 }
