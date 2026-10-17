@@ -40,3 +40,97 @@ proptest::proptest! {
         proptest::prop_assert_eq!(retained.exposures(),verified.exposures());
     }
 }
+
+#[test]
+fn a_peer_cannot_regress_observed_positions_or_discharge_an_epoch_barrier() {
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    use rtk_labels::labels::{AdmissionPolicy, KtStatus, LabelInputs};
+    use rtk_types::{DurationMs, HasOutcome, Outcome, Seq};
+    let mut input = LabelInputs {
+        broker_readable: false,
+        admission: AdmissionPolicy::HostIndependent,
+        join_links: vec![],
+        roster: vec![],
+        plaintext_services: vec![],
+        host_parties: Default::default(),
+        standing_host_readable_paths: vec![],
+        host_readable_exports_enabled: false,
+        kt: KtStatus {
+            head_at: Some(Timestamp::UNIX_EPOCH),
+            max_staleness: DurationMs::from_hours(1),
+            required_witnesses: 2,
+            independent_witnesses: 2,
+        },
+        release_trust_independent: true,
+        member_embedded_sequencer: false,
+        operator: Default::default(),
+        violated_bounds: Default::default(),
+    };
+    let epoch = rtk_labels::Epoch(0);
+    let mut local = LabelHistory::new();
+    for sequence in 1..=3 {
+        input.plaintext_services = if sequence == 2 {
+            vec![Destination {
+                id: DestinationId([1; 16]),
+                name: "undeclared gateway".into(),
+                kind: DestinationKind::Gateway,
+                placement: Placement::Service {
+                    operator: None,
+                    infrastructure: None,
+                },
+            }]
+        } else {
+            vec![]
+        };
+        local
+            .advance(
+                Position {
+                    epoch,
+                    seq: Seq(sequence),
+                },
+                Generation(1),
+                &input,
+                Timestamp::from_millis(sequence),
+            )
+            .unwrap();
+    }
+    assert!(local.awaiting_epoch(epoch));
+    let snapshot = |position, generation, at| {
+        rtk_codec::from_slice::<LabelHistory>(
+            &rtk_codec::to_vec(&Snapshot {
+                ranges: local.ranges().to_vec(),
+                exposures: local.exposures().to_vec(),
+                last_advance: Some((position, generation, at)),
+                regain_after_epoch: None,
+            })
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let position = local.current_position().unwrap();
+    let peer = snapshot(position, Generation(1), Timestamp::from_millis(3));
+    assert!(
+        local
+            .merge_declared_snapshot(&peer)
+            .unwrap()
+            .awaiting_epoch(epoch),
+        "only an observed MLS epoch discharges the barrier"
+    );
+    for (position, generation, at) in [
+        (
+            Position { epoch, seq: Seq(2) },
+            Generation(1),
+            Timestamp::from_millis(3),
+        ),
+        (position, Generation(0), Timestamp::from_millis(3)),
+        (position, Generation(1), Timestamp::from_millis(2)),
+    ] {
+        assert_eq!(
+            local
+                .merge_declared_snapshot(&snapshot(position, generation, at))
+                .unwrap_err()
+                .outcome(),
+            Outcome::Fenced
+        );
+    }
+}

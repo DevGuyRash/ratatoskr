@@ -435,7 +435,24 @@ impl LabelHistory {
                 "label snapshot changes known history",
             ));
         }
+        if self.last_advance.is_some_and(|(position, generation, at)| {
+            snapshot
+                .last_advance
+                .is_none_or(|(next, next_generation, next_at)| {
+                    next.seq < position.seq
+                        || next.epoch < position.epoch
+                        || next_generation < generation
+                        || next_at < at
+                })
+        }) {
+            return Err(Error::new(
+                Outcome::Fenced,
+                "label snapshot regresses known position",
+            ));
+        }
         let mut merged = snapshot.clone();
+        // Only a subsequent, observed MLS epoch can discharge a known regain barrier.
+        merged.regain_after_epoch = self.regain_after_epoch.max(snapshot.regain_after_epoch);
         merged.exposures = self.exposures.clone();
         for record in &snapshot.exposures {
             if let ExposureRecord::Mark(mark) = record {
