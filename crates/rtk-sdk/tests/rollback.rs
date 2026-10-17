@@ -711,23 +711,46 @@ impl Damage {
     }
 }
 
-/// The plaintext of a stored message, altered in Bob's database until the handle puts it back:
-/// the sealed body this endpoint kept after opening it, as a medium that returns it wrong.
+/// The plaintext a member keeps, altered in his database until the handle puts it back: the sealed
+/// body of a message in the history or in the outbox, as a medium that returns it wrong.
 struct DamagedBody {
     database: rusqlite::Connection,
+    kind: &'static str,
     key: Vec<u8>,
     kept: Vec<u8>,
 }
 impl DamagedBody {
+    /// The body of a message in the history.
     fn new(member: &Member, message: MessageRef, alter: impl FnOnce(&mut Vec<u8>)) -> Self {
-        let database = rusqlite::Connection::open(&member.db).unwrap();
-        database.busy_timeout(Duration::from_secs(5)).unwrap();
         let mut key = message.space.as_bytes().to_vec();
         key.extend_from_slice(&message.seq.0.to_be_bytes());
+        Self::of(member, "message", key, alter)
+    }
+    /// The body of the one message still waiting in the outbox.
+    fn pending(member: &Member, alter: impl FnOnce(&mut Vec<u8>)) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        let key: Vec<u8> = database
+            .query_row(
+                "SELECT key FROM sdk_records WHERE kind='outbox' AND secret IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(database);
+        Self::of(member, "outbox", key, alter)
+    }
+    fn of(
+        member: &Member,
+        kind: &'static str,
+        key: Vec<u8>,
+        alter: impl FnOnce(&mut Vec<u8>),
+    ) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database.busy_timeout(Duration::from_secs(5)).unwrap();
         let kept: Vec<u8> = database
             .query_row(
-                "SELECT secret FROM sdk_records WHERE kind='message' AND key=?1",
-                [&key],
+                "SELECT secret FROM sdk_records WHERE kind=?1 AND key=?2",
+                rusqlite::params![kind, key],
                 |row| row.get(0),
             )
             .unwrap();
@@ -736,12 +759,13 @@ impl DamagedBody {
         assert_ne!(damaged, kept, "a body to damage");
         database
             .execute(
-                "UPDATE sdk_records SET secret=?2 WHERE kind='message' AND key=?1",
-                rusqlite::params![key, damaged],
+                "UPDATE sdk_records SET secret=?3 WHERE kind=?1 AND key=?2",
+                rusqlite::params![kind, key, damaged],
             )
             .unwrap();
         Self {
             database,
+            kind,
             key,
             kept,
         }
@@ -749,8 +773,8 @@ impl DamagedBody {
     fn lift(self) {
         self.database
             .execute(
-                "UPDATE sdk_records SET secret=?2 WHERE kind='message' AND key=?1",
-                rusqlite::params![self.key, self.kept],
+                "UPDATE sdk_records SET secret=?3 WHERE kind=?1 AND key=?2",
+                rusqlite::params![self.kind, self.key, self.kept],
             )
             .unwrap();
     }
@@ -1307,6 +1331,70 @@ async fn unreadable_own_facts_do_not_send_a_restored_endpoint_to_readmission() {
             .unwrap(),
         StartupState::Restored
     );
+}
+
+/// This device's own message coming back from the broker completes the outbox entry it belongs
+/// to. The body that entry kept is this endpoint's own copy: when it no longer decodes, that is
+/// its storage failing, not the message being refused. The message is not denied in the history,
+/// the cursor stays before it, and the entry is accepted when the copy reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_outbox_body_does_not_deny_the_accepted_message() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(145).await;
+    // Alice's message is sequenced while she is offline, and her endpoint has not heard so.
+    a.close().await;
+    let cursor = alice.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let text = "sequenced while offline";
+    let id = alice
+        .endpoint
+        .send_text(space, thread, text.into())
+        .await
+        .unwrap();
+    let (queued, send) = alice.endpoint.outbox_batch(1).await.unwrap().remove(0);
+    assert_eq!(queued, id);
+    broker.sequence_raw(alice.device, send).await;
+    let item = items_after(&broker, space, cursor).await.remove(0);
+
+    // The body the entry kept stops decoding when the broker's copy of the message comes back.
+    let damage = DamagedBody::pending(&alice, |bytes| *bytes = vec![0xff, 0xff]);
+    assert!(
+        alice.endpoint.process_delivery(item.clone()).await.is_err(),
+        "the delivery reports the endpoint's fault"
+    );
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().cursor,
+        cursor
+    );
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    assert_eq!(denials_queued(&alice), 0);
+    damage.lift();
+
+    alice.endpoint.process_delivery(item).await.unwrap();
+    assert!(matches!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Accepted { .. }
+    ));
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let entry = alice
+        .endpoint
+        .history_entry(message)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, HistoryStatus::Own);
+    assert_eq!(denials_queued(&alice), 0);
+    assert_eq!(denials_queued(&bob), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

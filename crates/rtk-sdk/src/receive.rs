@@ -368,9 +368,8 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
             // The endpoint stored this plaintext after it had decoded it.
             let target_body = plaintext
                 .as_ref()
-                .map(|p| rtk_proto::SealedBody::from_plaintext(p))
-                .transpose()
-                .map_err(|_| crate::store::undecodable("message body"))?;
+                .map(|p| crate::store::stored_body(p))
+                .transpose()?;
             if let (Some(held), Some(target_body)) = (&held, &target_body) {
                 if held.reference() != target {
                     return Err(Outcome::TargetMismatch.into());
@@ -1257,7 +1256,7 @@ pub(crate) fn accept_entry(
             // From here the history holds the only plaintext copy.
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
-                let body = SealedBody::from_plaintext(&body)?;
+                let body = crate::store::stored_body(&body)?;
                 let record = space::load(ctx.tx, entry.space)?;
                 let outcome = crate::ops::apply_sequenced(
                     ctx,

@@ -231,7 +231,7 @@ fn record_mention_result(
         return Ok(());
     };
     let mut mentioned = false;
-    for mention in &SealedBody::from_plaintext(&plaintext)?.mentions {
+    for mention in &crate::store::stored_body(&plaintext)?.mentions {
         mentioned |= crate::mention::members(tx, space, &mention.target)?.contains(&reporter);
     }
     if !mentioned {

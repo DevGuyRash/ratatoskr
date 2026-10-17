@@ -428,7 +428,7 @@ fn prepare(
         if total > 4 * 1024 * 1024 {
             return Err(Outcome::Overloaded.into());
         }
-        let body = SealedBody::from_plaintext(&bytes)?;
+        let body = crate::store::stored_body(&bytes)?;
         if matches!(body.payload, Payload::Secret(_)) {
             return Err(Outcome::PolicyDenied.into());
         }

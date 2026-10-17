@@ -298,7 +298,7 @@ pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<
 pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result<()> {
     if let Some(entry) = load(tx, OutboxId(key.0))? {
         if let Some(bytes) = body(tx, &entry)? {
-            crate::burn::forget_pending(tx, entry.id, &SealedBody::from_plaintext(&bytes)?)?;
+            crate::burn::forget_pending(tx, entry.id, &crate::store::stored_body(&bytes)?)?;
         }
         tx.clear_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))?;
     }
@@ -314,7 +314,7 @@ pub(crate) fn redact_quote(tx: &Tx<'_>, id: OutboxId, target: MessageRef) -> Res
     let Some(bytes) = body(tx, &entry)? else {
         return Ok(());
     };
-    let mut body = SealedBody::from_plaintext(&bytes)?;
+    let mut body = crate::store::stored_body(&bytes)?;
     if body.reply_to == Some(target) && body.quote.take().is_some() {
         if matches!(entry.state, EntryState::Prepared { .. }) {
             // Its immutable signed commitment opened the original body. If the broker later
@@ -643,7 +643,7 @@ fn held_by_pre_send(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     Ok(!admission_carrier(
         ctx,
         entry.space,
-        &SealedBody::from_plaintext(&bytes)?.payload,
+        &crate::store::stored_body(&bytes)?.payload,
     )?)
 }
 
@@ -663,7 +663,7 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         return Ok(SendGate::Refused);
     }
     if let Some(bytes) = body(ctx.tx, entry)? {
-        let body = SealedBody::from_plaintext(&bytes)?;
+        let body = crate::store::stored_body(&bytes)?;
         if verdict(crate::derivation::send_check(ctx, &body.payload))?.is_err() {
             return Ok(SendGate::Refused);
         }
@@ -894,7 +894,7 @@ fn prepare_entry(
         *record = space::load(ctx.tx, space)?;
     }
     let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
-    let body = SealedBody::from_plaintext(&plaintext)?;
+    let body = crate::store::stored_body(&plaintext)?;
     let (bucket, padded) = body.to_plaintext(&record.policy.buckets)?;
     let encoded = body.encode()?;
     let meta = &entry.meta;
@@ -975,7 +975,7 @@ pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     }
     let record = space::load(ctx.tx, entry.space)?;
     let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
-    let body = SealedBody::from_plaintext(&plaintext)?;
+    let body = crate::store::stored_body(&plaintext)?;
     let (_, mut padded) = body.to_plaintext(&record.policy.buckets)?;
     let signed_len = usize::try_from(header.statement.size_bucket.0)
         .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;

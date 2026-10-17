@@ -172,6 +172,13 @@ fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T
     decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))
 }
 
+/// The body of a message this endpoint keeps, in its history or its outbox. It decoded when the
+/// endpoint composed it or opened it, so bytes that no longer decode are a fault of the
+/// endpoint's own storage ([`undecodable`]), never a verdict about the message.
+pub(crate) fn stored_body(plaintext: &[u8]) -> Result<rtk_proto::SealedBody> {
+    rtk_proto::SealedBody::from_plaintext(plaintext).map_err(|_| undecodable("message body"))
+}
+
 /// The endpoint database.
 #[derive(Clone)]
 pub(crate) struct Db {
@@ -492,6 +499,13 @@ mod tests {
             let wire = rtk_codec::from_slice::<(u64, bool)>(&[0xff, 0xff]);
             let error = SdkError::from(wire.unwrap_err());
             assert!(item_error(&error) && !permanent_fault(&error), "{error}");
+            // The same holds for the body of a message it keeps; delivered as wire input, that
+            // body is the item's.
+            let error = stored_body(&[0xff, 0xff]).unwrap_err();
+            assert!(!item_error(&error) && permanent_fault(&error), "{error}");
+            let error =
+                SdkError::from(rtk_proto::SealedBody::from_plaintext(&[0xff, 0xff]).unwrap_err());
+            assert!(item_error(&error), "{error}");
             Ok(())
         })
         .unwrap();

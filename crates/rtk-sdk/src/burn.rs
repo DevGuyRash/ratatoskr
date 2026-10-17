@@ -210,7 +210,7 @@ fn redact(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) 
     if let Some(record) = tx.get::<MessageRecord>(kind::MESSAGE, &key)?
         && let Some(plaintext) = tx.get_secret(kind::MESSAGE, &key)?
     {
-        let mut body = SealedBody::from_plaintext(&plaintext)?;
+        let mut body = crate::store::stored_body(&plaintext)?;
         if body.quote.take().is_some() {
             let (_, mut redacted) = body.to_plaintext(&[])?;
             if redacted.len() <= plaintext.len() {
