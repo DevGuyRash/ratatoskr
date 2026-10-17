@@ -37,8 +37,6 @@ pub struct LabelStateSnapshot {
 pub struct SpaceInventories {
     pub operator_statements: Vec<String>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
-    /// Current member assertions retain their own signatures and remain replaceable.
-    pub gateway_inventories: Vec<Signed<crate::GatewayInventory>>,
     pub egress_changes: Vec<crate::EgressGrowth>,
     pub roster: CryptographicMembershipInventory,
     pub plaintext: PlaintextInventory,
@@ -140,22 +138,16 @@ pub(crate) fn host_parties(
             .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", b"broker")?
             .unwrap_or_default(),
     );
-    let present = with_mls_read(
-        ctx,
-        |provider, validation| match rtk_mls::Group::from_space(space).info(provider, validation) {
-            Ok(snapshot) => Ok(snapshot
-                .members
-                .iter()
-                .map(|member| member.device)
-                .collect::<BTreeSet<_>>()),
-            Err(rtk_mls::Error::GroupNotFound) => Ok(BTreeSet::new()),
-            Err(error) => Err(error.into()),
-        },
-    )?;
+    let present: Option<BTreeSet<DeviceId>> =
+        ctx.tx.get("label-current-devices", space.as_bytes())?;
     parties.extend(
         crate::gateway_inventory::records(ctx, space)?
             .iter()
-            .filter(|inventory| present.contains(&inventory.statement.declaration.statement.device))
+            .filter(|inventory| {
+                present.as_ref().is_none_or(|devices| {
+                    devices.contains(&inventory.statement.declaration.statement.device)
+                })
+            })
             .flat_map(|i| i.statement.host_parties.iter().cloned()),
     );
     Ok(parties)
@@ -444,6 +436,20 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         ctx,
         |p, v| Ok(rtk_mls::Group::from_space(space).info(p, v)?),
     )?;
+    let present: BTreeSet<_> = snapshot
+        .members
+        .iter()
+        .map(|member| member.device)
+        .collect();
+    if ctx
+        .tx
+        .get::<BTreeSet<DeviceId>>("label-current-devices", space.as_bytes())?
+        .as_ref()
+        != Some(&present)
+    {
+        ctx.tx
+            .put("label-current-devices", space.as_bytes(), &present)?;
+    }
     let input = inputs(
         ctx,
         space,
