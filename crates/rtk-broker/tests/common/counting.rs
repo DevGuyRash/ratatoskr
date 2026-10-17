@@ -1,0 +1,189 @@
+//! Count real store reads for retention scheduling and audit collection (PRD §8.1, §9.3).
+use super::{Env, Start, TestBroker};
+use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
+use rtk_store::*;
+use rtk_types::{Generation, Seq, SpaceId, Timestamp};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct Counting<S> {
+    inner: S,
+    reads: Arc<Mutex<Vec<(Scope, u64)>>>,
+}
+
+impl<S> Counting<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            reads: Arc::default(),
+        }
+    }
+
+    pub fn take_reads(&self) -> Vec<(Scope, u64)> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+}
+
+pub async fn start(
+    env: &Env,
+    options: Start,
+) -> (
+    TestBroker,
+    Counting<SqlitePrimaryStore>,
+    Counting<SqliteJournalStore>,
+) {
+    let primary = Counting::new(SqlitePrimaryStore::open(env.path("primary.db")).unwrap());
+    let authority = Counting::new(SqliteJournalStore::open(env.path("authority.db")).unwrap());
+    let evidence = Counting::new(SqliteJournalStore::open(env.path("evidence.db")).unwrap());
+    let broker = env
+        .run(
+            primary.clone(),
+            authority.clone(),
+            evidence,
+            options,
+            false,
+            env.seed,
+            "state",
+            None,
+        )
+        .await
+        .unwrap();
+    (broker, primary, authority)
+}
+
+impl<S: PrimaryStore> PrimaryStore for Counting<S> {
+    type Txn = S::Txn;
+
+    fn claims_since(
+        &self,
+        since: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<(SpaceId, SeqClaim)>>> + Send {
+        self.inner.claims_since(since)
+    }
+
+    fn ensure_space(&self, space: SpaceId) -> impl Future<Output = StoreResult<()>> + Send {
+        self.inner.ensure_space(space)
+    }
+
+    fn advance_generation(
+        &self,
+        space: SpaceId,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        self.inner.advance_generation(space, generation, holder)
+    }
+
+    fn read_space_from(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+    ) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((Scope::Space(space), from.0));
+        self.inner.read_space_from(space, from, max)
+    }
+
+    fn read_register(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
+        self.inner.read_register(space, key)
+    }
+
+    fn sequenced(
+        &self,
+        space: SpaceId,
+        lease: SequencerLease,
+    ) -> impl Future<Output = StoreResult<Self::Txn>> + Send {
+        self.inner.sequenced(space, lease)
+    }
+}
+
+impl<S: JournalApplier> JournalApplier for Counting<S> {
+    type ApplyTxn = S::ApplyTxn;
+
+    fn begin_apply(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        lease: Option<SequencerLease>,
+    ) -> impl Future<Output = StoreResult<Self::ApplyTxn>> + Send {
+        self.inner.begin_apply(kind, scope, lease)
+    }
+
+    fn applied_head(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+    ) -> impl Future<Output = StoreResult<JournalHead>> + Send {
+        self.inner.applied_head(kind, scope)
+    }
+
+    fn state(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
+        self.inner.state(kind, scope, key)
+    }
+}
+
+impl<S: JournalStore> JournalStore for Counting<S> {
+    fn scopes(&self) -> impl Future<Output = StoreResult<Vec<Scope>>> + Send {
+        self.inner.scopes()
+    }
+
+    fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send {
+        self.inner.head(scope)
+    }
+
+    fn read_from(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+        self.reads.lock().unwrap().push((scope, position));
+        self.inner.read_from(scope, position, max)
+    }
+
+    fn find_dedup(
+        &self,
+        scope: Scope,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<JournalEntry>>> + Send {
+        self.inner.find_dedup(scope, key)
+    }
+
+    fn advance_generation(
+        &self,
+        scope: Scope,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        self.inner.advance_generation(scope, generation, holder)
+    }
+
+    fn append_cas(
+        &self,
+        scope: Scope,
+        position: u64,
+        lease: SequencerLease,
+        prev_hash: EntryHash,
+        dedup_key: DedupKey,
+        body: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<AppendOutcome>> + Send {
+        self.inner
+            .append_cas(scope, position, lease, prev_hash, dedup_key, body)
+    }
+
+    fn qualification(&self) -> Qualification {
+        self.inner.qualification()
+    }
+}

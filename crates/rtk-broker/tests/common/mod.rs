@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod apns;
+pub mod counting;
 pub mod fcm;
 pub mod peers;
 
@@ -744,7 +745,7 @@ impl Env {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run<P, J>(
+    pub(crate) async fn run<P, J>(
         &self,
         primary: P,
         authority: J,

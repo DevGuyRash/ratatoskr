@@ -395,6 +395,8 @@ where
             consent: Default::default(),
             scope_locks: Default::default(),
             spaces: Default::default(),
+            retention_deadlines: Default::default(),
+            retention_changed: Default::default(),
             kt: Arc::new(kt),
             publisher,
             mirror_directory: self.state_dir.join("peer-heads"),
@@ -412,6 +414,7 @@ where
         #[cfg(feature = "gateway-links")]
         gateway.attach(&shared)?;
         crate::witnessing::start(&shared);
+        crate::space::start_retention(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases

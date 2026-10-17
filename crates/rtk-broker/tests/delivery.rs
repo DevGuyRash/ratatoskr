@@ -10,6 +10,7 @@ use common::*;
 use rtk_broker::blob::{BlobChunk, BlobDelete, BlobGet, BlobPut, BlobSeal};
 use rtk_broker::config::Limits;
 use rtk_broker::wire::{Accepted, AuthorityAck, BurnSubmit};
+use rtk_env::Clock;
 use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed};
 use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 
@@ -2036,6 +2037,181 @@ async fn assert_head_only_snapshot(
         feeds.tombstones.is_empty(),
         "authority snapshots carry heads; burn.sync pages carry tombstones"
     );
+}
+
+#[tokio::test]
+async fn retention_scans_only_when_the_next_deadline_is_due() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let plain = create_space(&mut owner).await;
+    send_text(&mut owner, plain, 0, b"no deadline").await;
+    let timed = create_space(&mut owner).await;
+    let header = altered_header(&id, timed, &Spec::text(), b"expires later", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(10)),
+        }]);
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, timed, 0, b"expires later"))
+            .await,
+    )
+    .unwrap();
+    items(&mut owner, 2, WAIT).await;
+    owner.close().await;
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        // Drain startup and handoff reads before measuring maintenance alone.
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            https.request("GET", "/r", Vec::new(), &[]).await.status,
+            200
+        );
+        primary.take_reads();
+        for _ in 0..5 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+        assert!(
+            primary.take_reads().is_empty(),
+            "ticks before a deadline do not scan either log"
+        );
+        clock.advance(DurationMs::from_secs(5));
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        // Observe the durable burn without touching the actor or its primary log.
+        tokio::time::timeout(WAIT, async {
+            while env
+                .journal_head(Db::Authority, rtk_proto::Scope::Space(timed))
+                .await
+                .position
+                < 2
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            primary.take_reads(),
+            vec![
+                (rtk_proto::Scope::Space(timed), 1),
+                (
+                    rtk_proto::Scope::Space(timed),
+                    accepted.annotation.statement.seq.0 + 1
+                )
+            ],
+            "one bounded pass visits only the space whose deadline fired"
+        );
+        for _ in 0..5 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+        assert!(
+            primary.take_reads().is_empty(),
+            "a completed burn leaves no recurring scan"
+        );
+    })
+    .await;
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"dormant ciphertext", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(600)),
+        }]);
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"dormant ciphertext"))
+            .await,
+    )
+    .unwrap();
+    items(&mut owner, 1, WAIT).await;
+    owner.close().await;
+    let before = env
+        .journal_head(Db::Authority, rtk_proto::Scope::Space(space))
+        .await;
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        for _ in 0..302 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+        assert_eq!(
+            broker.running.tasks(),
+            baseline,
+            "the dormant actor has stopped despite its pending burn"
+        );
+        assert_eq!(env.journal_head(Db::Authority, before.scope).await, before);
+        clock.advance(DurationMs::from_secs(298));
+        tokio::time::advance(std::time::Duration::from_secs(298)).await;
+        // These reads bypass the actor: no member reconnects and no space request wakes it.
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        loop {
+            if env.journal_head(Db::Authority, before.scope).await.position > before.position {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < wall_deadline,
+                "the dormant retention deadline was never serviced"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(
+        env.query_count(Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=1 AND length(ciphertext)=0",
+            &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap())],
+        ).await,
+        1,
+        "the broker's held body is erased at the deadline"
+    );
+    let journal = rtk_store::SqliteJournalStore::open(env.path("authority.db")).unwrap();
+    let entries =
+        rtk_store::JournalStore::read_from(&journal, before.scope, before.position + 1, 1)
+            .await
+            .unwrap();
+    let burn: rtk_proto::AuthorityEvent = rtk_codec::from_slice(entries[0].body()).unwrap();
+    assert!(
+        matches!(burn, rtk_proto::AuthorityEvent::Burn(notice) if notice.seq == accepted.annotation.statement.seq)
+    );
+    broker.stop().await;
 }
 
 #[tokio::test]

@@ -5,6 +5,66 @@ use rtk_retention::{
     policy::{BurnCause, BurnDecision, Envelope, TriggerFacts},
 };
 
+/// One broker-owned timer wakes dormant spaces at their earliest deadline (PRD §8.1).
+pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let worker = shared.clone();
+    shared.tracker.spawn(async move {
+        loop {
+            let changed = worker.retention_changed.notified();
+            let next = worker
+                .retention_deadlines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(space, at)| (*space, *at));
+            let deadline = async {
+                match next {
+                    Some((_, at)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            at.saturating_since(worker.now()).as_millis(),
+                        ))
+                        .await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                () = worker.cancel.cancelled() => break,
+                () = changed => continue,
+                () = deadline => {}
+            }
+            let Some((space, at)) = next else { continue };
+            if at > worker.now() {
+                continue;
+            }
+            let removed = {
+                let mut deadlines = worker
+                    .retention_deadlines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if deadlines.get(&space) == Some(&at) {
+                    deadlines.remove(&space);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                let actor = handle(&worker, space);
+                tokio::select! {
+                    () = worker.cancel.cancelled() => break,
+                    () = actor.submit_wait(Command::RetentionTick) => {}
+                }
+            }
+        }
+    });
+}
+
 impl<P, J> Actor<P, J>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,

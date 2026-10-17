@@ -64,6 +64,8 @@ pub(crate) struct Shared<P, J> {
     pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<BrokerConsentFilter>>>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
+    pub(crate) retention_deadlines: Mutex<HashMap<SpaceId, Timestamp>>,
+    pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
     pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
     pub(crate) mirror_directory: std::path::PathBuf,

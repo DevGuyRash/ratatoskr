@@ -61,6 +61,7 @@ use crate::wire::{
 };
 #[path = "retention.rs"]
 mod retention;
+pub(crate) use retention::start as start_retention;
 
 /// What a space actor is asked to do.
 pub(crate) enum Command {
@@ -263,6 +264,12 @@ where
         return handle.clone();
     }
     let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
+    shared
+        .retention_deadlines
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&space);
+    shared.retention_changed.notify_one();
     let handle = SpaceHandle { tx };
     spaces.insert(space, handle.clone());
     let shared_task = shared.clone();
@@ -707,6 +714,16 @@ where
     }
 
     async fn stop(&mut self) {
+        if !self.deposed
+            && let Some(at) = self.retention_next
+        {
+            self.shared
+                .retention_deadlines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(self.space, at);
+            self.shared.retention_changed.notify_one();
+        }
         if let Some(_lease) = self.lease.take() {
             self.shared.leases.release(Scope::Space(self.space));
         }
