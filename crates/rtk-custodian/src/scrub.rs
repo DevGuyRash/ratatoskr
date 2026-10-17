@@ -75,15 +75,7 @@ fn hex_byte(digits: &[u8]) -> Option<u8> {
 
 pub(crate) struct Scrubber {
     patterns: Vec<Pattern>,
-    /// The whole values matched: the value and each structured component added to it.
-    #[cfg(feature = "egress-proxy")]
-    values: u64,
 }
-
-/// The comparisons one whole value makes at one position: its raw form, its hexadecimal and
-/// its six base64 and base64url windows, each as written and URL-encoded.
-#[cfg(feature = "egress-proxy")]
-const ENCODINGS: u64 = 16;
 
 fn base64_windows(value: &[u8], engine: &data_encoding::Encoding, out: &mut Vec<Pattern>) {
     for offset in 0..3usize {
@@ -105,10 +97,6 @@ fn base64_windows(value: &[u8], engine: &data_encoding::Encoding, out: &mut Vec<
 impl Scrubber {
     /// Add a component of a structured credential (for example an AWS session token).
     pub(crate) fn extend(&mut self, value: &[u8]) {
-        #[cfg(feature = "egress-proxy")]
-        {
-            self.values += 1;
-        }
         self.patterns.extend(Self::new(value).patterns);
         self.sort();
     }
@@ -135,11 +123,7 @@ impl Scrubber {
         base64_windows(value, &data_encoding::BASE64, &mut patterns);
         base64_windows(value, &data_encoding::BASE64URL, &mut patterns);
         patterns.retain(|p| p.bytes.len() >= MIN_PATTERN);
-        let mut scrubber = Self {
-            patterns,
-            #[cfg(feature = "egress-proxy")]
-            values: 1,
-        };
+        let mut scrubber = Self { patterns };
         scrubber.sort();
         scrubber
     }
@@ -152,14 +136,13 @@ impl Scrubber {
             .dedup_by(|a, b| a.hex == b.hex && a.bytes.as_slice() == b.bytes.as_slice());
     }
 
-    /// The whole-value comparisons scrubbing `len` bytes may make, counted from public facts
-    /// only: one for each position and each encoding of each whole value this scrubber holds.
-    /// The value's length plays no part, so whether a count is admitted reveals nothing of it.
-    #[cfg(feature = "egress-proxy")]
-    pub(crate) fn candidates(&self, len: usize) -> u64 {
-        (len as u64)
-            .saturating_mul(ENCODINGS)
-            .saturating_mul(self.values)
+    /// Whether `data` holds the value, or a component, in any encoding.
+    pub(crate) fn found(&self, data: &[u8]) -> bool {
+        (0..data.len()).any(|i| {
+            self.patterns
+                .iter()
+                .any(|pattern| pattern.matches_at(data, i).is_some())
+        })
     }
 
     /// Replace every match with `replacement`; `true` when anything matched.
@@ -190,5 +173,5 @@ impl Scrubber {
 
 /// Whether `haystack` holds `value` in any scrubbed encoding.
 pub(crate) fn contains_encoded(haystack: &[u8], value: &[u8]) -> bool {
-    Scrubber::new(value).scrub(haystack, b"").1
+    Scrubber::new(value).found(haystack)
 }

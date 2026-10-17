@@ -263,13 +263,97 @@ fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<V
     Ok(result)
 }
 
+/// The response a contained use releases toward the agent (§7.11 step 7, scrubbing), with
+/// whether it held the value: its header values and body are checked. Against a Tier L value
+/// (`whole`) the check is one comparison whose result shows only as a whole: a response holding
+/// the value or an encoding of it anywhere is replaced by the handle as a whole, keeping only its
+/// status, so where it matched, and which candidate, never shows (§7.11 Tier L). Otherwise every
+/// match is replaced by the handle.
+fn released(
+    scrubber: &crate::scrub::Scrubber,
+    whole: bool,
+    handle: rtk_types::SecretHandleId,
+    response: &rtk_net::HttpResponse,
+) -> Result<(HttpOutput, bool)> {
+    let handle = handle.to_string();
+    let status = response.status.as_u16();
+    let headers: Vec<_> = response
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "connection"
+                    | "transfer-encoding"
+                    | "content-length"
+                    | "set-cookie"
+                    | "set-cookie2"
+            )
+        })
+        .collect();
+    if whole {
+        let found = scrubber.found(&response.body)
+            || headers
+                .iter()
+                .any(|(_, value)| scrubber.found(value.as_bytes()));
+        if found {
+            return Ok((
+                HttpOutput {
+                    status,
+                    headers: Vec::new(),
+                    body: handle.into_bytes(),
+                },
+                true,
+            ));
+        }
+        let headers = headers
+            .into_iter()
+            .map(|(name, value)| {
+                Ok((
+                    name.to_string(),
+                    value.to_str().map_err(|_| outside())?.to_owned(),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        return Ok((
+            HttpOutput {
+                status,
+                headers,
+                body: response.body.to_vec(),
+            },
+            false,
+        ));
+    }
+    let mut echo = false;
+    let mut output = HttpOutput {
+        status,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    for (name, value) in headers {
+        let (clean, found) = scrubber.scrub(value.as_bytes(), handle.as_bytes());
+        echo |= found;
+        output.headers.push((
+            name.to_string(),
+            String::from_utf8(clean).map_err(|_| outside())?,
+        ));
+    }
+    let (body, found) = scrubber.scrub(&response.body, handle.as_bytes());
+    output.body = body;
+    Ok((output, echo || found))
+}
+
 impl Custodian {
+    /// Perform a contained use: substitute the credential at its position toward the pinned
+    /// origin, follow the creator's redirect envelope, and release the final response through
+    /// [`released`] (`whole` for a Tier L value).
     pub(crate) async fn execute_contained(
         &self,
         plan: &ContainedPlan,
         destination: &Destination,
         value: &SecretValue,
         handle: rtk_types::SecretHandleId,
+        whole: bool,
     ) -> Result<(Vec<u8>, bool)> {
         let Destination::Origin { identity_pin, .. } = destination else {
             return Err(outside());
@@ -290,7 +374,6 @@ impl Custodian {
                 rtk_types::SecretKind::Token
             },
         );
-        let mut echo = false;
         let mut sent = false;
         let result = async {
             for hop in 0..=MAX_REDIRECTS {
@@ -319,34 +402,8 @@ impl Custodian {
                         .await
                         .map_err(|_| Error::unknown("egress deadline"))??;
                 sent = true;
-                let mut output = HttpOutput {
-                    status: response.status.as_u16(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                };
-                for (name, value) in &response.headers {
-                    if matches!(
-                        name.as_str(),
-                        "connection"
-                            | "transfer-encoding"
-                            | "content-length"
-                            | "set-cookie"
-                            | "set-cookie2"
-                    ) {
-                        continue;
-                    }
-                    let (clean, found) =
-                        scrubber.scrub(value.as_bytes(), handle.to_string().as_bytes());
-                    echo |= found;
-                    output.headers.push((
-                        name.to_string(),
-                        String::from_utf8(clean).map_err(|_| outside())?,
-                    ));
-                }
-                let (body, found) = scrubber.scrub(&response.body, handle.to_string().as_bytes());
-                echo |= found;
-                output.body = body;
-                if (300..400).contains(&output.status)
+                let status = response.status.as_u16();
+                if (300..400).contains(&status)
                     && let Some(location) = response
                         .headers
                         .get(http::header::LOCATION)
@@ -362,8 +419,8 @@ impl Custodian {
                         && parsed.protocol() == rtk_net::Protocol::Https
                         && parsed.origin().as_str() == origin
                     {
-                        let next_method = if output.status == 303
-                            || matches!(output.status, 301 | 302) && method == Method::POST
+                        let next_method = if status == 303
+                            || matches!(status, 301 | 302) && method == Method::POST
                         {
                             Method::GET
                         } else {
@@ -391,6 +448,8 @@ impl Custodian {
                         }
                     }
                 }
+                // Only the response the use releases is checked against the value.
+                let (output, echo) = released(&scrubber, whole, handle, &response)?;
                 return Ok((rtk_codec::to_vec(&output)?, echo));
             }
             Err(Error::unknown("redirect limit"))

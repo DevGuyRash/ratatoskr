@@ -1115,10 +1115,17 @@ impl Custodian {
         }
         #[cfg(feature = "egress-proxy")]
         if let Some(plan) = &prepared.contained {
+            let whole = self.whole_release(record, prepared.clause.class).await?;
             self.mark_calling(attempt.as_ref()).await?;
             let result = async {
                 let (output, echo) = self
-                    .execute_contained(plan, &prepared.clause.destination, &value, request.handle)
+                    .execute_contained(
+                        plan,
+                        &prepared.clause.destination,
+                        &value,
+                        request.handle,
+                        whole,
+                    )
                     .await?;
                 self.deliver_into_cell(
                     cell_id,
@@ -1285,6 +1292,7 @@ impl Custodian {
             self.twin_read(record, request, &prepared, &admitted, value, now)
                 .await
         } else {
+            let whole = self.whole_release(record, prepared.clause.class).await?;
             self.mark_calling(attempt.as_ref()).await?;
             let projection = self
                 .execute(adapter.as_ref(), &prepared, request, record, &value, now)
@@ -1307,9 +1315,13 @@ impl Custodian {
                         })
                         .await?;
                     let output = projection.release(|name| !dropped.contains(name));
-                    let (output, echo) =
-                        scrubber.scrub(&output, request.handle.to_string().as_bytes());
-                    Ok((output, echo || projection.echo_detected()))
+                    Ok(released_projection(
+                        &scrubber,
+                        output,
+                        projection.echo_detected(),
+                        whole,
+                        request.handle,
+                    ))
                 }
                 Err(e) => Err(e),
             }
@@ -1552,6 +1564,9 @@ impl Custodian {
                     r.state.record_echo();
                     r.echoes += 1;
                 }
+                if echo && prepared.clause.class == UseClass::Mediated(MraClass::Mra4) {
+                    end_comparisons(txn, record.lineage);
+                }
                 txn.record(
                     keys,
                     UseLedgerEntry {
@@ -1644,13 +1659,20 @@ impl Custodian {
         let value = self
             .open_envelope(envelope, record.bundle.policy.clone())
             .await?;
+        let whole = self.whole_release(record, prepared.clause.class).await?;
         self.mark_calling(Some(&bound)).await?;
         let keys = &self.inner.keys;
         let run = async {
             #[cfg(feature = "egress-proxy")]
             if let Some(plan) = &prepared.contained {
                 return self
-                    .execute_contained(plan, &prepared.clause.destination, &value, request.handle)
+                    .execute_contained(
+                        plan,
+                        &prepared.clause.destination,
+                        &value,
+                        request.handle,
+                        whole,
+                    )
                     .await;
             }
             let adapter = prepared
@@ -1661,11 +1683,13 @@ impl Custodian {
                 .execute(adapter.as_ref(), &prepared, request, record, &value, now)
                 .await?;
             let scrubber = Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
-            let (output, echo) = scrubber.scrub(
-                &projection.release(|_| true),
-                request.handle.to_string().as_bytes(),
-            );
-            Ok::<_, Error>((output, echo || projection.echo_detected()))
+            Ok::<_, Error>(released_projection(
+                &scrubber,
+                projection.release(|_| true),
+                projection.echo_detected(),
+                whole,
+                request.handle,
+            ))
         };
         let (stage, outcome, output) = match run.await {
             Ok((output, echo)) => {
@@ -1691,10 +1715,18 @@ impl Custodian {
                 None,
             ),
         };
+        let echoed = output.as_ref().is_some_and(|(_, echo)| *echo);
         let signed = self
             .transact(|txn, _| {
                 if let Some(b) = txn.attempt_mut(&bound.key) {
                     b.stage = stage.clone();
+                }
+                if echoed && let Some(r) = txn.handle_mut(&request.handle) {
+                    r.state.record_echo();
+                    r.echoes += 1;
+                }
+                if echoed && prepared.clause.class == UseClass::Mediated(MraClass::Mra4) {
+                    end_comparisons(txn, record.lineage);
                 }
                 txn.record(
                     keys,
@@ -1710,7 +1742,7 @@ impl Custodian {
                         outcome: outcome.clone(),
                         reveal_equivalent: prepared.clause.class
                             == UseClass::Mediated(MraClass::Mra4),
-                        echo_detected: output.as_ref().is_some_and(|(_, echo)| *echo),
+                        echo_detected: echoed,
                         attempt: Some(bound.attempt),
                     },
                 )
@@ -1730,6 +1762,23 @@ impl Custodian {
         })
     }
 
+    /// Whether a use's release is checked against the value as a whole: a reveal-equivalent
+    /// use of a Tier L value (§7.11 Tier L), whose admission counted that check against N_try.
+    async fn whole_release(&self, record: &HandleRecord, class: UseClass) -> Result<bool> {
+        if class != UseClass::Mediated(MraClass::Mra4) {
+            return Ok(false);
+        }
+        let lineage = record.lineage;
+        self.read(move |state, _| {
+            Ok(state
+                .registry
+                .ledgers()
+                .get(&lineage)
+                .is_some_and(|ledger| ledger.tier() == rtk_secrets::ledger::Tier::L))
+        })
+        .await
+    }
+
     /// Whether the policy's origin passes the operator's network policy now.
     async fn destination_allowed(&self, origin: &str) -> bool {
         let Some(network) = self.network(None) else {
@@ -1742,6 +1791,40 @@ impl Custodian {
             .validate(destination, rtk_net::Limits::default())
             .await
             .is_ok()
+    }
+}
+
+/// An adapter's projection as its use releases it (§7.11 step 7, scrubbing), with whether it
+/// held the value. Matches of the value are replaced by the handle; checked as a whole (`whole`,
+/// Tier L), the projection is replaced by the handle as a whole when it, or the adapter's own
+/// scrubbing, found the value anywhere, so where it matched never shows.
+fn released_projection(
+    scrubber: &Scrubber,
+    output: Vec<u8>,
+    adapter_echo: bool,
+    whole: bool,
+    handle: rtk_types::SecretHandleId,
+) -> (Vec<u8>, bool) {
+    let handle = handle.to_string();
+    if whole {
+        return if adapter_echo || scrubber.found(&output) {
+            (handle.into_bytes(), true)
+        } else {
+            (output, false)
+        };
+    }
+    let (output, echo) = scrubber.scrub(&output, handle.as_bytes());
+    (output, echo || adapter_echo)
+}
+
+/// A release of a Tier L value matched: the lineage admits no further comparison, in that
+/// release's own transaction, before the match shows (§7.11 Tier L, N_try).
+pub(crate) fn end_comparisons(txn: &mut crate::commit::Txn<'_>, lineage: rtk_types::LineageId) {
+    if let Some(mut ledger) = txn.registry().ledgers().get(&lineage).cloned()
+        && ledger.tier() == rtk_secrets::ledger::Tier::L
+    {
+        ledger.end_candidate_comparisons();
+        txn.registry_mut().ledgers_mut().insert(lineage, ledger);
     }
 }
 

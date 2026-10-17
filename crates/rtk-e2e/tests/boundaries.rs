@@ -800,6 +800,98 @@ async fn a_transformed_echo_never_reaches_the_endpoint_postgres() {
     transformed_echo(common::Backend::Postgres).await;
 }
 
+/// R4 and R2 end to end (§7.11 Tier L; bounds table: N_try): a four-digit credential's `rtk run`
+/// returns the API's ordinary response and the tool's output unchanged, each checked once
+/// against N_try. When the pinned API reflects the tool's thirteen guesses, one of them the
+/// value, the tool receives the handle in place of the whole response, and its output is the
+/// handle alone, so which guess matched never shows; the lineage then compares nothing more, and
+/// the next run is refused `bound-violated` before the API sees it.
+#[cfg(target_os = "linux")]
+async fn tier_l_releases(backend: common::Backend) {
+    let canary = Canary::new(b"4271".to_vec()).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let principal = fixture.up.principal;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            // A four-digit value is Tier L, whose charged-release cap is zero.
+            metadata["policy"]["q_l"] = 0.into();
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "partitioned", "uses": 4, "slices": [{"recipient": principal, "size": 4}]});
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let run = |tool: &'static str| {
+        let mount = mount.clone();
+        let pinned = pinned.clone();
+        let fixture = &fixture;
+        async move {
+            let arguments = [
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                tool,
+                "tool",
+                &pinned,
+            ];
+            fixture.daemon.cli(&arguments, None).await
+        }
+    };
+    let (status, response) = run(
+        "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"; printf '\\nORDINARY\\n'",
+    )
+    .await;
+    assert!(status.success(), "ordinary run: {response}");
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    assert_eq!(result.output, "{\"authorized\":true}\nORDINARY\n");
+    let (status, response) = run(
+        "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource/reflect?c=1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,1011,4271\"; printf '\\nREFLECTED\\n'",
+    )
+    .await;
+    assert!(status.success(), "reflected run: {response}");
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(
+        result.output,
+        handle.to_string(),
+        "the output is withheld whole"
+    );
+    assert_eq!(fixture.api.authorized(), 2);
+    let (status, response) = run(
+        "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"",
+    )
+    .await;
+    assert!(!status.success());
+    assert_eq!(
+        response["reply"]["outcome"],
+        rtk_types::Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+        .to_string(),
+        "after a match: {response}"
+    );
+    assert_eq!(
+        (fixture.api.authorized(), fixture.api.refused()),
+        (2, 0),
+        "the refused run never reached the API"
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_run_releases_output_and_reflected_guesses_only_as_a_whole_sqlite() {
+    tier_l_releases(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_run_releases_output_and_reflected_guesses_only_as_a_whole_postgres() {
+    tier_l_releases(common::Backend::Postgres).await;
+}
+
 /// §10.1 (every wait has a deadline), §20.1: a peer that hands the confirming device a reveal
 /// proposal and then stays silent with the device's input open cannot hold the device, or the
 /// reveal key it generated, past the decision's expiry.

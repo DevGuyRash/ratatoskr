@@ -194,7 +194,8 @@ struct AdmissionPlan {
     charged: bool,
     credential: CredentialAction,
     write_residual: bool,
-    candidate: bool,
+    /// Whole-value comparisons of agent-supplied candidates this use makes (§7.11 Tier L).
+    candidates: u64,
     output: Option<crate::custody::OutputDisposition>,
 }
 
@@ -290,20 +291,22 @@ impl UseState {
     pub fn rotate_at_source(&self) -> bool {
         self.rotate_at_source
     }
-    /// Admit `candidates` whole-value comparisons of agent-supplied bytes with the value under
-    /// a live reveal-equivalent (MRA-4) clause: the scrubbing of a confined tool's output, or
-    /// the check that a request it sends does not carry the value (§7.11 scrubbing). Only an
-    /// admitted comparison's result may become visible. A Tier H or M value is charged nothing
-    /// (a use's own admission charges its rate). Against a Tier L value each candidate counts
-    /// against N_try and the rate (§7.11 Tier L), and a refusal changes nothing. It is never
+    /// Admit one comparison of agent-supplied bytes with the value under a live
+    /// reveal-equivalent (MRA-4) clause: the scrubbing of a confined tool's output, or the check
+    /// that a typed use or a request it sends does not carry the value (§7.11 scrubbing). Only
+    /// an admitted comparison's result may become visible. A Tier H or M value is charged
+    /// nothing (a use's own admission charges its rate). Against a Tier L value the comparison
+    /// counts one attempt against N_try and one against the rate (§7.11 Tier L), however many
+    /// candidates the bytes hold: its result shows only as a whole, whether anything matched,
+    /// and the first match ends the lineage's comparisons
+    /// ([`LeakageLedger::end_candidate_comparisons`]). A refusal changes nothing. It is never
     /// available for a revoked, burned or expired handle, or for a use with any opacity.
-    pub fn admit_comparisons(
+    pub fn admit_comparison(
         &mut self,
         policy: &UsePolicy,
         custodian: CustodianId,
         use_name: &str,
         now: Timestamp,
-        candidates: u64,
         ledger: &mut LeakageLedger,
     ) -> Result<()> {
         self.live(policy, now, now)?;
@@ -318,7 +321,7 @@ impl UseState {
         if ledger.id() != policy.lineage {
             return Err(Error::denied("wrong value-comparison lineage"));
         }
-        if ledger.tier() != crate::ledger::Tier::L || candidates == 0 {
+        if ledger.tier() != crate::ledger::Tier::L {
             return Ok(());
         }
         let rate = clause
@@ -330,10 +333,8 @@ impl UseState {
             .cloned()
             .unwrap_or_default();
         let mut next = ledger.clone();
-        for _ in 0..candidates {
-            next.candidate_comparison()?;
-            window.admit(rate, now)?;
-        }
+        next.candidate_comparison()?;
+        window.admit(rate, now)?;
         *ledger = next;
         self.rates.insert((custodian, clause.name.clone()), window);
         Ok(())
@@ -520,7 +521,7 @@ impl UseState {
         let mut charged = clause.charged || p.require_charged;
         let mut credential = CredentialAction::UseAtGate;
         let mut write_residual = false;
-        let mut candidate = false;
+        let mut candidates = 0;
         let mut output = None;
         match &clause.form {
             UseForm::Bound { .. } => {
@@ -536,7 +537,7 @@ impl UseState {
                 {
                     return Err(Error::outside());
                 }
-                candidate = a.whole_value_candidate;
+                candidates = u64::from(a.whole_value_candidate);
                 if !a.crypto_metadata_complete() {
                     return Err(Error::denied("crypto authority or output metadata missing"));
                 }
@@ -713,12 +714,20 @@ impl UseState {
             ) if context.journal_acknowledged => {}
             _ => return Err(Outcome::JournalUnavailable.into()),
         }
+        // A reveal-equivalent use's release is scrubbed in custody (§7.11 pass-through
+        // scrubbing), which checks whatever agent-supplied candidates it reflects against the
+        // value. Against a Tier L value that check is one attempt against N_try, admitted with the
+        // use and before anything is sent (§7.11 Tier L); the release then shows only whether
+        // anything matched.
+        if class == UseClass::Mediated(MraClass::Mra4) && ledger.tier() == crate::ledger::Tier::L {
+            candidates += 1;
+        }
         Ok(AdmissionPlan {
             class,
             charged,
             credential,
             write_residual,
-            candidate,
+            candidates,
             output,
         })
     }
@@ -742,7 +751,7 @@ impl UseState {
             charged,
             credential,
             write_residual,
-            candidate,
+            candidates,
             output,
         } = self.preflight(policy, passport, context, ledger, now)?;
         let p = policy.policy();
@@ -763,10 +772,10 @@ impl UseState {
             .unwrap_or_default();
         if let Some(rate) = clause.rate {
             window.admit(rate, now)?;
-        } else if candidate {
+        } else if candidates > 0 {
             return Err(Error::bound(Param::SecretUseRate));
         }
-        if candidate {
+        for _ in 0..candidates {
             new_ledger.candidate_comparison()?;
         }
         if charged {

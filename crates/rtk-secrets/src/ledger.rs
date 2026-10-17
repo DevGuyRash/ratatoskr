@@ -460,6 +460,15 @@ impl LeakageLedger {
         self.candidate_attempts += 1;
         Ok(())
     }
+    /// A comparison found the value: no further one is admitted for this Tier-L lineage. One
+    /// admitted comparison may check many candidates at once and show only whether any matched;
+    /// ending the comparisons at the first match keeps the recovery bound N_try · 2^−H, since
+    /// the whole transcript is then fixed by which comparison matched first.
+    pub fn end_candidate_comparisons(&mut self) {
+        if self.tier() == Tier::L {
+            self.candidate_attempts = self.candidate_attempts.max(self.n_try);
+        }
+    }
     pub fn candidate_recovery_probability(&self) -> f64 {
         (self.n_try as f64 * 2f64.powf(-(self.h as f64))).min(1.0)
     }

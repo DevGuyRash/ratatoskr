@@ -94,12 +94,13 @@ struct Session {
     cell_key: VerifyingKey,
     origin: String,
     intercept: std::collections::BTreeSet<rtk_net::Origin>,
-    scrubber: crate::scrub::Scrubber,
+    /// The placeholder and its encodings, which a public request leaves custody without.
+    placeholder_scrubber: crate::scrub::Scrubber,
     /// The value, its components and their common encodings, without the placeholder: what
     /// no tool-originated byte leaving custody may contain.
     output_scrubber: crate::scrub::Scrubber,
     /// The value is Tier L (§7.11): every comparison of bytes the tool supplied with it is a
-    /// candidate check that N_try and the rate must admit first.
+    /// check that N_try and the rate must admit first, and its result shows only as a whole.
     tier_l: bool,
     /// The uses a typed session's tool may name: every reveal-equivalent operation of the
     /// mounted adapter the policy allows (§7.11 bound uses). Other sessions name their own.
@@ -107,6 +108,9 @@ struct Session {
     /// An admitted comparison found the value, a component or an encoding in a request the
     /// tool sent: recorded as an echo.
     echoed: std::sync::atomic::AtomicBool,
+    /// A release of this Tier L session matched, which ended the lineage's comparisons: the
+    /// tool's output is withheld as a whole, uncompared.
+    withheld: std::sync::atomic::AtomicBool,
     /// Credential uses the custodian admitted and performed in this session. The tool's output
     /// is returned only as part of such a use (§7.11 step 7).
     admitted: std::sync::atomic::AtomicU64,
@@ -125,9 +129,11 @@ pub struct ToolOutput {
 /// Collects a confined tool's stdout and stderr inside its custodian-owned session (§7.11
 /// scrubbing, §17.5: the endpoint never receives a value). The output is returned, scrubbed, only
 /// as part of a credential use the custodian admitted in this session, under its live
-/// reveal-equivalent clause; against a Tier L value every whole-value comparison the scrubbing
-/// makes counts against N_try and the rate, so the collector is no comparison service. An echo
-/// record for empty output reports only what an admitted request comparison already found.
+/// reveal-equivalent clause. Against a Tier L value checking it is one comparison counted against
+/// N_try and the rate, whose result shows only as a whole: output holding the value anywhere is
+/// replaced by the handle as a whole and ends the lineage's comparisons, so the collector is no
+/// comparison service. An echo record for empty output reports only what an admitted request
+/// comparison already found.
 #[derive(Clone)]
 pub struct OutputCollector(Arc<Session>);
 impl OutputCollector {
@@ -176,13 +182,50 @@ impl OutputCollector {
                 "tool output without an admitted use",
             ));
         }
+        if session.tier_l {
+            let handle = session.handle.to_string().into_bytes();
+            // After a match the lineage compares nothing more; the output is withheld whole.
+            if session.withheld.load(std::sync::atomic::Ordering::SeqCst) {
+                let echo = if session.echoed.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some(
+                        session
+                            .custodian
+                            .record_output_echo(session.handle, &session.use_name)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                return Ok(ToolOutput {
+                    output: handle,
+                    echo,
+                });
+            }
+            session
+                .custodian
+                .admit_comparison(session.handle, &session.use_name)
+                .await?;
+            if session.output_scrubber.found(&captured) {
+                session
+                    .withheld
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let echo = session
+                    .custodian
+                    .record_output_echo(session.handle, &session.use_name)
+                    .await?;
+                return Ok(ToolOutput {
+                    output: handle,
+                    echo: Some(echo),
+                });
+            }
+            return Ok(ToolOutput {
+                output: captured.to_vec(),
+                echo: None,
+            });
+        }
         session
             .custodian
-            .admit_comparisons(
-                session.handle,
-                &session.use_name,
-                session.output_scrubber.candidates(captured.len()),
-            )
+            .admit_comparison(session.handle, &session.use_name)
             .await?;
         let (output, echo) = session
             .output_scrubber
@@ -205,15 +248,10 @@ impl OutputCollector {
 }
 
 impl Custodian {
-    /// Admit the comparisons of agent-supplied bytes with a session's value before any result
-    /// of them can show: rtk-secrets decides them for a live reveal-equivalent clause, charging
-    /// a Tier L value's N_try and rate per candidate. Nothing is written for a free admission.
-    async fn admit_comparisons(
-        &self,
-        handle: SecretHandleId,
-        use_name: &str,
-        candidates: u64,
-    ) -> Result<()> {
+    /// Admit one comparison of agent-supplied bytes with a session's value before any result of
+    /// it can show: rtk-secrets decides it for a live reveal-equivalent clause, charging a Tier
+    /// L value one attempt against N_try and the rate. Nothing is written for a free admission.
+    async fn admit_comparison(&self, handle: SecretHandleId, use_name: &str) -> Result<()> {
         let now = self.now();
         let me = self.inner.keys.custodian_id();
         self.transact(|txn, _| {
@@ -228,10 +266,10 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::denied("lineage ledger missing"))?;
             let policy = record.bundle.policy.clone();
-            let counted = ledger.tier() == rtk_secrets::ledger::Tier::L && candidates > 0;
+            let counted = ledger.tier() == rtk_secrets::ledger::Tier::L;
             record
                 .state
-                .admit_comparisons(&policy, me, use_name, now, candidates, &mut ledger)?;
+                .admit_comparison(&policy, me, use_name, now, &mut ledger)?;
             if counted {
                 txn.registry_mut()
                     .ledgers_mut()
@@ -244,7 +282,8 @@ impl Custodian {
     }
 
     /// Record `secret-echo-detected` for a tool output that held the value or a common
-    /// encoding of it: the secret is then to be rotated at its source (§7.11).
+    /// encoding of it: the secret is then to be rotated at its source (§7.11), and a Tier L
+    /// lineage compares nothing more.
     async fn record_output_echo(
         &self,
         handle: SecretHandleId,
@@ -256,6 +295,8 @@ impl Custodian {
             if let Some(record) = txn.handle_mut(&handle) {
                 record.state.record_echo();
                 record.echoes += 1;
+                let lineage = record.lineage;
+                crate::usepath::end_comparisons(txn, lineage);
             }
             txn.record(
                 keys,
@@ -274,6 +315,18 @@ impl Custodian {
                     attempt: None,
                 },
             )
+        })
+        .await
+    }
+
+    /// A check of what a tool sent found a Tier L value: its lineage compares nothing more
+    /// (§7.11 Tier L), before the refusal shows.
+    async fn end_comparisons(&self, handle: SecretHandleId) -> Result<()> {
+        self.transact(|txn, _| {
+            if let Some(lineage) = txn.handle(&handle).map(|record| record.lineage) {
+                crate::usepath::end_comparisons(txn, lineage);
+            }
+            Ok(())
         })
         .await
     }
@@ -448,7 +501,6 @@ impl EgressProxy {
             )
             .await?;
         let kind = record.bundle.policy.evidence.kind;
-        let mut scrubber = credential_scrubber(&value, kind, route)?;
         let output_scrubber = credential_scrubber(&value, kind, route)?;
         // The tool's requests carry the placeholder, and a request carrying the value is
         // refused: no part of the placeholder's spelling carries it. It is random throughout,
@@ -459,9 +511,9 @@ impl EgressProxy {
                     .encode(&custodian.random::<20>())
                     .to_ascii_lowercase()
             })
-            .find(|placeholder| !output_scrubber.scrub(placeholder.as_bytes(), b"").1)
+            .find(|placeholder| !output_scrubber.found(placeholder.as_bytes()))
             .ok_or_else(|| Error::denied("no placeholder distinct from the value"))?;
-        scrubber.extend(placeholder.as_bytes());
+        let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {
             address: listener
                 .local_addr()
@@ -479,11 +531,12 @@ impl EgressProxy {
                 cell_key,
                 origin,
                 intercept,
-                scrubber,
+                placeholder_scrubber,
                 output_scrubber,
                 tier_l,
                 uses,
                 echoed: std::sync::atomic::AtomicBool::new(false),
+                withheld: std::sync::atomic::AtomicBool::new(false),
                 admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
                 placeholder,
@@ -706,12 +759,13 @@ async fn request_use(
     // A request whose method, path, headers or body carries the value, a component of it or an
     // encoding of either is refused here, before any part of it leaves custody, and recorded as
     // an echo (§7.11 scrubbing). The origin and the placeholder are the session's own. Checking
-    // is comparing the tool's bytes with the value, so it is admitted and counted first (Tier L:
-    // per candidate, against N_try and the rate), and nothing of its result shows before. A Tier
-    // L value's credential request is not checked: its content reaches only the pinned origin,
-    // which receives the credential itself, and the gate only as a digest, while checking it
-    // would spend N_try on every position of every request.
-    if !(credential_required && session.tier_l) {
+    // is comparing the tool's bytes with the value, so it is admitted first, and nothing of its
+    // result shows before. A Tier L value is compared with no request (each comparison would
+    // spend one of N_try, §7.11 Tier L): its credential request reaches only the pinned origin,
+    // which receives the credential itself, and any request reaches the gate only as its origin
+    // and digest; one elsewhere leaves custody only on the gate's permit, without the
+    // placeholder, and carries nothing custody put in it.
+    if !session.tier_l {
         let mut fields: Vec<&[u8]> = vec![request.method.as_bytes(), request.path.as_bytes()];
         for (name, value) in &request.headers {
             fields.extend([name.as_bytes(), value.as_bytes()]);
@@ -760,11 +814,7 @@ async fn request_use(
             }
             call.content = Some(content.into());
             let answer = session.custodian.use_secret(*call).await;
-            if matches!(answer.result, UseResult::Done { .. }) {
-                session
-                    .admitted
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
+            admitted(&session, &answer);
             answer
         }
         ProxyPermit::Public(permit) if !credential_required => {
@@ -807,25 +857,44 @@ async fn request_use(
         .body(Full::new(Bytes::from(output.body)))
         .map_err(|_| Error::malformed("proxy output headers"))
 }
+/// A use the custodian performed in this session: count it, and when its Tier L release
+/// matched, withhold the tool's output whole from then on.
+fn admitted(session: &Session, answer: &UseAnswer) {
+    if let UseResult::Done { echo_detected, .. } = &answer.result {
+        session
+            .admitted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if *echo_detected && session.tier_l {
+            session
+                .withheld
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// Refuse what the tool sent if any of `fields` carries the value, a component of it or an
-/// encoding of either, recording the echo. The comparisons are admitted and counted before they
-/// are made (§7.11 Tier L), so their result shows only within N_try and the rate.
+/// encoding of either, recording the echo. The check is admitted before it is made (§7.11 Tier
+/// L: one attempt against N_try and the rate for all of `fields`), so its result shows only
+/// within N_try and the rate, and only as a whole: a Tier L match ends the lineage's comparisons
+/// before the refusal shows.
 async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> Result<()> {
-    let candidates = fields
-        .iter()
-        .map(|field| session.output_scrubber.candidates(field.len()))
-        .fold(0u64, u64::saturating_add);
     session
         .custodian
-        .admit_comparisons(session.handle, use_name, candidates)
+        .admit_comparison(session.handle, use_name)
         .await?;
     if fields
         .iter()
-        .any(|field| session.output_scrubber.scrub(field, b"").1)
+        .any(|field| session.output_scrubber.found(field))
     {
         session
             .echoed
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        if session.tier_l {
+            session
+                .withheld
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            session.custodian.end_comparisons(session.handle).await?;
+        }
         return Err(Error::new(
             Outcome::SecretUseDenied { reason: None },
             "the request carries the secret value",
@@ -911,7 +980,7 @@ async fn typed_use(
     // What crosses to the gate are the decoded parameter names and values, as the gate signs
     // and journals them, so those are what is checked: JSON escapes are already undone here.
     // The document stays in custody and goes only to the adapter; like a Tier L credential
-    // request's content it is checked only where checking costs no N_try.
+    // request it is checked only where checking costs no N_try.
     let rendered: Vec<Vec<u8>> = parameters
         .values()
         .map(|value| match value {
@@ -973,11 +1042,7 @@ async fn typed_use(
     }
     call.content = content.map(Into::into);
     let answer = session.custodian.use_secret(*call).await;
-    if matches!(answer.result, UseResult::Done { .. }) {
-        session
-            .admitted
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
+    admitted(&session, &answer);
     let _ = completion.send(answer.clone());
     match answer.result {
         UseResult::Done { output, .. } => hyper::Response::builder()
@@ -1084,7 +1149,7 @@ async fn forward_public(
     request: HttpUse,
     permit: rtk_delivery::CallPermit,
 ) -> Result<HttpOutput> {
-    let scrubber = &session.scrubber;
+    let scrubber = &session.placeholder_scrubber;
     let (body, _) = scrubber.scrub(&request.body, b"");
     let (path, _) = scrubber.scrub(request.path.as_bytes(), b"");
     let path = String::from_utf8(path).map_err(|_| Error::malformed("public proxy path"))?;

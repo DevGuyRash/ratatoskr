@@ -32,6 +32,7 @@ impl CredentialApi {
         let router = Router::new()
             .route("/resource", get(resource))
             .route("/resource/echo", get(echo))
+            .route("/resource/reflect", get(reflect))
             .route("/examplebucket/{key}", get(s3_object))
             .route("/v1/orders", post(create_order))
             .route("/v1/orders/{order}", get(get_order))
@@ -217,4 +218,36 @@ async fn echo(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> (Status
             (StatusCode::UNAUTHORIZED, b"credential-refused".to_vec())
         }
     }
+}
+
+/// Whether the request presents the expected value as its bearer credential, counted.
+fn presented(state: &ApiState, headers: &HeaderMap) -> bool {
+    let presented = headers
+        .get("authorization")
+        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
+        == Some(state.expected.as_slice());
+    let counter = if presented {
+        &state.authorized
+    } else {
+        &state.refused
+    };
+    counter.fetch_add(1, Ordering::SeqCst);
+    presented
+}
+
+/// A destination that reflects the request's `c` query verbatim and never reads the
+/// credential beyond authorizing the request.
+async fn reflect(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> (StatusCode, String) {
+    if !presented(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "credential-refused".into());
+    }
+    let list = uri
+        .query()
+        .and_then(|query| query.strip_prefix("c="))
+        .unwrap_or("");
+    (StatusCode::OK, list.to_owned())
 }
