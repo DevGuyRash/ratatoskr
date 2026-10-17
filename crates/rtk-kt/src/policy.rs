@@ -14,6 +14,7 @@ pub const KT_EVIDENCE_STATUS: EvidenceStatus = EvidenceStatus::Unreviewed;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FreshHead {
     note: CheckpointNote,
+    cosigned: Option<CheckpointNote>,
     counted: usize,
     checked_at: Timestamp,
     expires_at: Timestamp,
@@ -24,6 +25,11 @@ impl FreshHead {
     }
     pub fn checkpoint(&self) -> &CheckpointNote {
         &self.note
+    }
+    /// The largest observed prefix carrying an actual independent quorum (PRD §7.6).
+    /// A consistent, log-signed extension can be monitored without becoming a trust anchor.
+    pub fn cosigned_checkpoint(&self) -> Option<&CheckpointNote> {
+        self.cosigned.as_ref()
     }
     pub fn counted(&self) -> usize {
         self.counted
@@ -197,8 +203,25 @@ pub fn evaluate_observed_freshness(
             policy.count_observations(&observations, *at, max_staleness) >= usize::from(policy.k)
         })
         .ok_or(KtError::NoQuorum)?;
+    // Direct witnesses may return separate signature lines for the same head. Combine
+    // only identical checkpoint texts, then use the owning independence verifier (§7.6).
+    let mut prefixes = std::collections::BTreeMap::new();
+    for candidate in std::iter::once(note).chain(observations.iter().map(|(note, _)| *note)) {
+        let combined = prefixes
+            .entry((candidate.head().size, candidate.head().root))
+            .or_insert_with(|| candidate.clone());
+        for signature in candidate.signatures() {
+            if !combined.signatures().contains(signature) {
+                *combined = combined.with_signature(signature.clone())?;
+            }
+        }
+    }
+    let cosigned = prefixes.into_values().rev().find(|candidate| {
+        policy.count_independent(candidate, now, max_staleness) >= usize::from(policy.k)
+    });
     Ok(KtFreshness::Fresh(FreshHead {
         note: note.clone(),
+        cosigned,
         counted,
         checked_at: now,
         expires_at,

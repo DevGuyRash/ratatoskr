@@ -447,10 +447,20 @@ impl Endpoint {
             }
             status.at = ctx.now;
             let mut marks = crate::facts::marks(ctx.tx)?;
-            marks.kt = Some(rtk_proto::KtTreeHead {
-                tree_size: fresh.head().size,
-                root_hash: fresh.head().root,
+            let anchor = fresh.cosigned_checkpoint().filter(|note| {
+                old.as_ref()
+                    .is_none_or(|old| note.head().size >= old.head().size)
             });
+            if let Some(anchor) = anchor {
+                marks.kt = Some(rtk_proto::KtTreeHead {
+                    tree_size: anchor.head().size,
+                    root_hash: anchor.head().root,
+                });
+                ctx.tx
+                    .put(kind::SINGLETON, b"verified-kt-checkpoint", anchor)?;
+                ctx.tx
+                    .put(kind::SINGLETON, crate::verification::KT_NOTE, anchor)?;
+            }
             marks.kt_at = Some(Timestamp::from_millis(
                 fresh
                     .expires_at()
@@ -460,9 +470,7 @@ impl Endpoint {
             marks.kt_witnesses = fresh.counted() as u64;
             crate::facts::put_marks(ctx.tx, &marks)?;
             ctx.tx
-                .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
-            ctx.tx
-                .put(kind::SINGLETON, crate::verification::KT_NOTE, &checkpoint)?;
+                .put(kind::SINGLETON, b"observed-kt-checkpoint", &checkpoint)?;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             Ok(Ok(status))
         })

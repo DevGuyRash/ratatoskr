@@ -350,6 +350,110 @@ async fn conflicting_admission_facts_preserve_the_evidence_and_the_prior_device_
 }
 
 #[tokio::test]
+async fn monitoring_retains_the_best_cosigned_prefix_and_does_not_pin_an_unwitnessed_head() {
+    let pki = system_pki();
+    let mut alice = Member::enroll(&pki, 19008, PrincipalKind::Human).await;
+    let initial = alice.facts.kt[0].checkpoint.clone();
+    let certificate = alice
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement;
+    let prefix = pki.kt(certificate.clone());
+    let broker = pki.kt(certificate);
+    let log_key =
+        TransparencySigningKey::from_seed("sdk-kt-log", NoteRole::Log, &[101; 32]).unwrap();
+    let uncosigned = CheckpointNote::sign(broker.checkpoint.head().clone(), &log_key).unwrap();
+    let observations = ["w1", "w2"]
+        .into_iter()
+        .map(|name| {
+            // Real witnesses can each return only their own signature on the same head.
+            let signature = prefix
+                .checkpoint
+                .signatures()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap();
+            let note = CheckpointNote::sign(prefix.checkpoint.head().clone(), &log_key)
+                .unwrap()
+                .with_signature(signature.clone())
+                .unwrap();
+            (
+                name.into(),
+                note,
+                pki.kt_consistency(prefix.checkpoint.head()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency_with_prefixes(
+                uncosigned.clone(),
+                pki.kt_consistency(initial.head()),
+                broker.lookup.clone(),
+                observations,
+            )
+            .await
+            .unwrap()
+            .state,
+        MonitorState::Fresh
+    );
+    let (_, _, anchor) = alice.endpoint.monitoring_inputs().await.unwrap();
+    let anchor = anchor.unwrap();
+    assert_eq!(anchor.head(), prefix.checkpoint.head());
+    assert!(
+        pki.trust().kt.witnesses.count_independent(
+            &anchor,
+            pki.now(),
+            rtk_types::defaults::KT_MAX_STALENESS
+        ) >= 2
+    );
+    alice.reopen(&pki).await;
+    assert_eq!(
+        alice
+            .endpoint
+            .monitoring_inputs()
+            .await
+            .unwrap()
+            .2
+            .unwrap()
+            .head(),
+        prefix.checkpoint.head()
+    );
+    // A later unsupported broker view at the observed size is stale evidence. Only the
+    // cosigned prefix is pinned, so the observation cannot manufacture a sticky fork (§7.6).
+    let alternate = CheckpointNote::sign(
+        rtk_kt::LogHead {
+            root: [98; 32],
+            ..uncosigned.head().clone()
+        },
+        &log_key,
+    )
+    .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .monitor_transparency_with_prefixes(
+                alternate,
+                pki.kt_consistency(prefix.checkpoint.head()),
+                broker.lookup,
+                vec![],
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(
+        alice.endpoint.transparency_status().await.unwrap().state,
+        MonitorState::Fresh
+    );
+}
+
+#[tokio::test]
 async fn directly_reached_witnesses_count_at_verified_prefixes_and_keep_their_original_expiry() {
     use rtk_types::DurationMs;
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
