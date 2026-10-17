@@ -192,14 +192,27 @@ async fn identity_journal(env: Env) {
         Outcome::NotFound
     );
     // The reader's device ID proves nothing on its own (§4.1, §4.9): another principal's device
-    // certified under the same ID with its own key, and the reader's own principal with a key no
-    // commit admitted, are not that member.
+    // certified under the same ID with its own key, or with the very key the commit admitted,
+    // and the reader's own principal with a key no commit admitted, are not that member.
     let member = mallory.id.clone();
     mallory.close().await;
     let other = PrincipalId::from_bytes(random16());
     let other_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let same_key_principal = PrincipalId::from_bytes(random16());
     let rekeyed_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
     let impostors = [
+        Identity {
+            principal: same_key_principal,
+            device: member.device,
+            certificate: env.org.enrolled(
+                same_key_principal,
+                member.device,
+                &member.key,
+                ClientClass::Native,
+            ),
+            key: member.key.clone(),
+            credential: env.org.credential(same_key_principal, PrincipalKind::Agent),
+        },
         Identity {
             principal: other,
             device: member.device,
