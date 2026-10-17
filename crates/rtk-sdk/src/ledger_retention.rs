@@ -260,13 +260,22 @@ impl Endpoint {
     /// even when no API request arrives. An admitted compute-pool pass runs to completion.
     pub async fn maintain_disclosure_details(&self) -> Result<()> {
         let inner = self.inner.clone();
-        let result = async { self.pool.submit(move || inner.maintain_disclosure_details())?.await? }.await;
-        self.inner.retirement_overdue.store(result.is_err(), std::sync::atomic::Ordering::Release);
+        let result = async {
+            self.pool
+                .submit(move || inner.maintain_disclosure_details())?
+                .await?
+        }
+        .await;
+        self.inner
+            .retirement_overdue
+            .store(result.is_err(), std::sync::atomic::Ordering::Release);
         result
     }
     /// PRD §7.10/C1: a failed retirement pass remains visible until a complete retry succeeds.
     pub fn disclosure_retirement_overdue(&self) -> bool {
-        self.inner.retirement_overdue.load(std::sync::atomic::Ordering::Acquire)
+        self.inner
+            .retirement_overdue
+            .load(std::sync::atomic::Ordering::Acquire)
     }
     pub async fn disclosure_detail(&self, space: SpaceId, ledger: LedgerId) -> Result<DetailView> {
         self.maintain_disclosure_details().await?;

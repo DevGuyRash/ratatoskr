@@ -252,7 +252,11 @@ async fn opening_a_legacy_space_record_returns_capability_absent() {
         rusqlite::params![stored, space.as_bytes()],
     )
     .unwrap();
-    db.execute("DELETE FROM sdk_records WHERE kind='singleton' AND key=?1", [b"sdk-record-version".as_slice()]).unwrap();
+    db.execute(
+        "DELETE FROM sdk_records WHERE kind='singleton' AND key=?1",
+        [b"sdk-record-version".as_slice()],
+    )
+    .unwrap();
     drop(db);
     let error = rtk_sdk::Endpoint::open(
         rtk_store::EndpointStore::open(&member.db).unwrap(),

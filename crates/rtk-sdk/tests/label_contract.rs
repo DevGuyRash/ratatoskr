@@ -414,17 +414,27 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
     );
     // PRD §3.5 input 3: a member's replaced declaration is current evidence, not an
     // irrevocable authority to classify every other member's operator forever.
-    let refresh = alice.endpoint.publish_gateway_inventory(team, vec![], BTreeSet::new()).await.unwrap();
+    let refresh = alice
+        .endpoint
+        .publish_gateway_inventory(team, vec![], BTreeSet::new())
+        .await
+        .unwrap();
     client.wait_accepted(refresh, WAIT).await.unwrap();
     let mut independent = rtk_labels::inventory::Destination {
-        id: rtk_labels::inventory::DestinationId([0; 16]), name: "corrected independent service".into(),
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "corrected independent service".into(),
         kind: rtk_labels::inventory::DestinationKind::Gateway,
         placement: rtk_labels::inventory::Placement::Service {
-            operator: Some("known broker operator".parse().unwrap()), infrastructure: None,
+            operator: Some("known broker operator".parse().unwrap()),
+            infrastructure: None,
         },
     };
     independent.id = independent.expected_id().unwrap();
-    let corrected = alice.endpoint.publish_gateway_inventory(team, vec![independent], BTreeSet::new()).await.unwrap();
+    let corrected = alice
+        .endpoint
+        .publish_gateway_inventory(team, vec![independent], BTreeSet::new())
+        .await
+        .unwrap();
     client.wait_accepted(corrected, WAIT).await.unwrap();
 
     assert_eq!(
