@@ -434,18 +434,72 @@ impl LabelHistory {
                         || next.epoch < position.epoch
                         || next_generation < generation
                 })
+                || snapshot.ranges.iter().any(|range| {
+                    range.from.seq > position.seq
+                        && (range.from.epoch < position.epoch || range.generation < generation)
+                })
         }) {
             return Err(Error::new(
                 Outcome::Fenced,
                 "label snapshot regresses known position",
             ));
         }
+        if snapshot.last_advance.is_some() == snapshot.ranges.is_empty()
+            || snapshot.ranges.windows(2).any(|pair| {
+                pair[1].from.seq <= pair[0].from.seq
+                    || pair[1].from.epoch < pair[0].from.epoch
+                    || pair[1].generation < pair[0].generation
+                    || pair[1].at < pair[0].at
+            })
+            || snapshot.current().zip(snapshot.last_advance).is_some_and(
+                |(range, (position, generation, at))| {
+                    range.from.seq > position.seq
+                        || range.from.epoch > position.epoch
+                        || range.generation > generation
+                        || range.at > at
+                },
+            )
+        {
+            return Err(Error::invalid("label snapshot has invalid ranges"));
+        }
         let mut merged = snapshot.clone();
         // Ranges describe this observer's evidence and observation time. Another endpoint
         // can disagree about either without contradicting the sequenced position (§3.5).
         // Keep every local range; the inviter can supply only previously unobserved ranges.
-        if let Some((position, _, at)) = self.last_advance {
+        if let Some((position, generation, at)) = self.last_advance {
             merged.ranges = self.ranges.clone();
+            // A peer range may start before our cursor and continue beyond it. Split at
+            // the first unobserved sequence so coalescing cannot erase that continuation.
+            // The known epoch/generation are lower bounds until the next peer boundary.
+            if snapshot
+                .current_position()
+                .is_some_and(|next| next.seq > position.seq)
+                && let Some(next_seq) = position.seq.0.checked_add(1).map(Seq)
+                && let Some(peer) = snapshot
+                    .ranges
+                    .iter()
+                    .rev()
+                    .find(|range| range.from.seq <= position.seq)
+                && snapshot
+                    .ranges
+                    .iter()
+                    .find(|range| range.from.seq > position.seq)
+                    .is_none_or(|range| range.from.seq > next_seq)
+                && self.current().is_none_or(|local| {
+                    local.decision != peer.decision
+                        || local.host_exports_enabled != peer.host_exports_enabled
+                        || local.weakening_devices != peer.weakening_devices
+                })
+            {
+                let mut continuation = peer.clone();
+                continuation.from = Position {
+                    epoch: position.epoch,
+                    seq: next_seq,
+                };
+                continuation.generation = continuation.generation.max(generation);
+                continuation.at = continuation.at.max(at);
+                merged.ranges.push(continuation);
+            }
             merged.ranges.extend(
                 snapshot
                     .ranges

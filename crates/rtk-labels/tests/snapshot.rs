@@ -133,3 +133,107 @@ fn a_peer_cannot_regress_observed_positions_or_discharge_an_epoch_barrier() {
         );
     }
 }
+
+/// PRD §3.5: imported, coalesced ranges must still cover content beyond the local cursor.
+#[test]
+fn a_peers_coalesced_range_continues_after_the_known_local_prefix() {
+    use rtk_labels::labels::{AdmissionPolicy, KtStatus, LabelInputs};
+    use rtk_types::{ConfidentialityLabel, DurationMs, Seq};
+    let input = LabelInputs {
+        broker_readable: false,
+        admission: AdmissionPolicy::HostIndependent,
+        join_links: vec![],
+        roster: vec![],
+        plaintext_services: vec![],
+        host_parties: Default::default(),
+        standing_host_readable_paths: vec![],
+        host_readable_exports_enabled: false,
+        kt: KtStatus {
+            head_at: Some(Timestamp::UNIX_EPOCH),
+            max_staleness: DurationMs::from_hours(1),
+            required_witnesses: 2,
+            independent_witnesses: 2,
+        },
+        release_trust_independent: true,
+        member_embedded_sequencer: false,
+        operator: Default::default(),
+        violated_bounds: Default::default(),
+    };
+    let mut local = LabelHistory::new();
+    for (epoch, seq, generation) in [(0, 1, 1), (1, 3, 2)] {
+        local
+            .advance(
+                Position {
+                    epoch: rtk_labels::Epoch(epoch),
+                    seq: Seq(seq),
+                },
+                Generation(generation),
+                &input,
+                Timestamp::from_millis(seq),
+            )
+            .unwrap();
+    }
+    let known = local.ranges().to_vec();
+    let mut peer = LabelHistory::new();
+    let mut weaker = input.clone();
+    weaker.release_trust_independent = false;
+    for (epoch, seq, generation) in [(0, 1, 1), (2, 5, 3)] {
+        peer.advance(
+            Position {
+                epoch: rtk_labels::Epoch(epoch),
+                seq: Seq(seq),
+            },
+            Generation(generation),
+            &weaker,
+            Timestamp::from_millis(seq),
+        )
+        .unwrap();
+    }
+    peer.advance(
+        Position {
+            epoch: rtk_labels::Epoch(2),
+            seq: Seq(6),
+        },
+        Generation(3),
+        &input,
+        Timestamp::from_millis(6),
+    )
+    .unwrap();
+    let merged = local.merge_declared_snapshot(&peer).unwrap();
+    assert!(merged.ranges().starts_with(&known));
+    let continuation = &merged.ranges()[known.len()];
+    assert_eq!(continuation.from.seq, Seq(4));
+    assert_eq!(continuation.decision.label, ConfidentialityLabel::Sealed);
+    assert_eq!(continuation.at, Timestamp::from_millis(3));
+    assert_eq!(merged.ranges().last().unwrap().from.seq, Seq(6));
+    assert_eq!(merged.current_position().unwrap().seq, Seq(6));
+    // A later sequence cannot carry an epoch or generation below our observed checkpoint.
+    for (epoch, generation) in [(0, 3), (2, 1)] {
+        let mut ranges = peer.ranges().to_vec();
+        let future = ranges.last_mut().unwrap();
+        future.from.epoch = rtk_labels::Epoch(epoch);
+        future.generation = Generation(generation);
+        let invalid: LabelHistory = rtk_codec::from_slice(
+            &rtk_codec::to_vec(&Snapshot {
+                ranges,
+                exposures: vec![],
+                last_advance: Some((
+                    peer.current_position().unwrap(),
+                    Generation(3),
+                    Timestamp::from_millis(6),
+                )),
+                regain_after_epoch: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        use rtk_types::HasOutcome;
+        assert_eq!(
+            local
+                .merge_declared_snapshot(&invalid)
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::Fenced
+        );
+    }
+}
