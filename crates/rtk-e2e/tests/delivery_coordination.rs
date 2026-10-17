@@ -586,6 +586,175 @@ async fn handling_reports_require_the_claim_generation_through_the_local_api() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with_their_source() {
+    let mut daemon = consenting_daemon().await;
+    let space = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    )
+    .solo
+    .space;
+    outcome(
+        daemon
+            .call::<ops::MessageSend>(&MessageSendRequest {
+                space,
+                thread: None,
+                text: "squirrelrawsource".into(),
+                idempotency_key: RequestId::from_bytes([241; 16]),
+                reply_to: None,
+                quote: None,
+                mentions: vec![],
+                refs: vec![],
+                attachments: vec![],
+                wake: WakeLevel::None,
+                wake_targets: vec![],
+                retention: None,
+                burn: None,
+                derivative_policy: None,
+            })
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let source = tokio::time::timeout(support::WAIT, async {
+        loop {
+            let found = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(space),
+                        query: "squirrelrawsource".into(),
+                        page: PageRequest {
+                            space: Some(space),
+                            cursor: None,
+                            limit: 10,
+                        },
+                    })
+                    .await,
+            );
+            if let Some(source) = found.items.into_iter().next() {
+                break source;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the queued source reaches the searchable local history");
+    let thread = source.thread;
+    let source = source.message;
+    let input = SummaryRequest {
+        space,
+        thread,
+        sources: vec![source],
+        text: "squirrelbrief preserves its sources".into(),
+    };
+    outcome(
+        daemon.call::<ops::Summarize>(&input).await,
+        Outcome::PolicyStaleSyncRequired,
+    );
+    completed(
+        daemon
+            .call::<ops::DerivativeConsentPublish>(&DerivativeConsentRequest {
+                space,
+                value: rtk_proto::DerivativeValue::WithinSpace,
+            })
+            .await,
+    );
+    let committed = completed(daemon.call::<ops::Summarize>(&input).await);
+    let found = completed(
+        daemon
+            .call::<ops::MessageSearch>(&SearchRequest {
+                space: Some(space),
+                query: "squirrelbrief".into(),
+                page: PageRequest {
+                    space: Some(space),
+                    cursor: None,
+                    limit: 10,
+                },
+            })
+            .await,
+    );
+    assert_eq!(found.items.len(), 1);
+    let summary = found.items[0].message;
+    assert_eq!(summary.seq, committed.seq);
+    assert_eq!(found.items[0].text.as_deref(), Some(input.text.as_str()));
+    let lineage: rtk_proto::MessageLineage = completed(
+        daemon
+            .call::<ops::MessageLineage>(&MessageRequest { message: summary })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    assert!(lineage.derived_from.contains(&source));
+    daemon.restart().await;
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    let retained = completed(
+        daemon
+            .call::<ops::MessageRead>(&MessageRequest { message: summary })
+            .await,
+    );
+    assert_eq!(retained.text.as_deref(), Some(input.text.as_str()));
+    completed(
+        daemon
+            .call::<ops::DerivativeConsentPublish>(&DerivativeConsentRequest {
+                space,
+                value: rtk_proto::DerivativeValue::Deny,
+            })
+            .await,
+    );
+    outcome(
+        daemon.call::<ops::Summarize>(&input).await,
+        Outcome::DeclinedByRecipientPolicy,
+    );
+    outcome(
+        daemon
+            .call::<ops::DerivativeConsentPublish>(&DerivativeConsentRequest {
+                space,
+                value: rtk_proto::DerivativeValue::WithinSpace,
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
+    outcome(
+        daemon.call::<ops::Summarize>(&input).await,
+        Outcome::DeclinedByRecipientPolicy,
+    );
+    completed(
+        daemon
+            .call::<ops::Burn>(&BurnRequest { message: source })
+            .await,
+    );
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let response = daemon
+                .call::<ops::MessageRead>(&MessageRequest { message: summary })
+                .await;
+            if matches!(
+                response.reply,
+                Reply::Reported {
+                    outcome: Outcome::TargetBurned,
+                    ..
+                }
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the source burn invalidates the retained summary");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finite_bound() {
     use rtk_delivery::{BudgetCommand as C, BudgetId, BudgetMode, BudgetView, CredentialControl};
     let mut daemon = Daemon::start().await;

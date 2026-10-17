@@ -479,6 +479,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     body.refs = compose.refs;
     body.derivative_policy = compose.derivative_policy;
     body.effect_key = effect_key;
+    crate::derivation::track_summary_draft(ctx, id, &body)?;
     crate::burn::track_pending(ctx.tx, id, &mut body)?;
     let (_, plaintext) = body.to_plaintext(&[])?;
     let (

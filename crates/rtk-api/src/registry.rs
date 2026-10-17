@@ -616,6 +616,7 @@ catalogue! {
     MessageLineage: "message.lineage", 1, MessageRequest => Rce<rtk_proto::MessageLineage>, Read, false, "Read authenticated source references and trust floor after ordinary content and burn gates.";
     MessageDerived: "message.derived", 1, DerivedTextRequest => Committed, Send, false, "Send a derived message with authenticated source taint and inherited retention.";
     Summarize: "summarize", 1, SummaryRequest => Committed, Send, false, "Seal a member-produced summary with authenticated source lineage and inherited retention.";
+    DerivativeConsentPublish: "consent.publish-derivatives", 1, DerivativeConsentRequest => Committed, Send, false, "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.";
     Floor: "floor", 1, FloorRequest => Rce<rtk_delivery::FloorStatus>, Request, false, "Request, grant or yield the broker-enforced rotating send right.";
     CoordinationApply: "coordination.apply", 1, CoordinationRequest => Committed, Request, false, "Sequence a commit-reveal round, workflow or register-history transition.";
     CoordinationGet: "coordination.get", 1, CoordinationGetRequest => Rce<rtk_delivery::CoordinationView>, Read, false, "Read a durable round or workflow with deadline outcomes.";

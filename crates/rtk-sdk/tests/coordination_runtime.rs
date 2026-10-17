@@ -454,6 +454,60 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_burn_invalidates_an_offline_summary_before_any_send() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let mut member = Member::enroll(&pki, 1900, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let id = member
+        .endpoint
+        .send_text(space, thread, "retained source".into())
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let source = member.endpoint.sent_ref(id).await.unwrap();
+    let id = member
+        .endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::WithinSpace)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    client.close().await;
+    let draft = member
+        .endpoint
+        .summarize(space, thread, vec![source], "offline summary canary".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        member.endpoint.outbox_status(draft).await.unwrap(),
+        rtk_sdk::OutboxStatus::Queued
+    );
+    member.endpoint.burn_local(source).await.unwrap();
+    member.reopen(&pki).await;
+    assert_eq!(
+        member.endpoint.outbox_status(draft).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::TargetBurned)
+    );
+    assert!(
+        !member
+            .snapshot()
+            .windows(b"offline summary canary".len())
+            .any(|bytes| bytes == b"offline summary canary"),
+        "the source burn also erases the queued summary plaintext"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn latest_only_register_fallback_lasts_until_its_replacement_trigger() {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
         &rtk_env::SystemClock,

@@ -352,6 +352,7 @@ pub async fn dispatch_with_caller(
         | MessageLineage
         | MessageDerived
         | Summarize
+        | DerivativeConsentPublish
         | Floor
         | CoordinationApply
         | CoordinationGet

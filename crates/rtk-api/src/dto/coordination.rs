@@ -64,6 +64,16 @@ pub struct SummaryRequest {
     pub text: String,
 }
 
+/// Publish the caller's current in-group derivative-consent projection (§12.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DerivativeConsentRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<rtk_proto::DerivativeValue>")]
+    pub value: rtk_proto::DerivativeValue,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SafetyRequest {

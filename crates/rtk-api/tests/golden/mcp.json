@@ -6369,6 +6369,63 @@
     }
   },
   {
+    "name": "consent_publish_derivatives",
+    "description": "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.",
+    "inputSchema": {
+      "$defs": {
+        "DerivativeConsentRequest": {
+          "additionalProperties": false,
+          "description": "Publish the caller's current in-group derivative-consent projection (§12.9).",
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "value": {
+              "$ref": "#/$defs/DerivativeValue"
+            }
+          },
+          "required": [
+            "space",
+            "value"
+          ],
+          "type": "object"
+        },
+        "DerivativeValue": {
+          "enum": [
+            "deny",
+            "within-space",
+            "allow"
+          ],
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.consent.publish-derivatives/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Publish the caller's current in-group derivative-consent projection (§12.9).",
+      "properties": {
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "value": {
+          "$ref": "#/$defs/DerivativeValue"
+        }
+      },
+      "required": [
+        "space",
+        "value"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "floor",
     "description": "Request, grant or yield the broker-enforced rotating send right.",
     "inputSchema": {

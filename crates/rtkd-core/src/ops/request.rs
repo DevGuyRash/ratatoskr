@@ -508,6 +508,41 @@ pub async fn dispatch(
                 },
             )
         }
+        (OperationId::DerivativeConsentPublish, Request::DerivativeConsentPublish(input)) => {
+            let id = match endpoint
+                .endpoint()
+                .publish_derivative_consent(input.space, input.value)
+                .await
+            {
+                Ok(id) => id,
+                Err(error) if error.outcome() == Outcome::CeremonyRequired => {
+                    // Publishing a projection carries no controller authority (§12.9).
+                    // The separate relaxation operation takes the signed controller statement.
+                    return crate::api::reported(
+                        operation,
+                        Outcome::PolicyDenied,
+                        None,
+                        Some(
+                            "Projection publication cannot relax consent; use consent.derivative-relax with a controller statement",
+                        ),
+                    );
+                }
+                Err(error) => return Err(domain(error)),
+            };
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
         (OperationId::Floor, Request::Floor(input)) => {
             let action = input
                 .action

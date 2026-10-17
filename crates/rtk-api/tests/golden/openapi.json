@@ -2096,6 +2096,23 @@
         ],
         "type": "object"
       },
+      "DerivativeConsentRequest": {
+        "additionalProperties": false,
+        "description": "Publish the caller's current in-group derivative-consent projection (§12.9).",
+        "properties": {
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "value": {
+            "$ref": "#/components/schemas/DerivativeValue"
+          }
+        },
+        "required": [
+          "space",
+          "value"
+        ],
+        "type": "object"
+      },
       "DerivativePolicy": {
         "properties": {
           "bridge_platforms": {
@@ -21629,6 +21646,175 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/consent.publish-derivatives": {
+      "post": {
+        "operationId": "consent.publish-derivatives",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DerivativeConsentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Committed"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "consent.publish-derivatives"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.consent.publish-derivatives/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.consent.publish-derivatives/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "budget-denied",
+          "budget-unboundable",
+          "burn-conflicts-acceptance-contract",
+          "burn-conflicts-retention-floor",
+          "burned-before-delivery",
+          "capability-absent",
+          "capability-withdrawn",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "dependency-burned",
+          "dependency-missing",
+          "durably-queued",
+          "epoch-stale",
+          "expired-unacknowledged",
+          "expired-undelivered",
+          "failed",
+          "fenced",
+          "header-mismatch",
+          "journal-unavailable",
+          "malformed",
+          "mention-unresolved",
+          "not-admitted",
+          "not-found",
+          "not-notified",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "quote-denied-by-author",
+          "quote-hidden",
+          "quote-not-in-target",
+          "quote-weakens-class",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unregistered-target",
+          "unsupported-for-reach-class",
+          "unsupported-for-recipient",
+          "unsupported-requirement",
+          "valid, not delivered",
+          "wake-denied",
+          "wake-downgraded"
         ],
         "x-rtk-peer-credentials-required": true
       }

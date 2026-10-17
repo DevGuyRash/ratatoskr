@@ -26,6 +26,9 @@ pub fn exchange(
         }
         Request::MessageDerived(args) => Box::pin(unary::<ops::MessageDerived>(client, args)),
         Request::Summarize(args) => Box::pin(unary::<ops::Summarize>(client, args)),
+        Request::DerivativeConsentPublish(args) => {
+            Box::pin(unary::<ops::DerivativeConsentPublish>(client, args))
+        }
         Request::Floor(args) => Box::pin(unary::<ops::Floor>(client, args)),
         Request::CoordinationApply(args) => Box::pin(unary::<ops::CoordinationApply>(client, args)),
         Request::CoordinationGet(args) => Box::pin(unary::<ops::CoordinationGet>(client, args)),

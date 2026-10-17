@@ -137,7 +137,7 @@ mod request_lifecycle;
 mod safety;
 mod search;
 mod summary;
-pub use summary::SummaryContent;
+pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 pub mod secret_gate;
 mod space;
 pub mod space_management;

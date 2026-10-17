@@ -620,9 +620,16 @@ pub(crate) fn record(
     ctx: &Ctx<'_>,
     reference: MessageRef,
     sender: PrincipalId,
-    payload: &Payload,
+    body: &SealedBody,
 ) -> Result<()> {
-    let Payload::External(value) = payload else {
+    if matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. }) if name == crate::SUMMARY_CONTROL)
+    {
+        for source in &body.lineage.derived_from {
+            record_copy(ctx, *source, reference)?;
+        }
+        return Ok(());
+    }
+    let Payload::External(value) = &body.payload else {
         return Ok(());
     };
     if !value.source.starts_with("ratatoskr:space/") {
@@ -643,12 +650,7 @@ pub(crate) fn record(
         return Err(Outcome::TargetMismatch.into());
     }
     for source in &manifest.selection.sources {
-        if *source == reference {
-            return Err(Outcome::TargetMismatch.into());
-        }
-        let mut key = seq_key(source.space, source.seq);
-        key.extend_from_slice(&seq_key(reference.space, reference.seq));
-        ctx.tx.put(COPIES, &key, &(*source, reference))?;
+        record_copy(ctx, *source, reference)?;
     }
     if let Some(first) = manifest.selection.sources.first() {
         let key = [
@@ -670,6 +672,28 @@ pub(crate) fn record(
         &seq_key(reference.space, reference.seq),
         &content.manifest,
     )
+}
+
+fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
+    if source == copy {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    let mut key = seq_key(source.space, source.seq);
+    key.extend_from_slice(&seq_key(copy.space, copy.seq));
+    ctx.tx.put(COPIES, &key, &(source, copy))
+}
+
+/// Hold a queued summary to the same source-burn invalidation as an accepted managed copy (§8.8).
+pub(crate) fn track_summary_draft(ctx: &Ctx<'_>, id: OutboxId, body: &SealedBody) -> Result<()> {
+    if matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. }) if name == crate::SUMMARY_CONTROL)
+    {
+        for source in &body.lineage.derived_from {
+            let mut key = seq_key(source.space, source.seq);
+            key.extend_from_slice(&id.0);
+            ctx.tx.put(SOURCE, &key, &id)?;
+        }
+    }
+    Ok(())
 }
 
 impl Endpoint {

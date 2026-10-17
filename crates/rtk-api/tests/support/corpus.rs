@@ -8,6 +8,7 @@ pub fn responses() -> BTreeMap<String, Value> {
     let committed = json!({"generation":1,"seq":7});
     for (name, result) in [
         ("summarize", committed.clone()),
+        ("consent.publish-derivatives", committed.clone()),
         (
             "floor",
             json!(
@@ -130,6 +131,10 @@ pub fn requests() -> BTreeMap<String, Value> {
         .unwrap()
     );
     for (name, value) in [
+        (
+            "consent.publish-derivatives",
+            json!({"space":example_message().space,"value":"within-space"}),
+        ),
         (
             "summarize",
             json!({"space":example_message().space,"thread":rtk_types::ThreadId::from_bytes([0;16]),"sources":[example_message()],"text":"digest"}),

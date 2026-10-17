@@ -7,7 +7,7 @@ use rtk_proto::{ControlPayload, HeaderBurnClass, Payload, SealedBody};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const CONTROL: &str = "rtk-sdk.summary";
+pub const CONTROL: &str = "rtk-sdk.summary";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SummaryContent {
     pub text: String,
@@ -34,6 +34,7 @@ impl Endpoint {
             {
                 return Err(Outcome::NotAdmitted.into());
             }
+            let selected = sources.iter().copied().collect();
             let mut lineage = Vec::new();
             let mut classes = Vec::new();
             for source in sources {
@@ -79,7 +80,6 @@ impl Endpoint {
                 hide_until_floor: false,
             };
             rtk_retention::policy::check_send(&record.policy.envelope()?, &burn, ctx.now)?;
-            let derived_from = lineage.derived_from.clone();
             let mut compose = Compose::new(
                 space,
                 thread,
@@ -88,7 +88,9 @@ impl Endpoint {
                     body: rtk_codec::to_vec(&SummaryContent { text, lineage })?,
                 }),
             );
-            compose.derived_from = derived_from;
+            // The outbox expands the authenticated lineage of these actual inputs. Inherited
+            // foreign references describe an earlier export, not a new cross-space read.
+            compose.derived_from = selected;
             compose.burn = Some(burn);
             crate::outbox::queue(ctx, compose)
         })

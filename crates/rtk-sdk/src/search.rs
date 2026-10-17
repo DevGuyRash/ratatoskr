@@ -20,10 +20,18 @@ fn key(term: &[u8; 32], message: MessageRef) -> Vec<u8> {
     key
 }
 pub(crate) fn index(tx: &Tx<'_>, message: MessageRef, body: &SealedBody) -> Result<()> {
+    let summary = match &body.payload {
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::SUMMARY_CONTROL =>
+        {
+            Some(rtk_codec::from_slice::<crate::SummaryContent>(body)?)
+        }
+        _ => None,
+    };
     let text = match &body.payload {
         Payload::Text(text) => Some(text.text.as_str()),
         Payload::External(data) => std::str::from_utf8(&data.content).ok(),
-        _ => None,
+        _ => summary.as_ref().map(|summary| summary.text.as_str()),
     };
     if let Some(text) = text {
         let terms = terms(text);

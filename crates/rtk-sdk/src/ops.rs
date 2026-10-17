@@ -333,7 +333,7 @@ pub(crate) fn apply_sequenced(
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
-    crate::derivation::record(ctx, message, sender, &body.payload)?;
+    crate::derivation::record(ctx, message, sender, body)?;
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
