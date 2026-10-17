@@ -212,11 +212,11 @@ impl Endpoint {
                 } => {
                     let mut ledger = load(ctx, id)?;
                     let attempt = AttemptId::from_bytes(*request.as_bytes());
-                    ctx.tx.put(STARTED, &binding_key(id, request), &())?;
                     if ledger
                         .reservation(attempt)
                         .is_some_and(|r| r.state == rtk_delivery::ReservationState::Reserved)
                     {
+                        ctx.tx.put(STARTED, &binding_key(id, request), &())?;
                         ledger.settle_ambiguous(attempt)?;
                     }
                     store(ctx, &mut ledger)?;

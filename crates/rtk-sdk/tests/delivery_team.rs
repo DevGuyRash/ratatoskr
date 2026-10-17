@@ -328,6 +328,15 @@ async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_wor
         .unwrap();
     let never_started = team.submit().await;
     let started = team.submit().await;
+    // A stale ambiguity report with no reservation cannot mark a future call as started.
+    team.alice
+        .endpoint
+        .monetary_budget(Budget::Ambiguous {
+            ledger,
+            request: never_started,
+        })
+        .await
+        .unwrap();
     for request in [never_started, started] {
         team.alice
             .endpoint
