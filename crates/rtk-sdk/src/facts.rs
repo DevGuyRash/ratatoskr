@@ -929,20 +929,31 @@ pub(crate) fn apply_burn_feed(
     for item in entries {
         let verified = match &item.tombstone {
             Some(tombstone)
-                if crate::receive::message(ctx.tx, space, tombstone.statement.seq)?.is_some()
-                    && ctx
-                        .tx
-                        .get::<Signed<Tombstone>>(
-                            "burn-tombstone",
-                            &seq_key(space, tombstone.statement.seq),
-                        )?
-                        .as_ref()
-                        != Some(tombstone) =>
+                if crate::receive::message(ctx.tx, space, tombstone.statement.seq)?.is_some() =>
             {
-                verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?
+                if ctx
+                    .tx
+                    .get::<Signed<Tombstone>>(
+                        "burn-tombstone",
+                        &seq_key(space, tombstone.statement.seq),
+                    )?
+                    .as_ref()
+                    == Some(tombstone)
+                {
+                    // A trusted proof already committed its erasure, but can stand only
+                    // for its own canonical burn notice (PRD §8.6).
+                    let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
+                    if item.entry.body() != rtk_codec::to_vec(&event)? {
+                        return Err(rtk_retention::Error::Contradicted(
+                            "burn notice/tombstone mismatch",
+                        )
+                        .into());
+                    }
+                    None
+                } else {
+                    verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?
+                }
             }
-            // A trusted, identical tombstone has already committed its erasure, including
-            // in pre-upgrade stores without policy-generation references (PRD §8.6).
             _ => None,
         };
         if let Some(effects) = feed.apply(&item.entry, verified.as_ref(), true)? {

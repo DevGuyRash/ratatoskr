@@ -1432,6 +1432,59 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
             alice.endpoint.erasure(targets[1]).await.unwrap(),
             Erasure::Held
         );
+    } else if pre_upgrade {
+        // Reusing the already verified proof cannot authorize a journal notice about a
+        // different held target, even when no reauthorization is needed (PRD §8.6).
+        let (proof, annotation) = page.entries[0].statement.proof.clone().unwrap();
+        let mut notice = proof.statement.notice().unwrap();
+        notice.seq = targets[1].seq;
+        notice.header_digest = targets[1].header_digest;
+        let event = AuthorityEvent::Burn(notice);
+        let wrong = JournalEntry::after(
+            &entry.head(),
+            Generation(1),
+            event.dedup_key().unwrap(),
+            rtk_codec::to_vec(&event).unwrap(),
+        )
+        .unwrap();
+        let head = Signed::sign(
+            BurnFeedHead {
+                space,
+                journal: rtk_proto::FeedHead {
+                    position: wrong.position(),
+                    hash: wrong.hash().0,
+                },
+                through: targets[1].seq,
+                at: pki.now(),
+            },
+            &pki.broker,
+        )
+        .unwrap();
+        assert_eq!(
+            alice
+                .endpoint
+                .apply_burn_feed(
+                    space,
+                    vec![rtk_sdk::BurnFeedEntry {
+                        entry: wrong,
+                        tombstone: Some(proof),
+                        annotation: Some(annotation),
+                    }],
+                    head
+                )
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(
+            alice.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Contradicted
+        );
+        assert_eq!(
+            alice.endpoint.erasure(targets[1]).await.unwrap(),
+            Erasure::Held
+        );
     }
     a.close().await;
     b.close().await;
