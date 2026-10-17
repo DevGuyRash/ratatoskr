@@ -685,7 +685,14 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
         .map(|destination| (destination.origin.clone(), destination.addresses.clone()))
         .collect::<Vec<_>>();
     let mut endpoints = vec![endpoint_url.clone()];
-    endpoints.extend(configuration.kt.witnesses.witnesses.iter().map(|witness| witness.cosigning_endpoint.clone()));
+    endpoints.extend(
+        configuration
+            .kt
+            .witnesses
+            .witnesses
+            .iter()
+            .map(|witness| witness.cosigning_endpoint.clone()),
+    );
     let network = rtk_net::Network::https(
         &endpoints,
         &configuration.ca,
