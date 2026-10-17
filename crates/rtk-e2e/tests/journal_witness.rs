@@ -542,6 +542,7 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
     let bootstrap: PublicBootstrap =
         rtk_codec::from_slice(&std::fs::read(state.path().join("endpoint-bootstrap.rce")).unwrap())
             .unwrap();
+    drop(initial);
     let keys = state.path().join("endpoint");
     let machine_key = rtk_crypto::MachineKey::load_or_create(&keys.join("machine.key")).unwrap();
     let keystore = rtk_crypto::FileKeyStore::open(
@@ -558,7 +559,6 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
         credential: identity.credential.clone(),
     };
     drop(keystore);
-    drop(initial);
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let retained = tempfile::tempdir().unwrap();
     let broker_keys = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
