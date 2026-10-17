@@ -3042,12 +3042,15 @@ async fn a_principal_without_a_controller_set_sees_and_vetoes_its_re_issuance() 
     f.close().await;
 }
 
-/// PRD §4.6, §12.9: a principal that lost every device has none left to broadcast its
-/// re-issuance. Its identity authority relays the event into the space it shares with the
-/// principal as soon as it is proposed, and a member there carries it on into another space of
-/// the principal the authority is not in: before any device of the principal is readmitted and
-/// while the window runs, the members of both spaces see it and withhold the principal's
-/// high-risk rights, through ordinary maintenance that holds no authority key.
+/// PRD §4.6, §12.9: a principal's identity event reaches every space it belongs to, also the
+/// re-issuance of a principal that lost every device and has none left to broadcast it. The
+/// identity authority journals the re-issuance in the principal's identity journal, and every
+/// member of every space of the principal reads that journal through the space it shares with
+/// the principal, in its own maintenance and holding no authority key: a member of the
+/// authority's space, a member of another space of the principal the authority is not in, and a
+/// fifth principal whose space holds only it and the principal, which no other member could
+/// carry the event into. Each sees the re-issuance while its window is open and before any
+/// device of the principal is readmitted, and withholds the principal's high-risk rights.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
     use rtk_crypto::X25519Secret;
