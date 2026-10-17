@@ -52,7 +52,7 @@ pub struct BudgetView {
     pub headroom: u64,
     pub advisory: bool,
     /// Uncontrolled credential spend is always marked unverified and has no finite overshoot bound.
-    pub self_reported_unverified: u64,
+    pub self_reported_unverified: u128,
     pub finite_overshoot_bound: Option<u64>,
     pub reservations: Vec<Reservation>,
 }

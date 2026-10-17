@@ -27,7 +27,7 @@ fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
         disputed: amount(disputed)?,
         headroom: ledger.headroom(),
         advisory: ledger.advisory(),
-        self_reported_unverified: amount(ledger.self_reported_spend())?,
+        self_reported_unverified: ledger.self_reported_spend(),
         finite_overshoot_bound: if ledger.advisory() { None } else { Some(0) },
         reservations: ledger.reservations().cloned().collect(),
     })
