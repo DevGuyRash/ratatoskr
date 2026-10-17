@@ -77,3 +77,21 @@ fn configured_units_and_stated_lifetime_and_ingest_maxima_are_preserved() {
             .is_err()
     );
 }
+
+/// PRD §25 C1: settings cannot promise limits the fixed protocol drivers cannot consume.
+#[test]
+fn settings_are_bounded_by_their_current_protocol_consumers() {
+    for parameter in [Param::WebhookAttemptDeadline, Param::BundleMaxSize, Param::BundleMaxItems,
+        Param::BundleMaxQrParts, Param::BundleReassemblyTimeout] {
+        let mut settings = OperationalDefaults::default();
+        match parameter {
+            Param::WebhookAttemptDeadline => settings.webhook_attempt_deadline = settings.webhook_attempt_deadline.saturating_add(DurationMs::from_millis(1)),
+            Param::BundleMaxSize => settings.bundle_max_size += 1,
+            Param::BundleMaxItems => settings.bundle_max_items += 1,
+            Param::BundleMaxQrParts => settings.bundle_max_qr_parts += 1,
+            Param::BundleReassemblyTimeout => settings.bundle_reassembly_timeout = settings.bundle_reassembly_timeout.saturating_add(DurationMs::from_millis(1)),
+            _ => unreachable!(),
+        }
+        assert_eq!(settings.validate(), Err(Outcome::BoundViolated { parameter }));
+    }
+}

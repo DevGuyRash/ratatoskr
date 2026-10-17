@@ -143,9 +143,13 @@ impl OperationalDefaults {
                 self.challenge_reverify_lead <= self.challenge_reverify_interval,
                 Param::ChallengeReverifyLead,
             ),
-            (self.bundle_max_size > 0, Param::BundleMaxSize),
-            (self.bundle_max_items > 0, Param::BundleMaxItems),
-            (self.bundle_max_qr_parts > 0, Param::BundleMaxQrParts),
+            // These owners still enforce the C1 protocol ceilings. Refuse settings they
+            // cannot honor instead of persisting a misleading deployment choice.
+            (self.webhook_attempt_deadline <= WEBHOOK_ATTEMPT_DEADLINE, Param::WebhookAttemptDeadline),
+            (self.bundle_max_size > 0 && self.bundle_max_size <= BUNDLE_MAX_SIZE, Param::BundleMaxSize),
+            (self.bundle_max_items > 0 && self.bundle_max_items <= BUNDLE_MAX_ITEMS, Param::BundleMaxItems),
+            (self.bundle_max_qr_parts > 0 && self.bundle_max_qr_parts <= BUNDLE_MAX_QR_PARTS, Param::BundleMaxQrParts),
+            (self.bundle_reassembly_timeout <= BUNDLE_REASSEMBLY_TIMEOUT, Param::BundleReassemblyTimeout),
         ] {
             if !valid {
                 return Err(Outcome::BoundViolated { parameter });
