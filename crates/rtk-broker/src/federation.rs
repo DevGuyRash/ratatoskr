@@ -466,7 +466,15 @@ impl Federation {
             .copied()
             .collect();
         for peer in peers {
-            self.notify(peer, PeerMessage::JournalHeads(Box::new(heads.clone())));
+            if let Some(link) = self.link(peer)
+                && link
+                    .normal
+                    .try_send(PeerMessage::JournalHeads(Box::new(heads.clone())))
+                    .is_err()
+            {
+                // A missed snapshot must be replayed when this link comes back up (§19).
+                link.reset.cancel();
+            }
         }
     }
     #[cfg(feature = "raft")]
@@ -1751,6 +1759,33 @@ where
         PeerMessage::AuthoritySynced => return authority.send(ForeignEvent::Synced).await.is_ok(),
         PeerMessage::AuthorityReady => {
             ready.outgoing.store(true, Ordering::Release);
+            if let Some(publisher) = shared.publisher.clone() {
+                let retained =
+                    crate::space::run_compute(shared, move || publisher.retained_heads()).await;
+                match retained {
+                    Ok(Some(heads)) => {
+                        // The peer has acknowledged our authority replay. Its incoming
+                        // replay may still be finishing, so the bidirectional gate used
+                        // for member traffic need not be open yet.
+                        let link = federation
+                            .links
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&peer)
+                            .cloned();
+                        let Some(link) = link else { return false };
+                        if link
+                            .normal
+                            .try_send(PeerMessage::JournalHeads(Box::new(heads)))
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => return false,
+                }
+            }
         }
         #[cfg(feature = "raft")]
         PeerMessage::RaftAnswer { id, .. } => federation.answer(peer, id, message),

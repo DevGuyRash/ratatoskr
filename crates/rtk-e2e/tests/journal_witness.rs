@@ -403,6 +403,78 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         .unwrap();
     drop(audit_db);
     restarted.stop().await;
+    // A peer that links after publication, and again after reconnect, receives the
+    // retained snapshot without waiting for another journal change (PRD §19).
+    {
+        use common::peers::{FakePeer, PeerCa, Site, wait_peered};
+        use rtk_broker::federation::{Peer, PeerMessage};
+        let ca = PeerCa::new();
+        let other = Org::new(false);
+        let site = Site::main(
+            &env,
+            &ca,
+            "publisher.peers.test",
+            env.org.id,
+            "publisher.example",
+        );
+        let peer_key = FakePeer::key_below(site.id());
+        let certificate = ca.issue("late.peers.test");
+        let pin = Peer {
+            key: peer_key.verifying_key(),
+            name: "late.peers.test".into(),
+            address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+            roots: vec![ca.root()],
+            orgs: [other.id].into(),
+            handle_domains: Default::default(),
+            kt: peer_kt([other.id]),
+        };
+        let publisher = site
+            .start(
+                &env,
+                vec![pin],
+                Start {
+                    witnessing: Some(configuration.clone()),
+                    trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+                    ..Start::default()
+                },
+            )
+            .await;
+        publisher.running.checkpoint_journals().await.unwrap();
+        let retained = std::fs::read(&configuration.retained_heads).unwrap();
+        for _ in 0..2 {
+            let mut peer =
+                FakePeer::connect(&site, &ca, &certificate, peer_key.clone(), None).await;
+            wait_peered(&publisher, peer.id).await;
+            let received = loop {
+                match peer
+                    .recv(WAIT)
+                    .await
+                    .expect("retained heads on peer link-up")
+                {
+                    PeerMessage::JournalHeads(heads) => break *heads,
+                    _ => continue,
+                }
+            };
+            assert_eq!(
+                received,
+                rtk_codec::from_slice::<rtk_broker::WitnessedHeads>(&retained).unwrap()
+            );
+            let peer_id = peer.id;
+            drop(peer);
+            tokio::time::timeout(WAIT, async {
+                while publisher.running.peered(peer_id) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            std::fs::read(&configuration.retained_heads).unwrap(),
+            retained
+        );
+        publisher.stop().await;
+    }
     // A record-log rollback fails before serving even when the primary journals are intact.
     let db = rusqlite::Connection::open(&log_path).unwrap();
     let rows = db

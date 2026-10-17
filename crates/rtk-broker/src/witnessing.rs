@@ -85,6 +85,15 @@ pub(crate) fn network(
 }
 
 impl Publisher {
+    /// A newly linked peer receives the durable snapshot even without a new journal head (§19).
+    pub(crate) fn retained_heads(&self) -> BrokerResult<Option<crate::WitnessedHeads>> {
+        match std::fs::read(&self.config.retained_heads) {
+            Ok(bytes) => Ok(Some(crate::wire::decode(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(BrokerError::Config(error.to_string())),
+        }
+    }
+
     pub(crate) fn open(
         config: JournalWitnessing,
         state: &std::path::Path,
