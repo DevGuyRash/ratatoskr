@@ -103,8 +103,8 @@ struct Inner<P, J> {
     accepted: AtomicU64,
     receipts: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
-    /// The principals whose identity journals were read, in order.
-    identity_reads: StdMutex<Vec<rtk_types::PrincipalId>>,
+    /// The principals whose identity journals were read, in order, with the org each read named.
+    identity_reads: StdMutex<Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>)>>,
     /// The key that signs identity-journal receipts, when not this broker's.
     identity_signer: StdMutex<Option<SigningKey>>,
     /// The peers in the directory this broker signs.
@@ -201,8 +201,9 @@ where
         self.inner.key.verifying_key()
     }
 
-    /// The principals whose identity journals were read since the last call, in order.
-    pub fn take_identity_reads(&self) -> Vec<rtk_types::PrincipalId> {
+    /// The principals whose identity journals were read since the last call, in order, with
+    /// the org each read named.
+    pub fn take_identity_reads(&self) -> Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>)> {
         std::mem::take(&mut *self.inner.identity_reads.lock().unwrap())
     }
 
@@ -701,7 +702,7 @@ where
                 .identity_reads
                 .lock()
                 .unwrap()
-                .push(read.principal);
+                .push((read.principal, read.org));
             let position = read.after + 1;
             let at = rtk_types::Timestamp::from_millis(position);
             let event = rtk_proto::AuthorityEvent::ControllerSetChange(

@@ -44,8 +44,10 @@ async fn a_round_reads_at_most_64_member_pages_in_turn_and_the_next_resumes_afte
         .unwrap();
     let first = broker.take_identity_reads();
     assert_eq!(first.len(), 64);
-    for (index, principal) in first.iter().enumerate() {
+    for (index, (principal, org)) in first.iter().enumerate() {
         assert_eq!(*principal, principals[index % 3]);
+        // Each read names the member's org, for a sequencer that does not home it (§18.1).
+        assert_eq!(*org, Some(pki.org));
     }
     // Reopened, the endpoint's next round starts with the member after the one the last round
     // stopped at, and keeps the same bound.
@@ -60,7 +62,7 @@ async fn a_round_reads_at_most_64_member_pages_in_turn_and_the_next_resumes_afte
         .unwrap();
     let second = broker.take_identity_reads();
     assert_eq!(second.len(), 64);
-    for (index, principal) in second.iter().enumerate() {
+    for (index, (principal, _)) in second.iter().enumerate() {
         assert_eq!(*principal, principals[(64 + index) % 3]);
     }
 }
