@@ -24,6 +24,8 @@ use zeroize::Zeroizing;
 
 use crate::error::Result;
 
+pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mls_kv(k BLOB PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sdk_records(
@@ -173,7 +175,7 @@ impl Db {
             tx.raw().execute_batch(SCHEMA)?;
             // PRD §4.2/§22.8: old signed/persisted layouts require an explicit migration.
             // Refuse before loading MLS or partially opening a legacy space collection.
-            let version: Option<u32> = tx.get(kind::SINGLETON, b"sdk-record-version")?;
+            let version: Option<u32> = tx.get(kind::SINGLETON, RECORD_VERSION_KEY)?;
             match version {
                 Some(rtk_codec::RECORD_VERSION) => {},
                 Some(_) => return Err(Outcome::CapabilityAbsent.into()),
@@ -181,7 +183,7 @@ impl Db {
                     let legacy: bool = tx.raw().query_row(
                         "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind IN ('space','join','airlock','gateway-inventory','admission-data'))", [], |row| row.get(0))?;
                     if legacy { return Err(Outcome::CapabilityAbsent.into()); }
-                    tx.put(kind::SINGLETON, b"sdk-record-version", &rtk_codec::RECORD_VERSION)?;
+                    tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &rtk_codec::RECORD_VERSION)?;
                 }
             }
             Ok(())

@@ -293,8 +293,8 @@ impl Endpoint {
                         let local: Option<LocalDevice> = tx.get(kind::SINGLETON, LOCAL)?;
                         if local.is_none() {
                             let has_data: bool = tx.raw().query_row(
-                                "SELECT EXISTS(SELECT 1 FROM sdk_records) OR EXISTS(SELECT 1 FROM mls_kv)",
-                                [],
+                                "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind != ?1 OR key != ?2) OR EXISTS(SELECT 1 FROM mls_kv)",
+                                rusqlite::params![kind::SINGLETON, crate::store::RECORD_VERSION_KEY],
                                 |row| row.get(0),
                             )?;
                             if has_data {
