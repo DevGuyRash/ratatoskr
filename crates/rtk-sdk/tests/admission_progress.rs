@@ -13,6 +13,7 @@ use rtk_types::Outcome;
 async fn unauthorized_carrier(erin_known: bool) {
     #[derive(serde::Serialize)]
     struct Carrier {
+        egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
         consent: Signed<rtk_proto::JoinConsent>,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
@@ -64,6 +65,7 @@ async fn unauthorized_carrier(erin_known: bool) {
         .unwrap();
     let package = KeyPackageRef([77; 32]);
     let forged = Carrier {
+        egress: None,
         join_intent: None,
         consent: Signed::sign(
             rtk_proto::JoinConsent {
@@ -180,6 +182,7 @@ async fn ordinary_member_carrier_with_unknown_candidate_cannot_block_progress() 
 async fn admission_retry(send_earlier: bool, change_policy: bool) {
     #[derive(serde::Serialize)]
     struct Carrier {
+        egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
         consent: Signed<rtk_proto::JoinConsent>,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
@@ -230,6 +233,7 @@ async fn admission_retry(send_earlier: bool, change_policy: bool) {
         .policy_generation;
     // The earlier attempt's carrier, byte-for-byte what `admit` produces.
     let earlier = Carrier {
+        egress: offer.egress.clone(),
         join_intent: None,
         consent: offer.consent.clone(),
         certificate: offer.certificate.clone(),

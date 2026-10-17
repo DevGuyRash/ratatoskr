@@ -202,6 +202,7 @@ async fn admission_claims_for_other_packages_and_generations_cannot_replace_the_
 async fn admission_carriers_cannot_poison_another_space_or_committer() {
     #[derive(serde::Serialize)]
     struct Carrier {
+        egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
         consent: Signed<rtk_proto::JoinConsent>,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
@@ -291,6 +292,7 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
             .unwrap()
             .unwrap();
         let forged = Carrier {
+            egress: None,
             join_intent: None,
             consent: Signed::sign(
                 rtk_proto::JoinConsent {
