@@ -385,3 +385,106 @@ async fn offline_ceiling_burn_uses_its_authenticated_policy_generation_after_a_l
         Outcome::TargetBurned
     ));
 }
+
+/// Public client synchronization isolates a failed space and advances a legacy feed cursor
+/// without treating a broker notice as permission to erase a held copy (PRD §8.5–§8.6).
+#[tokio::test]
+async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofless_legacy_burns() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19105, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let one = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let two = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let (bad, good) = if one < two { (one, two) } else { (two, one) };
+    assert_ne!(bad, good);
+    assert_eq!(
+        alice.endpoint.space_info(bad).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    let thread = alice.endpoint.space_info(good).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(good, thread, "proofless notice is metadata".into())
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(id).await.unwrap();
+    let notice = rtk_proto::BurnNotice {
+        space: good,
+        seq: target.seq,
+        header_digest: target.header_digest,
+        trigger_class: rtk_proto::BurnTriggerClass::Explicit,
+        authorization_ref: [93; 32],
+    };
+    let event = rtk_proto::AuthorityEvent::Burn(notice.clone());
+    let entry = rtk_proto::JournalEntry::after(
+        &rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(good)),
+        Generation(1),
+        event.dedup_key().unwrap(),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    let head = rtk_proto::Signed::sign(
+        rtk_retention::feed::BurnFeedHead {
+            space: good,
+            journal: rtk_proto::FeedHead {
+                position: 1,
+                hash: entry.hash().0,
+            },
+            through: target.seq,
+            at: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    broker.burn_sync_page(bad, Err(Outcome::PolicyInputStale));
+    broker.burn_sync_page(
+        good,
+        Ok(rtk_broker::burn_feed::Page {
+            query: rtk_broker::burn_feed::Query {
+                space: good,
+                after: 0,
+                nonce: [0; 32],
+            },
+            entries: vec![
+                rtk_proto::Signed::sign(
+                    rtk_retention::feed::BurnFeedRecord {
+                        head: entry.head(),
+                        prev_hash: entry.prev_hash(),
+                        notice: Some(notice),
+                        proof: None,
+                    },
+                    &pki.broker,
+                )
+                .unwrap(),
+            ],
+            head,
+        }),
+    );
+    client.synchronize_burns().await.unwrap();
+    client.synchronize_burns().await.unwrap();
+    assert_eq!(
+        broker.burn_sync_query(good).unwrap().after,
+        1,
+        "the next request resumes after the legacy entry despite the other space's failure"
+    );
+    assert!(
+        alice.endpoint.body(target).await.is_ok(),
+        "a proofless notice cannot authorize deleting held content"
+    );
+    assert_eq!(
+        alice.endpoint.space_info(bad).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    client.close().await;
+}

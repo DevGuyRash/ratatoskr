@@ -84,6 +84,8 @@ type BlobChunkKey = (SpaceId, [u8; 32], u32);
 
 struct Inner<P, J> {
     blobs: StdMutex<BTreeMap<BlobChunkKey, Vec<u8>>>,
+    burn_pages:
+        StdMutex<BTreeMap<SpaceId, std::result::Result<rtk_broker::burn_feed::Page, Outcome>>>,
     key: SigningKey,
     id: BrokerId,
     franking: BrokerFrankingKey,
@@ -134,6 +136,7 @@ where
         TestBroker {
             inner: Arc::new(Inner {
                 blobs: StdMutex::new(BTreeMap::new()),
+                burn_pages: StdMutex::new(BTreeMap::new()),
                 franking: BrokerFrankingKey::generate(&mut SeededRng::from_u64(77)),
                 key,
                 id,
@@ -154,6 +157,25 @@ where
                 keys: StdMutex::new(BTreeMap::new()),
             }),
         }
+    }
+
+    /// Script authenticated native burn pages and per-space failures (PRD §8.5).
+    pub fn burn_sync_page(
+        &self,
+        space: SpaceId,
+        page: std::result::Result<rtk_broker::burn_feed::Page, Outcome>,
+    ) {
+        self.inner.burn_pages.lock().unwrap().insert(space, page);
+    }
+    pub fn burn_sync_query(&self, space: SpaceId) -> Option<rtk_broker::burn_feed::Query> {
+        self.inner
+            .burn_pages
+            .lock()
+            .unwrap()
+            .get(&space)?
+            .as_ref()
+            .ok()
+            .map(|page| page.query.clone())
     }
 
     /// Dedicated audit-store fixture; tests use a separate broker instance so this is never
@@ -582,6 +604,35 @@ where
         frame: Frame,
         end: &mut bool,
     ) -> Option<Vec<Frame>> {
+        if frame.op == "burn.sync" {
+            let query: Signed<rtk_broker::burn_feed::Query> =
+                rtk_codec::from_slice(&frame.body).ok()?;
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            let query = query.verify(&key).ok()?.clone();
+            let mut pages = self.inner.burn_pages.lock().unwrap();
+            let configured = pages.get_mut(&query.space)?;
+            return Some(vec![match configured {
+                Err(outcome) => Frame::wrap(
+                    frame.corr,
+                    &Refused {
+                        outcome: outcome.clone(),
+                    },
+                )
+                .ok()?,
+                Ok(page) => {
+                    page.query = query.clone();
+                    let mut response = page.clone();
+                    response
+                        .entries
+                        .retain(|entry| entry.statement.head.position > query.after);
+                    Frame {
+                        body: rtk_codec::to_vec(&Signed::sign(response, &self.inner.key).ok()?)
+                            .ok()?,
+                        ..frame
+                    }
+                }
+            }]);
+        }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
             let mut out = Vec::new();
