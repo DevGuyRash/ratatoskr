@@ -85,10 +85,9 @@ pub(crate) fn check_publication(
     if let Some((_, old)) = ctx.tx.get::<(Seq, Signed<EgressDeclaration>)>(
         "egress-sequenced",
         &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
-    )? {
-        if old.statement.issued_at > d.issued_at {
-            return Err(Outcome::PolicyInputStale.into());
-        }
+    )? && old.statement.issued_at > d.issued_at
+    {
+        return Err(Outcome::PolicyInputStale.into());
     }
     let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
     if d.destinations
@@ -178,10 +177,10 @@ pub(crate) fn hold_proposal(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::
         ctx.now,
         ctx.now.saturating_add(ctx.operational()?.airlock_window),
     )?;
-    if let Some(pending) = crate::ceremony::pending(ctx.tx, proposal.id)? {
-        if pending.expiry > ctx.now {
-            return Ok(pending.id);
-        }
+    if let Some(pending) = crate::ceremony::pending(ctx.tx, proposal.id)?
+        && pending.expiry > ctx.now
+    {
+        return Ok(pending.id);
     }
     crate::ceremony::keep(ctx.tx, &proposal)?;
     Ok(proposal.id)
