@@ -1525,6 +1525,70 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
     )
     .await;
     assert_eq!(expiry_of(&unverified_material).await, None);
+
+    // The passkey, a live controller of the set, co-authorizes the renewal of its own binding
+    // with the working key and asserts its direction of the re-signed attestation (§4.5,
+    // §4.11).
+    let passkey_signs = |direction: &Attestation| {
+        rtk_identity::AttestationSignature::WebAuthn(passkey.sign(class, direction))
+    };
+    let from = f.members[0].endpoint().now();
+    let until = from.saturating_add(DurationMs::from_days(2));
+    bind(binding_request(
+        &material,
+        &passkey_signs,
+        from,
+        until,
+        Some(verified),
+        None,
+    ))
+    .await;
+    assert_eq!(expiry_of(&material).await, Some(until));
+    // Once its binding is revoked, it renews no more: the same renewal is refused.
+    let installed = f.members[0].endpoint().external_bindings().await.unwrap();
+    let revocation = installed
+        .iter()
+        .find(|binding| binding.key() == &material)
+        .unwrap()
+        .revocation_statement(None)
+        .unwrap();
+    let sign = |key: &SigningKey| {
+        (
+            KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                key.sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                    .unwrap(),
+            ),
+        )
+    };
+    let proof = rtk_identity::BindingRevocationProof::Controllers {
+        statement: revocation.clone(),
+        signatures: vec![sign(&f.working), sign(&f.recovery)],
+    };
+    confirm(proposed(
+        a.call::<ops::KeyRevoke>(&KeyRequest {
+            principal,
+            key: key_id.into(),
+            proof: Rce::new(&proof).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    let from = f.members[0].endpoint().now();
+    refused(
+        binding_request(
+            &material,
+            &passkey_signs,
+            from,
+            from.saturating_add(DurationMs::from_days(3)),
+            Some(verified),
+            None,
+        ),
+        Outcome::PolicyDenied,
+    )
+    .await;
+    assert_eq!(expiry_of(&material).await, Some(until));
     a.close().await;
     f.close().await;
 }
