@@ -29,12 +29,16 @@ pub struct LabelStateSnapshot {
     /// Host identities observed by the inviter; member assertions do not become permanent authority.
     pub host_parties: BTreeSet<rtk_types::OperatingParty>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
+    /// Current member assertions retain their own signatures and remain replaceable.
+    pub gateway_inventories: Vec<Signed<crate::GatewayInventory>>,
     pub paths: Vec<crate::StandingPath>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SpaceInventories {
     pub operator_statements: Vec<String>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
+    /// Current member assertions retain their own signatures and remain replaceable.
+    pub gateway_inventories: Vec<Signed<crate::GatewayInventory>>,
     pub egress_changes: Vec<crate::EgressGrowth>,
     pub roster: CryptographicMembershipInventory,
     pub plaintext: PlaintextInventory,
@@ -136,9 +140,22 @@ pub(crate) fn host_parties(
             .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", b"broker")?
             .unwrap_or_default(),
     );
+    let present = with_mls_read(
+        ctx,
+        |provider, validation| match rtk_mls::Group::from_space(space).info(provider, validation) {
+            Ok(snapshot) => Ok(snapshot
+                .members
+                .iter()
+                .map(|member| member.device)
+                .collect::<BTreeSet<_>>()),
+            Err(rtk_mls::Error::GroupNotFound) => Ok(BTreeSet::new()),
+            Err(error) => Err(error.into()),
+        },
+    )?;
     parties.extend(
         crate::gateway_inventory::records(ctx, space)?
             .iter()
+            .filter(|inventory| present.contains(&inventory.statement.declaration.statement.device))
             .flat_map(|i| i.statement.host_parties.iter().cloned()),
     );
     Ok(parties)
@@ -309,6 +326,7 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
             .into_iter()
             .map(|(_, path)| path)
             .collect(),
+        gateway_inventories: crate::gateway_inventory::records(ctx, space)?,
         declarations: ctx
             .tx
             .scan("egress-sequenced", space.as_bytes())?
@@ -327,6 +345,7 @@ pub(crate) fn accept_snapshot(
         || snapshot.history.ranges().len() > 100_000
         || snapshot.declarations.len() > 4096
         || snapshot.paths.len() > 4096
+        || snapshot.gateway_inventories.len() > 4096
         || snapshot.history.exposures().len() > 100_000
     {
         return Err(Outcome::Overloaded.into());
@@ -361,6 +380,9 @@ pub(crate) fn accept_snapshot(
             &[space.as_bytes().as_slice(), d.statement.device.as_bytes()].concat(),
             &(*seq, d),
         )?;
+    }
+    for inventory in &snapshot.gateway_inventories {
+        crate::gateway_inventory::record_declared_snapshot(ctx, space, inventory)?;
     }
     for path in &snapshot.paths {
         let object = rtk_codec::to_vec(&path.id)?;

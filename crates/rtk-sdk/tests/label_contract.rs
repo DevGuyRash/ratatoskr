@@ -570,3 +570,67 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
         }
     }
 }
+
+/// PRD §3.5 input 3 / §7.5: removing a member ends its authority to name host parties.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_departed_members_host_assertions_do_not_classify_current_destinations() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10961, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 10962, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let party: OperatingParty = "member-asserted operator".parse().unwrap();
+    let id = bob
+        .endpoint
+        .publish_gateway_inventory(space, vec![], BTreeSet::from([party.clone()]))
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let mut destination = rtk_labels::inventory::Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "independent service".into(),
+        kind: rtk_labels::inventory::DestinationKind::Gateway,
+        placement: rtk_labels::inventory::Placement::Service {
+            operator: Some(party),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .publish_gateway_inventory(space, vec![destination.clone()], BTreeSet::new())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let removal = alice
+        .endpoint
+        .remove_device(space, bob.device)
+        .await
+        .unwrap();
+    a.wait_accepted(removal, WAIT).await.unwrap();
+    let corrected = alice
+        .endpoint
+        .publish_gateway_inventory(space, vec![destination], BTreeSet::new())
+        .await
+        .unwrap();
+    a.wait_accepted(corrected, WAIT).await.unwrap();
+    a.close().await;
+    b.close().await;
+}

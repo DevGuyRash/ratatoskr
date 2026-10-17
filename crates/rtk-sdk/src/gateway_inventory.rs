@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.gateway-inventory";
 const RECORD: &str = "gateway-inventory";
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayInventory {
     pub declaration: Signed<EgressDeclaration>,
     pub host_parties: BTreeSet<OperatingParty>,
@@ -325,4 +325,33 @@ pub(crate) fn apply(
         &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
         &signed,
     )
+}
+
+/// PRD §7.5/§3.5: import the member's signed current assertion, never an irrevocable union.
+pub(crate) fn record_declared_snapshot(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    signed: &Signed<GatewayInventory>,
+) -> Result<()> {
+    let value = &signed.statement;
+    let declaration = &value.declaration.statement;
+    if declaration.space != space
+        || value.host_parties.len() > 16
+        || crate::facts::principal_of(ctx.tx, declaration.device) != Some(declaration.member)
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let key = crate::evidence::historical_key(ctx, declaration.device)?;
+    signed.verify(&key)?;
+    SequencedDeclaration::verify(value.declaration.clone(), &key, Seq(0), None)
+        .map_err(|error| SdkError::from(error.outcome()))?;
+    let storage = [space.as_bytes().as_slice(), declaration.device.as_bytes()].concat();
+    if ctx
+        .tx
+        .get::<Signed<GatewayInventory>>(RECORD, &storage)?
+        .is_some_and(|old| old.statement.declaration.statement.issued_at > declaration.issued_at)
+    {
+        return Ok(());
+    }
+    ctx.tx.put(RECORD, &storage, signed)
 }
