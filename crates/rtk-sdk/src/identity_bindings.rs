@@ -111,8 +111,10 @@ fn openpgp_certificate(evidence: &BindingEvidence) -> Result<Option<rtk_identity
 }
 
 /// The binding `record` holds, rebuilt through the identity crate's constructors from its
-/// evidence and inputs; a passkey's with the adopted WebAuthn `verifier`, without which it is
-/// refused as `capability-absent`.
+/// evidence and inputs, with its recorded revocations applied. Every passkey signature among
+/// them, of the key bound or of a controller authorizing it or its renewals, is verified with
+/// the adopted WebAuthn `verifier`; without one a passkey binding is refused as
+/// `capability-absent`, and a passkey controller's signature counts for nothing.
 fn rebuild(
     principal: PrincipalId,
     record: &BindingRecord,
@@ -135,7 +137,7 @@ fn rebuild(
             record.kt_head_at,
             staleness,
             evidence.external_key_expiry,
-            None,
+            verifier,
         )?,
         KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } => {
             let certificate = openpgp_certificate(evidence)?;
@@ -157,7 +159,7 @@ fn rebuild(
                 record.kt_head_at,
                 staleness,
                 evidence.external_key_expiry,
-                None,
+                verifier,
             )?;
             if let Some(armored) = &evidence.openpgp_certificate {
                 built.attach_openpgp_certificate(armored)?;
@@ -213,7 +215,7 @@ fn rebuild(
             renewal.kt_head_at,
             staleness,
             renewal.evidence.external_key_expiry,
-            None,
+            verifier,
         )?;
     }
     for revocation in &record.revocations {
