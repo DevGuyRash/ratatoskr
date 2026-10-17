@@ -9,7 +9,6 @@ use support::{Daemon, completed, outcome};
 async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api() {
     let mut daemon = Daemon::start().await;
     daemon.up().await;
-    fresh_authority(&daemon).await;
     let mut create = support::solo();
     create.name = "project notes".into();
     let space = completed(daemon.call::<ops::SpaceCreate>(&create).await);
@@ -87,7 +86,6 @@ async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api()
         daemon.call::<ops::SpacePolicySetEnvelope>(&envelope).await,
         Outcome::PolicyInputStale,
     );
-    fresh_authority(&daemon).await;
     let held = completed(
         daemon
             .call::<ops::SpaceLegalHoldApply>(&LegalHoldRequest {
@@ -110,7 +108,6 @@ async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api()
             .await,
         Outcome::PolicyDenied,
     );
-    fresh_authority(&daemon).await;
     let mut update: SpaceUpdateRequest =
         serde_json::from_value(serde_json::json!({ "space": space.space, "if_generation": 3 }))
             .unwrap();
@@ -257,7 +254,7 @@ async fn supervised_roles_stop_restart_and_report_observed_broker_liveness() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_protective_legal_hold_works_before_feeds_and_loosening_stays_stale() {
+async fn native_startup_supplies_authority_for_holds_and_authorized_policy_changes() {
     let daemon = Daemon::start().await;
     let up = daemon.up().await;
     let held = completed(
@@ -275,10 +272,8 @@ async fn a_protective_legal_hold_works_before_feeds_and_loosening_stays_stale() 
         serde_json::from_value(serde_json::json!({ "space": up.solo.space, "if_generation": 2 }))
             .unwrap();
     update.retention = RetentionClass::new(DurationMs::ZERO, None);
-    outcome(
-        daemon.call::<ops::SpaceUpdate>(&update).await,
-        Outcome::PolicyInputStale,
-    );
+    let loosened = completed(daemon.call::<ops::SpaceUpdate>(&update).await);
+    assert_eq!(loosened.policy_generation, Generation(3));
     assert_eq!(
         completed(
             daemon
@@ -288,72 +283,8 @@ async fn a_protective_legal_hold_works_before_feeds_and_loosening_stays_stale() 
                 .await
         )
         .policy_generation,
-        Generation(2)
+        Generation(3)
     );
-}
-
-/// The fixture is its own authority producer. Submit signed inputs through the public,
-/// authenticated daemon seam; an acting endpoint cannot fabricate a fresh head itself.
-async fn fresh_authority(daemon: &Daemon) {
-    let seed = zeroize::Zeroizing::new(
-        std::fs::read(daemon.state.path().join("broker/broker.seed")).unwrap(),
-    );
-    let mut key_seed = [0; 32];
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        &seed,
-        b"ratatoskr.broker.signing",
-        &mut key_seed,
-    )
-    .unwrap();
-    let key = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::SeededRng::from_seed(key_seed),
-        rtk_crypto::KeyClass::Broker,
-    );
-    use rtk_env::Clock;
-    let now = rtk_env::SystemClock.now();
-    let feeds = rtk_proto::Signed::sign(
-        rtk_sdk::AuthorityFeeds {
-            revocation_head: Some((
-                rtk_proto::FeedHead {
-                    position: 0,
-                    hash: [0; 32],
-                },
-                now,
-            )),
-            revoked_tokens: vec![],
-            burn_head: Some((
-                rtk_proto::FeedHead {
-                    position: 0,
-                    hash: [0; 32],
-                },
-                now,
-            )),
-            tombstones: vec![],
-            kt_head: Some(rtk_proto::KtTreeHead {
-                tree_size: 0,
-                root_hash: rtk_kt::TransparencyLog::open(
-                    "rtkd/kt",
-                    rtk_kt::VrfKey::from_secret(&[0x32; 32]),
-                    rtk_kt::MemoryStore::new(),
-                )
-                .unwrap()
-                .head()
-                .root,
-            }),
-            kt_at: Some(now),
-        },
-        &key,
-    )
-    .unwrap();
-    rtkd_core::api::sync_local_authority(
-        &daemon.state.path().join("api/rtkd.sock"),
-        nix::unistd::geteuid().as_raw(),
-        &daemon.authorization,
-        &feeds,
-    )
-    .await
-    .unwrap();
 }
 
 async fn signed_distribution(daemon: &Daemon, correct_digest: bool) {
