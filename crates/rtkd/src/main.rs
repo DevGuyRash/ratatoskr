@@ -300,7 +300,7 @@ async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
 }
-#[cfg(feature = "broker")]
+#[cfg(any(unix, feature = "broker"))]
 fn service_error(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "daemon service")
 }
