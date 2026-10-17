@@ -133,6 +133,27 @@ impl BindingRecord {
     }
 }
 
+impl Renewal {
+    /// Where it is decided, as for [`BindingRecord::authorized`].
+    fn authorized(&self) -> rtk_identity::JournalPoint {
+        self.authorized.unwrap_or(self.at.into())
+    }
+}
+
+impl RevocationRecord {
+    /// Where it took effect: its journal point, or the first point of its time for a record
+    /// stored without a position.
+    fn point(&self) -> rtk_identity::JournalPoint {
+        self.position
+            .map_or(rtk_identity::JournalPoint::first_at(self.at), |position| {
+                rtk_identity::JournalPoint {
+                    at: self.at,
+                    position,
+                }
+            })
+    }
+}
+
 /// A renewal of an installed binding: its `RoleBinding` statement, the re-signed attestation
 /// and the inputs it was verified with when it took effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -303,58 +324,81 @@ fn rebuild(
     if let Some(granted) = record.granted {
         built = built.effective_from(granted);
     }
-    // Renewals took effect before any revocation: a revoked binding renews no more.
-    for renewal in &record.renewals {
-        let (next, attestation) =
-            binding_attestation(principal, &renewal.authorization, &renewal.evidence)?;
-        if let KeyMaterial::Passkey { .. } = &next.key {
-            built.renew_passkey(
-                attestation,
-                &renewal.set,
-                earlier,
-                &renewal.authorization,
-                verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
-                renewal.at,
-                Some(renewal.authorized.unwrap_or(renewal.at.into())),
-                renewal.kt_head_at,
-                staleness,
-            )?;
-            continue;
+    // Renewals and revocations take effect in journal order: a revoked binding renews no more,
+    // and a revocation ends what renewed before it (§4.11).
+    let mut steps: Vec<(
+        rtk_identity::JournalPoint,
+        Result<&Renewal, &RevocationRecord>,
+    )> = record
+        .renewals
+        .iter()
+        .map(|renewal| (renewal.authorized(), Ok(renewal)))
+        .chain(
+            record
+                .revocations
+                .iter()
+                .map(|revocation| (revocation.point(), Err(revocation))),
+        )
+        .collect();
+    steps.sort_by_key(|(at, _)| *at);
+    for (at, step) in steps {
+        match step {
+            Ok(renewal) => renew(&mut built, principal, renewal, at, earlier, verifier)?,
+            Err(revocation) => built.record_journaled_revocation(&revocation.statement, at)?,
         }
-        let certificate = openpgp_certificate(&renewal.evidence)?;
-        let openpgp = match (&certificate, &next.key) {
-            (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {
-                Some((certificate, fingerprint.as_slice()))
-            }
-            _ => None,
-        };
-        built.renew(
-            next.validity_start,
-            next.expiry,
+    }
+    Ok(built)
+}
+
+/// Renew `built` with `renewal`, decided where the journal holds it, `at`.
+fn renew(
+    built: &mut ExternalRoleBinding,
+    principal: PrincipalId,
+    renewal: &Renewal,
+    at: rtk_identity::JournalPoint,
+    earlier: &[ExternalRoleBinding],
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
+) -> Result<()> {
+    let staleness = rtk_types::defaults::KT_MAX_STALENESS;
+    let (next, attestation) =
+        binding_attestation(principal, &renewal.authorization, &renewal.evidence)?;
+    if let KeyMaterial::Passkey { .. } = &next.key {
+        built.renew_passkey(
             attestation,
             &renewal.set,
             earlier,
             &renewal.authorization,
-            openpgp,
+            verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
             renewal.at,
-            Some(renewal.authorized.unwrap_or(renewal.at.into())),
+            Some(at),
             renewal.kt_head_at,
             staleness,
-            renewal.evidence.external_key_expiry,
-            verifier,
         )?;
+        return Ok(());
     }
-    for revocation in &record.revocations {
-        let at = revocation.position.map_or(
-            rtk_identity::JournalPoint::first_at(revocation.at),
-            |position| rtk_identity::JournalPoint {
-                at: revocation.at,
-                position,
-            },
-        );
-        built.record_journaled_revocation(&revocation.statement, at)?;
-    }
-    Ok(built)
+    let certificate = openpgp_certificate(&renewal.evidence)?;
+    let openpgp = match (&certificate, &next.key) {
+        (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {
+            Some((certificate, fingerprint.as_slice()))
+        }
+        _ => None,
+    };
+    built.renew(
+        next.validity_start,
+        next.expiry,
+        attestation,
+        &renewal.set,
+        earlier,
+        &renewal.authorization,
+        openpgp,
+        renewal.at,
+        Some(at),
+        renewal.kt_head_at,
+        staleness,
+        renewal.evidence.external_key_expiry,
+        verifier,
+    )?;
+    Ok(())
 }
 
 /// Where the installed bindings of `principal` are kept here, and the key prefix they share:
