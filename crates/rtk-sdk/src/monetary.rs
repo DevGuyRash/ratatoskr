@@ -1,4 +1,4 @@
-//! Endpoint-owned monetary slices, reservations and uncertainty retention (PRD §14.3).
+//! Endpoint-owned monetary slices, reservations and uncertainty retention (PRD §4.6 and §14.3).
 //! These are local ledger allocations, intended for the credential proxy. Preparing a binding reserves a maximum; it never asserts a provider call happened. Only the proxy's authenticated provider channel may settle actual usage.
 use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
@@ -229,7 +229,34 @@ impl Endpoint {
                     let mut ledger = load(ctx, id)?;
                     let attempt = AttemptId::from_bytes(*request.as_bytes());
                     let started = ctx.tx.exists(STARTED, &binding_key(id, request))?;
-                    ledger.cancel(attempt, !started)?;
+                    if !started
+                        && (*ctx
+                            .inner
+                            .startup
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            != crate::StartupState::Normal
+                            || ctx
+                                .inner
+                                .regressed
+                                .load(std::sync::atomic::Ordering::Acquire)
+                            || crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some())
+                    {
+                        return Err(Outcome::OutcomeUnknown { reason: None }.into());
+                    }
+                    if let Some(row) = ledger.reservation(attempt) {
+                        match row.state {
+                            rtk_delivery::ReservationState::Reserved => {
+                                ledger.cancel(attempt, !started)?;
+                            }
+                            rtk_delivery::ReservationState::Disputed if !started => {
+                                ledger.reconcile(attempt, 0)?;
+                            }
+                            _ => {}
+                        }
+                    } else if !ctx.tx.exists(RETIRED, &reservation_key(id, attempt))? {
+                        return Err(Outcome::NotFound.into());
+                    }
                     store(ctx, &mut ledger)?;
                     id
                 }
@@ -358,7 +385,7 @@ impl Endpoint {
         .await
     }
     /// Persist immediately before the existing effect runner may call the provider (§14.3).
-    /// Recovery charges started work at its maximum; an unstarted reservation can be cancelled.
+    /// Recovery charges at the maximum; verified unstarted work can be cancelled explicitly.
     pub async fn begin_provider_usage(&self, ledger: BudgetId, request: RequestId) -> Result<()> {
         self.run_changed(move |ctx| {
             let ledger_state = load(ctx, ledger)?;
@@ -369,7 +396,12 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            ctx.tx.put(STARTED, &binding_key(ledger, request), &())
+            if !ctx.tx.exists(STARTED, &binding_key(ledger, request))? {
+                // Absence after a rollback is not proof of an unstarted call (§4.6).
+                ctx.next_generation()?;
+                ctx.tx.put(STARTED, &binding_key(ledger, request), &())?;
+            }
+            Ok(())
         })
         .await
     }
@@ -384,9 +416,7 @@ impl Endpoint {
                     .map(|r| r.id)
                     .collect();
                 for id in reserved {
-                    let key = [ledger.id().0.as_slice(), id.as_bytes()].concat();
-                    let started = ctx.tx.exists(STARTED, &key)?;
-                    ledger.cancel(id, !started)?;
+                    ledger.settle_ambiguous(id)?;
                 }
                 store(ctx, &mut ledger)?;
             }

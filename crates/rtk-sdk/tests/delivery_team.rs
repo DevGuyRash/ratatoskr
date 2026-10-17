@@ -1,4 +1,4 @@
-//! Multi-principal lifecycle authority and automatic delivery recovery (PRD §6.5–§6.6, §10.1, §14.3–§14.4).
+//! Multi-principal lifecycle authority and automatic delivery recovery (PRD §4.6, §6.5–§6.6, §10.1, §14.3–§14.4).
 mod common;
 
 use common::{Member, Pki, SqliteBroker, WAIT, eventually, introduce, join};
@@ -354,6 +354,7 @@ async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_wor
             .await
             .unwrap();
     }
+    let before_start = team.alice.snapshot();
     team.alice
         .endpoint
         .begin_provider_usage(ledger, started)
@@ -361,6 +362,21 @@ async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_wor
         .unwrap();
     team.a.close().await;
     team.alice.reopen(&team.pki).await;
+    let held = team
+        .alice
+        .endpoint
+        .monetary_budget_view(ledger)
+        .await
+        .unwrap();
+    assert_eq!((held.reserved, held.settled, held.disputed), (0, 22, 22));
+    team.alice
+        .endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger,
+            request: never_started,
+        })
+        .await
+        .unwrap();
     let view = team
         .alice
         .endpoint
@@ -402,8 +418,28 @@ async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_wor
         2
     );
     drop(db);
+    // Absence of a start marker in a restored database is not evidence of no call.
+    team.alice.restore(&team.pki, &before_start).await;
+    let held = team
+        .alice
+        .endpoint
+        .monetary_budget_view(ledger)
+        .await
+        .unwrap();
+    assert_eq!((held.settled, held.disputed), (22, 22));
+    assert_eq!(
+        team.alice
+            .endpoint
+            .monetary_budget(Budget::Cancel {
+                ledger,
+                request: started
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
     team.a = BrokerClient::start(team.alice.endpoint.clone(), team.broker.connector());
-    team.a.connected(WAIT).await.unwrap();
     team.close().await;
 }
 
