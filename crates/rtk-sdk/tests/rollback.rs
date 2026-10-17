@@ -1062,11 +1062,18 @@ async fn an_unreadable_delegate_record_does_not_fail_the_queued_message() {
         .unwrap();
 
     // The record stops reading, and a client takes up the outbox: it meets the fault when it
-    // gates the message, after the attribution it sends ahead of it.
+    // gates the message, after the attribution it sends ahead of it, and its session ends with
+    // that fault.
     let damage = Damage::undecodable(&alice, "delegate-revoked");
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap();
-    session_ended(&a).await;
+    tokio::time::timeout(
+        WAIT,
+        a.status()
+            .wait_for(|status| matches!(status, ClientStatus::Disconnected(Some(Outcome::Failed)))),
+    )
+    .await
+    .expect("the session ends on the fault")
+    .unwrap();
     assert_eq!(
         alice.endpoint.outbox_status(id).await.unwrap(),
         OutboxStatus::Queued
