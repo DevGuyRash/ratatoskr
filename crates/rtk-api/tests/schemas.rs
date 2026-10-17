@@ -31,6 +31,44 @@ fn openapi_and_mcp_golden() {
 }
 
 #[test]
+fn managed_derivatives_and_reservations_keep_source_refusals_typed() {
+    // PRD §6.6, §8.8 and §14.3: a source read/burn refusal must survive API encoding.
+    for id in [
+        "space.fork",
+        "message.cross-post",
+        "message.derived",
+        "summarize",
+        "message.lineage",
+        "budget.apply",
+    ] {
+        let spec = rtk_api::operation(id).unwrap();
+        let outcomes = if id == "budget.apply" {
+            vec![Outcome::TargetBurned]
+        } else {
+            vec![
+                Outcome::TargetBurned,
+                Outcome::NotVisible,
+                Outcome::TargetMismatch,
+            ]
+        };
+        for outcome in outcomes {
+            let response = json!({"operation": id, "schema": spec.schema_id(), "reply": {
+                "status": "reported", "outcome": outcome, "result": null,
+                "proposal_id": null, "retry_after": null, "reason": null
+            }});
+            assert!(spec.allows(&outcome), "{id}: {outcome}");
+            spec.validate_response(&serde_json::to_vec(&response).unwrap())
+                .unwrap();
+            assert!(
+                jsonschema::validator_for(&spec.response_schema())
+                    .unwrap()
+                    .is_valid(&response)
+            );
+        }
+    }
+}
+
+#[test]
 fn every_operation_has_the_same_http_mcp_and_json_contract() {
     let api = openapi();
     let tools = mcp_tools();

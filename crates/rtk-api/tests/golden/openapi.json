@@ -17700,7 +17700,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.budget.apply/1"
+                          "const": "cli.json.budget.apply/2"
                         }
                       }
                     }
@@ -17725,7 +17725,7 @@
         },
         "summary": "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.budget.apply/1",
+        "x-rtk-json-capability": "cli.json.budget.apply/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -17777,6 +17777,7 @@
           "secret-use-denied",
           "separation-required",
           "signature-invalid",
+          "target-burned",
           "target-unavailable",
           "timed-out (state unknown)",
           "twin-not-distinct",
@@ -30292,7 +30293,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.cross-post/2"
+                          "const": "cli.json.message.cross-post/3"
                         }
                       }
                     }
@@ -30317,7 +30318,7 @@
         },
         "summary": "Re-encrypt messages into another space with provenance and consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.cross-post/2",
+        "x-rtk-json-capability": "cli.json.message.cross-post/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -30344,6 +30345,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -30356,6 +30358,8 @@
           "quote-weakens-class",
           "separation-required",
           "signature-invalid",
+          "target-burned",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unregistered-target",
@@ -30461,7 +30465,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.derived/1"
+                          "const": "cli.json.message.derived/2"
                         }
                       }
                     }
@@ -30486,7 +30490,7 @@
         },
         "summary": "Send a derived message with authenticated source taint and inherited retention.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.derived/1",
+        "x-rtk-json-capability": "cli.json.message.derived/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -30513,6 +30517,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -30525,6 +30530,8 @@
           "quote-weakens-class",
           "separation-required",
           "signature-invalid",
+          "target-burned",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unregistered-target",
@@ -30802,7 +30809,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.lineage/1"
+                          "const": "cli.json.message.lineage/2"
                         }
                       }
                     }
@@ -30827,11 +30834,12 @@
         },
         "summary": "Read authenticated source references and trust floor after ordinary content and burn gates.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.lineage/1",
+        "x-rtk-json-capability": "cli.json.message.lineage/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "decrypt-failed",
           "failed",
           "malformed",
           "not-admitted",
@@ -30844,12 +30852,14 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "target-burned",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unknown",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "view-consumed-unconfirmed"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -38676,7 +38686,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.fork/3"
+                          "const": "cli.json.space.fork/4"
                         }
                       }
                     }
@@ -38701,7 +38711,7 @@
         },
         "summary": "Create a derived space with re-encrypted, attributed history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.fork/3",
+        "x-rtk-json-capability": "cli.json.space.fork/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -38728,6 +38738,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -38740,6 +38751,8 @@
           "quote-weakens-class",
           "separation-required",
           "signature-invalid",
+          "target-burned",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unregistered-target",
@@ -40803,7 +40816,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.summarize/1"
+                          "const": "cli.json.summarize/2"
                         }
                       }
                     }
@@ -40828,7 +40841,7 @@
         },
         "summary": "Seal a member-produced summary with authenticated source lineage and inherited retention.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.summarize/1",
+        "x-rtk-json-capability": "cli.json.summarize/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -40855,6 +40868,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -40867,6 +40881,8 @@
           "quote-weakens-class",
           "separation-required",
           "signature-invalid",
+          "target-burned",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unregistered-target",

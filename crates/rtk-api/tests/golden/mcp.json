@@ -2931,7 +2931,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -4973,7 +4973,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.cross-post/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.cross-post/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Re-encrypt selected messages into another space with provenance and author consent.",
@@ -5527,7 +5527,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.budget.apply/1:request",
+      "$id": "urn:ratatoskr:cli.json.budget.apply/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Administrative local monetary-ledger decision (PRD §14.3).",
@@ -6145,7 +6145,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.lineage/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.lineage/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -6159,7 +6159,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -6232,7 +6232,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.derived/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.derived/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -6335,7 +6335,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.summarize/1:request",
+      "$id": "urn:ratatoskr:cli.json.summarize/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Summarize selected source messages at a declared member endpoint (§6.6).",

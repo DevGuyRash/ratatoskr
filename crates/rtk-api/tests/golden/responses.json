@@ -7491,7 +7491,7 @@
       ],
       "status": "completed"
     },
-    "schema": "cli.json.message.cross-post/2"
+    "schema": "cli.json.message.cross-post/3"
   },
   "message.edit": {
     "operation": "message.edit",
@@ -8409,7 +8409,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.fork/3"
+    "schema": "cli.json.space.fork/4"
   },
   "space.get": {
     "operation": "space.get",
