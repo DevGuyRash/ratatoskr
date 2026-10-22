@@ -1393,7 +1393,12 @@ async fn member_journal_reads(env: Env) {
     let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
     let own = journaled(&env, &mut alice, &alice_id).await;
     let (at_a, _) = space_with(&mut alice, &mut [&mut bob]).await;
-    let (at_b, _) = space_with(&mut bob, &mut [&mut alice]).await;
+    let at_b = create_space(&mut bob).await;
+    // A pre-consent-metadata admission: the old conforming endpoint carried admission
+    // evidence inside MLS, but the broker's persisted roster has no consent at all.
+    let mut legacy = commit(&bob_id, at_b, 0, Generation(1), &[&alice_id], &[]);
+    legacy.consents.clear();
+    open_or_refusal::<SendAccepted>(&bob.call(&legacy).await).unwrap();
     assert_eq!(
         refused(&bob.call(&through(&alice_id, at_b, org)).await),
         Outcome::NotFound,
