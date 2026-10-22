@@ -2235,10 +2235,9 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
         }
         assert_eq!(env.journal_head(Db::Authority, before.scope).await, before);
         clock.advance(DurationMs::from_secs(298));
-        tokio::time::advance(std::time::Duration::from_secs(298)).await;
-        // Tokio rounds sleeps to its millisecond timer wheel. Cross that boundary while
-        // keeping the injected policy clock exactly at the message's burn deadline.
-        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        // A wall-clock jump or suspend must be noticed within the capped sleep,
+        // without waiting out the old 298-second monotonic delay (PRD §8.1).
+        tokio::time::advance(std::time::Duration::from_millis(60_001)).await;
         // These reads bypass the actor: no member reconnects and no space request wakes it.
         let wall_deadline = std::time::Instant::now() + WAIT;
         loop {

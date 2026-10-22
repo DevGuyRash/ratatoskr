@@ -42,7 +42,7 @@ where
                 match next {
                     Some((_, at)) => {
                         tokio::time::sleep(std::time::Duration::from_millis(
-                            at.saturating_since(worker.now()).as_millis(),
+                            at.saturating_since(worker.now()).as_millis().min(60_000),
                         ))
                         .await;
                     }
