@@ -1490,12 +1490,13 @@ async fn connections_that_keep_failing_do_not_hold_the_client() {
     b.close().await;
 }
 
-/// A transport on which the broker refuses every message sent over it, with `outcome`: the sends
-/// never reach the broker, and each is answered with the refusal.
+/// A transport on which the broker refuses every message sent over it: the sends never reach the
+/// broker, and each is answered with a refusal, the outcomes in turn, counted across sessions.
 struct Refusing<T> {
     inner: T,
     answers: std::collections::VecDeque<rtk_proto::Frame>,
-    outcome: Outcome,
+    outcomes: Vec<Outcome>,
+    sent: Arc<AtomicUsize>,
 }
 impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Refusing<T> {
     fn max_frame_len(&self) -> usize {
@@ -1514,8 +1515,9 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Refusing<T> {
                 .collect();
             if !sends.is_empty() {
                 for corr in sends {
+                    let turn = self.sent.fetch_add(1, Ordering::SeqCst);
                     let refusal = rtk_proto::Refused {
-                        outcome: self.outcome.clone(),
+                        outcome: self.outcomes[turn % self.outcomes.len()].clone(),
                     };
                     self.answers
                         .push_back(rtk_proto::Frame::wrap(corr, &refusal).unwrap());
@@ -1534,8 +1536,14 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Refusing<T> {
     }
 }
 
-/// Connections over which the broker refuses every message with an outcome.
-struct RefusingBroker<C>(C, Outcome);
+/// Connections over which the broker refuses every message, with each of `outcomes` in turn. The
+/// sends are counted in the second field.
+struct RefusingBroker<C>(C, Vec<Outcome>, Arc<AtomicUsize>);
+impl<C: Connector> RefusingBroker<C> {
+    fn new(connector: C, outcomes: impl Into<Vec<Outcome>>) -> Self {
+        Self(connector, outcomes.into(), Default::default())
+    }
+}
 impl<C: Connector> Connector for RefusingBroker<C> {
     type Transport = Refusing<C::Transport>;
 
@@ -1544,7 +1552,8 @@ impl<C: Connector> Connector for RefusingBroker<C> {
         let transport = Refusing {
             inner,
             answers: Default::default(),
-            outcome: self.1.clone(),
+            outcomes: self.1.clone(),
+            sent: self.2.clone(),
         };
         Ok((transport, exporter))
     }
@@ -1601,7 +1610,7 @@ async fn a_refusal_that_cannot_be_recorded_holds_the_client_after_the_bound() {
     let a = BrokerClient::start(
         alice.endpoint.clone(),
         Counted(
-            RefusingBroker(broker.connector(), Outcome::PolicyDenied),
+            RefusingBroker::new(broker.connector(), [Outcome::PolicyDenied]),
             sessions.clone(),
         ),
     );
@@ -1626,7 +1635,70 @@ async fn a_refusal_that_cannot_be_recorded_holds_the_client_after_the_bound() {
     failure.lift();
     let b = BrokerClient::start(
         alice.endpoint.clone(),
-        RefusingBroker(broker.connector(), Outcome::PolicyDenied),
+        RefusingBroker::new(broker.connector(), [Outcome::PolicyDenied]),
+    );
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.outbox_status(id).await.unwrap()
+            == OutboxStatus::Failed(Outcome::PolicyDenied)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}
+
+/// The bound counts the refusals that could not be recorded, and only a recorded refusal ends the
+/// count. A broker that answers `overloaded` between them records nothing: the message goes again,
+/// and the refusal it meets next is still one more that cannot be recorded. So the client holds
+/// after the bound, however the broker interleaves its retryable answers, instead of sending the
+/// message for ever (§10.1: retries are bounded).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusals_that_cannot_be_recorded_hold_the_client_between_retryable_answers() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        a,
+        space,
+        ..
+    } = pair(203).await;
+    a.close().await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "refused, and refused again".into())
+        .await
+        .unwrap();
+
+    let failure = RefuseOutboxClose::on(&alice);
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let refusing = RefusingBroker::new(
+        broker.connector(),
+        [Outcome::PolicyDenied, Outcome::Overloaded],
+    );
+    let sent = refusing.2.clone();
+    let a = BrokerClient::start(alice.endpoint.clone(), Counted(refusing, sessions.clone()));
+    assert_eq!(
+        held(&a, &sessions).await,
+        ClientStatus::SendHeld {
+            space: None,
+            entry: Some(id),
+            outcome: Outcome::Failed,
+        }
+    );
+    // A refusal for each attempt, and the answers between them: no more.
+    assert_eq!(
+        sent.load(Ordering::SeqCst),
+        2 * MAX_APPLY_ATTEMPTS as usize - 1
+    );
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    failure.lift();
+    let b = BrokerClient::start(
+        alice.endpoint.clone(),
+        RefusingBroker::new(broker.connector(), [Outcome::PolicyDenied]),
     );
     common::eventually(&alice.endpoint, || async {
         alice.endpoint.outbox_status(id).await.unwrap()

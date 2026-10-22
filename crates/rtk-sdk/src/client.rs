@@ -1546,7 +1546,10 @@ async fn handle_frame(
         let refused: Refused = frame.open()?;
         if let Some(id) = inflight.sends.remove(&frame.corr) {
             match refuse(endpoint, inflight, id, refused.outcome).await {
-                Ok(()) => sends.settled(id),
+                Ok(true) => sends.settled(id),
+                // The message goes again and nothing was recorded: the failures to record an
+                // earlier refusal of it still count.
+                Ok(false) => {}
                 Err(error) => return sends.unsettled(id, error),
             }
         } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
@@ -1621,18 +1624,21 @@ async fn handle_frame(
     Ok(None)
 }
 
+/// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
+/// failed, or gone, and will not be sent again. A message that goes again was not settled.
 async fn refuse(
     endpoint: &Endpoint,
     inflight: &mut Inflight,
     id: OutboxId,
     outcome: Outcome,
-) -> Result<()> {
+) -> Result<bool> {
     inflight.ids.remove(&id);
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
             // The broker may already have sequenced it. Preserve its signed header, MLS bytes
             // and idempotency key so the retry resolves the original send or pending commit.
             inflight.retry.insert(id);
+            Ok(false)
         }
         Outcome::EpochStale => {
             // Catch up on the missing commit first; the same header is re-sealed and retried.
@@ -1666,6 +1672,7 @@ async fn refuse(
                 inflight.ids.insert(id);
                 inflight.retry.insert(id);
             }
+            Ok(commit)
         }
         other => {
             endpoint
@@ -1681,9 +1688,9 @@ async fn refuse(
                     Ok(())
                 })
                 .await?;
+            Ok(true)
         }
     }
-    Ok(())
 }
 
 impl Endpoint {
