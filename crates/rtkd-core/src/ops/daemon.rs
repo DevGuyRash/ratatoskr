@@ -190,10 +190,46 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         }
     }
     running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
-    if let Some(endpoint) = &context.endpoint
-        && endpoint.sequencer().await.is_ok()
-    {
-        running.push(rtk_api::dto::DaemonRole::Broker);
+    let mut held = None;
+    if let Some(endpoint) = &context.endpoint {
+        if endpoint.sequencer().await.is_ok() {
+            running.push(rtk_api::dto::DaemonRole::Broker);
+        }
+        // A broker client that stopped at something it could not handle, a delivery it could not
+        // apply, a queued message it could not prepare or a step of its session it could not take,
+        // is the operator's to see (PRD P8, §21.3): the retry is bounded, and the bound ends in
+        // this report, not in silence.
+        held = match endpoint.broker_status().await {
+            Some(rtk_sdk::ClientStatus::DeliveryHeld {
+                space,
+                seq,
+                outcome,
+            }) => Some(rtk_api::dto::Held::Delivery {
+                space,
+                seq,
+                outcome,
+            }),
+            Some(rtk_sdk::ClientStatus::SendHeld {
+                space,
+                entry,
+                outcome,
+            }) => Some(rtk_api::dto::Held::Send {
+                space,
+                entry: entry.map(|entry| rtk_api::dto::OutboxId(entry.0)),
+                outcome,
+            }),
+            Some(rtk_sdk::ClientStatus::SessionHeld { step, outcome }) => {
+                Some(rtk_api::dto::Held::Session {
+                    step: match step {
+                        rtk_sdk::SessionStep::Start => rtk_api::dto::SessionStep::Start,
+                        rtk_sdk::SessionStep::Resume => rtk_api::dto::SessionStep::Resume,
+                        rtk_sdk::SessionStep::Reports => rtk_api::dto::SessionStep::Reports,
+                    },
+                    outcome,
+                })
+            }
+            _ => None,
+        };
     }
     crate::api::completed(
         operation,
@@ -205,6 +241,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 || context.agents.disclosure_retirement_overdue().await,
             running,
             classes: context.classes.clone(),
+            held,
         },
     )
 }

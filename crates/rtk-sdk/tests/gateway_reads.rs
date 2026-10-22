@@ -2,6 +2,8 @@
 //! a durable disclosure. The same public endpoint APIs are exercised on both broker stores.
 #![cfg(feature = "gateway")]
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT};
 use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
@@ -113,6 +115,35 @@ where
     assert_eq!(prepared.author, member.principal);
     assert_eq!(prepared.thread, thread);
     assert_eq!(prepared.reply_to, None);
+    let key = [
+        space.as_bytes().as_slice(),
+        prepared.disclosure.intent.statement.ledger_id.as_bytes(),
+    ]
+    .concat();
+    let damage =
+        damage::DamagedBody::record_changed(&member, "gateway-read-disclosures", key, |bytes| {
+            let mut disclosure: rtk_sdk::GatewayDisclosure = rtk_codec::from_slice(bytes).unwrap();
+            let mut intent = rtk_codec::to_vec(&disclosure.intent).unwrap();
+            damage::alter_signature::<rtk_proto::DisclosureIntent>(&mut intent);
+            disclosure.intent = rtk_codec::from_slice(&intent).unwrap();
+            *bytes = rtk_codec::to_vec(&disclosure).unwrap();
+        });
+    let error = member
+        .endpoint
+        .gateway_disclosures(space, 10)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    assert_eq!(
+        member
+            .endpoint
+            .gateway_disclosures(space, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let host_recipients = GatewayRecipients {
         gateway: rtk_policy::GatewayDeclaration {
             operator: Some("host operator".into()),

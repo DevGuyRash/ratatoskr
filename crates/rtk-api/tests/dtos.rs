@@ -225,6 +225,78 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
     );
 }
 
+/// What the broker client holds is a delivery it could not apply or a queued message it could
+/// not prepare; the daemon status says which, and a send names the message and its space only
+/// when the failure was tied to them. The DTO and the published response schema agree on every
+/// form, and on what is not one.
+#[test]
+fn daemon_status_names_what_the_broker_client_holds() {
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("golden/responses.json")).unwrap();
+    let spec = ops::DaemonStatus::spec();
+    let space = SpaceId::from_bytes([7; 16]);
+    let entry = "0123456789abcdef0123456789abcdef";
+    let forms = [
+        (
+            json!({"kind":"delivery","space":space,"seq":Seq(17),"outcome":"failed"}),
+            true,
+        ),
+        (
+            json!({"kind":"send","space":space,"entry":entry,"outcome":"failed"}),
+            true,
+        ),
+        (
+            json!({"kind":"send","space":space,"outcome":"failed"}),
+            true,
+        ),
+        (json!({"kind":"send","outcome":"failed"}), true),
+        (
+            json!({"kind":"send","entry":"not-hex","outcome":"failed"}),
+            false,
+        ),
+        (json!({"kind":"send","space":space}), false),
+        (
+            json!({"kind":"delivery","space":space,"outcome":"failed"}),
+            false,
+        ),
+        (json!({"kind":"queue","outcome":"failed"}), false),
+        (
+            json!({"kind":"session","step":"start","outcome":"failed"}),
+            true,
+        ),
+        (
+            json!({"kind":"session","step":"resume","outcome":"failed"}),
+            true,
+        ),
+        (
+            json!({"kind":"session","step":"reports","outcome":"failed"}),
+            true,
+        ),
+        (json!({"kind":"session","outcome":"failed"}), false),
+        (
+            json!({"kind":"session","step":"flush","outcome":"failed"}),
+            false,
+        ),
+        (json!({"kind":"session","step":"start"}), false),
+    ];
+    for (held, valid) in forms {
+        let mut response = corpus["daemon.status"].clone();
+        response["reply"]["result"]["held"] = held.clone();
+        let bytes = serde_json::to_vec(&response).unwrap();
+        assert_eq!(spec.validate_response(&bytes).is_ok(), valid, "{held}");
+        let decoded = serde_json::from_value::<DaemonStatus>(response["reply"]["result"].clone());
+        assert_eq!(decoded.is_ok(), valid, "{held}");
+        if let Ok(status) = decoded {
+            assert_eq!(json!(status.held), held);
+        }
+    }
+    // A status that holds nothing says nothing.
+    let status: DaemonStatus =
+        serde_json::from_value(corpus["daemon.status"]["reply"]["result"].clone()).unwrap();
+    assert_eq!(status.held, None);
+    assert!(json!(status).get("held").is_none());
+}
+
 proptest::proptest! {
     #[test]
     fn foreign_record_parser_is_total(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {

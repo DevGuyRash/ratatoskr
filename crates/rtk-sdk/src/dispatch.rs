@@ -280,16 +280,15 @@ pub(crate) fn enqueue(
 /// takes items in order, so now is the epoch the message was sealed in).
 fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Result<bool> {
     let device = ctx.inner.device;
+    // The group that just decrypted the message: a roster that cannot be read is a fault of this
+    // endpoint, and must not read as "no other device" (a per-principal view would then not be
+    // coordinated across this principal's devices).
     crate::endpoint::with_mls(ctx, |p, v| {
         Ok(rtk_mls::Group::from_space(space)
-            .info(p, v)
-            .map(|snapshot| {
-                snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.principal == me && member.device != device)
-            })
-            .unwrap_or(false))
+            .info(p, v)?
+            .members
+            .iter()
+            .any(|member| member.principal == me && member.device != device))
     })
 }
 
@@ -431,23 +430,47 @@ pub(crate) fn roster(
     Ok(roster)
 }
 
+/// Whether this endpoint recorded that the content of `message` is gone: its record settled as
+/// burned, a global burn notice, a recipient copy that was deleted, or an inbox entry settled as
+/// burned or as a view consumed.
+pub(crate) fn content_gone(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    if receive::message(tx, message.space, message.seq)?
+        .is_some_and(|held| held.status == MessageStatus::Burned)
+        || facts::burn_notice(tx, message.space, message.seq)?.is_some()
+    {
+        return Ok(true);
+    }
+    let copy: Option<RecipientCopy> = tx.get(kind::COPY, &seq_key(message.space, message.seq))?;
+    if copy.is_some_and(|copy| copy.is_deleted()) {
+        return Ok(true);
+    }
+    Ok(matches!(
+        inbox_entry(tx, message)?.map(|entry| entry.state),
+        Some(InboxState::BurnedBeforeDelivery | InboxState::ViewConsumedUnconfirmed)
+    ))
+}
+
 /// Rebuild steps 1–5 from the held copy (§6.4): the annotation and header signatures and the
 /// header binding are verified again, then admission, honesty, request authority and consent.
-pub(crate) fn revalidate(
+/// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
+/// storage or runtime, which says nothing about the message and must not be recorded as one.
+/// A held copy that no longer opens is such a fault: this endpoint opened, verified and stored
+/// it, so what fails now is its own storage, not what the sender sent.
+pub(crate) fn revalidated(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
-) -> std::result::Result<ValidatedMessage, Outcome> {
+) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
     revalidate_at(ctx, record, message, false)
 }
 pub(crate) fn revalidate_execution(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
-) -> std::result::Result<ValidatedMessage, Outcome> {
+) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
     // Causal waits also bind direct tool/effect calls, which need not fetch another briefing.
-    if !crate::coordination::wait_gate(ctx, message).map_err(|error| error.outcome())? {
-        return Err(Outcome::DependencyMissing);
+    if !crate::coordination::wait_gate(ctx, message)? {
+        return Ok(Err(Outcome::DependencyMissing));
     }
     revalidate_at(ctx, record, message, true)
 }
@@ -456,24 +479,28 @@ fn revalidate_at(
     record: &SpaceRecord,
     message: MessageRef,
     executing: bool,
-) -> std::result::Result<ValidatedMessage, Outcome> {
-    let held = receive::message(ctx.tx, message.space, message.seq)
-        .map_err(|e| e.outcome())?
-        .ok_or(Outcome::NotFound)?;
+) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(Err(Outcome::NotFound));
+    };
     match held.status {
         MessageStatus::Validated | MessageStatus::Own => {}
         // A stale bundle's content is history only: never dispatched, never executed (§5.1).
-        MessageStatus::HistoryOnly => return Err(Outcome::BundleStale),
-        _ => return Err(Outcome::NotVisible),
+        MessageStatus::HistoryOnly => return Ok(Err(Outcome::BundleStale)),
+        _ => return Ok(Err(Outcome::NotVisible)),
     }
-    let plaintext = receive::message_body(ctx.tx, message.space, message.seq)
-        .map_err(|e| e.outcome())?
-        .ok_or(Outcome::TargetBurned)?;
-    let sender = held
-        .sender_certificate
-        .clone()
-        .ok_or(Outcome::NotAdmitted)?;
-    let aad = held.header.aad().map_err(|e| e.outcome())?;
+    // A copy that is gone because it was burned or consumed says so in what this endpoint
+    // recorded. Without that record the body is missing from storage that holds the message as
+    // valid: a fault of this endpoint, which says nothing about the message, and which its
+    // storage may put right.
+    let plaintext = match receive::verdict(receive::held_plaintext(ctx.tx, &held))? {
+        Ok(plaintext) => plaintext,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    let damaged = || crate::store::undecodable("held message");
+    // Every validated or own message is stored with its sender's certificate.
+    let sender = held.sender_certificate.clone().ok_or_else(damaged)?;
+    let aad = held.header.aad().map_err(|_| damaged())?;
     let opened = UnvalidatedMessage::new(
         held.annotation.clone(),
         held.header.clone(),
@@ -485,7 +512,7 @@ fn revalidate_at(
         &aad,
         &plaintext,
     )
-    .map_err(|e| e.outcome())?;
+    .map_err(|_| damaged())?;
     if executing {
         receive::validate_opened_execution(ctx, record, opened, &sender)
     } else {
@@ -667,7 +694,10 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     ) {
         return Ok(Gate::Settled(InboxState::Held(Outcome::PolicyDenied)));
     }
-    let validated = match revalidate(ctx, &record, entry.message) {
+    // A fault of this endpoint's own storage ends the pass with that error: the entry stays
+    // pending and is dispatched again, instead of being held and its sender told `failed`.
+    receive::held(ctx.tx, entry.message)?;
+    let validated = match revalidated(ctx, &record, entry.message)? {
         Ok(validated) => validated,
         Err(Outcome::TargetBurned | Outcome::NotVisible) => {
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
@@ -1211,19 +1241,20 @@ impl Endpoint {
                     other => other,
                 }));
             }
-            let validated = match revalidate_execution(ctx, &record, executing) {
+            let validated = match revalidate_execution(ctx, &record, executing)? {
                 Ok(validated) => validated,
                 Err(outcome) => return Ok(Err(outcome)),
             };
             let Payload::Request(_) = validated.body().payload else {
                 return Ok(Err(Outcome::PolicyDenied));
             };
-            let held = receive::message(ctx.tx, executing.space, executing.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            // Every validated message is stored with its sender's certificate, as the message
+            // that was just revalidated from it was.
+            let held = receive::held(ctx.tx, executing)?;
             let sender = held
                 .sender_certificate
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            if let Err(outcome) = receive::authority(
+                .ok_or_else(|| crate::store::undecodable("held message"))?;
+            match receive::authority(
                 ctx,
                 &record,
                 &validated.header().statement,
@@ -1232,7 +1263,9 @@ impl Endpoint {
                 &args,
                 rtk_policy::Boundary::ToolCall,
             ) {
-                return Ok(Err(outcome));
+                Ok(()) => {}
+                Err(error) if receive::item_error(&error) => return Ok(Err(error.outcome())),
+                Err(error) => return Err(error),
             }
             let request = crate::request::require(
                 ctx.tx,
@@ -1329,10 +1362,10 @@ impl Endpoint {
             ) {
                 return Ok(Err(Outcome::NotVisible));
             }
-            let Some(plaintext) = receive::message_body(ctx.tx, message.space, message.seq)? else {
-                return Ok(Err(Outcome::NotVisible));
+            let body = match receive::verdict(receive::held_body(ctx.tx, &held))? {
+                Ok(body) => body,
+                Err(outcome) => return Ok(Err(outcome)),
             };
-            let body = SealedBody::from_plaintext(&plaintext)?;
             if held.header.statement.burn_class.is_per_principal() {
                 return Ok(Err(Outcome::NotVisible));
             }

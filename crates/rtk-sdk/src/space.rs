@@ -224,7 +224,7 @@ impl SpacePolicy {
     pub(crate) fn envelope(&self) -> Result<rtk_retention::policy::Envelope> {
         Ok(rtk_retention::policy::Envelope {
             retention: RetentionClass::new(self.retention_floor, self.retention_ceiling)
-                .ok_or(SdkError::Invalid("retention envelope"))?,
+                .ok_or_else(|| crate::store::corrupt("space retention envelope"))?,
             generation: self.generation,
         })
     }
@@ -538,7 +538,7 @@ pub(crate) fn verify_policy(
     policy: &SpacePolicy,
     statement: &Signed<PolicyStatement>,
 ) -> Result<()> {
-    let issuer = facts::principal_of(ctx.tx, statement.statement.creator_device)
+    let issuer = facts::principal_of(ctx.tx, statement.statement.creator_device)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     if issuer != policy.creator && !policy.holds(issuer, "space:admin") {
         return Err(Outcome::PolicyDenied.into());
@@ -1205,7 +1205,7 @@ impl Endpoint {
 
     /// A space as this endpoint sees it.
     pub async fn space_info(&self, space: SpaceId) -> Result<SpaceInfo> {
-        self.run(move |ctx| info(ctx, space)).await
+        self.run(move |ctx| view(ctx, space)).await
     }
 
     /// Every space this endpoint holds.
@@ -1454,10 +1454,7 @@ impl Endpoint {
                 ISSUER_INFO,
                 space.as_bytes(),
             )?;
-            let seed: [u8; 32] = seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| SdkError::Invalid("issuer seed"))?;
+            let seed: [u8; 32] = crate::store::exact(&seed, "issuer seed")?;
             let issuer = CapabilityIssuer::from_bytes(&seed);
             let expires = ctx
                 .now
@@ -1572,11 +1569,10 @@ fn growth_proposal(
     added: &[DeviceCertificate],
     removed: &[DeviceId],
 ) -> Result<rtk_proto::Proposal> {
-    let known: BTreeSet<PrincipalId> = record
-        .acknowledged_devices
-        .iter()
-        .filter_map(|device| facts::principal_of(ctx.tx, *device))
-        .collect();
+    let mut known = BTreeSet::new();
+    for device in &record.acknowledged_devices {
+        known.extend(facts::principal_of(ctx.tx, *device)?);
+    }
     let decision =
         crate::ceremony::TypedDecision::DestinationGrowth(crate::ceremony::GrowthDecision {
             space: record.space,
@@ -1829,6 +1825,7 @@ pub(crate) fn plan_space(
             crate::posture::floor(
                 ctx.tx,
                 ctx.now,
+                &ctx.inner.trust,
                 &policy.policy,
                 me,
                 ctx.inner.device,
@@ -1917,12 +1914,30 @@ fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
     }
 }
 
+/// A space as this endpoint sees it. Its roster and epoch are those of its MLS group; a group
+/// that cannot be read is a fault of this endpoint's own storage and fails the call, so that no
+/// decision is taken on a roster that is empty because it could not be read.
 pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
+    describe(ctx, space, true)
+}
+
+/// A space as this endpoint shows it. A group that cannot be read shows no roster and epoch 0,
+/// so that an endpoint with damaged state can still be inspected.
+pub(crate) fn view(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
+    describe(ctx, space, false)
+}
+
+fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo> {
     let record = load(ctx.tx, space)?;
     let snapshot = if record.state == SpaceState::Rejoining {
         None
     } else {
-        crate::endpoint::with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v).ok()))?
+        crate::endpoint::with_mls_read(ctx, |p, v| match Group::from_space(space).info(p, v) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(error @ rtk_mls::Error::Storage(_)) if strict => Err(error.into()),
+            // A group this endpoint no longer holds has no roster to show.
+            Err(_) => Ok(None),
+        })?
     };
     let (epoch, roster) = match snapshot {
         Some(snapshot) => (snapshot.epoch, snapshot.members),
@@ -2192,6 +2207,7 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
         crate::posture::floor(
             ctx.tx,
             ctx.now,
+            &ctx.inner.trust,
             &statement.policy.policy,
             statement.inviter,
             statement.inviter_device,
@@ -2608,6 +2624,7 @@ pub(crate) fn check_admission(
         crate::posture::floor(
             tx,
             now,
+            trust,
             &record.policy.policy,
             committer.principal,
             committer.device,
@@ -3178,7 +3195,7 @@ pub(crate) fn commit_accepted(
         CommitPurpose::Remove { device } => {
             crate::rejoin::consume_readmission(ctx.tx, space, me.device, *device)?;
             let leaving_direct = if matches!(record.group.membership, MembershipLock::Pair(..)) {
-                match facts::principal_of(ctx.tx, *device) {
+                match facts::principal_of(ctx.tx, *device)? {
                     Some(principal) => crate::space_management::self_remove_requested(
                         ctx.tx, space, principal, *device,
                     )?,
@@ -3334,7 +3351,7 @@ pub(crate) fn record_commit(
     let mut leaving_direct = false;
     if matches!(record.group.membership, MembershipLock::Pair(..)) {
         for removed in &summary.removes {
-            if let Some(principal) = facts::principal_of(ctx.tx, removed.device) {
+            if let Some(principal) = facts::principal_of(ctx.tx, removed.device)? {
                 leaving_direct |= crate::space_management::self_remove_requested(
                     ctx.tx,
                     space,
@@ -3373,9 +3390,13 @@ pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     store(ctx.tx, &record)?;
     if crate::recovery_evidence::require_ready(ctx).is_ok() {
         with_mls(ctx, |p, _| {
-            // The group may already be gone (removed); the record state governs either way.
-            let _ = Group::from_space(space).mark_contradicted(p);
-            Ok(())
+            // The group may already be gone (removed); the record state governs either way. A
+            // group that cannot be written is this endpoint's fault: the space is not left
+            // contradicted but not blocked.
+            match Group::from_space(space).mark_contradicted(p) {
+                Err(error @ rtk_mls::Error::Storage(_)) => Err(error.into()),
+                _ => Ok(()),
+            }
         })?;
     }
     tracing::warn!(target: "rtk_sdk", "space contradicted; sending and automation stopped");
@@ -3542,12 +3563,13 @@ pub(crate) fn create_reinitialized(
         load(ctx.tx, recovery.source)?.policy.kind,
         SpaceKind::Direct { .. }
     ) {
+        let me = ctx.principal()?;
         SpaceKind::Direct {
             peer: recovery
                 .participants
                 .iter()
                 .copied()
-                .find(|p| Some(*p) != ctx.principal().ok())
+                .find(|p| *p != me)
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
         }
     } else {

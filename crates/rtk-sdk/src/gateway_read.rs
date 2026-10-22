@@ -74,13 +74,13 @@ impl DelegatedEndpoint {
             .run(move |ctx| {
                 crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
                 let marks = crate::facts::marks(ctx.tx)?;
-                let active = crate::facts::device_key(
+                let active = crate::receive::verdict(crate::facts::device_key(
                     ctx.tx,
                     ctx.now,
                     &ctx.inner.trust,
                     declaration.creator,
                     declaration.device,
-                )
+                ))?
                 .is_ok();
                 Ok(rtk_links::machine::ActionFacts {
                     creator_authorized: active,
@@ -213,13 +213,13 @@ impl DelegatedEndpoint {
                     .creator_revocation_ids
                     .iter()
                     .any(|id| marks.revoked.contains(id))
-                    || crate::facts::device_key(
+                    || crate::receive::verdict(crate::facts::device_key(
                         ctx.tx,
                         ctx.now,
                         &ctx.inner.trust,
                         declaration.creator,
                         declaration.device,
-                    )
+                    ))?
                     .is_err()
                 {
                     return Err(Outcome::PolicyDenied.into());
@@ -332,12 +332,22 @@ impl crate::Endpoint {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
-            Ok(ctx
-                .tx
+            ctx.tx
                 .scan_after::<GatewayDisclosure>(READS, space.as_bytes(), None, limit)?
                 .into_iter()
-                .map(|(_, v)| v)
-                .collect())
+                .map(|(_, v)| {
+                    v.intent
+                        .verify(
+                            &crate::receive::verdict(crate::evidence::historical_key(
+                                ctx,
+                                v.intent.statement.actor,
+                            ))?
+                            .map_err(|_| crate::store::corrupt("gateway disclosure signer"))?,
+                        )
+                        .map_err(|_| crate::store::corrupt("gateway disclosure"))?;
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .await
     }
@@ -476,9 +486,7 @@ fn content(
     if held.header.statement.burn_class.is_per_principal() {
         return Ok(Err(Outcome::NotVisible));
     }
-    let bytes = crate::receive::message_body(ctx.tx, message.space, message.seq)?
-        .ok_or(Outcome::NotVisible)?;
-    let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+    let body = crate::receive::held_body(ctx.tx, &held)?;
     if matches!(body.payload, Payload::Secret(_) | Payload::Control(_)) {
         return Ok(Err(Outcome::NotVisible));
     }

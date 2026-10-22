@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use zeroize::Zeroizing;
 
-use crate::error::Result;
+use crate::error::{Result, SdkError};
 
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
@@ -160,6 +160,74 @@ pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T>
     Ok(rtk_codec::from_slice_with_limits(bytes, STORED)?)
 }
 
+/// A record this endpoint stored that does not decode. The endpoint wrote the bytes itself, so
+/// this is a fault of its own storage (corrupt, or written by an incompatible version) and never
+/// a verdict about a message; a retry reads the same bytes. It is a [`StoreError`], which the
+/// receive path treats as the endpoint's own fault, where a [`SdkError::Codec`] from decoding
+/// wire input is an item refusal.
+pub(crate) fn undecodable(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!(
+        "stored {what} does not decode"
+    )))
+}
+
+/// A record this endpoint kept that its storage no longer returns, with nothing recorded to say
+/// it was removed on purpose. Like [`undecodable`], a fault of its own storage and no verdict
+/// about a message.
+pub(crate) fn missing(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!("stored {what} is missing")))
+}
+
+/// A record this endpoint kept that no longer passes the check it passed when the endpoint stored
+/// it (a commitment, a length, a key that must match another). Like [`undecodable`], a fault of
+/// its own storage and no verdict about a message or an authority: nothing received from another
+/// party is wrong, and a retry reads the same bytes.
+pub(crate) fn corrupt(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!(
+        "stored {what} fails its integrity check"
+    )))
+}
+
+/// A record of this endpoint's own that the step in hand relies on, read back: `found`, or why it
+/// is not there. Storage that does not return what this endpoint kept has failed ([`missing`]),
+/// and says nothing about the message or the authority the step is deciding on. Only a record
+/// the endpoint made of removing it on purpose, which `erased` looks for, makes the absence the
+/// burn that [`Outcome::TargetBurned`] reports.
+///
+/// Every read of this endpoint's own persisted state that a step needs goes through this (or
+/// through [`Tx::require`], where nothing can have been erased), and not through `ok_or` with an
+/// outcome: an outcome built here would be recorded as the verdict it names, and be kept by the
+/// request or message it was reached for after the storage reads again.
+pub(crate) fn kept<T>(
+    found: Option<T>,
+    what: &str,
+    erased: impl FnOnce() -> Result<bool>,
+) -> Result<T> {
+    match found {
+        Some(value) => Ok(value),
+        None if erased()? => Err(SdkError::Outcome(Outcome::TargetBurned)),
+        None => Err(missing(what)),
+    }
+}
+
+/// The `N` bytes of a stored key or seed: a length it was not stored with is a fault of this
+/// endpoint's own storage ([`undecodable`]).
+pub(crate) fn exact<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N]> {
+    bytes.try_into().map_err(|_| undecodable(what))
+}
+
+/// Decode the stored record of `kind`.
+pub(crate) fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
+    decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))
+}
+
+/// The body of a message this endpoint keeps, in its history or its outbox. It decoded when the
+/// endpoint composed it or opened it, so bytes that no longer decode are a fault of the
+/// endpoint's own storage ([`undecodable`]), never a verdict about the message.
+pub(crate) fn stored_body(plaintext: &[u8]) -> Result<rtk_proto::SealedBody> {
+    rtk_proto::SealedBody::from_plaintext(plaintext).map_err(|_| undecodable("message body"))
+}
+
 /// The endpoint database.
 #[derive(Clone)]
 pub(crate) struct Db {
@@ -242,7 +310,18 @@ impl Tx<'_> {
                 |row| row.get(0),
             )
             .optional()?;
-        value.map(|bytes| decode(&bytes)).transpose()
+        value.map(|bytes| stored(kind, &bytes)).transpose()
+    }
+
+    /// The record of `kind` under `key` that a step of this endpoint relies on, where nothing it
+    /// recorded can have removed it: see [`kept`].
+    pub(crate) fn require<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        key: &[u8],
+        what: &str,
+    ) -> Result<T> {
+        self.get(kind, key)?.ok_or_else(|| missing(what))
     }
 
     /// The secret column of the record of `kind` under `key`.
@@ -423,7 +502,7 @@ impl Tx<'_> {
         let mut out = Vec::new();
         for row in rows {
             let (key, value) = row?;
-            out.push((key, decode(&value)?));
+            out.push((key, stored(kind, &value)?));
         }
         Ok(out)
     }
@@ -449,7 +528,7 @@ impl Tx<'_> {
             ),
         }
         .optional()?;
-        row.map(|(key, value)| Ok((key, decode(&value)?)))
+        row.map(|(key, value)| Ok((key, stored(kind, &value)?)))
             .transpose()
     }
 
@@ -500,4 +579,47 @@ fn device_gate(key: [u8; 32]) -> Arc<Mutex<()>> {
     let gate = Arc::new(Mutex::new(()));
     gates.insert(key, Arc::downgrade(&gate));
     gate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receive::{item_error, permanent_fault};
+    use rtk_types::{HasOutcome, Outcome};
+
+    /// A record this endpoint stored that does not decode is the endpoint's own fault, whichever
+    /// way it is read, and recurs on every read; the same bytes as wire input are the item's.
+    #[test]
+    fn a_stored_record_that_does_not_decode_is_this_endpoints_fault_and_wire_input_is_not() {
+        let db = Db::new(EndpointStore::in_memory().unwrap(), [7; 32]).unwrap();
+        db.txn(|tx| {
+            tx.raw().execute(
+                "INSERT INTO sdk_records(kind,key,value) VALUES (?1, x'01', x'ffff')",
+                [kind::ANDON],
+            )?;
+            let faults = [
+                tx.get::<(u64, bool)>(kind::ANDON, &[1]).map(drop),
+                tx.scan::<(u64, bool)>(kind::ANDON, &[]).map(drop),
+                tx.last::<(u64, bool)>(kind::ANDON, &[]).map(drop),
+            ];
+            for fault in faults {
+                let error = fault.unwrap_err();
+                assert!(!item_error(&error), "{error}");
+                assert!(permanent_fault(&error));
+                assert_eq!(error.outcome(), Outcome::Failed);
+            }
+            let wire = rtk_codec::from_slice::<(u64, bool)>(&[0xff, 0xff]);
+            let error = SdkError::from(wire.unwrap_err());
+            assert!(item_error(&error) && !permanent_fault(&error), "{error}");
+            // The same holds for the body of a message it keeps; delivered as wire input, that
+            // body is the item's.
+            let error = stored_body(&[0xff, 0xff]).unwrap_err();
+            assert!(!item_error(&error) && permanent_fault(&error), "{error}");
+            let error =
+                SdkError::from(rtk_proto::SealedBody::from_plaintext(&[0xff, 0xff]).unwrap_err());
+            assert!(item_error(&error), "{error}");
+            Ok(())
+        })
+        .unwrap();
+    }
 }

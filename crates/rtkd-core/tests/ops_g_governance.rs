@@ -60,6 +60,10 @@ async fn role_mutations_and_reads_use_rights_and_role_versions() {
         api::completed(b.call::<ops::RoleList>(&page(f.space)).await).items,
         vec![initial.clone()]
     );
+    // Alice edits at the generation her own endpoint shows. It applies her edit when the broker
+    // accepts it, and the broker delivers an item to the other members first: so wait for Alice's
+    // view of each edit, not only Bob's, before she edits again.
+    until(async || matches!(a.call::<ops::RoleGet>(&get).await.reply, Reply::Completed { result } if result.version == Generation(1))).await;
     reported(
         b.call::<ops::RoleEdit>(&role(f.space, 1, "claim")).await,
         Outcome::PolicyDenied,
@@ -73,6 +77,7 @@ async fn role_mutations_and_reads_use_rights_and_role_versions() {
         Outcome::DurablyQueued,
     );
     until(async || matches!(b.call::<ops::RoleGet>(&get).await.reply, Reply::Completed { result } if result.version == Generation(2))).await;
+    until(async || matches!(a.call::<ops::RoleGet>(&get).await.reply, Reply::Completed { result } if result.version == Generation(2))).await;
     reported(
         b.call::<ops::RoleReplaceAuthority>(&role(f.space, 2, "send"))
             .await,
@@ -337,6 +342,52 @@ async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
     );
     a.close().await;
     b.close().await;
+    f.close().await;
+}
+
+/// Two andon commands reach the daemon together, before either has been applied at this endpoint
+/// (an operator's script, or two clients at once): each changes only the control it names, so
+/// neither overwrites the other, whichever the broker sequences first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn andon_controls_issued_together_both_take_effect() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let other = a.another_client();
+    let andon = |control| AndonRequest {
+        space: f.space,
+        scope: rtk_proto::AndonScope::Space,
+        control,
+        raised: true,
+    };
+    let (stop_request, pause_request) = (
+        andon(rtk_proto::AndonControl::StopExecution),
+        andon(rtk_proto::AndonControl::PauseDispatch),
+    );
+    let (stop, pause) = tokio::join!(a.call::<ops::Andon>(&stop_request), async {
+        other
+            .call::<ops::Andon>(&pause_request, std::time::Duration::from_secs(15))
+            .await
+            .unwrap()
+    });
+    reported(stop, Outcome::DurablyQueued);
+    reported(pause, Outcome::DurablyQueued);
+    let both = [(
+        rtk_sdk::AndonScope::Space,
+        rtk_sdk::Andon {
+            pause_dispatch: true,
+            stop_execution: true,
+        },
+    )];
+    until(async || {
+        for member in &f.members[..2] {
+            if member.endpoint().andons(f.space).await.unwrap() != both {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    a.close().await;
     f.close().await;
 }
 
@@ -906,6 +957,17 @@ async fn a_rejected_join_offer_notifies_the_requester() {
     drop(client);
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    // The approver marks the exchange failed once the broker has taken the decline for the
+    // requester, so the requester can see the result first: wait for the approver's own record.
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .join_progress(request)
+            .await
+            .unwrap()
+            .is_some_and(|progress| progress.status != rtk_sdk::JoinStatus::Pending)
+    })
+    .await;
     let progress = f.members[0]
         .endpoint()
         .join_progress(request)

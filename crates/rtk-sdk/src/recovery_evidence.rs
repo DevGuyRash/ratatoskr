@@ -162,7 +162,7 @@ impl Endpoint {
             let mut peer_generation = None;
             for peer in peers {
                 let p = &peer.statement;
-                let principal = crate::facts::principal_of(ctx.tx, p.observer)
+                let principal = crate::facts::principal_of(ctx.tx, p.observer)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let space = crate::space::load(ctx.tx, p.space)?;
                 if p.device != ctx.inner.device
@@ -181,13 +181,15 @@ impl Endpoint {
                 peer_generation = Some(peer_generation.unwrap_or(0).max(p.generation));
             }
             let identity = ctx.identity()?;
-            let active = crate::facts::device_key(
+            // A device the recorded chain does not certify is revoked. Facts that cannot be read
+            // are no such answer: they would send a restored endpoint to readmission.
+            let active = crate::receive::verdict(crate::facts::device_key(
                 ctx.tx,
                 ctx.now,
                 &ctx.inner.trust,
                 identity.credential.statement.principal_id,
                 ctx.inner.device,
-            )
+            ))?
             .is_ok();
             let mut decision = rtk_identity::SafeRejoinDecision::Normal;
             let epochs = if local.epochs.is_empty() {

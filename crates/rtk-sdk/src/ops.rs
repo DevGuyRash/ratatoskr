@@ -300,11 +300,13 @@ fn record_mention_result(
     if message.space != space || held.reference() != message || held.sender != me {
         return Ok(());
     }
-    let Some(plaintext) = receive::message_body(tx, message.space, message.seq)? else {
+    // A message burned, or never held with its content, has no mentions to report on; a body
+    // this endpoint lost is a fault of its storage, and the report comes again.
+    let Ok(body) = receive::verdict(receive::held_body(tx, &held))? else {
         return Ok(());
     };
     let mut mentioned = false;
-    for mention in &SealedBody::from_plaintext(&plaintext)?.mentions {
+    for mention in &body.mentions {
         mentioned |= crate::mention::members(tx, space, &mention.target)?.contains(&reporter);
     }
     if !mentioned {
@@ -378,10 +380,14 @@ fn register_state(log: &RegisterLog, name: &str) -> Register {
     register
 }
 
-// PRD §6.4/§10.1: refuse invalid controls per item, but retry local runtime failures.
-fn denial_or_retry(error: SdkError) -> Result<Option<Outcome>> {
+/// Why a control's effect is void: it does not verify, names what is not there, or is not its
+/// sender's to make. The message stays in the history without effect, and the outcome goes to the
+/// sender's own entry. A fault of this endpoint's own storage or runtime is no such reason: it
+/// says nothing about the control, so it comes back as the error, the delivery rolls back whole,
+/// and the item comes again.
+fn void(error: SdkError) -> Result<Outcome> {
     if receive::item_error(&error) {
-        Ok(Some(error.outcome()))
+        Ok(error.outcome())
     } else {
         Err(error)
     }
@@ -431,7 +437,7 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 ) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::space_management::LEAVE_CONTROL if !own && !history_only => {
@@ -440,7 +446,7 @@ pub(crate) fn apply_sequenced(
             crate::space_management::CONTROL if !history_only => {
                 if let Err(error) = crate::space_management::apply(ctx, record.space, sender, bytes)
                 {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::consent::PUBLISHED_CONTROL if !history_only => {
@@ -506,7 +512,7 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) =
                     crate::admission_key::apply(ctx, record.space, sender, name, bytes)
                 {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::reporting::CONTROL if !history_only => {
@@ -523,7 +529,7 @@ pub(crate) fn apply_sequenced(
             }
             crate::authority::CONTROL if !history_only => {
                 if let Err(error) = crate::authority::check_update(ctx, record, bytes) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
@@ -537,7 +543,7 @@ pub(crate) fn apply_sequenced(
                     message,
                     history_only,
                 ) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::governance::NARROWING_CONTROL if !history_only => {
@@ -548,20 +554,20 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 ) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::governance::ROLE_CONTROL if !history_only => {
                 if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
                 {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
                 if let Err(error) =
                     crate::governance::apply_grant_revocation(ctx, record, sender, bytes)
                 {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             space::ADMISSION_CONTROL if !history_only => {
@@ -572,7 +578,7 @@ pub(crate) fn apply_sequenced(
                     annotation.statement.seq,
                     bytes,
                 ) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             LOCATOR_KEY_CONTROL => {
@@ -591,14 +597,14 @@ pub(crate) fn apply_sequenced(
                     bytes,
                     annotation.statement.delivered_at,
                 ) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::safety::CONSTRAINT_CONTROL if !history_only => {
                 if let Err(error) =
                     crate::safety::receive_constraints(ctx, record.space, sender, bytes)
                 {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::coordination::CONTROL if !history_only => {
@@ -610,7 +616,7 @@ pub(crate) fn apply_sequenced(
                     bytes,
                     annotation.statement.delivered_at,
                 ) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::request_lifecycle::CONTROL if !history_only => {
@@ -622,11 +628,11 @@ pub(crate) fn apply_sequenced(
                     bytes,
                     annotation.statement.delivered_at,
                 ) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
-            crate::andon::ANDON_CONTROL if !history_only => {
-                crate::andon::apply(ctx.tx, record, sender, bytes)?;
+            crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL if !history_only => {
+                crate::andon::apply(ctx.tx, record, sender, name, bytes)?;
             }
             crate::approval::CEREMONY_CONTROL if !history_only => {
                 crate::approval::record_ceremony(
@@ -666,10 +672,9 @@ pub(crate) fn apply_sequenced(
             }
             crate::effect::RECONCILIATION_CONTROL if !history_only => {
                 // A resolution that does not verify is not one; the message stays history.
-                if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes)
-                    && let Some(outcome) = denial_or_retry(error)?
-                {
-                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a reconciliation");
+                if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes) {
+                    let outcome = void(error)?;
+                    tracing::info!(target: "rtk_sdk", outcome = %outcome, "ignored a reconciliation");
                 }
             }
             _ => {}
@@ -775,7 +780,7 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Interrupt(payload) if !history_only => {
             if let Err(error) = crate::safety::notify(ctx, message, sender, payload) {
-                return denial_or_retry(error);
+                return Ok(Some(void(error)?));
             }
         }
         Payload::Request(request) => {
@@ -784,9 +789,9 @@ pub(crate) fn apply_sequenced(
             {
                 // A request ID already held for another message is a conflicting identity:
                 // the first stands and this one is not executable.
-                let denial = denial_or_retry(error)?;
-                tracing::warn!(target: "rtk_sdk", outcome = ?denial, "refused a conflicting request identity");
-                return Ok(denial.filter(|_| own));
+                let outcome = void(error)?;
+                tracing::warn!(target: "rtk_sdk", outcome = %outcome, "refused a conflicting request identity");
+                return Ok(own.then_some(outcome));
             }
             let held_request =
                 crate::request::require(ctx.tx, record.space, header.statement.request_id)?;
@@ -1045,7 +1050,7 @@ fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
         let Some(plaintext) = receive::message_body(tx, target.space, target.seq)? else {
             return Ok(None);
         };
-        current = SealedBody::from_plaintext(&plaintext)?.reply_to;
+        current = crate::store::stored_body(&plaintext)?.reply_to;
     }
     Ok(Some(depth))
 }
@@ -1201,9 +1206,7 @@ impl Endpoint {
             compose.reply_to = Some(target);
             compose.reply_depth = u32::try_from(depth).unwrap_or(u32::MAX);
             if let Some(excerpt) = excerpt {
-                let body = receive::message_body(ctx.tx, target.space, target.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let body = SealedBody::from_plaintext(&body)?;
+                let body = receive::held_body(ctx.tx, &held)?;
                 let excerpt = match &body.payload {
                     // A secret envelope is never quoted: only its handle.
                     Payload::Secret(secret) => Excerpt::SecretHandle(secret.handle.id()),
@@ -1234,11 +1237,9 @@ impl Endpoint {
             .run(move |ctx| {
                 let held = receive::message(ctx.tx, target.space, target.seq)?
                     .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
-                let plaintext = receive::message_body(ctx.tx, target.space, target.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
                 // The chain's depth at the target: its claimed depth, and where every ancestor
                 // is held the derived one (the chain of held messages less the root).
-                let claimed = u64::from(SealedBody::from_plaintext(&plaintext)?.reply_depth);
+                let claimed = u64::from(receive::held_body(ctx.tx, &held)?.reply_depth);
                 let derived = derived_depth(ctx.tx, target)?;
                 rtk_wake::check_auto_reply_depth(
                     claimed,
@@ -1447,10 +1448,10 @@ impl Endpoint {
                 ctx.tx.scan(kind::SUBSCRIPTION_OFFER, space.as_bytes())?;
             let mut open = Vec::new();
             for (key, (offerer, _)) in offers {
-                let thread: [u8; 16] = key
-                    .get(16..32)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or(SdkError::Invalid("subscription offer key"))?;
+                let thread: [u8; 16] = crate::store::exact(
+                    key.get(16..32).unwrap_or_default(),
+                    "subscription offer key",
+                )?;
                 open.push((ThreadId::from_bytes(thread), offerer));
             }
             Ok(open)
@@ -1466,15 +1467,13 @@ impl Endpoint {
     ) -> Result<Vec<(PrincipalId, MentionResult)>> {
         self.run_changed(move |ctx| {
             let me = ctx.principal()?;
-            receive::message(ctx.tx, message.space, message.seq)?
+            let held = receive::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.sender == me)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
                 return Ok(Err(outcome));
             }
-            let body = receive::message_body(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            let body = SealedBody::from_plaintext(&body)?;
+            let body = receive::held_body(ctx.tx, &held)?;
             let mut results = Vec::new();
             for mention in &body.mentions {
                 for target in crate::mention::members(ctx.tx, message.space, &mention.target)? {
@@ -1610,7 +1609,8 @@ impl Endpoint {
             let Some(id) = outbox::replay_idempotent(ctx, space, key, intent)? else {
                 return Ok(None);
             };
-            let entry = outbox::load(ctx.tx, id)?.ok_or(SdkError::Invalid("submission outbox"))?;
+            let entry = outbox::load(ctx.tx, id)?
+                .ok_or_else(|| crate::store::missing("submitted outbox entry"))?;
             Ok(Some((id, entry.meta.request_id)))
         })
         .await
@@ -1813,11 +1813,10 @@ impl Endpoint {
                     if name != register {
                         continue;
                     }
-                    let seq = Seq(u64::from_be_bytes(
-                        key.get(16..24)
-                            .and_then(|bytes| bytes.try_into().ok())
-                            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                    ));
+                    let seq = Seq(u64::from_be_bytes(crate::store::exact(
+                        key.get(16..24).unwrap_or_default(),
+                        "register index key",
+                    )?));
                     if let Some(held) = receive::message(ctx.tx, space, seq)? {
                         refs.push(held.reference());
                         if refs.len() == limit {
@@ -1859,8 +1858,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
                 return Ok(Err(outcome));
             }
-            let args = crate::request::args(ctx.tx, space, request)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            let args = crate::request::args(ctx.tx, space, request)?;
             Ok(Ok(ApprovalRequest {
                 space,
                 thread: held.header.statement.thread,
@@ -2293,9 +2291,7 @@ impl Endpoint {
                         {
                             return Err(SdkError::Outcome(outcome));
                         }
-                        let plaintext = receive::message_body(ctx.tx, target.space, target.seq)?
-                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                        let body = SealedBody::from_plaintext(&plaintext)?;
+                        let body = receive::held_body(ctx.tx, &held)?;
                         if !matches!(
                             body.payload,
                             Payload::Control(ControlPayload::Domain { ref name, .. })
@@ -2576,10 +2572,7 @@ impl Endpoint {
                 }
                 record.fired_at = Some(ctx.now);
                 ctx.tx.put(kind::REMINDER, &key, &record)?;
-                let id: [u8; 16] = key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Invalid("reminder id"))?;
+                let id: [u8; 16] = crate::store::exact(&key, "reminder key")?;
                 due.push(Reminder {
                     id: ReminderId(id),
                     at: record.at,
@@ -2706,10 +2699,7 @@ pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Res
         return Ok(());
     };
     let record = space::load(ctx.tx, space)?;
-    let key: [u8; 32] = key
-        .as_slice()
-        .try_into()
-        .map_err(|_| SdkError::Invalid("locator key"))?;
+    let key: [u8; 32] = crate::store::exact(&key, "locator key")?;
     let body = Zeroizing::new(rtk_codec::to_vec(&(id, key))?);
     outbox::queue(
         ctx,
@@ -2766,10 +2756,7 @@ fn seal_locator(
 fn seal_locator_artifact(ctx: &mut Ctx<'_>, target: LocatorTarget) -> Result<Locator> {
     let (id, key) = current_locator_key(ctx.tx, target.space)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let key: [u8; 32] = key
-        .as_slice()
-        .try_into()
-        .map_err(|_| SdkError::Invalid("locator key"))?;
+    let key: [u8; 32] = crate::store::exact(&key, "locator key")?;
     let nonce = AeadNonce::random(&mut *ctx.rng);
     let sealed = AeadKey::from_bytes(Zeroizing::new(key)).seal(
         &nonce,
@@ -2917,9 +2904,7 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     }
     if target.kind == LocatorKind::Thread {
         // A thread's locator names its announcement.
-        let body = receive::message_body(ctx.tx, target.space, target.seq)?
-            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-        let thread = match SealedBody::from_plaintext(&body)?.payload {
+        let thread = match receive::held_body(ctx.tx, &held)?.payload {
             Payload::Control(ControlPayload::Domain { name, body })
                 if name == space::THREAD_CONTROL || name == space::RETAINED_THREAD_CONTROL =>
             {
@@ -2974,9 +2959,7 @@ fn latest_version(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Option
 pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState> {
     let held = receive::message(ctx.tx, reply.space, reply.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let plaintext = receive::message_body(ctx.tx, reply.space, reply.seq)?
-        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    let body = SealedBody::from_plaintext(&plaintext)?;
+    let body = receive::held_body(ctx.tx, &held)?;
     let target = body.reply_to.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     if target.space != reply.space {
         return Ok(ReplyState::TargetMismatch);
@@ -3014,7 +2997,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
     }
     let target_body = match &target_held {
         Some(_) => receive::message_body(ctx.tx, target.space, target.seq)?
-            .map(|p| SealedBody::from_plaintext(&p))
+            .map(|p| crate::store::stored_body(&p))
             .transpose()?,
         None => None,
     };

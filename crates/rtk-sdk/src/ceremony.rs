@@ -452,6 +452,9 @@ pub(crate) fn pending(tx: &Tx<'_>, id: ProposalId) -> Result<Option<Proposal>> {
     if let Some(bytes) = tx.get_secret(kind::PROPOSAL, id.as_bytes())? {
         proposal.decision = bytes.to_vec();
     }
+    // This endpoint encoded the pending decision itself. Its parser's input verdict belongs
+    // to a presented proposal; a kept decision that no longer decodes or binds is local damage.
+    decision(&proposal).map_err(|_| crate::store::corrupt("ceremony proposal"))?;
     Ok(Some(proposal))
 }
 
@@ -684,7 +687,7 @@ pub(crate) fn compact_approval(proposal: &Proposal) -> Result<Proposal> {
     Ok(result)
 }
 pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Proposal> {
-    let mut typed: TypedDecision = rtk_codec::from_slice(&proposal.decision)?;
+    let mut typed: TypedDecision = crate::store::stored("ceremony decision", &proposal.decision)?;
     let TypedDecision::HumanApproval(value) = &mut typed else {
         return Err(Outcome::Malformed.into());
     };
@@ -700,7 +703,7 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
-    let posture = crate::posture::current(ctx.tx, device, ctx.now)?
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
         .filter(|p| p.principal == principal)
         .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
     if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {

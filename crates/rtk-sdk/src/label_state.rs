@@ -315,7 +315,7 @@ pub(crate) fn inputs(
     let mut roster = Vec::new();
     let planned = !ctx.tx.exists(crate::store::kind::SPACE, space.as_bytes())?;
     for certificate in certificates {
-        let class = crate::posture::current(ctx.tx, certificate.device, ctx.now)?
+        let class = crate::posture::current(ctx.tx, &ctx.inner.trust, certificate.device, ctx.now)?
             .map(|p| p.declaration.custodian);
         let admission = match ctx
             .tx
@@ -512,7 +512,7 @@ pub(crate) fn accept_snapshot(
         return Err(Outcome::Fenced.into());
     }
     for (seq, d) in &snapshot.declarations {
-        if crate::facts::principal_of(ctx.tx, d.statement.device) != Some(d.statement.member) {
+        if crate::facts::principal_of(ctx.tx, d.statement.device)? != Some(d.statement.member) {
             return Err(Outcome::PolicyDenied.into());
         }
         let key = crate::evidence::historical_key(ctx, d.statement.device)?;

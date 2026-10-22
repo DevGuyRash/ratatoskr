@@ -17,22 +17,68 @@ use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
 use std::{path::Path, sync::Arc, time::Duration};
 
 pub const WAIT: Duration = Duration::from_secs(30);
-pub fn keys(path: &Path) -> Arc<FileKeyStore> {
+/// How long a reopen waits for whoever held the key store before to let go of it. The store is
+/// exclusive and never bypassed, and its lock can outlive its holder for a moment: a program that
+/// another thread of this process starts meanwhile holds the lock file open until it execs. The
+/// wait counts from when the store is first found held, and does not include the time an open
+/// itself takes. That is the disk's: opening a store or a runtime syncs files, and on a disk that
+/// other jobs write to one open took 25 seconds with the store free the whole time. That is no
+/// wait for a holder, and an open that is slow is no reason to fail.
+#[derive(Default)]
+struct Released(Option<std::time::Instant>);
+impl Released {
+    /// Try again in a moment, unless the store has been found held for longer than [`WAIT`].
+    async fn retry(&mut self, what: &str) {
+        let since = *self.0.get_or_insert_with(std::time::Instant::now);
+        assert!(since.elapsed() < WAIT, "{what} for {WAIT:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+/// The key store in `path`, opened or created once whoever held it before has let go of it.
+pub async fn keys(path: &Path) -> Arc<FileKeyStore> {
     let dir = path.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
     let machine = MachineId::detect().unwrap();
     let key = MachineKey::load_or_create(&dir.join("machine.key")).unwrap();
-    Arc::new(if dir.join("keys.rce").exists() {
-        FileKeyStore::open(&dir.join("keys.rce"), Unlock::MachineKey(&key), &machine).unwrap()
-    } else {
-        FileKeyStore::create(
-            &dir.join("keys.rce"),
-            Unlock::MachineKey(&key),
-            Default::default(),
-            &machine,
-        )
-        .unwrap()
-    })
+    let mut held = Released::default();
+    loop {
+        let opened = if dir.join("keys.rce").exists() {
+            FileKeyStore::open(&dir.join("keys.rce"), Unlock::MachineKey(&key), &machine)
+        } else {
+            FileKeyStore::create(
+                &dir.join("keys.rce"),
+                Unlock::MachineKey(&key),
+                Default::default(),
+                &machine,
+            )
+        };
+        match opened {
+            Ok(store) => break Arc::new(store),
+            Err(rtk_crypto::KeyStoreError::InUse) => {
+                held.retry("the endpoint keystore is still held").await;
+            }
+            Err(error) => panic!("endpoint keystore: {error}"),
+        }
+    }
+}
+/// The runtime in `dir`, opened once whoever held its key store before has let go of it. An
+/// assembly that fails (the key store being what it fails on) is tried again; the lock is never
+/// bypassed, and any other failure fails the test.
+pub async fn open_runtime(dir: &Path) -> EndpointRuntime {
+    let mut held = Released::default();
+    loop {
+        match EndpointRuntime::open(dir).await {
+            Ok(runtime) => break runtime,
+            Err(rtkd_core::Error::Refused {
+                outcome: rtk_types::Outcome::Failed,
+                context: "endpoint assembly",
+            }) => {
+                held.retry("the endpoint is still refused its key store")
+                    .await
+            }
+            Err(error) => panic!("open the endpoint: {error}"),
+        }
+    }
 }
 pub async fn until(mut check: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(WAIT, async {
@@ -61,7 +107,7 @@ impl Fixture {
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
         drop(a);
-        let shared = keys(dirs[0].path());
+        let shared = keys(dirs[0].path()).await;
         let root = shared.signing_key("daemon-org-root").unwrap().unwrap();
         let working = shared
             .signing_key("daemon-working-controller")
@@ -90,11 +136,9 @@ impl Fixture {
             anchor: anchor.clone(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
         };
-        let mut members = vec![Arc::new(
-            EndpointRuntime::open(dirs[0].path()).await.unwrap(),
-        )];
+        let mut members = vec![Arc::new(open_runtime(dirs[0].path()).await)];
         for dir in &dirs[1..] {
-            let store = keys(dir.path());
+            let store = keys(dir.path()).await;
             for (name, key) in &shared_keys {
                 store.put_signing_key(name, key).unwrap();
             }
@@ -105,12 +149,11 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
-            let member = EndpointRuntime::open(dir.path()).await.unwrap();
-            drop(member);
-            let store = keys(dir.path());
+            drop(open_runtime(dir.path()).await);
+            let store = keys(dir.path()).await;
             devices.push(store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap());
             drop(store);
-            members.push(Arc::new(EndpointRuntime::open(dir.path()).await.unwrap()));
+            members.push(Arc::new(open_runtime(dir.path()).await));
         }
         let seed = zeroize::Zeroizing::new(std::fs::read(directory.join("broker.seed")).unwrap());
         let mut signing_seed = zeroize::Zeroizing::new([0; 32]);

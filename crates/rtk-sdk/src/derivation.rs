@@ -249,10 +249,20 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
                 return Ok(Err(outcome));
             }
-            Ok(Ok(ctx
+            let manifest: Signed<ProjectionManifest> = ctx
                 .tx
                 .get(MANIFEST, &seq_key(message.space, message.seq))?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?))
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            manifest
+                .verify(
+                    &crate::receive::verdict(crate::evidence::historical_key(
+                        ctx,
+                        manifest.statement.projector,
+                    ))?
+                    .map_err(|_| crate::store::corrupt("projection manifest signer"))?,
+                )
+                .map_err(|_| crate::store::corrupt("projection manifest"))?;
+            Ok(Ok(manifest))
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -587,15 +597,14 @@ fn prepare(
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let bytes = crate::receive::message_body(ctx.tx, source, reference.seq)?
-            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+        let bytes = crate::receive::held_plaintext(ctx.tx, &held)?;
         total = total
             .checked_add(bytes.len())
             .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
         if total > 4 * 1024 * 1024 {
             return Err(Outcome::Overloaded.into());
         }
-        let body = SealedBody::from_plaintext(&bytes)?;
+        let body = crate::store::stored_body(&bytes)?;
         if matches!(body.payload, Payload::Secret(_)) {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -714,6 +723,16 @@ impl ExternalSystem for ExportSystem {
                 if let Some(id) = ctx.tx.get::<OutboxId>(EXPORTED, &permit.ext_key.0)? {
                     return Ok(id);
                 }
+                // The selection was checked against the records this endpoint holds when the
+                // system was made: a record that is gone now is a fault of its storage.
+                for source in &plan.sources {
+                    crate::receive::held(ctx.tx, *source)?;
+                }
+                ctx.tx.require::<crate::space::SpaceRecord>(
+                    crate::store::kind::SPACE,
+                    plan.destination.as_bytes(),
+                    "destination space record",
+                )?;
                 let (payloads, mut manifest) = prepare(ctx, &plan, !attachments.is_empty(), false)?;
                 if manifest.host_operated != host_operated {
                     return Err(Outcome::PolicyInputStale.into());
@@ -1097,9 +1116,9 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, reference)? {
                 return Ok(Err(outcome));
             }
-            let bytes = crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            let body = SealedBody::from_plaintext(&bytes)?;
+            let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = crate::receive::held_body(ctx.tx, &held)?;
             let Payload::External(value) = body.payload else {
                 return Ok(Err(Outcome::NotFound));
             };

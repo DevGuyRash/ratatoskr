@@ -1,6 +1,8 @@
 //! Ordered broker notices, authorized burns and admission payloads (PRD §5, §8.5–§8.6, §13.9).
 
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 
 use common::{Member, WAIT, eventually};
 use rtk_broker::wire::{AuthorityAck, BurnSubmit, Notice, NoticeDeliver};
@@ -204,6 +206,65 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
     assert_eq!(
         member.endpoint.space_info(space).await.unwrap().cursor,
         Seq(2)
+    );
+    let request = RequestId::from_bytes([169; 16]);
+    let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+    let expected = member
+        .endpoint
+        .request_budget_settlement(space, request)
+        .await
+        .unwrap();
+    assert_eq!(
+        expected,
+        Some((
+            "generation-fence".into(),
+            rtk_broker::budget::Settlement::Usage { actual: 0 }
+        ))
+    );
+    // P8: failed signatures, broken signed bindings and a record under the wrong request key
+    // are faults of this endpoint's own storage.
+    for mutation in 0..3 {
+        let damage = damage::DamagedBody::record_changed(
+            &member,
+            "budget-settlement",
+            key.clone(),
+            |bytes| {
+                let mut notice: NoticeDeliver = rtk_codec::from_slice(bytes).unwrap();
+                if mutation == 1 {
+                    notice.annotation.statement.epoch += 1;
+                } else if let Notice::BudgetSettled {
+                    request, ledger, ..
+                } = &mut notice.notice
+                {
+                    if mutation == 0 {
+                        ledger.push('!');
+                    } else {
+                        *request = RequestId::from_bytes([168; 16]);
+                        notice.annotation.statement.header_digest = notice.notice.digest().unwrap();
+                        notice.annotation =
+                            Signed::sign(notice.annotation.statement, &pki.broker).unwrap();
+                    }
+                } else {
+                    panic!("stored budget notice");
+                }
+                *bytes = rtk_codec::to_vec(&notice).unwrap();
+            },
+        );
+        let error = member
+            .endpoint
+            .request_budget_settlement(space, request)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+        damage.lift();
+    }
+    assert_eq!(
+        member
+            .endpoint
+            .request_budget_settlement(space, request)
+            .await
+            .unwrap(),
+        expected
     );
 }
 

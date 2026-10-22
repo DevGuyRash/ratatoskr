@@ -266,11 +266,8 @@ impl Endpoint {
                 crate::space::ISSUER_INFO,
                 space.as_bytes(),
             )?;
-            let seed = zeroize::Zeroizing::<[u8; 32]>::new(
-                seed.as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Invalid("issuer seed"))?,
-            );
+            let seed =
+                zeroize::Zeroizing::<[u8; 32]>::new(crate::store::exact(&seed, "issuer seed")?);
             let issuer_key = rtk_policy::CapabilityIssuer::from_bytes(&seed);
             let mut claims = rtk_policy::CapabilityClaims::new(
                 format!("space:{}", space.to_bare_string()),
@@ -439,15 +436,11 @@ impl Endpoint {
                 .tx
                 .scan::<PendingChange>(kind::CONTROLLER_PENDING, &[])?
             {
-                let digest: [u8; 32] = key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Invalid("controller digest"))?;
-                pending.push(rtk_types::ProposalId::from_bytes(
-                    digest[..16]
-                        .try_into()
-                        .map_err(|_| SdkError::Invalid("controller proposal"))?,
-                ));
+                let digest: [u8; 32] = crate::store::exact(&key, "pending controller change key")?;
+                pending.push(rtk_types::ProposalId::from_bytes(crate::store::exact(
+                    &digest[..16],
+                    "pending controller change key",
+                )?));
             }
             pending.sort_unstable();
             Ok(pending)
@@ -941,6 +934,15 @@ pub(crate) fn apply_narrowing(
         .tx
         .get::<rtk_proto::Signed<ConsentManifest>>(NARROWING_PROJECTION, &key)?
     {
+        let facts = crate::facts::load(ctx.tx, sender)?
+            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+        if !facts.chain.iter().any(|entry| {
+            prior
+                .verify(&entry.certificate.statement.device_key)
+                .is_ok()
+        }) {
+            return Err(crate::store::corrupt("derivative narrowing"));
+        }
         if prior == projection {
             return Ok(());
         }
@@ -959,10 +961,22 @@ impl Endpoint {
     ) -> Result<Option<rtk_proto::Signed<ConsentManifest>>> {
         self.run(move |ctx| {
             crate::space::load(ctx.tx, space)?;
-            ctx.tx.get(
+            let projection: Option<rtk_proto::Signed<ConsentManifest>> = ctx.tx.get(
                 NARROWING_PROJECTION,
                 &rtk_codec::to_vec(&(space, principal))?,
-            )
+            )?;
+            if let Some(projection) = &projection {
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+                if !facts.chain.iter().any(|entry| {
+                    projection
+                        .verify(&entry.certificate.statement.device_key)
+                        .is_ok()
+                }) {
+                    return Err(crate::store::corrupt("derivative narrowing"));
+                }
+            }
+            Ok(projection)
         })
         .await
     }
@@ -977,6 +991,15 @@ pub(crate) fn derivative_narrowing_gate(
         NARROWING_PROJECTION,
         &rtk_codec::to_vec(&(record.space, author))?,
     )? {
+        let facts = crate::facts::load(ctx.tx, author)?
+            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+        if !facts.chain.iter().any(|entry| {
+            projection
+                .verify(&entry.certificate.statement.device_key)
+                .is_ok()
+        }) {
+            return Err(crate::store::corrupt("derivative narrowing"));
+        }
         let world = crate::consent::world(ctx, record, ctx.principal()?, Some(thread))?;
         // With no matching restriction this projection adds nothing to the derivative decision.
         let decision = rtk_policy::evaluate_private_consent(

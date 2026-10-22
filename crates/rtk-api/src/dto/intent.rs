@@ -454,6 +454,16 @@ impl From<ControllerKeyId> for rtk_proto::ControllerKeyId {
     }
 }
 
+/// Lowercase hexadecimal text for the 16-byte ID of an entry in the endpoint's outbox, which is
+/// also the idempotency key its send carries on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct OutboxId(
+    #[serde(with = "hex16")]
+    #[schemars(schema_with = "hex16::schema")]
+    pub [u8; 16],
+);
+
 /// Lowercase hexadecimal text for the protocol's 16-byte LedgerId.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]

@@ -218,8 +218,8 @@ pub(crate) fn apply(
             let authority = if resume {
                 crate::dispatch::revalidate_execution(ctx, &record, held.message())
             } else {
-                crate::dispatch::revalidate(ctx, &record, held.message())
-            }
+                crate::dispatch::revalidated(ctx, &record, held.message())
+            }?
             .map(|_| ());
             crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
             let claim = claimed(ctx, space, request, device, generation, at)?;

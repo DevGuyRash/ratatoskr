@@ -118,9 +118,7 @@ fn attachment(
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    let bytes = crate::receive::message_body(ctx.tx, message.space, message.seq)?
-        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-    let mut body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+    let mut body = crate::receive::held_body(ctx.tx, &held)?;
     if index >= body.attachments.len() {
         return Err(Outcome::NotFound.into());
     }
@@ -240,8 +238,11 @@ impl Endpoint {
             }
             if hash.finish() != selected.sealed.ciphertext_hash {
                 let prefix = key.clone();
-                self.run(move |ctx| ctx.tx.delete_prefix(CACHE, &prefix))
-                    .await?;
+                self.run(move |ctx| {
+                    ctx.tx.delete_prefix(CACHE, &prefix)?;
+                    ctx.tx.delete(VERIFIED, &prefix)
+                })
+                .await?;
                 return Err(Outcome::DecryptFailed.into());
             }
             let marker = key.clone();
@@ -263,12 +264,10 @@ impl Endpoint {
             let index = u32::try_from(chunk).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
             let mut chunk_key = key.clone();
             chunk_key.extend_from_slice(&index.to_be_bytes());
+            // The whole ciphertext was verified and cached, and the cache is cleared with its
+            // marker: a chunk that is missing is a fault of this endpoint's storage.
             let bytes: Vec<u8> = self
-                .run(move |ctx| {
-                    ctx.tx
-                        .get(CACHE, &chunk_key)?
-                        .ok_or(SdkError::Outcome(Outcome::NotFound))
-                })
+                .run(move |ctx| ctx.tx.require(CACHE, &chunk_key, "attachment chunk"))
                 .await?;
             let secret =
                 rtk_crypto::AttachmentKey::from_bytes(*selected.sealed.key.expose_secret());

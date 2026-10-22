@@ -95,25 +95,13 @@ pub async fn dispatch(
                     return governance_refused(operation, Outcome::TargetUnavailable);
                 }
             };
-            // The two controls are independent. Read the current record and change only the
-            // addressed bit so releasing dispatch does not release an execution stop (or vice
-            // versa).
-            let mut andon = endpoint
-                .endpoint()
-                .andons(input.space)
-                .await
-                .map_err(domain)?
-                .into_iter()
-                .find(|(held, _)| *held == scope)
-                .map(|(_, value)| value)
-                .unwrap_or_default();
-            match input.control {
-                rtk_proto::AndonControl::PauseDispatch => andon.pause_dispatch = input.raised,
-                rtk_proto::AndonControl::StopExecution => andon.stop_execution = input.raised,
-            }
+            // The two controls are independent: the message names only the addressed control,
+            // and every member merges it into what it holds in sequence order. Computing the
+            // new record here from what this endpoint has applied so far would let a control
+            // issued before the previous one is applied overwrite it at every member.
             endpoint
                 .endpoint()
-                .andon(input.space, scope, andon)
+                .andon(input.space, scope, input.control, input.raised)
                 .await
                 .map_err(domain)?;
             context

@@ -817,10 +817,8 @@ async fn pause_dispatch_allows_running_tools_and_blocks_new_claims_while_stop_bl
         .andon(
             space,
             rtk_sdk::AndonScope::Space,
-            rtk_sdk::Andon {
-                pause_dispatch: true,
-                stop_execution: false,
-            },
+            rtk_proto::AndonControl::PauseDispatch,
+            true,
         )
         .await
         .unwrap();
@@ -853,10 +851,8 @@ async fn pause_dispatch_allows_running_tools_and_blocks_new_claims_while_stop_bl
         .andon(
             space,
             rtk_sdk::AndonScope::Space,
-            rtk_sdk::Andon {
-                pause_dispatch: true,
-                stop_execution: true,
-            },
+            rtk_proto::AndonControl::StopExecution,
+            true,
         )
         .await
         .unwrap();

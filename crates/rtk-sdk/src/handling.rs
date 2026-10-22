@@ -206,7 +206,7 @@ fn classification(
 }
 fn checks(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<DeliveryChecks> {
     let record = crate::space::load(ctx.tx, held.space)?;
-    let authority = crate::dispatch::revalidate(ctx, &record, held.message()).map(|_| ());
+    let authority = crate::dispatch::revalidated(ctx, &record, held.message())?.map(|_| ());
     let burn =
         crate::dispatch::retention_gate(ctx, held.message())?.map_err(|outcome| match outcome {
             Outcome::TargetBurned => Outcome::BurnedBeforeDelivery,

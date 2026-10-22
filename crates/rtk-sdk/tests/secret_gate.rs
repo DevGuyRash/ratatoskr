@@ -7,7 +7,7 @@ mod common;
 use common::{Member, WAIT};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
-use rtk_sdk::{Andon, AndonScope, BrokerClient, SpaceKind};
+use rtk_sdk::{AndonScope, BrokerClient, SpaceKind};
 use rtk_types::{HasOutcome, Outcome};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -62,10 +62,8 @@ async fn gate_facts_are_reported_as_found() {
         .andon(
             space,
             AndonScope::Space,
-            Andon {
-                pause_dispatch: true,
-                stop_execution: false,
-            },
+            rtk_proto::AndonControl::PauseDispatch,
+            true,
         )
         .await
         .unwrap();

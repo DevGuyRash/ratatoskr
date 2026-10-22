@@ -25,7 +25,7 @@ impl Endpoint {
             let mut trace = Trace::default();
             let item = match target {
                 Target::Device(device) => {
-                    let principal = crate::facts::principal_of(ctx.tx, device)
+                    let principal = crate::facts::principal_of(ctx.tx, device)?
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let facts = crate::facts::load(ctx.tx, principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -63,7 +63,12 @@ impl Endpoint {
                         .get(kind::CONTROLLER, b"current")?
                         .or(ctx.identity()?.credential.statement.controller_set)
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                    let posture = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?;
+                    let posture = crate::posture::current(
+                        ctx.tx,
+                        &ctx.inner.trust,
+                        ctx.inner.device,
+                        ctx.now,
+                    )?;
                     let keys = set
                         .keys()
                         .iter()
@@ -101,9 +106,7 @@ impl Endpoint {
                             statement.statement.body
                         {
                             report.vetoes.push(rtk_types::ProposalId::from_bytes(
-                                change[..16]
-                                    .try_into()
-                                    .map_err(|_| SdkError::Invalid("controller proposal"))?,
+                                crate::store::exact(&change[..16], "controller veto")?,
                             ));
                         }
                     }
@@ -172,6 +175,15 @@ impl Endpoint {
                             &[],
                         )?
                     {
+                        intent
+                            .verify(
+                                &crate::receive::verdict(crate::evidence::historical_key(
+                                    ctx,
+                                    intent.statement.actor,
+                                ))?
+                                .map_err(|_| crate::store::corrupt("disclosure signer"))?,
+                            )
+                            .map_err(|_| crate::store::corrupt("disclosure intent"))?;
                         if intent.statement.ledger_id != id {
                             continue;
                         }
@@ -189,6 +201,19 @@ impl Endpoint {
                                     intent.statement.attempt_id,
                                 ),
                             )?;
+                        if let Some(outcome) = &outcome {
+                            outcome
+                                .verify(
+                                    &crate::evidence::historical_key(
+                                        ctx,
+                                        outcome.statement.executor,
+                                    )
+                                    .map_err(|_| {
+                                        crate::store::corrupt("disclosure outcome signer")
+                                    })?,
+                                )
+                                .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
+                        }
                         let state = match outcome.as_ref().map(|record| record.statement.status) {
                             Some(rtk_proto::OutcomeStatus::Done) => {
                                 rtk_proto::DisclosureState::Acknowledged
@@ -235,6 +260,11 @@ impl Endpoint {
                 "burn-tombstone",
                 &crate::store::seq_key(reference.space, reference.seq),
             )?;
+            if let Some(tombstone) = &tombstone {
+                tombstone
+                    .verify(&ctx.inner.trust.broker)
+                    .map_err(|_| crate::store::corrupt("burn tombstone"))?;
+            }
             Ok(tombstone
                 .filter(|tombstone| {
                     tombstone
@@ -268,7 +298,9 @@ impl Endpoint {
                 .tx
                 .get("budget-reservation", &crate::request::key(space, request))?;
             if let Some(budget) = &budget {
-                budget.verify(&ctx.inner.trust.broker)?;
+                budget
+                    .verify(&ctx.inner.trust.broker)
+                    .map_err(|_| crate::store::corrupt("budget reservation"))?;
             }
             Ok((
                 (descriptor.effect_class == rtk_types::EffectClass::E3)
@@ -541,18 +573,17 @@ impl Endpoint {
                     {
                         continue;
                     }
-                    let Some(body) = crate::receive::message_body(
-                        ctx.tx,
-                        record.space,
-                        held.annotation.statement.seq,
-                    )?
+                    // A control whose content was burned is not observed; one this endpoint lost is
+                    // a fault of its storage, which the observation does not hide.
+                    let Ok(body) =
+                        crate::receive::verdict(crate::receive::held_body(ctx.tx, &held))?
                     else {
                         continue;
                     };
                     if let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                         name: observed,
                         body,
-                    }) = rtk_proto::SealedBody::from_plaintext(&body)?.payload
+                    }) = body.payload
                         && observed == name
                     {
                         result.push((
@@ -587,15 +618,15 @@ impl Endpoint {
             let Some(notice) = notice else {
                 return Ok(None);
             };
-            let annotation = notice.annotation.verify(&ctx.inner.trust.broker)?;
+            let damaged = || crate::store::corrupt("budget settlement notice");
+            let annotation = notice
+                .annotation
+                .verify(&ctx.inner.trust.broker)
+                .map_err(|_| damaged())?;
             if annotation.space != space
-                || annotation.header_digest
-                    != notice
-                        .notice
-                        .digest()
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
+                || annotation.header_digest != notice.notice.digest().map_err(|_| damaged())?
             {
-                return Err(Outcome::SignatureInvalid.into());
+                return Err(crate::store::corrupt("budget settlement notice"));
             }
             match notice.notice {
                 rtk_broker::wire::Notice::BudgetSettled {
@@ -603,7 +634,7 @@ impl Endpoint {
                     ledger,
                     settlement,
                 } if held == request => Ok(Some((ledger, settlement))),
-                _ => Err(Outcome::TargetMismatch.into()),
+                _ => Err(crate::store::corrupt("budget settlement notice")),
             }
         })
         .await

@@ -74,9 +74,9 @@ pub(crate) fn check_readmission(
 ) -> Result<ReadmissionConsent> {
     let value: ReadmissionConsent = rtk_codec::from_slice(bytes)?;
     let principal =
-        facts::principal_of(ctx.tx, sender).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let target =
-        facts::principal_of(ctx.tx, value.target).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        facts::principal_of(ctx.tx, sender)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let target = facts::principal_of(ctx.tx, value.target)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     value.consent.verify(&facts::device_key(
         ctx.tx,
         ctx.now,
@@ -150,9 +150,7 @@ pub(crate) fn startup(
     trust: &TrustAnchors,
     now: Timestamp,
 ) -> Result<StartupState> {
-    let mut local: LocalDevice = tx
-        .get(kind::SINGLETON, LOCAL)?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let mut local: LocalDevice = tx.require(kind::SINGLETON, LOCAL, "device record")?;
     let Some(identity) = tx.get::<Identity>(kind::SINGLETON, IDENTITY)? else {
         return Ok(StartupState::NotEnrolled);
     };
@@ -225,10 +223,7 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
         return Ok(());
     }
     discard_restored_state(ctx.tx)?;
-    let mut local: LocalDevice = ctx
-        .tx
-        .get(kind::SINGLETON, LOCAL)?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let mut local: LocalDevice = ctx.tx.require(kind::SINGLETON, LOCAL, "device record")?;
     local.generation = local
         .generation
         .max(ctx.inner.keystore.state_counter())

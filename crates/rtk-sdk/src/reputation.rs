@@ -109,7 +109,7 @@ impl Endpoint {
                 .map(|(_, signal)| signal)
                 .find(|signal| signal.evidence == evidence)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let observer = crate::facts::principal_of(ctx.tx, signal.observer)
+            let observer = crate::facts::principal_of(ctx.tx, signal.observer)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let held = crate::receive::message(ctx.tx, evidence.space, evidence.seq)?
                 .filter(|held| held.reference() == evidence && held.sender == me)
@@ -181,7 +181,7 @@ impl Endpoint {
     ) -> Result<ReputationView> {
         self.run_changed(move |ctx| {
             let signal = &signed.statement;
-            let observer = crate::facts::principal_of(ctx.tx, signal.observer)
+            let observer = crate::facts::principal_of(ctx.tx, signal.observer)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             signed.verify(&crate::facts::device_key(
                 ctx.tx,

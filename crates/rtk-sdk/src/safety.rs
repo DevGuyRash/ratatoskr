@@ -604,7 +604,7 @@ pub(crate) fn notify(
     if !targets.contains(&me) {
         return Ok(());
     }
-    let tier = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?
+    let tier = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
         .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
     let consent =
         crate::consent::decide(ctx, rtk_proto::ConsentAction::Wake, &record, sender, None)?

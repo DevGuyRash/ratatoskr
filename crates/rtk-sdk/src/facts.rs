@@ -526,8 +526,11 @@ pub(crate) fn check_certificate(
     trust: &TrustAnchors,
     cert: &DeviceCertificate,
 ) -> std::result::Result<(), rtk_mls::Error> {
-    let Ok(Some(facts)) = load(tx, cert.principal) else {
-        return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
+    let facts = match load(tx, cert.principal) {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale)),
+        // Facts that cannot be read are this endpoint's fault, not input that is stale.
+        Err(_) => return Err(rtk_mls::Error::Storage(rtk_mls::KvError::Unavailable)),
     };
     let set = facts
         .device_set_at(now, trust)
@@ -560,14 +563,16 @@ pub(crate) fn device_key(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
 }
 
-/// The principal a device belongs to, from the recorded chains.
-pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Option<PrincipalId> {
-    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[]).ok()?;
-    records.into_iter().find_map(|(_, facts)| {
+/// The principal a device belongs to, from the recorded chains: `Ok(None)` for a device no
+/// recorded chain certifies. An `Err` is this endpoint's own storage failing to be read, which
+/// says nothing about the device, and is never "not certified".
+pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<PrincipalId>> {
+    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[])?;
+    Ok(records.into_iter().find_map(|(_, facts)| {
         facts
             .entry(device)
             .map(|entry| entry.certificate.statement.principal)
-    })
+    }))
 }
 
 fn admission_key(
@@ -616,10 +621,24 @@ pub(crate) fn committer_admission(
     package: KeyPackageRef,
     generation: u64,
 ) -> Result<Option<Signed<CommitterAdmission>>> {
-    tx.get(
+    let admission: Option<Signed<CommitterAdmission>> = tx.get(
         kind::ADMISSION,
         &admission_key(space, candidate, committer, package, generation),
-    )
+    )?;
+    if let Some(admission) = &admission {
+        let facts = load(tx, admission.statement.committer_principal)?
+            .ok_or_else(|| crate::store::corrupt("committer admission signer"))?;
+        let key = facts
+            .entry(committer)
+            .ok_or_else(|| crate::store::corrupt("committer admission device"))?
+            .certificate
+            .statement
+            .device_key;
+        admission
+            .verify(&key)
+            .map_err(|_| crate::store::corrupt("committer admission"))?;
+    }
+    Ok(admission)
 }
 
 /// A head may advance or stay; a lower position is a rollback and the same position with
@@ -769,7 +788,7 @@ pub(crate) fn verify_tombstone_with(
     };
     let author = match &held {
         Some(held) => Some(held.sender),
-        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
+        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device)?,
     };
     // Explicit/time authorizations do not carry a policy generation. Keep only a reference
     // to the authenticated history used at first verification; later holds cannot invalidate

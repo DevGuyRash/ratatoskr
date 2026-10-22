@@ -1,5 +1,8 @@
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
+use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_crypto::KeyStore;
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
@@ -10,10 +13,57 @@ use rtk_sdk::{
     ArchiveId, ArchivePackage, ArchivePlan, AuthorityRules, BrokerClient, Compose, EffectOutcome,
     EffectRunner, ExternalSystem, RequestSpec, SdkError, SpaceKind,
 };
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, WakeLevel};
 use std::collections::BTreeSet;
 
-async fn archives<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+/// Bob's approval of the archive request, through the ceremony. Each approval is for its own
+/// expiry: the attempt that was not sent has spent the request's approvals, and another attempt
+/// needs a new one.
+async fn approve(
+    pki: &Pki,
+    bob: &Member,
+    b: &BrokerClient,
+    space: SpaceId,
+    request: RequestId,
+    minutes: u64,
+) {
+    let ask = bob.endpoint.approval_request(space, request).await.unwrap();
+    let SdkError::CeremonyRequired(proposal) = bob
+        .endpoint
+        .approve(
+            ask,
+            ApprovalDecision::Approve,
+            pki.now().saturating_add(DurationMs::from_mins(minutes)),
+        )
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected ceremony")
+    };
+    let rendered = bob.endpoint.proposal(proposal).await.unwrap();
+    let confirmation = bob
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let id = bob
+        .endpoint
+        .approve_with_ceremony(proposal, confirmation)
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+}
+
+/// With `damaged`, the archive's call first meets damage to the sources Bob's storage keeps, each
+/// time it is made: a source that does not decode, one that is gone, and one that decodes but no
+/// longer opens its commitment. Each is a fault of Bob's storage, not a refusal of the archive,
+/// so the call is not sent and the request is not failed for good; the archive is made once the
+/// storage reads.
+async fn archives<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, damaged: bool)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -146,19 +196,7 @@ where
         .claim(&b, space, request, Generation(1))
         .await
         .unwrap();
-    let ask = bob.endpoint.approval_request(space, request).await.unwrap();
-    let SdkError::CeremonyRequired(proposal) = bob
-        .endpoint
-        .approve(
-            ask,
-            ApprovalDecision::Approve,
-            pki.now().saturating_add(DurationMs::from_mins(10)),
-        )
-        .await
-        .unwrap_err()
-    else {
-        panic!("expected ceremony")
-    };
+    // The ceremony is the one that conforms to a verified client release.
     bob.endpoint
         .verify_client_release(
             common::release::trust(),
@@ -167,22 +205,49 @@ where
         )
         .await
         .unwrap();
-    let rendered = bob.endpoint.proposal(proposal).await.unwrap();
-    let confirmation = bob
-        .endpoint
-        .confirm_proposal(
-            rendered.proposal,
-            CeremonyDecision::Confirm,
-            CeremonyChannel::SeparateDevice,
-        )
-        .await
-        .unwrap();
-    let id = bob
-        .endpoint
-        .approve_with_ceremony(proposal, confirmation)
-        .await
-        .unwrap();
-    b.wait_accepted(id, WAIT).await.unwrap();
+    approve(pki, &bob, &b, space, request, 10).await;
+    if damaged {
+        let canary = b"archive erased canary";
+        let damages: Vec<(&str, Damage<'_>)> = vec![
+            (
+                "a source that does not decode",
+                Box::new(|| DamagedBody::undecodable(&bob, sources[0])),
+            ),
+            (
+                "a source that is gone",
+                Box::new(|| DamagedBody::missing(&bob, sources[0])),
+            ),
+            (
+                "a source whose record is gone",
+                Box::new(|| DamagedBody::record_missing(&bob, sources[0])),
+            ),
+            (
+                "a source that does not open its commitment",
+                Box::new(|| {
+                    DamagedBody::new(&bob, sources[0], |bytes| {
+                        let at = bytes
+                            .windows(canary.len())
+                            .position(|w| w == canary)
+                            .unwrap();
+                        bytes[at] = b'A';
+                    })
+                }),
+            ),
+        ];
+        for (round, (what, damage)) in damages.into_iter().enumerate() {
+            let during = DamagedCall {
+                inner: &system,
+                damage,
+            };
+            let error = runner.run(&b, space, request, &during).await.unwrap_err();
+            assert_eq!(
+                error.outcome(),
+                Outcome::TargetUnavailable,
+                "{what}: {error:?}"
+            );
+            approve(pki, &bob, &b, space, request, 11 + round as u64).await;
+        }
+    }
     let EffectOutcome::Done { response, .. } =
         runner.run(&b, space, request, &system).await.unwrap()
     else {
@@ -310,7 +375,12 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archives_on_sqlite() {
     let pki = common::system_pki();
-    archives(&pki, &pki.sqlite_broker()).await;
+    archives(&pki, &pki.sqlite_broker(), false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_whose_source_does_not_read_is_not_failed_for_good() {
+    let pki = common::system_pki();
+    archives(&pki, &pki.sqlite_broker(), true).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archives_on_postgresql() {
@@ -318,7 +388,7 @@ async fn archives_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    archives(&pki, &broker).await;
+    archives(&pki, &broker, false).await;
 }
 
 struct ObservedArchive {

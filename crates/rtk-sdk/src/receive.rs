@@ -5,7 +5,10 @@
 //!
 //! MLS processing runs inside a savepoint of the endpoint transaction: a refused message rolls
 //! back every MLS state write it caused (rtk-mls reloads its group from storage on each call),
-//! while the denial and the cursor are still recorded in the same transaction.
+//! while the denial and the cursor are still recorded in the same transaction. A failure of the
+//! endpoint's own storage or runtime is not a refusal of the message: nothing is denied or
+//! contradicted, the whole delivery rolls back with the cursor where it was, and the item comes
+//! again.
 
 use rtk_mls::Group;
 use rtk_policy::{Boundary, CapabilityToken, ConsentResult, OperationRequest, verify_capability};
@@ -96,12 +99,77 @@ pub(crate) fn message(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Me
     tx.get(kind::MESSAGE, &seq_key(space, seq))
 }
 
+/// The record of a message that another record of this endpoint's own (a request it holds, an
+/// entry of its inbox) names as held. Where that record is missing the storage failed: a fault of
+/// this endpoint, not the `not-found` that answers a message a caller names without this
+/// endpoint ever holding it ([`message`]).
+pub(crate) fn held(tx: &Tx<'_>, message: MessageRef) -> Result<MessageRecord> {
+    tx.require(
+        kind::MESSAGE,
+        &seq_key(message.space, message.seq),
+        "message record",
+    )
+}
+
+/// The plaintext column of a message, as stored. A reader that needs the body goes through the
+/// ones below, which tell an absent body that was burned from one that was lost. The two that read
+/// it raw can do without it and say so: the walk up a reply chain whose ancestors are not held
+/// yields no depth bound, and a reply's rendering reports its target as unavailable.
 pub(crate) fn message_body(
     tx: &Tx<'_>,
     space: SpaceId,
     seq: Seq,
 ) -> Result<Option<Zeroizing<Vec<u8>>>> {
     tx.get_secret(kind::MESSAGE, &seq_key(space, seq))
+}
+
+/// The plaintext of a message, by what its record says of it. A record that holds the content
+/// (`has_content`) says the body is there, so storage that does not return it has failed: a fault
+/// of this endpoint that says nothing about the message, unless this endpoint recorded that the
+/// content is gone ([`crate::dispatch::content_gone`]), which is the burn. A record settled as
+/// burned says so itself; any other kept a header only, and has no body to read.
+pub(crate) fn held_plaintext(tx: &Tx<'_>, held: &MessageRecord) -> Result<Zeroizing<Vec<u8>>> {
+    let message = held.reference();
+    match held.status {
+        MessageStatus::Validated | MessageStatus::Own | MessageStatus::HistoryOnly => {
+            crate::store::kept(
+                message_body(tx, message.space, message.seq)?,
+                "message body",
+                || crate::dispatch::content_gone(tx, message),
+            )
+        }
+        MessageStatus::Burned => Err(SdkError::Outcome(Outcome::TargetBurned)),
+        _ => Err(SdkError::Outcome(Outcome::NotVisible)),
+    }
+}
+
+/// The sealed body of a message this endpoint holds, as it stored it: it decoded when the
+/// endpoint composed or opened it, so what no longer decodes is a fault of its own storage.
+pub(crate) fn held_body(tx: &Tx<'_>, held: &MessageRecord) -> Result<SealedBody> {
+    crate::store::stored_body(&held_plaintext(tx, held)?)
+}
+
+/// [`held_body`], checked again against the commitment of the header that was verified when the
+/// message was stored. A body that no longer opens its commitment was damaged in storage: a fault
+/// of this endpoint, not a signature that is wrong.
+pub(crate) fn held_opened(
+    tx: &Tx<'_>,
+    held: &MessageRecord,
+) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
+    let bytes = held_plaintext(tx, held)?;
+    let body = crate::store::stored_body(&bytes)?;
+    let header = &held.header.statement;
+    fn damaged<E>(_: E) -> SdkError {
+        crate::store::corrupt("message body")
+    }
+    rtk_crypto::verify_opening(
+        &header.content_commitment,
+        &body.franking_key,
+        &header.commitment_input().map_err(damaged)?,
+        &body.encode().map_err(damaged)?,
+    )
+    .map_err(damaged)?;
+    Ok((bytes, body))
 }
 
 pub(crate) fn device_receipt(
@@ -178,22 +246,59 @@ pub(crate) fn queue_denial(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -
 }
 
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
-pub(crate) fn validate_opened(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    opened: Opened,
-    sender: &DeviceCertificate,
-) -> std::result::Result<ValidatedMessage, Outcome> {
-    validate_steps(ctx, record, opened, sender, Boundary::Dispatch).map_err(|(_, outcome)| outcome)
-}
-
+/// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
+/// storage or runtime, which says nothing about the message.
 pub(crate) fn validate_opened_execution(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     opened: Opened,
     sender: &DeviceCertificate,
-) -> std::result::Result<ValidatedMessage, Outcome> {
-    validate_steps(ctx, record, opened, sender, Boundary::ToolCall).map_err(|(_, outcome)| outcome)
+) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    match validate_steps(ctx, record, opened, sender, Boundary::ToolCall) {
+        Ok(validated) => Ok(Ok(validated)),
+        Err(Rejection::Step(_, outcome)) => Ok(Err(outcome)),
+        Err(Rejection::Local(error)) => Err(error),
+    }
+}
+
+pub(crate) fn validate_opened(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    opened: Opened,
+    sender: &DeviceCertificate,
+) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    match validate_steps(ctx, record, opened, sender, Boundary::Dispatch) {
+        Ok(validated) => Ok(Ok(validated)),
+        Err(Rejection::Step(_, outcome)) => Ok(Err(outcome)),
+        Err(Rejection::Local(error)) => Err(error),
+    }
+}
+
+/// Why steps 2–5 did not validate a message.
+enum Rejection {
+    /// The message failed this step with this outcome.
+    Step(u8, Outcome),
+    /// This endpoint's own storage or runtime failed during the check, so nothing is known about
+    /// the message: the delivery rolls back instead of being denied.
+    Local(SdkError),
+}
+
+impl From<(u8, Outcome)> for Rejection {
+    fn from((step, outcome): (u8, Outcome)) -> Self {
+        Rejection::Step(step, outcome)
+    }
+}
+
+/// The rejection of `step` for an error of its check: the error's outcome, unless the error is
+/// this endpoint's own fault.
+fn at_step(step: u8) -> impl Fn(SdkError) -> Rejection {
+    move |error| {
+        if item_error(&error) {
+            Rejection::Step(step, error.outcome())
+        } else {
+            Rejection::Local(error)
+        }
+    }
 }
 
 /// Steps 2–5 for an opened message (§6.4), naming the step that refused. Each step's evidence
@@ -204,7 +309,7 @@ fn validate_steps(
     opened: Opened,
     sender: &DeviceCertificate,
     boundary: Boundary,
-) -> std::result::Result<ValidatedMessage, (u8, Outcome)> {
+) -> std::result::Result<ValidatedMessage, Rejection> {
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
     // A sequenced lifecycle fact uses its historical admission (§6.5); later device removal
@@ -217,13 +322,17 @@ fn validate_steps(
     } else {
         ctx.now
     };
-    facts::check_certificate(ctx.tx, certificate_at, &ctx.inner.trust, sender)
-        .map_err(|_| (2, Outcome::NotAdmitted))?;
+    facts::check_certificate(ctx.tx, certificate_at, &ctx.inner.trust, sender).map_err(
+        |error| match error {
+            rtk_mls::Error::Storage(_) => Rejection::Local(error.into()),
+            _ => Rejection::Step(2, Outcome::NotAdmitted),
+        },
+    )?;
     let admission = AdmissionChecked::attest(&opened);
     // Step 3: header honesty, including the quote rules: a quote names a target in this space
     // and carries its excerpt's own digest, and never weakens the target's class.
     let header = opened.header().statement.clone();
-    check_quote(ctx, record, &opened).map_err(|outcome| (3, outcome))?;
+    check_quote(ctx, record, &opened).map_err(at_step(3))?;
     crate::lineage::check(ctx, &opened, sender).map_err(|outcome| (3, outcome))?;
     let registry = match &opened.body().payload {
         Payload::Request(request) => {
@@ -235,7 +344,7 @@ fn validate_steps(
         }
         _ => None,
     };
-    let weakens = quote_weakens_target(ctx, record, &opened).map_err(|e| (3, e.outcome()))?;
+    let weakens = quote_weakens_target(ctx, record, &opened).map_err(at_step(3))?;
     let honesty = HeaderHonest::check(&opened, registry, weakens).map_err(|e| (3, e.outcome()))?;
     // Step 4: the sender's right to post this kind in the space; for a request, the capability
     // token, ancestry and hop limit, and the budget; for a result, its lineage and the claim's
@@ -243,23 +352,37 @@ fn validate_steps(
     if let Some(right) = space::post_right(&header.kind)
         && !record.policy.holds(sender.principal, right)
     {
-        return Err((4, Outcome::PolicyDenied));
+        return Err(Rejection::Step(4, Outcome::PolicyDenied));
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
         && name == crate::authority::CONTROL
     {
-        crate::authority::check_update(ctx, record, body).map_err(|e| (4, e.outcome()))?;
+        crate::authority::check_update(ctx, record, body).map_err(at_step(4))?;
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
         && name == space::ADMISSION_CONTROL
     {
-        space::check_admission_data(ctx, record.space, sender.device, body)
-            .map_err(|e| (4, e.outcome()))?;
+        space::check_admission_data(ctx, record.space, sender.device, body).map_err(at_step(4))?;
     }
-    crate::delegate::check_received(ctx, record, &header, sender, &opened.body().payload)
-        .map_err(|o| (4, o))?;
+    let attribution = crate::delegate::recorded_attribution(
+        ctx,
+        record.space,
+        sender.device,
+        header.idempotency_key,
+    )
+    .map_err(at_step(4))?
+    .map(|signed| signed.statement);
+    crate::delegate::check_received(
+        ctx,
+        record,
+        &header,
+        sender,
+        &opened.body().payload,
+        attribution,
+    )
+    .map_err(at_step(4))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
             check_request(
@@ -271,7 +394,7 @@ fn validate_steps(
                 boundary,
                 opened.annotation().statement.delivered_at,
             )
-            .map_err(|o| (4, o))?;
+            .map_err(at_step(4))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
@@ -281,7 +404,7 @@ fn validate_steps(
                 payload,
                 opened.annotation().statement.message_ref(),
             )
-            .map_err(|o| (4, o))?;
+            .map_err(at_step(4))?;
             RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?
         }
         _ => RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?,
@@ -291,14 +414,13 @@ fn validate_steps(
     match &opened.body().payload {
         Payload::Request(payload) => {
             let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
-                .map_err(|e| (5, e.outcome()))?;
+                .map_err(at_step(5))?;
             if !result.is_allow() {
-                return Err((5, Outcome::DeclinedByRecipientPolicy));
+                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
             }
         }
         Payload::Secret(secret) => {
-            crate::handoff::check_secret_constraints(ctx, record, secret)
-                .map_err(|e| (5, e.outcome()))?;
+            crate::handoff::check_secret_constraints(ctx, record, secret).map_err(at_step(5))?;
             let result = crate::consent::decide(
                 ctx,
                 rtk_proto::ConsentAction::Secrets,
@@ -306,60 +428,57 @@ fn validate_steps(
                 sender.principal,
                 Some(header.thread),
             )
-            .map_err(|e| (5, e.outcome()))?;
+            .map_err(at_step(5))?;
             if !result.is_allow() {
-                return Err((5, Outcome::DeclinedByRecipientPolicy));
+                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
             }
         }
         _ => {}
     }
     let consent = ConsentApplied::attest(&opened);
     ValidatedMessage::new(opened, admission, honesty, request, consent)
-        .map_err(|e| (5, e.outcome()))
+        .map_err(|e| Rejection::Step(5, e.outcome()))
 }
 
 /// Step 3's quote shape (§6.7): a quote rides on a reply to a message of the same space, and its
 /// digest is its own excerpt's (redaction markers are keyed by it).
-fn check_quote(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    opened: &Opened,
-) -> std::result::Result<(), Outcome> {
+///
+/// What the check reads from this endpoint's own storage is not evidence about the message: a
+/// failed read, or a stored record that does not decode, is this endpoint's fault and comes back
+/// as such, apart from the verdicts it reaches about the quote itself.
+fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<()> {
     let body = opened.body();
     if let Some(target) = body.reply_to
         && target.space != record.space
     {
-        return Err(Outcome::HeaderMismatch);
+        return Err(Outcome::HeaderMismatch.into());
     }
     if let Some(quote) = &body.quote {
         if body.reply_to.is_none() {
-            return Err(Outcome::HeaderMismatch);
+            return Err(Outcome::HeaderMismatch.into());
         }
-        let digest =
-            rtk_retention::derivatives::excerpt_digest(&quote.excerpt).map_err(|e| e.outcome())?;
+        let digest = rtk_retention::derivatives::excerpt_digest(&quote.excerpt)?;
         if digest != quote.excerpt_digest {
-            return Err(Outcome::QuoteNotInTarget);
+            return Err(Outcome::QuoteNotInTarget.into());
         }
         if let Some(target) = body.reply_to {
-            let held = message(ctx.tx, target.space, target.seq).map_err(|e| e.outcome())?;
-            let plaintext =
-                message_body(ctx.tx, target.space, target.seq).map_err(|e| e.outcome())?;
-            let target_body = plaintext
-                .as_ref()
-                .map(|p| rtk_proto::SealedBody::from_plaintext(p))
-                .transpose()
-                .map_err(|e| e.outcome())?;
+            let held = message(ctx.tx, target.space, target.seq)?;
+            // A target whose content burned has no body to check the quote against, and its
+            // excerpt is not shown. One that this endpoint holds and cannot read is a fault of
+            // its storage: the quote is not taken as valid for want of a body.
+            let target_body = match &held {
+                Some(held) if held.has_content() => verdict(held_body(ctx.tx, held))?.ok(),
+                _ => None,
+            };
             if let (Some(held), Some(target_body)) = (&held, &target_body) {
                 if held.reference() != target {
-                    return Err(Outcome::TargetMismatch);
+                    return Err(Outcome::TargetMismatch.into());
                 }
                 let feed = ctx
                     .tx
-                    .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, record.space.as_bytes())
-                    .map_err(|e| e.outcome())?
+                    .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, record.space.as_bytes())?
                     .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(record.space));
-                let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)
-                    .map_err(|e| e.outcome())?;
+                let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 let source = rtk_retention::derivatives::SourceClass {
                     source: opened.annotation().statement.message_ref(),
                     sequenced_at: opened.annotation().statement.delivered_at,
@@ -388,8 +507,7 @@ fn check_quote(
                         broker_key: &ctx.inner.trust.broker,
                     },
                     ctx.now,
-                )
-                .map_err(|e| e.outcome())?;
+                )?;
             }
         }
     }
@@ -430,7 +548,8 @@ fn dispatch_consent(
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and
-/// executor, the ancestry and hop limit, and the budget reservation.
+/// executor, the ancestry and hop limit, and the budget reservation. An error of this
+/// endpoint's own storage is returned as such, not as a verdict about the request.
 fn check_request(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
@@ -439,32 +558,28 @@ fn check_request(
     payload: &rtk_proto::RequestPayload,
     boundary: Boundary,
     sequenced_at: rtk_types::Timestamp,
-) -> std::result::Result<(), Outcome> {
+) -> Result<()> {
     if payload.deadline <= ctx.now {
-        return Err(Outcome::TimedOut);
+        return Err(Outcome::TimedOut.into());
     }
     if payload.args.len() > rtk_policy_args_limit() {
-        return Err(Outcome::Malformed);
+        return Err(Outcome::Malformed.into());
     }
     // Ancestry: a root needs `request:root`; a child names a parent this endpoint holds.
     let parent = match header.parent_request {
         None => None,
         Some(parent) => Some(
-            crate::safety::parent_ancestry(ctx, record.space, parent)
-                .map_err(|e| e.outcome())?
+            crate::safety::parent_ancestry(ctx, record.space, parent)?
                 .ok_or(Outcome::DependencyMissing)?,
         ),
     };
     let root_authorized = record.policy.holds(sender.principal, "request:root");
-    rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)
-        .map_err(|e| e.outcome())?;
-    crate::budget::check(ctx, record, header).map_err(|e| e.outcome())?;
+    rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)?;
+    crate::budget::check(ctx, record, header)?;
     // The policy generation the sender acted under is newer than this endpoint's: the
     // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
-    if header.policy_generation
-        > space::header_generation(ctx.tx, record).map_err(|e| e.outcome())?
-    {
-        return Err(Outcome::PolicyInputStale);
+    if header.policy_generation > space::header_generation(ctx.tx, record)? {
+        return Err(Outcome::PolicyInputStale.into());
     }
     authority(
         ctx,
@@ -478,11 +593,12 @@ fn check_request(
     if payload.independently_reproducible_evidence {
         // Admission uses the actual parent envelope and original sequencing time, before
         // validation receipts or request records can attest the contract (PRD §8.4).
-        let envelope = crate::space_management::message_envelope(ctx.tx, record, header)
-            .map_err(|error| error.outcome())?;
-        rtk_retention::policy::AcceptanceContract::c1(payload.deadline)
-            .check(&envelope, &header.burn_class, sequenced_at)
-            .map_err(|error| error.outcome())?;
+        let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
+        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check(
+            &envelope,
+            &header.burn_class,
+            sequenced_at,
+        )?;
     }
     Ok(())
 }
@@ -499,7 +615,7 @@ pub(crate) fn authority(
     op: &str,
     args: &[u8],
     boundary: Boundary,
-) -> std::result::Result<(), Outcome> {
+) -> Result<()> {
     let operation = OperationRequest {
         space: Some(record.space),
         thread: Some(header.thread),
@@ -513,31 +629,32 @@ pub(crate) fn authority(
         header.parent_request
     };
     if let Some(request) = request_id {
-        crate::safety::boundary(ctx, record.space, request).map_err(|e| e.outcome())?;
-        let inherited = if crate::request::load(ctx.tx, record.space, request)
-            .map_err(|e| e.outcome())?
-            .is_some()
-        {
-            crate::safety::constraints(ctx, record.space, request).map_err(|e| e.outcome())?
+        crate::safety::boundary(ctx, record.space, request)?;
+        let inherited = if crate::request::load(ctx.tx, record.space, request)?.is_some() {
+            crate::safety::constraints(ctx, record.space, request)?
         } else if let Some(parent) = header.parent_request {
-            crate::safety::boundary(ctx, record.space, parent).map_err(|e| e.outcome())?;
-            crate::safety::constraints(ctx, record.space, parent).map_err(|e| e.outcome())?
+            crate::safety::boundary(ctx, record.space, parent)?;
+            crate::safety::constraints(ctx, record.space, parent)?
         } else {
             rtk_policy::InheritedConstraints::default()
         };
-        let member = crate::posture::current(ctx.tx, sender.device, ctx.now)
-            .map_err(|e| e.outcome())?
+        let member = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
             .map(|p| p.declaration);
         if !inherited.permits(
             &operation,
             member.as_ref(),
             ctx.inner.registry.resolve(op).effect_class,
         ) {
-            return Err(Outcome::PolicyDenied);
+            return Err(Outcome::PolicyDenied.into());
         }
     }
-    let attribution =
-        crate::delegate::attribution(ctx.tx, record.space, sender.device, header.idempotency_key)?;
+    let attribution = crate::delegate::recorded_attribution(
+        ctx,
+        record.space,
+        sender.device,
+        header.idempotency_key,
+    )?
+    .map(|signed| signed.statement);
     operation_authority_constraints(
         ctx,
         record,
@@ -554,13 +671,11 @@ pub(crate) fn authority(
     .and_then(|(rights, inherited)| {
         let _ = rights;
         if header.kind == rtk_types::Kind::Request {
-            ctx.tx
-                .put(
-                    "validated-request-constraints",
-                    &crate::request::key(record.space, header.request_id),
-                    &inherited,
-                )
-                .map_err(|e| e.outcome())?;
+            ctx.tx.put(
+                "validated-request-constraints",
+                &crate::request::key(record.space, header.request_id),
+                &inherited,
+            )?;
         }
         Ok(())
     })
@@ -576,7 +691,7 @@ pub(crate) fn operation_authority(
     holder: rtk_crypto::VerifyingKey,
     boundary: Boundary,
     intersect_member: bool,
-) -> std::result::Result<std::collections::BTreeSet<rtk_policy::Right>, Outcome> {
+) -> Result<std::collections::BTreeSet<rtk_policy::Right>> {
     operation_authority_constraints(
         ctx,
         record,
@@ -600,17 +715,13 @@ pub(crate) fn operation_authority_constraints(
     holder: rtk_crypto::VerifyingKey,
     boundary: Boundary,
     intersect_member: bool,
-) -> std::result::Result<
-    (
-        std::collections::BTreeSet<rtk_policy::Right>,
-        rtk_policy::InheritedConstraints,
-    ),
-    Outcome,
-> {
+) -> Result<(
+    std::collections::BTreeSet<rtk_policy::Right>,
+    rtk_policy::InheritedConstraints,
+)> {
     let gateway_registry;
     let registry = if intersect_member {
-        gateway_registry =
-            crate::delegate::authority_registry(ctx, &operation.op).map_err(|e| e.outcome())?;
+        gateway_registry = crate::delegate::authority_registry(ctx, &operation.op)?;
         &gateway_registry
     } else {
         &ctx.inner.registry
@@ -619,15 +730,15 @@ pub(crate) fn operation_authority_constraints(
         crate::posture::floor(
             ctx.tx,
             ctx.now,
+            &ctx.inner.trust,
             &record.policy.policy,
             sender.principal,
             sender.device,
             &ctx.inner.registry.resolve(&operation.op).required_rights,
-        )
-        .map_err(|e| e.outcome())?;
+        )?;
     }
-    let token = CapabilityToken::from_bytes(capability.0.clone()).map_err(|e| e.outcome())?;
-    let marks = facts::marks(ctx.tx).map_err(|e| e.outcome())?;
+    let token = CapabilityToken::from_bytes(capability.0.clone())?;
+    let marks = facts::marks(ctx.tx)?;
     let (_, revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
@@ -635,10 +746,8 @@ pub(crate) fn operation_authority_constraints(
     // one active device, so accept the token when its concrete holder is any current device of
     // that principal. No principal-level authority is inferred from a failed candidate.
     let mut holders = vec![holder];
-    if let Some(principal_facts) = facts::load(ctx.tx, sender.principal).map_err(|e| e.outcome())? {
-        let device_set = principal_facts
-            .device_set_with_trust(ctx.now, &ctx.inner.trust)
-            .map_err(|e| e.outcome())?;
+    if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
+        let device_set = principal_facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
         for key in device_set.active_device_keys() {
             if !holders.contains(&key) {
                 holders.push(key);
@@ -678,8 +787,7 @@ pub(crate) fn operation_authority_constraints(
         .authority
         .get(&sender.principal)
         .map_or(&defaults, |s| &s.statement.rules);
-    let declared = crate::posture::current(ctx.tx, sender.device, ctx.now)
-        .map_err(|e| e.outcome())?
+    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
         .filter(|p| p.principal == sender.principal)
         .map(|p| p.declaration);
     if rules
@@ -687,12 +795,11 @@ pub(crate) fn operation_authority_constraints(
         .as_ref()
         .is_some_and(|expected| Some(expected) != declared.as_ref())
     {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
     let mut restrictions = rules.restrictions.clone();
     restrictions.authority_generation = record.policy.generation;
-    let andon =
-        crate::andon::in_force(ctx.tx, record.space, sender.principal).map_err(|e| e.outcome())?;
+    let andon = crate::andon::in_force(ctx.tx, record.space, sender.principal)?;
     restrictions.pause_dispatch |= andon.pause_dispatch;
     restrictions.stop_execution |= andon.stop_execution;
     if matches!(
@@ -725,16 +832,15 @@ pub(crate) fn operation_authority_constraints(
         input.token = None;
         let member = rtk_policy::effective_authority(&input);
         if !member.allowed {
-            return Err(member.outcome.unwrap_or(Outcome::PolicyDenied));
+            return Err(member.outcome.unwrap_or(Outcome::PolicyDenied).into());
         }
     }
     if !decision.allowed {
-        return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied));
+        return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
     }
     if let Some(policy) = ctx
         .tx
-        .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())
-        .map_err(|e| e.outcome())?
+        .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())?
     {
         let broker_rights = policy.rights_of(sender.principal);
         input.token = None;
@@ -742,7 +848,7 @@ pub(crate) fn operation_authority_constraints(
         input.grants = &[];
         let checked = rtk_policy::effective_authority(&input);
         if !checked.allowed {
-            return Err(checked.outcome.unwrap_or(Outcome::PolicyDenied));
+            return Err(checked.outcome.unwrap_or(Outcome::PolicyDenied).into());
         }
     }
     Ok((
@@ -874,6 +980,14 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         {
             equivocation(ctx, &held.annotation, item.annotation())?;
         }
+        if let Sequenced::BrokerNotice(notice) = item
+            && ctx.tx.exists(
+                "native-broker-notice",
+                &seq_key(statement.space, statement.seq),
+            )?
+        {
+            crate::native_broker::apply_notice(ctx, *notice)?;
+        }
         return Ok(Taken::Already);
     }
     if statement.seq.0 - record.cursor.0 > MAX_AHEAD {
@@ -974,16 +1088,46 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
 }
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
-/// endpoint's storage or runtime (the transaction rolls back and the item comes again).
+/// endpoint's storage or runtime (the transaction rolls back and the item comes again). An MLS
+/// state that cannot be read or written is the endpoint's, whatever the message was, and so is a
+/// stored record that does not decode ([`crate::store::undecodable`]), one that is missing
+/// ([`crate::store::missing`]) or one that fails its integrity check
+/// ([`crate::store::corrupt`]), and a local invariant that fails ([`SdkError::Invalid`]); a
+/// decoding error of wire input is the item's.
 pub(crate) fn item_error(error: &SdkError) -> bool {
     !matches!(
         error,
         SdkError::Store(_)
+            | SdkError::Invalid(_)
+            | SdkError::Mls(rtk_mls::Error::Storage(_))
             | SdkError::Pool(_)
             | SdkError::KeyStore(_)
             | SdkError::Failpoint(_)
             | SdkError::Transport(_)
             | SdkError::Net(_)
+    )
+}
+
+/// A check's result as a verdict on what it checked: `Ok(Ok(_))` when it holds, `Ok(Err(_))` with
+/// its outcome when it refuses, and `Err(_)` when the check itself failed because of this
+/// endpoint's own storage or runtime ([`item_error`] tells which). That says nothing about the
+/// subject, so it comes back as the error, for the transaction to roll back, instead of being
+/// recorded as a refusal.
+pub(crate) fn verdict<T>(check: Result<T>) -> Result<std::result::Result<T, Outcome>> {
+    match check {
+        Ok(value) => Ok(Ok(value)),
+        Err(error) if item_error(&error) => Ok(Err(error.outcome())),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a fault of this endpoint's own storage recurs on every attempt: a stored record that
+/// does not decode, or MLS state that is corrupt, reads the same bytes again.
+pub(crate) fn permanent_fault(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Store(rtk_store::StoreError::Invalid(_))
+            | SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt))
     )
 }
 
@@ -1021,7 +1165,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     ctx.tx
                         .raw()
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
-                    let sender = facts::principal_of(ctx.tx, header.statement.sender_device)
+                    let sender = facts::principal_of(ctx.tx, header.statement.sender_device)?
                         .unwrap_or(PrincipalId::from_bytes([0; 16]));
                     deny(
                         ctx,
@@ -1074,10 +1218,17 @@ fn follow_chain(
         // The Welcome that readmits this device carries every chain head.
         return Ok(());
     }
-    let Some(principal) = facts::principal_of(ctx.tx, sender) else {
+    let Some(principal) = facts::principal_of(ctx.tx, sender)? else {
         return Ok(());
     };
-    let Ok(key) = facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, sender) else {
+    let Ok(key) = verdict(facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        principal,
+        sender,
+    ))?
+    else {
         return Ok(());
     };
     if header.verify(&key).is_err() {
@@ -1159,7 +1310,7 @@ fn header_only(
     }
     let device = header.statement.sender_device;
     let sender =
-        facts::principal_of(ctx.tx, device).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     header.verify(&facts::device_key(
         ctx.tx,
         ctx.now,
@@ -1237,7 +1388,7 @@ fn own_delivery(
         let position = record
             .chain_position
             .checked_add(1)
-            .ok_or(SdkError::Invalid("sender chain overflow"))?;
+            .ok_or_else(|| crate::store::corrupt("sender chain position"))?;
         record.chain_link = record.chain_link.next(position, header)?;
         record.chain_position = position;
         space::store(ctx.tx, &record)?;
@@ -1306,7 +1457,15 @@ pub(crate) fn accept_entry(
             )?;
         }
         EntryKind::Message => {
-            let body = outbox::body(ctx.tx, &entry)?;
+            // The entry kept its body for sending until now. Where the draft's source burned
+            // while it was in flight, the message is accepted and its content is gone; a body
+            // that is missing otherwise is a fault of this endpoint's storage, and the
+            // acceptance waits for it instead of recording a message without its content.
+            let body = match outbox::pending_body(ctx.tx, &entry) {
+                Ok(body) => Some(body),
+                Err(SdkError::Outcome(Outcome::TargetBurned)) => None,
+                Err(fault) => return Err(fault),
+            };
             ctx.tx.put_with_secret(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),
@@ -1326,7 +1485,7 @@ pub(crate) fn accept_entry(
             // From here the history holds the only plaintext copy.
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
-                let body = SealedBody::from_plaintext(&body)?;
+                let body = crate::store::stored_body(&body)?;
                 let record = space::load(ctx.tx, entry.space)?;
                 let outcome = crate::ops::apply_sequenced(
                     ctx,
@@ -1472,6 +1631,10 @@ fn foreign_delivery(
                 denial: None,
             }));
         }
+        // The endpoint's own storage or runtime failed while the message was processed: nothing
+        // is known about the message, so it is neither denied nor does it contradict the space.
+        // The delivery rolls back whole and the item comes again.
+        Err(error) if !item_error(&error) => return Err(error),
         Err(error) => {
             let outcome = error.outcome();
             let commit = is_commit.unwrap_or(labeled_commit);
@@ -1489,7 +1652,7 @@ fn foreign_delivery(
             }
             // The header's device is unauthenticated until MLS verifies it; the denial row
             // names whoever the roster says holds it.
-            let sender = facts::principal_of(ctx.tx, header.statement.sender_device)
+            let sender = facts::principal_of(ctx.tx, header.statement.sender_device)?
                 .unwrap_or(PrincipalId::from_bytes([0; 16]));
             let step = if commit { 2 } else { 1 };
             return Ok(Processed::Done(deny(
@@ -1537,8 +1700,11 @@ fn foreign_delivery(
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender, Boundary::Dispatch) {
         Ok(validated) => validated,
-        Err((4, Outcome::PolicyInputStale)) if waiting_control => return Ok(Processed::Wait),
-        Err((4, Outcome::PolicyInputStale))
+        Err(Rejection::Local(error)) => return Err(error),
+        Err(Rejection::Step(4, Outcome::PolicyInputStale)) if waiting_control => {
+            return Ok(Processed::Wait);
+        }
+        Err(Rejection::Step(4, Outcome::PolicyInputStale))
             if header.statement.kind == rtk_types::Kind::Request
                 && header.statement.budget_claim.is_some()
                 && header.statement.policy_generation
@@ -1550,7 +1716,7 @@ fn foreign_delivery(
         {
             return Ok(Processed::Wait);
         }
-        Err((step, outcome)) => {
+        Err(Rejection::Step(step, outcome)) => {
             return Ok(Processed::Done(deny(
                 ctx,
                 &annotation,
@@ -1808,9 +1974,7 @@ impl Endpoint {
             let held = self::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.has_content())
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let plaintext = self::message_body(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let body = SealedBody::from_plaintext(&plaintext)?;
+            let body = held_body(ctx.tx, &held)?;
             let payload = match &body.payload {
                 Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
                     handle: secret.handle.clone(),
@@ -1893,12 +2057,15 @@ impl Endpoint {
                 return Ok(Erasure::Burned);
             }
             let sealed_in = held.annotation.statement.epoch;
+            // A group that is gone has no epoch left to hold the keys; one that cannot be read
+            // is a fault of this endpoint's storage, and says nothing about the erasure.
             let current = with_mls(ctx, |p, v| {
-                Ok(Group::from_space(message.space)
-                    .info(p, v)
-                    .ok()
-                    .filter(|snapshot| snapshot.active)
-                    .map(|snapshot| snapshot.epoch))
+                match Group::from_space(message.space).info(p, v) {
+                    Ok(snapshot) => Ok(Some(snapshot).filter(|snapshot| snapshot.active)),
+                    Err(error @ rtk_mls::Error::Storage(_)) => Err(error.into()),
+                    Err(_) => Ok(None),
+                }
+                .map(|snapshot| snapshot.map(|snapshot| snapshot.epoch))
             })?;
             Ok(match current {
                 Some(epoch) if epoch <= sealed_in => Erasure::Burned,
@@ -1927,5 +2094,45 @@ impl Endpoint {
             )
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fault of this endpoint's own storage or runtime is never a verdict about a message, in
+    /// any step; a refusal or a malformed message is, with the outcome it carries.
+    #[test]
+    fn faults_of_this_endpoint_are_told_from_verdicts_about_the_message() {
+        let faults = [
+            SdkError::Store(rtk_store::StoreError::Backend("medium".into())),
+            SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Unavailable)),
+            SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt)),
+            SdkError::Pool(rtk_crypto::PoolError::Saturated),
+            SdkError::Failpoint("endpoint.apply_delivery".into()),
+            SdkError::Invalid("a local invariant"),
+            crate::store::missing("record"),
+            crate::store::corrupt("record"),
+        ];
+        for fault in faults {
+            assert!(!item_error(&fault), "{fault}");
+            assert!(matches!(at_step(3)(fault), Rejection::Local(_)));
+        }
+        let verdicts = [
+            (
+                SdkError::Outcome(Outcome::PolicyDenied),
+                Outcome::PolicyDenied,
+            ),
+            (SdkError::Mls(rtk_mls::Error::Malformed), Outcome::Malformed),
+            (
+                SdkError::Mls(rtk_mls::Error::Authentication),
+                Outcome::DecryptFailed,
+            ),
+        ];
+        for (error, outcome) in verdicts {
+            assert!(item_error(&error));
+            assert!(matches!(at_step(4)(error), Rejection::Step(4, got) if got == outcome));
+        }
     }
 }

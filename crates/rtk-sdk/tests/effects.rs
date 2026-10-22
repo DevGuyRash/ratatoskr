@@ -15,6 +15,8 @@
 //! Failpoints are process-wide, so the tests in this binary take one lock.
 
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -289,6 +291,84 @@ where
         }
     );
     broker.replay_evidence(&bob.endpoint, space).await;
+    let database = rusqlite::Connection::open(&bob.db).unwrap();
+    let effect = rtk_crypto::effect_id(&space, &request, b"");
+    for kind in ["attempt-copy", "recovered-attempt"] {
+        let key: Vec<u8> = database
+            .query_row(
+                "SELECT key FROM sdk_records WHERE kind=?1 AND substr(key,1,32)=?2",
+                rusqlite::params![kind, effect.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let damaged = damage::DamagedBody::record_changed(
+            &bob,
+            kind,
+            key,
+            damage::alter_signature::<rtk_proto::AttemptRecord>,
+        );
+        let error = runner.known_attempts(space, request).await.unwrap_err();
+        assert!(matches!(error, SdkError::Store(_)), "{kind}: {error:?}");
+        damaged.lift();
+        assert_eq!(
+            runner.known_attempts(space, request).await.unwrap().len(),
+            1
+        );
+    }
+    let key: Vec<u8> = database
+        .query_row(
+            "SELECT key FROM sdk_records WHERE kind='recovered-attempt' AND substr(key,1,32)=?1",
+            [effect.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let damaged = damage::DamagedBody::record_changed(&bob, "recovered-attempt", key, |bytes| {
+        let mut signed: rtk_proto::Signed<rtk_proto::AttemptRecord> =
+            rtk_codec::from_slice(bytes).unwrap();
+        signed.statement.request_id = RequestId::from_bytes([95; 16]);
+        *bytes = rtk_codec::to_vec(&signed).unwrap();
+    });
+    let error = runner.attempt_records(space, request).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damaged.lift();
+    assert_eq!(
+        runner.attempt_records(space, request).await.unwrap().len(),
+        1
+    );
+    let (key, outcome): (Vec<u8>, Vec<u8>) = database
+        .query_row(
+            "SELECT key,value FROM sdk_records WHERE kind='recovered-outcome'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let damaged = damage::DamagedBody::record_changed(
+        &bob,
+        "recovered-outcome",
+        key,
+        damage::alter_signature::<rtk_proto::OutcomeRecord>,
+    );
+    let error = runner.run(&b, space, request, &system).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damaged.lift();
+    assert!(matches!(
+        runner.run(&b, space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    let key = [space.as_bytes().as_slice(), request.as_bytes()].concat();
+    let damaged = damage::DamagedBody::record_changed(&bob, "attempt", key, |bytes| {
+        let at = bytes
+            .windows(outcome.len())
+            .position(|b| b == outcome)
+            .unwrap();
+        let mut altered = outcome.clone();
+        damage::alter_signature::<rtk_proto::OutcomeRecord>(&mut altered);
+        bytes.splice(at..at + outcome.len(), altered);
+    });
+    let error = runner.attempts(space, request).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damaged.lift();
+    assert_eq!(runner.attempts(space, request).await.unwrap().len(), 1);
     assert!(matches!(
         runner.run(&b, space, request, &system).await.unwrap(),
         EffectOutcome::Done { .. }
@@ -891,6 +971,48 @@ fn e3_tolerant_target(fake: &ExternalFake) -> EffectTarget {
             duplicate_tolerant: true,
         },
     }
+}
+
+/// The attempts an executor knows of an effect come from its own log of the request and the
+/// copies other executors sent. A log it cannot read is a fault of its storage, not a request it
+/// never ran: the attempts it reports, and the attempt a reconciler's resolution names, are not
+/// chosen from what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_attempt_log_is_not_an_absent_one() {
+    let _serial = FAILPOINTS.lock().await;
+    let p = pair(NOTIFY_E3, 351).await;
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    // Bob's claim opened his log of the request.
+    let database = rusqlite::Connection::open(&p.bob.db).unwrap();
+    database.busy_timeout(Duration::from_secs(5)).unwrap();
+    database
+        .execute_batch(
+            "CREATE TEMP TABLE kept AS SELECT kind, key, value FROM sdk_records WHERE kind='attempt'",
+        )
+        .unwrap();
+    let damaged = database
+        .execute(
+            "UPDATE sdk_records SET value=x'ffff' WHERE kind='attempt'",
+            [],
+        )
+        .unwrap();
+    assert!(damaged > 0, "an attempt log to damage");
+    let error = runner.known_attempts(p.space, p.request).await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::Failed);
+    database
+        .execute(
+            "UPDATE sdk_records SET value=(SELECT value FROM kept
+                WHERE kept.kind=sdk_records.kind AND kept.key=sdk_records.key)
+             WHERE kind='attempt'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        runner.known_attempts(p.space, p.request).await.unwrap(),
+        Vec::new()
+    );
+    p.a.close().await;
+    p.b.close().await;
 }
 
 /// A direct space of Alice and Bob, connected, with Alice's `op` request held by Bob and claimed
@@ -2714,6 +2836,18 @@ where
     p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
     p.bob.endpoint.complete_resync().await.unwrap();
     let bytes = reopened.outbound_arguments(p.space, request).await.unwrap();
+    let message = p.alice.endpoint.sent_ref(id).await.unwrap();
+    let damage = damage::DamagedBody::record_missing(&p.bob, message);
+    let error = reopened
+        .outbound_arguments(p.space, request)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    assert_eq!(
+        reopened.outbound_arguments(p.space, request).await.unwrap(),
+        bytes
+    );
     let (restored, payload) = rtk_sdk::OutboundEvent::decode_arguments(&bytes).unwrap();
     assert_eq!(restored, event);
     assert_eq!(payload.as_slice(), b"fixed notice");
@@ -2774,4 +2908,143 @@ async fn outbound_identity_survives_restart_and_evidence_replay_postgres() {
         return;
     };
     outbound_identity(pki, broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconciliation_repeat_checks_the_stored_signature() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4161, PrincipalKind::Human).await;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, NOTIFY_E3, 3).await;
+    EffectRunner::new(t.bob.endpoint.clone())
+        .claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    let runner = EffectRunner::new(t.alice.endpoint.clone());
+    runner
+        .reconcile(&t.a, t.space, request, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    let thread = t
+        .alice
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let marker = t
+        .alice
+        .endpoint
+        .send_text(t.space, thread, "resolution delivered".into())
+        .await
+        .unwrap();
+    t.a.wait_accepted(marker, WAIT).await.unwrap();
+    let database = rusqlite::Connection::open(&t.alice.db).unwrap();
+    let key = database
+        .query_row(
+            "SELECT key FROM sdk_records WHERE kind='reconciliation'",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap();
+    let damaged = damage::DamagedBody::record_changed(
+        &t.alice,
+        "reconciliation",
+        key,
+        damage::alter_signature::<rtk_proto::ReconciliationRecord>,
+    );
+    let error = runner
+        .reconcile(&t.a, t.space, request, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damaged.lift();
+    runner
+        .reconcile(&t.a, t.space, request, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconciliation_adoption_and_log_reads_check_the_stored_signatures() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4162, PrincipalKind::Human).await;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, NOTIFY_E3, 3).await;
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    runner
+        .claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    EffectRunner::new(t.alice.endpoint.clone())
+        .reconcile(&t.a, t.space, request, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    let thread = t
+        .alice
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let marker = t
+        .alice
+        .endpoint
+        .send_text(t.space, thread, "resolution delivered".into())
+        .await
+        .unwrap();
+    let seq = t.a.wait_accepted(marker, WAIT).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let database = rusqlite::Connection::open(&t.bob.db).unwrap();
+    let (key, resolution): (Vec<u8>, Vec<u8>) = database
+        .query_row(
+            "SELECT key,value FROM sdk_records WHERE kind='reconciliation' ORDER BY key LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let damaged = damage::DamagedBody::record_changed(
+        &t.bob,
+        "reconciliation",
+        key,
+        damage::alter_signature::<rtk_proto::ReconciliationRecord>,
+    );
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let system = HttpSystem::new(
+        loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]),
+        Limits::default(),
+        e3_target(&fake),
+    );
+    let error = runner
+        .run(&t.b, t.space, request, &system)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damaged.lift();
+    assert!(matches!(
+        runner.run(&t.b, t.space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    let key = [t.space.as_bytes().as_slice(), request.as_bytes()].concat();
+    let damaged = damage::DamagedBody::record_changed(&t.bob, "attempt", key, |bytes| {
+        let at = bytes
+            .windows(resolution.len())
+            .position(|b| b == resolution)
+            .unwrap();
+        let mut altered = resolution.clone();
+        damage::alter_signature::<rtk_proto::ReconciliationRecord>(&mut altered);
+        bytes.splice(at..at + resolution.len(), altered);
+    });
+    let error = runner.attempts(t.space, request).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damaged.lift();
+    assert_eq!(runner.attempts(t.space, request).await.unwrap().len(), 1);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
 }

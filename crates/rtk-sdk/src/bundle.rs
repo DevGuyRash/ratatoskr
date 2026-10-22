@@ -114,15 +114,11 @@ fn export(
         let has_content = message.has_content();
         let burned_now = has_content
             && dispatch::retention_gate(ctx, message.reference())? == Err(Outcome::TargetBurned);
-        let mls = if message.status == MessageStatus::Burned || burned_now {
-            Vec::new()
-        } else {
-            message.mls
-        };
+        // A secret travels with its message. A body this endpoint kept and cannot read fails the
+        // export; it is not left out of it, as if the message had none.
         let secret = if !burned_now && has_content {
-            receive::message_body(ctx.tx, space, message.annotation.statement.seq)?
-                .map(|bytes| rtk_proto::SealedBody::from_plaintext(&bytes))
-                .transpose()?
+            receive::verdict(receive::held_body(ctx.tx, &message))?
+                .ok()
                 .and_then(|body| {
                     if let rtk_proto::Payload::Secret(payload) = body.payload {
                         Some(payload)
@@ -132,6 +128,11 @@ fn export(
                 })
         } else {
             None
+        };
+        let mls = if message.status == MessageStatus::Burned || burned_now {
+            Vec::new()
+        } else {
+            message.mls
         };
         items.push(BundleItem::Sequenced(Deliver {
             annotation: message.annotation,
@@ -215,8 +216,8 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome
     let key = if exporter == ctx.inner.device {
         ctx.inner.keys.verifying_key()
     } else {
-        let principal =
-            facts::principal_of(ctx.tx, exporter).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        let principal = facts::principal_of(ctx.tx, exporter)?
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, exporter)?
     };
     let bundle = unverified.verify(&key)?;
@@ -473,7 +474,7 @@ impl Endpoint {
     ) -> Result<Vec<u8>> {
         self.run(move |ctx| {
             let space = welcome.invitation.statement.space;
-            let principal = crate::facts::principal_of(ctx.tx, invitee_device)
+            let principal = crate::facts::principal_of(ctx.tx, invitee_device)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if principal != welcome.invitation.statement.invitee {
                 return Err(Outcome::NotAdmitted.into());
@@ -512,9 +513,10 @@ impl Endpoint {
             if message.space != space {
                 return Err(Outcome::TargetMismatch.into());
             }
-            let bytes = receive::message_body(ctx.tx, space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+            let held = receive::message(ctx.tx, space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = receive::held_body(ctx.tx, &held)?;
             let rtk_proto::Payload::Secret(payload) = body.payload else {
                 return Err(Outcome::TargetMismatch.into());
             };

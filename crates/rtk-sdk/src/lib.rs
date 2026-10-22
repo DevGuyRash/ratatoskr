@@ -182,7 +182,10 @@ pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
     GrowthDecision, HumanApprovalDecision, IntroductionDecision, RenderedProposal, TypedDecision,
 };
-pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
+pub use client::{
+    BrokerClient, ClientStatus, Connector, MAX_APPLY_ATTEMPTS, SESSION_BATCH_OP, SessionBatch,
+    SessionStep,
+};
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{

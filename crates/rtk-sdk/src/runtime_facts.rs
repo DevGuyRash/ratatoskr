@@ -53,7 +53,8 @@ pub(crate) fn facts(
     };
     for member in &input.roster {
         facts.s2_recipient_unsupported |= member.custodian_class == rtk_types::CustodianClass::Sc3;
-        if let Some(posture) = crate::posture::current(ctx.tx, member.certificate.device, ctx.now)?
+        if let Some(posture) =
+            crate::posture::current(ctx.tx, &ctx.inner.trust, member.certificate.device, ctx.now)?
         {
             facts.s2_recipient_unsupported |=
                 posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3;
