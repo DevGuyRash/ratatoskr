@@ -611,14 +611,7 @@ where
             (SpaceState::default(), Roster::default())
         };
         let limits = shared.limits;
-        let retention_next = shared
-            .journals
-            .primary
-            .read_register(space, crate::retention_policy::deadline_key())
-            .await?
-            .map(|bytes| decode::<Option<Timestamp>>(&bytes))
-            .transpose()?
-            .unwrap_or(Some(Timestamp::UNIX_EPOCH));
+        let retention_next = retention::stored_deadline(&shared, space).await?;
         let retention_policy = shared
             .journals
             .authority_state(Scope::Space(space), crate::retention_policy::key())
@@ -686,10 +679,16 @@ where
     /// Repair the space's authority scope and reload what derives from it: the policy, the
     /// space state and roster, the notices of what was applied, and the directory entry.
     async fn refresh(&mut self) -> BrokerResult<()> {
-        self.retention_next = Some(self.now());
         let shared = self.shared.clone();
         let scope = Scope::Space(self.space);
         shared.journals.repair(scope).await?;
+        self.retention_next = retention::stored_deadline(&shared, self.space).await?;
+        self.retention_policy = shared
+            .journals
+            .authority_state(scope, crate::retention_policy::key())
+            .await?
+            .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+            .transpose()?;
         if let Some(policy) = shared
             .journals
             .authority_state(scope, policy_key())
@@ -2689,7 +2688,16 @@ where
         self.policy = policy;
         if let Some(retention) = retention {
             self.retention_policy = Some((self.policy.generation, retention));
-            self.retention_next = Some(now);
+            let next = retention::stored_deadline(&shared, self.space).await?;
+            let mut tx = self.begin(lease).await?;
+            tx.put(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+                encode(&next)?,
+            )
+            .await?;
+            tx.commit().await?;
+            self.retention_next = next;
         }
         self.state.policy_generation = self.policy.generation;
         shared.directory.set(

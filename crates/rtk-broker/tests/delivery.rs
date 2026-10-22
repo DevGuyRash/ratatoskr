@@ -2339,6 +2339,29 @@ async fn retention_restart(pre_schedule: bool) {
             .await,
     )
     .unwrap();
+    // A retention-policy update must persist the real next deadline, including if
+    // shutdown follows immediately, rather than a synthetic "scan now" marker.
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = rtk_types::Generation(2);
+    let change = rtk_broker::retention_policy::Change {
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention: rtk_types::RetentionClass::new(
+            DurationMs::ZERO,
+            Some(DurationMs::from_secs(1000)),
+        )
+        .unwrap(),
+    };
+    open_or_refusal::<AuthorityAck>(
+        &owner
+            .call_frame(Frame {
+                cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                op: "retention.policy".into(),
+                corr: 901,
+                body: rtk_codec::to_vec(&Signed::sign(change, &id.key).unwrap()).unwrap(),
+            })
+            .await,
+    )
+    .unwrap();
     owner.close().await;
     let scope = rtk_proto::Scope::Space(space);
     let before = env.journal_head(Db::Authority, scope).await;
