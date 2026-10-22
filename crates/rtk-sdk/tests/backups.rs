@@ -19,7 +19,7 @@ async fn backups<P, J>(
     broker: &common::TestBroker<P, J>,
     fault: bool,
     clock: Option<&rtk_env::ManualClock>,
-    lookup_clock: Option<&AdvanceAfterRead>,
+    lookup_clock: Option<std::sync::Arc<AdvanceAfterRead>>,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -277,16 +277,28 @@ async fn backups<P, J>(
     if let Some(clock) = lookup_clock {
         // P8, §7.9: the lookup's decision uses one captured time. Expiry immediately after
         // that read cannot turn this transaction's retained artifact into an unknown key.
+        // This clock belongs only to the lookup endpoint: the live broker and any already
+        // queued work of its former client must not consume the armed read.
+        let mut config = pki.config(alice.keystore.clone(), 6304);
+        config.clock = clock.clone();
+        let lookup_endpoint =
+            rtk_sdk::Endpoint::open(rtk_store::EndpointStore::open(&alice.db).unwrap(), config)
+                .await
+                .unwrap();
+        let lookup_system = lookup_endpoint.backup_system(plan.clone()).unwrap();
         let permit = system.permit.lock().unwrap().unwrap();
         clock.advance_to.store(
             plan.expires.as_millis(),
             std::sync::atomic::Ordering::SeqCst,
         );
-        let rtk_sdk::LookupAnswer::Found(found) = system.lookup(&permit).await else {
+        let rtk_sdk::LookupAnswer::Found(found) = lookup_system.lookup(&permit).await else {
             panic!("the artifact was live at the lookup's captured time")
         };
         assert_eq!(found, response);
-        assert_eq!(system.lookup(&permit).await, rtk_sdk::LookupAnswer::Burned);
+        assert_eq!(
+            lookup_system.lookup(&permit).await,
+            rtk_sdk::LookupAnswer::Burned
+        );
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -386,10 +398,11 @@ impl rtk_env::Clock for AdvanceAfterRead {
 async fn a_backup_lookup_uses_one_time_for_expiry_and_artifact_read() {
     use rtk_env::Clock;
     let _serial = FAILPOINTS.lock().await;
+    let now = rtk_env::SystemClock.now();
+    let pki = Pki::new(std::sync::Arc::new(rtk_env::ManualClock::new(now)));
     let clock = std::sync::Arc::new(AdvanceAfterRead {
-        time: rtk_env::ManualClock::new(rtk_env::SystemClock.now()),
+        time: rtk_env::ManualClock::new(now),
         advance_to: std::sync::atomic::AtomicU64::new(0),
     });
-    let pki = Pki::new(clock.clone());
-    backups(&pki, &pki.sqlite_broker(), false, None, Some(&clock)).await;
+    backups(&pki, &pki.sqlite_broker(), false, None, Some(clock)).await;
 }
