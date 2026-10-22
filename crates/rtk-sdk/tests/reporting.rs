@@ -214,6 +214,15 @@ async fn reporting<P, J>(
             bytes[at] ^= 1;
         })
     };
+    let damage_intent = || {
+        let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+        DamagedBody::record_changed(&alice, "attempt", key, |bytes| {
+            let field = rtk_codec::to_vec("host_operated").unwrap();
+            let at = bytes.windows(field.len()).position(|w| w == field).unwrap() + field.len();
+            assert_eq!(bytes[at], 1);
+            bytes[at] = 0;
+        })
+    };
     let damages: Vec<(&str, Damage<'_>)> = vec![
         (
             "a source that does not decode",
@@ -247,6 +256,10 @@ async fn reporting<P, J>(
             "a stored signed attempt whose commitment is damaged",
             Box::new(damage_attempt),
         ),
+        (
+            "a stored signed disclosure whose recipient is damaged",
+            Box::new(damage_intent),
+        ),
     ];
     let unsent = damages.len();
     for (what, damage) in damages {
@@ -266,6 +279,61 @@ async fn reporting<P, J>(
     let error = runner.run(&a, space, request, &system).await.unwrap_err();
     assert!(matches!(error, SdkError::Store(_)), "{error:?}");
     damage.lift();
+    let damage = damage_intent();
+    let error = runner.run(&a, space, request, &system).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    // A resumed attempt can reconstruct its intent from the ledger. The signed attempt's
+    // reference proves that this endpoint kept it, so a lost or damaged lookup is local too.
+    let attempt = *runner
+        .attempts(space, request)
+        .await
+        .unwrap()
+        .last()
+        .unwrap();
+    let intent = alice
+        .endpoint
+        .disclosures(space, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.intent.statement.attempt_id == attempt)
+        .unwrap()
+        .intent;
+    let intent_key = [
+        space.as_bytes().as_slice(),
+        intent.statement.ledger_id.as_bytes().as_slice(),
+    ]
+    .concat();
+    for missing in [false, true] {
+        let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+        let log_damage = DamagedBody::record_changed(&alice, "attempt", key, |bytes| {
+            let field = rtk_codec::to_vec("disclosure").unwrap();
+            let next = rtk_codec::to_vec("duplicates").unwrap();
+            let at = bytes.windows(field.len()).position(|w| w == field).unwrap() + field.len();
+            let end = at
+                + bytes[at..]
+                    .windows(next.len())
+                    .position(|w| w == next)
+                    .unwrap();
+            assert_eq!(bytes[at], 1, "stored intent is present");
+            bytes.splice(at..end, [0]);
+        });
+        let intent_damage = if missing {
+            DamagedBody::taken_out(&alice, "disclosure-intent", intent_key.clone())
+        } else {
+            DamagedBody::record_changed(&alice, "disclosure-intent", intent_key.clone(), |bytes| {
+                let mut signed: rtk_proto::Signed<rtk_proto::DisclosureIntent> =
+                    rtk_codec::from_slice(bytes).unwrap();
+                signed.statement.host_operated = false;
+                *bytes = rtk_codec::to_vec(&signed).unwrap();
+            })
+        };
+        let error = runner.run(&a, space, request, &system).await.unwrap_err();
+        assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+        intent_damage.lift();
+        log_damage.lift();
+    }
     // The copies Alice keeps of the arguments and of the effect key are the ones her request
     // message carries: a copy that differs was damaged, which is no more a refusal of the report
     // than a copy that is gone. It is met before the attempt, which is not made at all.

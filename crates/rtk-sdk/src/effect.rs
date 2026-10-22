@@ -442,6 +442,11 @@ fn read_log(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<AttemptLog>> {
         record
             .verify(&key)
             .map_err(|_| crate::store::corrupt("attempt record"))?;
+        if let Some(intent) = log.as_ref().and_then(|log| log.disclosure.as_ref()) {
+            intent
+                .verify(&key)
+                .map_err(|_| crate::store::corrupt("disclosure intent"))?;
+        }
     }
     Ok(log)
 }
@@ -981,13 +986,19 @@ impl EffectRunner {
             if log.disclosure.is_none()
                 && let Some(id) = record.statement.disclosure_ref
             {
+                let executor = record.statement.executor;
                 log.disclosure = self
                     .endpoint
                     .run(move |ctx| {
-                        ctx.tx.get(
+                        let intent: Signed<DisclosureIntent> = ctx.tx.require(
                             "disclosure-intent",
                             &[space.as_bytes().to_vec(), id.as_bytes().to_vec()].concat(),
-                        )
+                            "disclosure intent",
+                        )?;
+                        intent
+                            .verify(&crate::evidence::historical_key(ctx, executor)?)
+                            .map_err(|_| crate::store::corrupt("disclosure intent"))?;
+                        Ok(Some(intent))
                     })
                     .await?;
             }

@@ -427,6 +427,9 @@ pub(crate) fn pending(tx: &Tx<'_>, id: ProposalId) -> Result<Option<Proposal>> {
     if let Some(bytes) = tx.get_secret(kind::PROPOSAL, id.as_bytes())? {
         proposal.decision = bytes.to_vec();
     }
+    // This endpoint encoded the pending decision itself. Its parser's input verdict belongs
+    // to a presented proposal; a kept decision that no longer decodes or binds is local damage.
+    decision(&proposal).map_err(|_| crate::store::corrupt("ceremony proposal"))?;
     Ok(Some(proposal))
 }
 

@@ -584,15 +584,15 @@ impl Endpoint {
             let Some(notice) = notice else {
                 return Ok(None);
             };
-            let annotation = notice.annotation.verify(&ctx.inner.trust.broker)?;
+            let damaged = || crate::store::corrupt("budget settlement notice");
+            let annotation = notice
+                .annotation
+                .verify(&ctx.inner.trust.broker)
+                .map_err(|_| damaged())?;
             if annotation.space != space
-                || annotation.header_digest
-                    != notice
-                        .notice
-                        .digest()
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
+                || annotation.header_digest != notice.notice.digest().map_err(|_| damaged())?
             {
-                return Err(Outcome::SignatureInvalid.into());
+                return Err(crate::store::corrupt("budget settlement notice"));
             }
             match notice.notice {
                 rtk_broker::wire::Notice::BudgetSettled {
@@ -600,7 +600,7 @@ impl Endpoint {
                     ledger,
                     settlement,
                 } if held == request => Ok(Some((ledger, settlement))),
-                _ => Err(Outcome::TargetMismatch.into()),
+                _ => Err(crate::store::corrupt("budget settlement notice")),
             }
         })
         .await
