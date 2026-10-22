@@ -1,7 +1,9 @@
 //! §4.11 OPAQUE is restricted to backup retrieval and bridge/gateway web sessions.
 //! Authentication of registration remains device PoP; a password never enrolls a device.
 use crate::{Error, Result};
-use rtk_types::Outcome;
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_proto::Statement;
+use rtk_types::{DeviceId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +32,38 @@ pub fn require_opaque(purpose: OpaquePurpose) -> Result<()> {
     Ok(())
 }
 
+/// Public registration message. The password and export key never leave the client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpaqueRegistration {
+    pub purpose: OpaquePurpose,
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub request: Vec<u8>,
+    pub expiry: Timestamp,
+}
+impl Statement for OpaqueRegistration {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.opaque-registration", KeyClass::Device)
+    }
+}
+/// Device authorization covers the purpose, uploaded OPAQUE record and optional encrypted backup.
+/// The separate record argument is secret and must not be serialized into diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpaqueRegistrationUpload {
+    pub purpose: OpaquePurpose,
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub record_digest: [u8; 32],
+    pub backup_digest: Option<[u8; 32]>,
+    pub nonce: [u8; 16],
+    pub expiry: Timestamp,
+}
+impl Statement for OpaqueRegistrationUpload {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.opaque-upload", KeyClass::Device)
+    }
+}
+
 #[cfg(feature = "opaque")]
 mod server {
     use super::*;
@@ -38,48 +72,14 @@ mod server {
         error::{denied, missing},
         persistence::{Transaction, encode, key},
     };
-    use rtk_crypto::{
-        HpkeEnvelope, KeyClass, KeyStore, OpaqueRecord, OpaqueServerLogin, OpaqueServerSetup,
-        StatementClass,
-    };
-    use rtk_proto::{Signed, Statement};
+    use rtk_crypto::{HpkeEnvelope, KeyStore, OpaqueRecord, OpaqueServerLogin, OpaqueServerSetup};
+    use rtk_proto::Signed;
     use rtk_store::{JournalApplier, JournalStore};
-    use rtk_types::{DeviceId, DurationMs, PrincipalId, Timestamp};
+    use rtk_types::DurationMs;
     use zeroize::Zeroizing;
 
     const SESSION_LIFETIME: DurationMs = DurationMs::from_millis(300_000);
 
-    /// Public registration message. The password and export key never leave the client.
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct OpaqueRegistration {
-        pub purpose: OpaquePurpose,
-        pub principal: PrincipalId,
-        pub device: DeviceId,
-        pub request: Vec<u8>,
-        pub expiry: Timestamp,
-    }
-    impl Statement for OpaqueRegistration {
-        fn statement_class(&self) -> StatementClass {
-            StatementClass::new("ratatoskr.authority.opaque-registration", KeyClass::Device)
-        }
-    }
-    /// Device authorization covers the purpose, uploaded OPAQUE record and optional encrypted backup.
-    /// The separate record argument is secret and must not be serialized into diagnostics.
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct OpaqueRegistrationUpload {
-        pub purpose: OpaquePurpose,
-        pub principal: PrincipalId,
-        pub device: DeviceId,
-        pub record_digest: [u8; 32],
-        pub backup_digest: Option<[u8; 32]>,
-        pub nonce: [u8; 16],
-        pub expiry: Timestamp,
-    }
-    impl Statement for OpaqueRegistrationUpload {
-        fn statement_class(&self) -> StatementClass {
-            StatementClass::new("ratatoskr.authority.opaque-upload", KeyClass::Device)
-        }
-    }
     #[derive(Serialize, Deserialize)]
     struct StoredOpaqueRecord {
         record: HpkeEnvelope,
