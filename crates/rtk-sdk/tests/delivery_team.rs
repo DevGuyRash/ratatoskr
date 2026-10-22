@@ -2169,3 +2169,101 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
     team.b.close().await;
     team.c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_dispatch_clears_previous_dispatch_failures() {
+    let team = Team::new(7860).await;
+    team.bob
+        .endpoint
+        .handling_policy(rtk_delivery::RetryPolicy::webhook(4, 2).unwrap())
+        .await
+        .unwrap();
+    let request = team.submit().await;
+    let message = team
+        .alice
+        .endpoint
+        .request_trace_message(request)
+        .await
+        .unwrap();
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    let key = [
+        team.space.as_bytes().as_slice(),
+        &message.seq.0.to_be_bytes(),
+    ]
+    .concat();
+    let db = rusqlite::Connection::open(&team.bob.db).unwrap();
+    let original: Vec<u8> = db
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind='copy' AND key=?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE sdk_records SET value=?1 WHERE kind='copy' AND key=?2",
+        rusqlite::params![vec![255u8], key],
+    )
+    .unwrap();
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    db.execute(
+        "UPDATE sdk_records SET value=?1 WHERE kind='copy' AND key=?2",
+        rusqlite::params![original, key],
+    )
+    .unwrap();
+    team.clock.advance(DurationMs::from_secs(5));
+    assert_eq!(
+        team.bob
+            .endpoint
+            .next_dispatch()
+            .await
+            .unwrap()
+            .unwrap()
+            .message,
+        message
+    );
+    team.bob
+        .endpoint
+        .report_handling(team.space, request, Generation(1), Some(Outcome::Failed))
+        .await
+        .unwrap();
+    // An independent fault after a successful dispatch starts at one failure, rather than
+    // accumulating with the repaired fault toward poison quarantine (PRD §10.1).
+    db.execute(
+        "UPDATE sdk_records SET value=?1 WHERE kind='copy' AND key=?2",
+        rusqlite::params![vec![255u8], key],
+    )
+    .unwrap();
+    team.clock.advance(DurationMs::from_secs(5));
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    assert_eq!(
+        team.bob
+            .endpoint
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_sdk::InboxState::Pending
+    );
+    db.execute(
+        "UPDATE sdk_records SET value=?1 WHERE kind='copy' AND key=?2",
+        rusqlite::params![original, key],
+    )
+    .unwrap();
+    team.clock.advance(DurationMs::from_secs(5));
+    assert_eq!(
+        team.bob
+            .endpoint
+            .next_dispatch()
+            .await
+            .unwrap()
+            .unwrap()
+            .message,
+        message
+    );
+    drop(db);
+    team.close().await;
+}

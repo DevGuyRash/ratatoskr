@@ -949,6 +949,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     let sender_device = header.sender_device;
     let thread = header.thread;
     let value = DispatchableMessage::new(validated, gates, handle, recorded)?;
+    crate::handling::dispatch_succeeded(ctx, message)?;
     Ok(Gate::Dispatch(Box::new(Dispatched {
         message,
         sender: entry.sender,

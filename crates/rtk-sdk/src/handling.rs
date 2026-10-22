@@ -98,6 +98,12 @@ struct DispatchFailure {
     reason: Outcome,
 }
 const DISPATCH_FAILURE: &str = "dispatch-failure";
+pub(crate) fn dispatch_succeeded(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    ctx.tx.delete(
+        DISPATCH_FAILURE,
+        &crate::store::seq_key(message.space, message.seq),
+    )
+}
 pub(crate) fn dispatch_ready(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
     Ok(ctx
         .tx
