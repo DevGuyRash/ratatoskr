@@ -832,6 +832,78 @@ async fn bystanders_cannot_force_request_workflow_or_monetary_transitions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_bucket() {
+    let mut team = Team::new(7800).await;
+    team.b.close().await;
+    team.bob
+        .reopen_with_wake(
+            &team.pki,
+            rtk_sdk::WakeLimits {
+                per_sender: 1,
+                per_recipient: 64,
+                window: DurationMs::from_secs(60),
+            },
+        )
+        .await;
+    team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
+    team.b.connected(WAIT).await.unwrap();
+    let request = team.submit().await;
+    let message = team
+        .alice
+        .endpoint
+        .request_trace_message(request)
+        .await
+        .unwrap();
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    // The shipped handling threshold is five failures. Each retry is of the same message,
+    // even while the sender's single-wake bucket is empty (PRD §10.1, §11.5).
+    for failed in 1..=5 {
+        assert_eq!(
+            team.bob
+                .endpoint
+                .next_dispatch()
+                .await
+                .unwrap()
+                .unwrap()
+                .message,
+            message
+        );
+        let row = team
+            .bob
+            .endpoint
+            .report_handling(team.space, request, Generation(1), Some(Outcome::Failed))
+            .await
+            .unwrap();
+        assert_eq!(row.failed_attempts(), failed);
+        assert_eq!(
+            row.state(),
+            if failed == 5 {
+                rtk_delivery::DeliveryState::Quarantined
+            } else {
+                rtk_delivery::DeliveryState::RetryPending
+            }
+        );
+        team.clock.advance(DurationMs::from_secs(5 << (failed - 1)));
+    }
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    eventually(&team.alice.endpoint, || async {
+        team.alice
+            .endpoint
+            .request_snapshot(team.space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            == RequestState::OperationallyClosed
+    })
+    .await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executor() {
     let mut team = Team::new(7730).await;
     let space = team.space;

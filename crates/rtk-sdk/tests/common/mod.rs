@@ -564,12 +564,17 @@ impl Member {
     /// Reopen this member's endpoint from its database and key store (a restart). Each run of
     /// the process draws a fresh random stream, as `OsRng` does.
     pub async fn reopen(&mut self, pki: &Pki) {
+        self.reopen_with_wake(pki, rtk_sdk::WakeLimits::default())
+            .await;
+    }
+
+    pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
         let recorded = self.endpoint.device_state().await.unwrap().statement;
         let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
-        self.endpoint = Endpoint::open(store, pki.config(self.keystore.clone(), self.seed))
-            .await
-            .unwrap();
+        let mut config = pki.config(self.keystore.clone(), self.seed);
+        config.wake = wake;
+        self.endpoint = Endpoint::open(store, config).await.unwrap();
         let challenge = self.endpoint.startup_challenge().await.unwrap();
         let evidence = Signed::sign(
             rtk_sdk::StartupEvidence {
