@@ -343,6 +343,7 @@ async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
     let result = completed(
         daemon
             .call::<ops::DirectorySearch>(&DirectorySearchRequest {
+                direct_fetch_disclosed: true,
                 query: "public directory canary".into(),
                 page: page(None, 10),
             })
@@ -359,6 +360,7 @@ async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
         completed(
             daemon
                 .call::<ops::DirectorySearch>(&DirectorySearchRequest {
+                    direct_fetch_disclosed: true,
                     query: String::new(),
                     page: page(Some(up.solo.space), 10)
                 })
@@ -372,6 +374,7 @@ async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
         .client
         .call::<ops::DirectorySearch>(
             &DirectorySearchRequest {
+                direct_fetch_disclosed: true,
                 query: String::new(),
                 page: page(None, 0),
             },

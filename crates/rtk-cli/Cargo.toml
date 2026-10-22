@@ -29,6 +29,7 @@ rtkd-core.workspace = true
 clap.workspace = true
 bytes.workspace = true
 http.workspace = true
+url.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -41,7 +42,8 @@ tokio = { workspace = true, features = ["io-std"] }
 zeroize.workspace = true
 
 [features]
-default = ["rehearse"]
+default = ["rehearse", "ohttp"]
+ohttp = ["rtk-sdk/ohttp"]
 rehearse = ["dep:rtk-harness"]
 
 [dependencies.rtk-harness]

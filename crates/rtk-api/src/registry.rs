@@ -714,6 +714,6 @@ catalogue! {
     Recover: "recover", 2, RecoverRequest => ProposalView, Identity, false, "Prepare recovery on the separated recovery channel.";
     Report: "report", 2, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
     IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
-    DirectorySearch: "directory.search", 2, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
+    DirectorySearch: "directory.search", 3, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
     HandleResolve: "handle.resolve", 3, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }

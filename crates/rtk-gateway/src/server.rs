@@ -104,7 +104,15 @@ impl Gateway {
     ) -> Result<()> {
         let config = net::tls::server_config(&identity, None, self.clock.clone())
             .map_err(|e| Error::from(e.outcome()))?;
-        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        self.serve_tls(listener, config.into(), shutdown).await
+    }
+    /// A new connection snapshots the complete managed TLS configuration (§4.9, §5).
+    pub async fn serve_tls(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: net::tls::ServerTls,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
         let mut tasks = JoinSet::new();
         let registrar = self.clone();
         let stop = shutdown.clone();
@@ -137,7 +145,8 @@ impl Gateway {
                         }
                         Err(_)=>{failure=Some(Error::new(Outcome::Failed,"gateway accept failed"));break;}
                     };
-                    let acceptor=acceptor.clone();let gateway=self.clone();
+                    let Some(config) = tls.current() else { drop(socket); continue; };
+                    let acceptor=tokio_rustls::TlsAcceptor::from(config);let gateway=self.clone();
                     tasks.spawn(async move {
                         let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(5),acceptor.accept(socket)).await else{return;};
                         let service=hyper::service::service_fn(move|request|gateway.clone().respond(request));

@@ -10,8 +10,8 @@ publish.workspace = true
 
 [features]
 default = []
-acme = ["dep:instant-acme", "dep:serde_json"]
-ohttp = ["dep:ohttp", "dep:bhttp", "dep:serde", "dep:serde_json", "dep:rand_core"]
+acme = ["dep:instant-acme", "dep:serde_json", "dep:serde", "dep:rcgen", "dep:rtk-crypto", "dep:rand_core", "dep:tempfile", "dep:tokio-util", "dep:tracing"]
+ohttp = ["dep:ohttp", "dep:bhttp", "dep:serde", "dep:serde_json", "dep:rand_core", "dep:rtk-crypto"]
 
 [dependencies]
 rtk-types.workspace = true
@@ -41,6 +41,11 @@ bhttp = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 rand_core = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+rtk-crypto = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 rtk-testkit.workspace = true

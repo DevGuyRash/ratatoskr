@@ -82,6 +82,7 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     let listed = api::completed(
         server
             .call::<ops::DirectorySearch>(&DirectorySearchRequest {
+                direct_fetch_disclosed: true,
                 query: "remote owner regression".into(),
                 page: PageRequest {
                     space: None,

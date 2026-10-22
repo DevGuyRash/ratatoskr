@@ -68,6 +68,10 @@ pub struct GatewayConfig {
     pub declaration: Option<Signed<Declaration>>,
     pub tls_certificate: PathBuf,
     pub tls_key: PathBuf,
+    #[cfg(feature = "acme")]
+    pub acme: Option<net::renewal::AcmeConfig>,
+    #[cfg(not(feature = "acme"))]
+    pub acme: Option<serde_json::Value>,
     pub broker_url: String,
     pub broker_ca: Option<PathBuf>,
     /// Explicit operator allowlist for private broker addresses; never a TLS bypass.
@@ -282,6 +286,70 @@ async fn run_owned(
             "gateway request does not match provisioned declaration",
         ));
     }
+    let tls_identity = if config.acme.is_some()
+        && !config
+            .tls_certificate
+            .try_exists()
+            .map_err(|_| Error::new(Outcome::NotFound, "TLS certificate metadata unavailable"))?
+    {
+        None
+    } else {
+        Some(tls_identity(&config)?)
+    };
+    #[cfg(feature = "acme")]
+    let renewal = config
+        .acme
+        .clone()
+        .map(|acme| {
+            net::renewal::CertificateRenewal::new(acme, tls_identity.as_ref(), None, clock.clone())
+        })
+        .transpose()
+        .map_err(|e| {
+            Error::new(
+                e.outcome(),
+                match e.kind {
+                    net::ErrorKind::AcmeStateLocked => "ACME state already has an owner",
+                    net::ErrorKind::AcmeStateKey => {
+                        "ACME state key missing, unreadable or not private"
+                    }
+                    net::ErrorKind::AcmeState => {
+                        "ACME saved identity cannot be decrypted or decoded"
+                    }
+                    net::ErrorKind::InvalidTlsConfiguration => "ACME TLS identity or CA unusable",
+                    _ => {
+                        "ACME directory, domains, state directory or network configuration unusable"
+                    }
+                },
+            )
+        })?;
+    #[cfg(feature = "acme")]
+    let server_tls = match &renewal {
+        Some(owner) => owner.tls(),
+        None => net::tls::server_config(
+            tls_identity
+                .as_ref()
+                .ok_or_else(|| Error::new(Outcome::NotFound, "TLS certificate absent"))?,
+            None,
+            clock.clone(),
+        )
+        .map_err(|e| Error::from(e.outcome()))?
+        .into(),
+    };
+    #[cfg(not(feature = "acme"))]
+    let server_tls = {
+        if config.acme.is_some() {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        net::tls::server_config(
+            tls_identity
+                .as_ref()
+                .ok_or_else(|| Error::new(Outcome::NotFound, "TLS certificate absent"))?,
+            None,
+            clock.clone(),
+        )
+        .map_err(|e| Error::from(e.outcome()))?
+        .into()
+    };
     let pool = Arc::new(ComputePool::new(
         2.try_into().map_err(|_| Error::from(Outcome::Malformed))?,
         128.try_into()
@@ -379,7 +447,6 @@ async fn run_owned(
             .map_err(|e| Error::from(e.outcome()))?;
         auth.register(delegate.registration.clone(), token).await?;
     }
-    let identity = tls_identity(&config)?;
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|_| Error::new(Outcome::Failed, "gateway listener unavailable"))?;
@@ -504,7 +571,19 @@ async fn run_owned(
         }
         Ok(())
     });
-    tasks.spawn(gateway.clone().serve(listener, identity, shutdown.clone()));
+    #[cfg(feature = "acme")]
+    if let Some(renewal) = renewal {
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            renewal.run(stop).await;
+            Ok(())
+        });
+    }
+    tasks.spawn(
+        gateway
+            .clone()
+            .serve_tls(listener, server_tls, shutdown.clone()),
+    );
     let mut custodian = custodian;
     let result = tokio::select! {
         result = async {

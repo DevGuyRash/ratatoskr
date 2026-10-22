@@ -12,6 +12,22 @@ pub async fn fetch_box(
     url: &mut OpenUrl,
     redeem: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    fetch_box_with(network, url, redeem, async |request, limits| {
+        Ok(network
+            .send(request, limits, SendProgress::default())
+            .await?)
+    })
+    .await
+}
+
+/// Native fetchers provide their accepted OHTTP route and disclosure callback (§5, A4).
+/// The existing URL, size, origin and box parser guards remain shared with direct opening.
+pub async fn fetch_box_with(
+    network: &Network,
+    url: &mut OpenUrl,
+    redeem: bool,
+    fetch: impl AsyncFn(HttpRequest, Limits) -> Result<rtk_net::HttpResponse>,
+) -> Result<Zeroizing<Vec<u8>>> {
     let limits = Limits {
         response_bytes: linkbox::MAX_BOX_BYTES,
         ..Limits::default()
@@ -27,9 +43,7 @@ pub async fn fetch_box(
         http::Method::GET
     };
     let request = HttpRequest::new(method, url.destination().clone(), Zeroizing::new(vec![]));
-    let response = network
-        .send(request, limits, SendProgress::default())
-        .await?;
+    let response = fetch(request, limits).await?;
     if response.status == http::StatusCode::NOT_FOUND {
         return Err(Error::hidden());
     }

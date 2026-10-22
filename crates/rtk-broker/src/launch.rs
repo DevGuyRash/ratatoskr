@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use rtk_env::{Clock, SystemClock};
-use rtk_kt::{IndependenceStatement, OperatorStatement};
+use rtk_kt::OperatorStatement;
 use rtk_net::tls::TlsIdentity;
 use rtk_proto::BrokerId;
 use rtk_store::{
@@ -63,7 +63,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
     OperatorStatement {
         operator: config.operator.clone(),
         jurisdiction: config.jurisdiction.clone(),
-        independence: IndependenceStatement::default(),
+        independence: config.independence.clone(),
         client_ip_retention: config.client_ip_retention.clone(),
         session_log_retention: config.session_log_retention.clone(),
         audit_log_retention: config.audit_log_retention.clone(),
@@ -78,7 +78,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
             .map(|days| days.saturating_mul(86_400_000)),
         legal_demand_policy: config.legal_demand_policy.clone(),
         transparency_report_cadence: config.transparency_report_cadence.clone(),
-        gateway_configs: Vec::new(),
+        gateway_configs: config.gateway_configs.clone(),
     }
 }
 
@@ -87,20 +87,30 @@ fn read(path: &std::path::Path) -> BrokerResult<Vec<u8>> {
         .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))
 }
 
-fn tls_config(
+fn tls_identity(
     config: &BrokerConfig,
-    clock: Arc<dyn Clock>,
-) -> BrokerResult<Arc<rustls::ServerConfig>> {
-    let cert_pem = read(&config.state_path(&config.server.tls_cert))?;
-    let mut chain = Vec::new();
-    for cert in CertificateDer::pem_slice_iter(&cert_pem) {
-        chain.push(cert.map_err(|_| BrokerError::Config("malformed TLS certificate".into()))?);
-    }
-    let key_pem = Zeroizing::new(read(&config.state_path(&config.server.tls_key))?);
-    let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-        .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
-    let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-        .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
+) -> BrokerResult<(Option<TlsIdentity>, Option<rtk_net::tls::TrustRoots>)> {
+    let cert_path = config.state_path(&config.server.tls_cert);
+    let identity = if config.acme.is_some()
+        && !cert_path
+            .try_exists()
+            .map_err(|e| BrokerError::Config(format!("TLS certificate: {e}")))?
+    {
+        None
+    } else {
+        let cert_pem = read(&cert_path)?;
+        let mut chain = Vec::new();
+        for cert in CertificateDer::pem_slice_iter(&cert_pem) {
+            chain.push(cert.map_err(|_| BrokerError::Config("malformed TLS certificate".into()))?);
+        }
+        let key_pem = Zeroizing::new(read(&config.state_path(&config.server.tls_key))?);
+        let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
+            .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
+        let identity =
+            TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
+                .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
+        Some(identity)
+    };
     let proxy = match &config.server.proxy_ca {
         None => None,
         Some(path) => {
@@ -114,8 +124,7 @@ fn tls_config(
             Some(rtk_net::tls::TrustRoots::Private(roots))
         }
     };
-    rtk_net::tls::server_config(&identity, proxy, clock)
-        .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))
+    Ok((identity, proxy))
 }
 
 fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<CertificateDer<'static>>> {
@@ -192,6 +201,15 @@ fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
 /// Start a broker from `config`. `restored` marks a start after loading the primary from a
 /// backup (§19).
 pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
+    #[cfg(not(feature = "acme"))]
+    if config.acme.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    }
+    #[cfg(not(feature = "ohttp"))]
+    if config.oblivious_gateway.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    }
+
     std::fs::create_dir_all(&config.state.dir)
         .map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
     match (
@@ -395,6 +413,46 @@ where
         None => None,
     };
     let push = Arc::new(ProviderPush::new(apns, fcm));
+    let (identity, proxy) = tls_identity(config)?;
+    #[cfg(feature = "acme")]
+    let renewal = config
+        .acme
+        .clone()
+        .map(|mut acme| {
+            acme.state_dir = config.state_path(&acme.state_dir);
+            acme.ca_file = acme.ca_file.map(|path| config.state_path(&path));
+            rtk_net::renewal::CertificateRenewal::new(
+                acme,
+                identity.as_ref(),
+                proxy.clone(),
+                clock.clone(),
+            )
+            .map_err(|error| BrokerError::Config(format!("ACME startup: {error}")))
+        })
+        .transpose()?;
+    // A managed lifecycle can restore a renewed certificate after the bootstrap expires.
+    #[cfg(feature = "acme")]
+    let tls = match &renewal {
+        Some(owner) => owner.tls(),
+        None => rtk_net::tls::server_config(
+            identity
+                .as_ref()
+                .ok_or_else(|| BrokerError::Config("TLS certificate absent".into()))?,
+            proxy,
+            clock.clone(),
+        )
+        .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?
+        .into(),
+    };
+    #[cfg(not(feature = "acme"))]
+    let tls = rtk_net::tls::server_config(
+        identity
+            .as_ref()
+            .ok_or_else(|| BrokerError::Config("TLS certificate absent".into()))?,
+        proxy,
+        clock.clone(),
+    )
+    .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?;
     let broker = BrokerBuilder::new(
         primary,
         authority,
@@ -402,7 +460,7 @@ where
         keys,
         leases,
         clock.clone(),
-        tls_config(config, clock.clone())?,
+        tls,
         config.server.listen,
         operator_statement(&config.operator),
         push,
@@ -416,6 +474,75 @@ where
     .kt_origin(KT_ORIGIN)
     .restored(restored)
     .postgres(postgres);
+    #[cfg(feature = "acme")]
+    let broker = match renewal {
+        Some(owner) => broker.certificate_renewal(owner),
+        None => broker,
+    };
+    #[cfg(feature = "ohttp")]
+    let broker = match &config.oblivious_gateway {
+        Some(gateway) => {
+            if gateway.seeds.len() > 3 {
+                return Err(BrokerError::Config("too many daily gateway seeds".into()));
+            }
+            let origin = rtk_net::Origin::parse(&gateway.broker_origin)
+                .map_err(|_| BrokerError::Config("gateway broker origin".into()))?;
+            let mut gateways = Vec::new();
+            for day in &gateway.seeds {
+                let seed_path = config.state_path(&day.seed_file);
+                let metadata = std::fs::symlink_metadata(&seed_path)
+                    .map_err(|_| BrokerError::Failed("gateway seed"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o077 != 0 {
+                        return Err(BrokerError::Config("gateway seed must be private".into()));
+                    }
+                }
+                if !metadata.is_file() || metadata.len() != 32 {
+                    return Err(BrokerError::Config("gateway seed length or type".into()));
+                }
+                let mut seed = Zeroizing::new([0u8; 32]);
+                seed.copy_from_slice(&Zeroizing::new(read(&seed_path)?));
+                let now = rtk_types::Timestamp::from_millis(
+                    day.utc_day
+                        .checked_mul(86_400_000)
+                        .ok_or_else(|| BrokerError::Config("gateway day".into()))?,
+                );
+                let gateway = rtk_net::oblivious::Gateway::new(
+                    rtk_net::oblivious::UtcDay::at(now),
+                    origin.clone(),
+                    rtk_net::oblivious::GatewaySeed::from_storage(seed),
+                )
+                .map_err(|_| BrokerError::Config("gateway key".into()))?;
+                let digest = rtk_crypto::sha256(gateway.configuration());
+                let current = config
+                    .operator
+                    .gateway_configs
+                    .iter()
+                    .filter(|c| {
+                        c.utc_day == day.utc_day && c.broker == *holder.as_bytes() && !c.revoked
+                    })
+                    .collect::<Vec<_>>();
+                if current.len() != 1
+                    || current[0].key_config_digest != digest
+                    || rtk_net::Destination::parse(&current[0].gateway)
+                        .map_err(|_| BrokerError::Config("gateway endpoint".into()))?
+                        .url()
+                        .split('?')
+                        .next()
+                        .is_none_or(|url| !url.ends_with("/v1/ohttp"))
+                {
+                    return Err(BrokerError::Config(
+                        "gateway seed must match its daily operator statement".into(),
+                    ));
+                }
+                gateways.push(gateway);
+            }
+            broker.oblivious_gateways(gateways)
+        }
+        None => broker,
+    };
     let broker = match &config.operator.inclusion {
         Some(path) => broker.operator_inclusion(decode(&read(&config.state_path(path))?)?),
         None => broker,

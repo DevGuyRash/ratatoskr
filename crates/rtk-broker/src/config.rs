@@ -43,6 +43,13 @@ pub struct BrokerConfig {
     pub push: PushConfig,
     /// Peering with other brokers (§18), when this broker federates.
     pub federation: Option<FederationConfig>,
+    /// Automatic HTTP-01 certificate renewal (§4.9, §5); paths resolve under state.dir.
+    #[cfg(feature = "acme")]
+    pub acme: Option<rtk_net::renewal::AcmeConfig>,
+    #[cfg(not(feature = "acme"))]
+    pub acme: Option<toml::Value>,
+    /// Daily gateway seeds and public broker origin for anonymous OHTTP reads (§5, A4).
+    pub oblivious_gateway: Option<ObliviousGatewayConfig>,
 }
 
 impl BrokerConfig {
@@ -63,6 +70,15 @@ impl BrokerConfig {
 
     fn validate(&self) -> BrokerResult<()> {
         self.limits.validate()?;
+        rtk_kt::validate_gateway_configs(&self.operator.gateway_configs)
+            .map_err(|_| BrokerError::Config("invalid daily gateway configurations".into()))?;
+        if self.oblivious_gateway.is_some()
+            && !self.operator.roles.contains(&rtk_kt::OperatorRole::Gateway)
+        {
+            return Err(BrokerError::Config(
+                "the OHTTP gateway role must be declared".into(),
+            ));
+        }
         for target in [&self.journal.authority, &self.journal.evidence] {
             if let JournalTarget::Postgres { conninfo, .. } = target {
                 refuse_password(conninfo)?;
@@ -101,6 +117,20 @@ fn refuse_password(conninfo: &str) -> BrokerResult<()> {
         ));
     }
     Ok(())
+}
+
+/// OHTTP gateway serving uses exactly the daily keys named by the operator statement.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObliviousGatewayConfig {
+    pub broker_origin: String,
+    pub seeds: Vec<DailyGatewaySeed>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyGatewaySeed {
+    pub utc_day: u64,
+    pub seed_file: PathBuf,
 }
 
 /// The TLS listener.
@@ -395,6 +425,8 @@ pub struct RateLimits {
     pub pings: Rate,
     /// Link fetches, per address.
     pub link_fetches: Rate,
+    /// OHTTP envelopes per address before decapsulation, scaled for aggregated relay traffic.
+    pub oblivious_requests: Rate,
     /// Each limit is divided by this for probationary identities.
     pub probationary_divisor: u32,
     /// The org-wide limit is this multiple of the identity limit.
@@ -412,6 +444,7 @@ impl Default for RateLimits {
             sessions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
+            oblivious_requests: Rate::new(120, 60_000),
             probationary_divisor: 4,
             org_multiplier: 50,
         }
@@ -431,6 +464,13 @@ pub struct TrustConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatorConfig {
+    /// Declared operator/infrastructure independence used by relay selection (§25 A4).
+    #[serde(default)]
+    pub independence: rtk_kt::IndependenceStatement,
+    /// Daily public gateway configuration digests, published in advance (§25 A4).
+    #[serde(default)]
+    pub gateway_configs: Vec<rtk_kt::GatewayKeyConfig>,
+
     /// Operator identity.
     pub operator: String,
     /// Jurisdiction.

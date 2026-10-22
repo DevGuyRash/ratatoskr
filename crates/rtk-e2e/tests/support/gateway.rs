@@ -207,6 +207,7 @@ async fn gateway_management(backend: Backend) {
     let trust = pki.trust();
     let custodian = DeviceId::from_bytes(random16());
     let config = GatewayConfig {
+        acme: None,
         state: state.path().to_owned(),
         custodian_device: Some(custodian),
         listen: format!("127.0.0.1:{port}").parse().unwrap(),

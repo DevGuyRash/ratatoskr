@@ -125,6 +125,10 @@ impl TlsIdentity {
     fn key_der(&self) -> PrivateKeyDer<'static> {
         PrivatePkcs8KeyDer::from(self.key.to_vec()).into()
     }
+    #[cfg(feature = "acme")]
+    pub(crate) fn key_bytes(&self) -> &[u8] {
+        &self.key
+    }
     pub fn certificates(&self) -> &[CertificateDer<'static>] {
         &self.chain
     }
@@ -215,6 +219,29 @@ pub fn server_config(
     config.max_early_data_size = 0;
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
+}
+
+/// A server takes one complete configuration at accept time (§4.9, §5).
+/// Established connections retain their configuration when a renewal is installed.
+#[derive(Clone)]
+pub enum ServerTls {
+    Fixed(Arc<ServerConfig>),
+    #[cfg(feature = "acme")]
+    Managed(crate::acme::CertificateLifecycle),
+}
+impl ServerTls {
+    pub fn current(&self) -> Option<Arc<ServerConfig>> {
+        match self {
+            Self::Fixed(config) => Some(config.clone()),
+            #[cfg(feature = "acme")]
+            Self::Managed(lifecycle) => lifecycle.current(),
+        }
+    }
+}
+impl From<Arc<ServerConfig>> for ServerTls {
+    fn from(config: Arc<ServerConfig>) -> Self {
+        Self::Fixed(config)
+    }
 }
 
 #[derive(Debug)]

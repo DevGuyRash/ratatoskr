@@ -1,4 +1,4 @@
-//! ACME through instant-acme's adopted protocol implementation and `Network`'s
+//! PRD §4.9 and §5: ACME through instant-acme's adopted protocol implementation and `Network`'s
 //! validated transport. No default ACME connector is enabled. The assembler persists
 //! account credentials, provisions challenges, and schedules bounded renewal attempts.
 use crate::{
@@ -248,46 +248,130 @@ impl HasOutcome for RenewalFailure {
 
 /// Last valid configuration survives a renewal failure. Ask for `current` at each
 /// accept; expired certificates are never returned. Replacing is atomic to the owner.
+#[derive(Clone)]
 pub struct CertificateLifecycle {
+    state: Arc<std::sync::RwLock<Option<CertificateState>>>,
+    client_roots: Option<tls::TrustRoots>,
+    clock: Arc<dyn Clock>,
+}
+struct CertificateState {
     config: Arc<rustls::ServerConfig>,
     not_before: Timestamp,
     not_after: Timestamp,
-    clock: Arc<dyn Clock>,
 }
 impl CertificateLifecycle {
+    pub(crate) fn expires_at(&self) -> Result<Option<Timestamp>> {
+        self.state
+            .read()
+            .map(|s| s.as_ref().map(|s| s.not_after))
+            .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))
+    }
+    pub(crate) fn client_roots(&self) -> Option<tls::TrustRoots> {
+        self.client_roots.clone()
+    }
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
     pub fn new(identity: &TlsIdentity, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::with_client_roots(identity, None, clock)
+    }
+    pub fn with_client_roots(
+        identity: &TlsIdentity,
+        client_roots: Option<tls::TrustRoots>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
         let (not_before, not_after) = validity(identity)?;
         if clock.now() < not_before || clock.now() >= not_after {
             return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
         }
-        let config = tls::server_config(identity, None, clock.clone())?;
+        Self::pending(Some(identity), client_roots, clock)
+    }
+    /// ACME may start with no usable leaf; current() withholds handshakes until issuance.
+    pub(crate) fn pending(
+        identity: Option<&TlsIdentity>,
+        client_roots: Option<tls::TrustRoots>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
+        let state = identity
+            .map(|identity| {
+                let (not_before, not_after) = validity(identity)?;
+                if not_before >= not_after {
+                    return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
+                }
+                let config = tls::server_config(identity, client_roots.clone(), clock.clone())?;
+                Ok(CertificateState {
+                    config,
+                    not_before,
+                    not_after,
+                })
+            })
+            .transpose()?;
         Ok(Self {
-            config,
-            not_before,
-            not_after,
+            state: Arc::new(std::sync::RwLock::new(state)),
+            client_roots,
             clock,
         })
     }
     pub fn due(&self) -> bool {
-        renewal_due(self.not_before, self.not_after, self.clock.now()).unwrap_or(true)
+        self.state.read().map_or(true, |s| {
+            s.as_ref().is_none_or(|s| {
+                renewal_due(s.not_before, s.not_after, self.clock.now()).unwrap_or(true)
+            })
+        })
+    }
+    /// Wake within a minute even after a wall-clock correction or suspend.
+    pub fn next_check(&self) -> std::time::Duration {
+        let ms = self
+            .state
+            .read()
+            .ok()
+            .and_then(|s| {
+                s.as_ref().map(|s| {
+                    let lifetime = s
+                        .not_after
+                        .as_millis()
+                        .saturating_sub(s.not_before.as_millis());
+                    let due = s.not_after.as_millis().saturating_sub(lifetime / 3);
+                    due.saturating_sub(self.clock.now().as_millis())
+                })
+            })
+            .unwrap_or(0);
+        std::time::Duration::from_millis(ms.min(60_000))
     }
     pub fn current(&self) -> Option<Arc<rustls::ServerConfig>> {
-        (self.clock.now() >= self.not_before && self.clock.now() < self.not_after)
-            .then(|| self.config.clone())
+        let guard = self.state.read().ok()?;
+        let s = guard.as_ref()?;
+        let now = self.clock.now();
+        (now >= s.not_before && now < s.not_after).then(|| s.config.clone())
     }
     pub fn renewal_failed(&self) -> RenewalFailure {
         RenewalFailure {
-            serving_current_until: self.current().map(|_| self.not_after),
+            serving_current_until: self.state.read().ok().and_then(|s| {
+                let s = s.as_ref()?;
+                let now = self.clock.now();
+                (now >= s.not_before && now < s.not_after).then_some(s.not_after)
+            }),
         }
     }
     pub fn install(&mut self, identity: &TlsIdentity) -> std::result::Result<(), RenewalFailure> {
-        match Self::new(identity, self.clock.clone()) {
-            Ok(next) if next.not_after > self.not_after => {
-                *self = next;
-                Ok(())
-            }
-            _ => Err(self.renewal_failed()),
+        let next = Self::with_client_roots(identity, self.client_roots.clone(), self.clock.clone())
+            .map_err(|_| self.renewal_failed())?;
+        let guard = next.state.read().map_err(|_| self.renewal_failed())?;
+        let next = guard.as_ref().ok_or_else(|| self.renewal_failed())?;
+        let alert = self.renewal_failed();
+        let mut state = self.state.write().map_err(|_| alert.clone())?;
+        if state
+            .as_ref()
+            .is_some_and(|s| next.not_after <= s.not_after)
+        {
+            return Err(alert);
         }
+        *state = Some(CertificateState {
+            config: next.config.clone(),
+            not_before: next.not_before,
+            not_after: next.not_after,
+        });
+        Ok(())
     }
     /// Complete one provisioned order and install its matching certificate. The
     /// assembler schedules this at `due()`, persists the account/order/key first,
@@ -300,38 +384,53 @@ impl CertificateLifecycle {
         key: Zeroizing<Vec<u8>>,
         budget: DurationMs,
     ) -> std::result::Result<(), RenewalFailure> {
+        let identity = order
+            .finish(csr_der, key, budget)
+            .await
+            .map_err(|_| self.renewal_failed())?;
+        self.install(&identity)
+    }
+}
+impl AcmeOrder {
+    /// Finish one order under an absolute deadline, retaining its persisted key on retry.
+    pub async fn finish(
+        &mut self,
+        csr_der: &[u8],
+        key: Zeroizing<Vec<u8>>,
+        budget: DurationMs,
+    ) -> Result<TlsIdentity> {
         let duration = std::time::Duration::from_millis(budget.as_millis());
         let deadline = tokio::time::Instant::now()
             .checked_add(duration)
             .filter(|_| budget != DurationMs::ZERO)
-            .ok_or_else(|| self.renewal_failed())?;
+            .ok_or_else(|| Error::new(ErrorKind::Deadline))?;
         let operation = async {
             let retry = RetryPolicy::default().timeout(duration);
-            let status = match order.status().await? {
-                OrderStatus::Pending => order.0.poll_ready(&retry).await.map_err(acme_error)?,
+            let status = match self.status().await? {
+                OrderStatus::Pending => self.0.poll_ready(&retry).await.map_err(acme_error)?,
                 status => status,
             };
             match status {
-                OrderStatus::Ready => order.finalize_csr(csr_der).await?,
+                OrderStatus::Ready => self.finalize_csr(csr_der).await?,
                 OrderStatus::Processing | OrderStatus::Valid => {}
                 _ => return Err(Error::new(ErrorKind::Acme)),
             }
-            let pem = match order.certificate_pem().await? {
+            let pem = match self.certificate_pem().await? {
                 Some(pem) => pem,
-                None => order.0.poll_certificate(&retry).await.map_err(acme_error)?,
+                None => self.0.poll_certificate(&retry).await.map_err(acme_error)?,
             };
             let chain = CertificateDer::pem_slice_iter(pem.as_bytes())
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
             TlsIdentity::from_pkcs8(chain, key)
         };
-        match tokio::time::timeout_at(deadline, operation).await {
-            Ok(Ok(identity)) => self.install(&identity),
-            _ => Err(self.renewal_failed()),
-        }
+        tokio::time::timeout_at(deadline, operation)
+            .await
+            .map_err(|_| Error::new(ErrorKind::Deadline))?
     }
 }
-fn validity(identity: &TlsIdentity) -> Result<(Timestamp, Timestamp)> {
+
+pub(crate) fn validity(identity: &TlsIdentity) -> Result<(Timestamp, Timestamp)> {
     let der = identity
         .certificates()
         .first()

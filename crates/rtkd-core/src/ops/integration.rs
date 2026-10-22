@@ -112,7 +112,13 @@ async fn directory(
         Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
         tls,
     );
-    let response = network
+    let fetcher = rtk_sdk::public_fetch::PublicFetcher::new(
+        network,
+        context.state_dir.clone(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .map_err(domain)?;
+    let response = match fetcher
         .send(
             rtk_net::HttpRequest::new(
                 http::Method::GET,
@@ -120,10 +126,31 @@ async fn directory(
                 zeroize::Zeroizing::new(Vec::new()),
             ),
             rtk_net::Limits::default(),
-            rtk_net::SendProgress::default(),
+            |notice| {
+                if input.direct_fetch_disclosed {
+                    Ok(notice.displayed())
+                } else {
+                    Err(rtk_net::Error::new(
+                        rtk_net::ErrorKind::DirectFetchDisclosureRequired,
+                    ))
+                }
+            },
         )
         .await
-        .map_err(domain)?;
+    {
+        Ok(result) => result.response,
+        Err(rtk_sdk::SdkError::Net(net))
+            if net.kind == rtk_net::ErrorKind::DirectFetchDisclosureRequired =>
+        {
+            return crate::api::reported(
+                operation,
+                Outcome::PolicyDenied,
+                None,
+                Some(rtk_net::fetch::DIRECT_FETCH_DISCLOSURE),
+            );
+        }
+        Err(error) => return Err(domain(error)),
+    };
     if response.status == http::StatusCode::TOO_MANY_REQUESTS {
         return Err(Error::refused(Outcome::Overloaded, "directory rate limit"));
     }

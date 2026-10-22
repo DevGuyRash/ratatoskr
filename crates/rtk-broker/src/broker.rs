@@ -43,7 +43,11 @@ pub struct BrokerBuilder<P, J> {
     rates: RateLimits,
     trust: Vec<TrustAnchor>,
     operator: OperatorStatement,
-    tls: Arc<rustls::ServerConfig>,
+    tls: rtk_net::tls::ServerTls,
+    #[cfg(feature = "ohttp")]
+    oblivious_gateways: Vec<Arc<rtk_net::oblivious::Gateway>>,
+    #[cfg(feature = "acme")]
+    renewal: Option<rtk_net::renewal::CertificateRenewal>,
     listen: SocketAddr,
     allowed_origins: Vec<String>,
     push: Arc<dyn PushDispatcher>,
@@ -92,7 +96,7 @@ where
         keys: BrokerKeys,
         leases: Leases,
         clock: Arc<dyn Clock>,
-        tls: Arc<rustls::ServerConfig>,
+        tls: impl Into<rtk_net::tls::ServerTls>,
         listen: SocketAddr,
         operator: OperatorStatement,
         push: Arc<dyn PushDispatcher>,
@@ -109,7 +113,11 @@ where
             rates: RateLimits::default(),
             trust: Vec::new(),
             operator,
-            tls,
+            tls: tls.into(),
+            #[cfg(feature = "ohttp")]
+            oblivious_gateways: Vec::new(),
+            #[cfg(feature = "acme")]
+            renewal: None,
             listen,
             allowed_origins: Vec::new(),
             push,
@@ -125,6 +133,21 @@ where
             witnessed: None,
             inclusion: None,
         }
+    }
+
+    /// Serve anonymous fetches through the same handlers as direct reads (§5, A4).
+    #[cfg(feature = "ohttp")]
+    pub fn oblivious_gateways(mut self, gateways: Vec<rtk_net::oblivious::Gateway>) -> Self {
+        self.oblivious_gateways = gateways.into_iter().map(Arc::new).collect();
+        self
+    }
+
+    /// Own one certificate lifecycle in the broker task tracker (§4.9, §5).
+    #[cfg(feature = "acme")]
+    pub fn certificate_renewal(mut self, renewal: rtk_net::renewal::CertificateRenewal) -> Self {
+        self.tls = renewal.tls();
+        self.renewal = Some(renewal);
+        self
     }
 
     /// Serve the operator statement's inclusion in the release transparency log (§3.8). It must
@@ -393,11 +416,17 @@ where
                 }
             });
         }
+        #[cfg(feature = "acme")]
+        if let Some(renewal) = self.renewal {
+            shared.tracker.spawn(renewal.run(shared.cancel.clone()));
+        }
         let server = Arc::new(Server {
             shared: shared.clone(),
             sessions: sessions.clone(),
             router,
             tls: self.tls,
+            #[cfg(feature = "ohttp")]
+            oblivious_gateways: self.oblivious_gateways,
             allowed_origins: self.allowed_origins,
             behind_proxy: self.behind_proxy,
             links: self.links,

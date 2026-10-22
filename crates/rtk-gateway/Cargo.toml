@@ -13,6 +13,10 @@ publish.workspace = true
 name = "rtk-gateway"
 path = "src/bin/rtk-gateway.rs"
 
+[features]
+default = ["acme"]
+acme = ["rtk-sdk/acme"]
+
 [dependencies]
 rtk-sdk = { workspace = true, features = ["gateway"] }
 serde.workspace = true
@@ -58,7 +62,7 @@ rtk-links.workspace = true
 deadpool-postgres.workspace = true
 tokio-postgres.workspace = true
 tokio-tungstenite.workspace = true
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["x509-parser"] }
 ct-merkle.workspace = true
 rtk-testkit.workspace = true
 tempfile.workspace = true

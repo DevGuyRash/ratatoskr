@@ -700,7 +700,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.search/2"
+    "schema": "cli.json.directory.search/3"
   },
   "dm": {
     "operation": "dm",

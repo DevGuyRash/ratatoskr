@@ -6,6 +6,9 @@ mod sdk;
 use common::*;
 #[path = "support/link_fixture.rs"]
 mod link_fixture;
+#[cfg(feature = "acme")]
+#[path = "support/tls_renewal.rs"]
+mod tls_renewal;
 use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
 use rtk_gateway::{
     Declaration, DelegateRegistration,
@@ -592,6 +595,7 @@ async fn scenario(mut env: Env) {
     private(&path("delegate.token"), &token.0);
     let trust = pki.trust();
     let mut config = GatewayConfig {
+        acme: None,
         state: state.path().to_owned(),
         custodian_device: None,
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
@@ -1630,6 +1634,8 @@ async fn scenario(mut env: Env) {
     .await
     .unwrap();
     stop(child).await;
+    #[cfg(feature = "acme")]
+    tls_renewal::exercise(&config, &path("config.json")).await;
     // A host-operated declaration cannot be installed into this host-confidential space.
     let mut host_declaration = config.declaration.as_ref().unwrap().statement.clone();
     host_declaration.host_operator = host_declaration.operator.clone();

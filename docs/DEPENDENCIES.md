@@ -327,7 +327,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `tokio-util`
 
 - **Version · license:** 0.7.19 · `MIT`
-- **Why:** `CancellationToken` and `TaskTracker` for structured task ownership (ED-19), codecs for framed IPC.
+- **Why:** `CancellationToken` and `TaskTracker` for structured task ownership (ED-19), codecs for framed IPC, and cancellation of the rtk-net ACME renewal owner and its HTTP-01 connections.
 - **Alternatives considered:** hand-rolled cancellation over `watch` channels (repeated in every service).
 - **Attack surface:** privileged position — framing codecs parse IPC bytes; unsafe/native — 29 `unsafe` sites; reachable code — codecs and synchronization helpers; publishers — 23 crates beneath it; maintenance — active; ownership — tokio-rs organization.
 - **Features:** `default-features = false`; `rt` (its defaults are empty). The `rtk-ffi` C integration fixture additionally enables `codec` as a dev-dependency for cancellation-safe framed Unix transport; shipped FFI code does not enable it.
@@ -472,7 +472,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `rcgen`
 
 - **Version · license:** 0.14.10 · `MIT OR Apache-2.0`
-- **Why:** X.509 generation for the test CA (`rtk-testkit`), the custodian egress proxy's local CA, and private-CA deployments; `rtk-broker`'s tests issue broker peer certificates valid for both TLS server and client authentication (federation's mutual TLS), which the testkit's server-only CA does not.
+- **Why:** CSR generation for `rtk-net`'s optional ACME renewal owner, X.509 generation for the test CA (`rtk-testkit`), the custodian egress proxy's local CA, and private-CA deployments; `rtk-broker`'s tests issue broker peer certificates valid for both TLS server and client authentication (federation's mutual TLS), which the testkit's server-only CA does not.
 - **Alternatives considered:** OpenSSL CLI at test time (an external program and files); `x509-cert` builder (lower level).
 - **Attack surface:** privileged position — creates CA keys (in production, the custodian's local CA); unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); its `aws_lc_rs` backend reuses the aws-lc already in the tree (the default `ring` backend is off); reachable code — DER encoding of locally chosen parameters only; publishers — 59 crates beneath it; maintenance — active; ownership — rustls project.
 - **Features:** `default-features = false`; `aws_lc_rs` (the provider `rustls` already uses; implies `crypto`) and `pem`; `rtk-net`'s dev-dependencies add `x509-parser`, to verify and sign the ACME test CSR. The default `ring` is dropped, so `ring` is not in the tree. `rtk-net`'s integration tests use it for a real private CA and matching leaf keys; production has no test bypass and no invalid-certificate switch.
@@ -480,7 +480,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `instant-acme`
 
 - **Version · license:** 0.8.5 · `Apache-2.0`
-- **Why:** RFC 8555 account custody, challenge workflow, CSR finalization and issuance for `rtk-net`'s optional `acme` feature. The wrapper takes injected timestamps for renewal decisions instead of the upstream wall-clock polling and ARI scheduling, and leaves challenge provisioning and persistence to the assembly as explicit steps rather than hidden DNS writes.
+- **Why:** RFC 8555 account custody, challenge workflow, CSR finalization and issuance for `rtk-net`'s optional `acme` feature. The wrapper takes injected timestamps for renewal decisions instead of the upstream wall-clock polling and ARI scheduling, and supplies one bounded HTTP-01 owner shared by broker and gateway assembly. Account/order/CSR state is encrypted with the existing `rtk-crypto` AEAD and HKDF implementations; the owner performs no DNS writes.
 - **Alternatives considered:** writing ACME ourselves (rejected by P16); a full automatic listener manager (it would duplicate `rtk-broker`'s lifecycle ownership).
 - **Attack surface:** privileged position — handles CA JSON and JWS and holds ACME account private keys; unsafe/native — no `unsafe` of its own, aws-lc-rs signing beneath; reachable code — directory, order, challenge and finalization flows, with every CA URL (including those learned from the directory) fetched through `rtk-net`; publishers — 46 crates beneath it; maintenance — active; ownership — djc/instant-acme.
 - **Features:** `default-features = false`; `aws-lc-rs` only, so the default `hyper-rustls` HTTP connector is not compiled in. `Apache-2.0` is allowed by `deny.toml`.
@@ -666,7 +666,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `tempfile`
 
 - **Version · license:** 3.27.0 · `MIT OR Apache-2.0`
-- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
+- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), atomic encrypted ACME account/order/identity state replacement in rtk-net, and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).

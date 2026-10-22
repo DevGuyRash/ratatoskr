@@ -35,7 +35,6 @@ use futures::{SinkExt, StreamExt};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
-use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rtk_kt::{LogHead, LookupIdentifier, LookupResult};
 use rtk_proto::{
@@ -60,6 +59,10 @@ use crate::session::{
 };
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
+type Incoming = UnsyncBoxBody<Bytes, hyper::Error>;
+
+// One relay aggregates many anonymous clients while keeping every configured rate bound.
+const RELAY_RATE_MULTIPLIER: u32 = 50;
 
 /// The TLS exporter label binding a session proof to its connection (§4.9).
 pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
@@ -71,7 +74,9 @@ pub(crate) struct Server<P, J> {
     pub(crate) shared: Arc<Shared<P, J>>,
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) router: Arc<Router>,
-    pub(crate) tls: Arc<rustls::ServerConfig>,
+    pub(crate) tls: rtk_net::tls::ServerTls,
+    #[cfg(feature = "ohttp")]
+    pub(crate) oblivious_gateways: Vec<Arc<rtk_net::oblivious::Gateway>>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) behind_proxy: bool,
     pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
@@ -145,7 +150,11 @@ where
 {
     let _ = tcp.set_nodelay(true);
     let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
-    let acceptor = tokio_rustls::TlsAcceptor::from(server.tls.clone());
+    let config = server
+        .tls
+        .current()
+        .ok_or(BrokerError::Failed("TLS certificate expired"))?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let shared = server.shared.clone();
     let tls = tokio::select! {
         tls = tokio::time::timeout(deadline, acceptor.accept(tcp)) => tls
@@ -166,7 +175,16 @@ where
     let service = hyper::service::service_fn(move |request| {
         let server = server.clone();
         let conn = conn.clone();
-        async move { Ok::<_, Infallible>(route(server, request, conn).await) }
+        async move {
+            Ok::<_, Infallible>(
+                route(
+                    server,
+                    request.map(|body: hyper::body::Incoming| body.boxed_unsync()),
+                    conn,
+                )
+                .await,
+            )
+        }
     });
     let server_limits = shared.limits;
     let mut http = hyper::server::conn::http1::Builder::new();
@@ -451,44 +469,12 @@ where
             | "/v1/poll"
             | "/v1/events"
     );
-    let fail_closed = server.shared.journals.mode() == crate::journal::ServingMode::FailClosed;
-    if fail_closed
-        && (path.starts_with("/l/") || path.starts_with("/v1/feeds/") || path == "/v1/directory")
-    {
-        // Fail-closed (§19 step 3): no link is served, and nothing derived from an authority
-        // journal that cannot be shown complete (listings, feeds) is published.
-        return closing(respond(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "text/plain",
-            Bytes::from(server.shared.journals.restore_refusal().to_string()),
-        ));
+    #[cfg(feature = "ohttp")]
+    if method == Method::POST && path == "/v1/ohttp" {
+        return oblivious(server, request, conn).await;
     }
     if !session_path {
-        return match (method, path.as_str()) {
-            (Method::GET, "/v1/operator-statement") => respond(
-                StatusCode::OK,
-                "application/vnd.ratatoskr.operator-statement",
-                server.statement.clone(),
-            ),
-            (Method::GET, "/v1/operator-statement/inclusion") => match &server.inclusion {
-                Some(inclusion) => respond(
-                    StatusCode::OK,
-                    "application/vnd.ratatoskr.operator-inclusion",
-                    inclusion.clone(),
-                ),
-                None => not_found(),
-            },
-            (Method::GET, "/v1/directory") => directory(server, request, ip),
-            (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip).await,
-            (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
-            (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
-            (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
-            (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
-                link(server, request, ip).await
-            }
-            (Method::GET, path) if path == "/r" || path.starts_with("/r/") => locator_page(),
-            _ => not_found(),
-        };
+        return public_read(server, request, ip, false).await;
     }
     // A browser names its origin; only allowed origins may open or use sessions (§4.9).
     let origin = match request.headers().get(header::ORIGIN) {
@@ -932,15 +918,27 @@ fn directory<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
+    relayed: bool,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let shared = &server.shared;
+    let rate = shared.rates.directory_searches;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
     if !shared.limiter.allow(
-        "directory-search",
-        &[(Subject::Address(ip), shared.rates.directory_searches)],
+        if relayed {
+            "ohttp-directory-search"
+        } else {
+            "directory-search"
+        },
+        &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {
         return respond(
@@ -962,6 +960,148 @@ where
             bytes.into(),
         ),
         Err(_) => not_found(),
+    }
+}
+
+/// Shared handlers: the OHTTP gateway cannot route an inner request into a session.
+async fn public_read<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+    relayed: bool,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let path = request.uri().path().to_owned();
+    let method = request.method().clone();
+    if server.shared.journals.mode() == crate::journal::ServingMode::FailClosed
+        && (path.starts_with("/l/") || path.starts_with("/v1/feeds/") || path == "/v1/directory")
+    {
+        return closing(respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from(server.shared.journals.restore_refusal().to_string()),
+        ));
+    }
+    match (method, path.as_str()) {
+        (Method::GET, "/v1/operator-statement") => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.operator-statement",
+            server.statement.clone(),
+        ),
+        (Method::GET, "/v1/operator-statement/inclusion") => match &server.inclusion {
+            Some(inclusion) => respond(
+                StatusCode::OK,
+                "application/vnd.ratatoskr.operator-inclusion",
+                inclusion.clone(),
+            ),
+            None => not_found(),
+        },
+        (Method::GET, "/v1/directory") => directory(server, request, ip, relayed),
+        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
+        (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
+        (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
+        (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
+        (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
+            link(server, request, ip, relayed).await
+        }
+        (Method::GET, path) if path == "/r" || path.starts_with("/r/") => locator_page(),
+        _ => not_found(),
+    }
+}
+#[cfg(feature = "ohttp")]
+async fn oblivious<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    conn: Conn,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // Bound unauthenticated HPKE work before submitting it to the sequencer's pool.
+    // Envelope work has its own budget; disabling links must not disable other relayed reads.
+    let rate = server.shared.rates.oblivious_requests;
+    if !server.shared.limiter.allow(
+        "ohttp",
+        &[(
+            Subject::Address(conn.ip),
+            crate::config::Rate {
+                count: rate.count.saturating_mul(RELAY_RATE_MULTIPLIER),
+                per_ms: rate.per_ms,
+            },
+        )],
+        server.shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    if request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_none_or(|value| value != "message/ohttp-req")
+    {
+        return not_found();
+    }
+    let Ok(body) = read_body(&server.shared, request.into_body(), 1024 * 1024).await else {
+        return not_found();
+    };
+    let shared = server.shared.clone();
+    let now = shared.now();
+    let gateways = server.oblivious_gateways.clone();
+    let Ok(decoded) = shared.journals.compute().submit(move || {
+        gateways
+            .iter()
+            .find_map(|gateway| gateway.decapsulate_public_request(&body, now).ok())
+    }) else {
+        return respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    };
+    let Ok(Some((inner, response))) = decoded.await else {
+        return not_found();
+    };
+    let body = http_body_util::Full::new(Bytes::from_owner(inner.body))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let Ok(inner) = Request::builder()
+        .method(inner.method)
+        .uri(inner.destination.url())
+        .body(body)
+    else {
+        return not_found();
+    };
+    let inner = public_read(server, inner, conn.ip, true).await;
+    let status = inner.status();
+    let Ok(body) =
+        http_body_util::Limited::new(inner.into_body(), rtk_net::oblivious::MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+    else {
+        return not_found();
+    };
+    let body = body.to_bytes();
+    let Ok(encoded) = shared
+        .journals
+        .compute()
+        .submit(move || response.encapsulate(status, &body))
+    else {
+        return respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    };
+    match encoded.await {
+        Ok(Ok(body)) => respond(StatusCode::OK, "message/ohttp-res", body.into()),
+        _ => not_found(),
     }
 }
 
@@ -998,15 +1138,27 @@ async fn kt_lookup<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
+    relayed: bool,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
+    let rate = shared.rates.lookups;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
     if !shared.limiter.allow(
-        "kt-lookup",
-        &[(Subject::Address(ip), shared.rates.lookups)],
+        if relayed {
+            "ohttp-kt-lookup"
+        } else {
+            "kt-lookup"
+        },
+        &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {
         return respond(
@@ -1099,6 +1251,7 @@ async fn link<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
+    relayed: bool,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1118,9 +1271,16 @@ where
     {
         return not_found();
     }
+    let rate = shared.rates.link_fetches;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
     if !shared.limiter.allow(
-        "links",
-        &[(Subject::Address(ip), shared.rates.link_fetches)],
+        if relayed { "ohttp-links" } else { "links" },
+        &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {
         return respond(

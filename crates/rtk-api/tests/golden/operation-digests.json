@@ -313,9 +313,9 @@
   },
   "directory.search": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "040b527639827e941af1399b56de83c57fad1fd98a899524535dedd58606f57f",
-    "response": "b3229ab69cc64727c10ffb33c8787f5b9bcd5793df6bd263e9c007afe70847fb",
-    "schema": "cli.json.directory.search/2"
+    "request": "8f47395f3c8b97c3877d63c70be5c7948cc0b2912d9c97663160d39559127449",
+    "response": "4316ab9a4ed2cfc857802a99bc9ddff27d74780b3acf110fee95c1a462f16023",
+    "schema": "cli.json.directory.search/3"
   },
   "dm": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",

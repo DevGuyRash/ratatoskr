@@ -21,6 +21,7 @@ pub enum ErrorKind {
     Redirect,
     Transport,
     CapabilityAbsent,
+    Overloaded,
     InvalidOhttp,
     RelayNotAllowed,
     RelayUnavailable,
@@ -28,6 +29,10 @@ pub enum ErrorKind {
     GatewaySuspended,
     DirectFetchDisclosureRequired,
     Acme,
+    AcmeConfiguration,
+    AcmeStateLocked,
+    AcmeStateKey,
+    AcmeState,
     EntropyUnavailable,
 }
 
@@ -92,11 +97,17 @@ impl HasOutcome for Error {
             | ErrorKind::Deadline
             | ErrorKind::Transport => Outcome::TargetUnavailable,
             ErrorKind::CapabilityAbsent => Outcome::CapabilityAbsent,
+            ErrorKind::Overloaded => Outcome::Overloaded,
             ErrorKind::GatewayConfigStale => Outcome::PolicyInputStale,
             ErrorKind::InvalidRequest
             | ErrorKind::InvalidTlsConfiguration
             | ErrorKind::InvalidOhttp => Outcome::Malformed,
-            ErrorKind::Acme | ErrorKind::EntropyUnavailable => Outcome::Failed,
+            ErrorKind::Acme
+            | ErrorKind::AcmeConfiguration
+            | ErrorKind::AcmeStateLocked
+            | ErrorKind::AcmeStateKey
+            | ErrorKind::AcmeState
+            | ErrorKind::EntropyUnavailable => Outcome::Failed,
             _ => Outcome::PolicyDenied,
         }
     }
