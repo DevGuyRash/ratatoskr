@@ -361,8 +361,8 @@ where
             }
             None => None,
         };
-        // Every fallible step comes before the first task starts, so a start that fails leaves
-        // nothing running.
+        // Bind both listeners before launching tasks, so a bind failure leaves nothing
+        // running. Failures after task startup cancel and await the tracked tasks.
         let listener = TcpListener::bind(self.listen)
             .await
             .map_err(|e| BrokerError::Config(format!("cannot listen on {}: {e}", self.listen)))?;
