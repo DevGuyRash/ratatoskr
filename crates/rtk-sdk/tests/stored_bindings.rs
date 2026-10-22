@@ -197,6 +197,98 @@ async fn read(member: &Member, records: &[&StoredBinding]) -> Vec<ExternalRoleBi
     member.endpoint.external_bindings().await.unwrap()
 }
 
+/// PRD §4.11: disproving a controller grant does not disprove a recovery grant of the
+/// same key that another device published and whose evidence has not reached this device.
+#[tokio::test]
+async fn a_disproved_role_preserves_an_unknown_role_of_the_same_key() {
+    let member = Member::enroll(&system_pki(), 9406, PrincipalKind::Human).await;
+    let (a, b, e) = (key(1), key(2), key(3));
+    let natives = [&a, &b];
+    let valid = record(
+        member.principal,
+        &e,
+        &set(&natives, &[]),
+        &natives,
+        &[],
+        &a,
+        point(1, 10),
+        100,
+    );
+    assert_eq!(read(&member, &[&valid]).await.len(), 1);
+    let mut current = member.endpoint.kt_entry(None, 10).await.unwrap().unwrap();
+    let rtk_kt::KtAttribute::ExternalKeyRole(known) = &current.attributes[0] else {
+        panic!("the native-rooted controller binding was not published");
+    };
+    let unknown = rtk_kt::KtAttribute::ExternalKeyRole(rtk_kt::ExternalKeyRoleBinding {
+        role: "recovery-signer".into(),
+        ..known.clone()
+    });
+    current.attributes.push(unknown.clone());
+    let mut disproved = valid;
+    revoke(&mut disproved, None, point(0, 5));
+    assert!(read(&member, &[&disproved]).await.is_empty());
+    let next = member
+        .endpoint
+        .kt_entry(Some(current.clone()), 11)
+        .await
+        .unwrap()
+        .unwrap_or(current);
+    assert_eq!(
+        next.attributes,
+        vec![unknown],
+        "only the disproved controller grant is removed"
+    );
+}
+
+/// PRD §4.11: a known role retains its own KT status, and another role of the same key
+/// whose evidence is unknown stays published, including when that other role is revoked.
+#[tokio::test]
+async fn different_roles_of_the_same_key_keep_independent_kt_status() {
+    let member = Member::enroll(&system_pki(), 9407, PrincipalKind::Human).await;
+    let (a, b, e) = (key(1), key(2), key(3));
+    let natives = [&a, &b];
+    let valid = record(
+        member.principal,
+        &e,
+        &set(&natives, &[]),
+        &natives,
+        &[],
+        &a,
+        point(1, 10),
+        100,
+    );
+    assert_eq!(read(&member, &[&valid]).await.len(), 1);
+    let mut current = member.endpoint.kt_entry(None, 10).await.unwrap().unwrap();
+    let controller = current.attributes[0].clone();
+    let rtk_kt::KtAttribute::ExternalKeyRole(known) = &controller else {
+        panic!("the native-rooted controller binding was not published");
+    };
+    let recovery = rtk_kt::KtAttribute::ExternalKeyRole(rtk_kt::ExternalKeyRoleBinding {
+        role: "recovery-signer".into(),
+        kt_position: 7,
+        revoked_at: Some(8),
+        ..known.clone()
+    });
+    // The recovery attribute precedes the controller, so a fingerprint-only lookup would
+    // carry its revocation and publication position into the valid controller grant.
+    current.attributes.insert(0, recovery.clone());
+    let next = member
+        .endpoint
+        .kt_entry(Some(current.clone()), 11)
+        .await
+        .unwrap()
+        .unwrap_or(current);
+    assert!(
+        next.attributes.contains(&controller),
+        "the controller keeps its own unrevoked KT status"
+    );
+    assert!(
+        next.attributes.contains(&recovery),
+        "the other device's recovery grant stays as published"
+    );
+    assert_eq!(next.attributes.len(), 2);
+}
+
 #[tokio::test]
 async fn an_unappliable_revocation_refuses_the_stored_record() {
     let member = Member::enroll(&system_pki(), 9401, PrincipalKind::Human).await;

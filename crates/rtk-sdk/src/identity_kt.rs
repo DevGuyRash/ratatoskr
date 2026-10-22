@@ -10,6 +10,14 @@ use rtk_types::Outcome;
 
 use crate::{Endpoint, Result, SdkError};
 
+/// The KT spelling of the role named by the signed binding (§4.11).
+fn role_name(role: BindingRole) -> &'static str {
+    match role {
+        BindingRole::Controller => "controller",
+        BindingRole::RecoverySigner => "recovery-signer",
+    }
+}
+
 /// The KT attribute of an installed binding. A binding the log already carries keeps the
 /// position it was first published at; a newly installed one, and a newly seen revocation, take
 /// the position of the publication that records them. The `compromised-since` time travels in
@@ -21,11 +29,7 @@ fn attribute(
 ) -> Result<ExternalKeyRoleBinding> {
     Ok(ExternalKeyRoleBinding {
         key_fingerprint: binding.key().id()?.as_bytes().to_vec(),
-        role: match binding.role() {
-            BindingRole::Controller => "controller",
-            BindingRole::RecoverySigner => "recovery-signer",
-        }
-        .into(),
+        role: role_name(binding.role()).into(),
         kt_position: published.map_or(position, |published| published.kt_position),
         valid_from: binding.validity_start(),
         expires_at: Some(binding.expiry()),
@@ -117,28 +121,30 @@ fn attributes(
     let (installed, voided_keys) = crate::identity_bindings::publication(ctx, principal)?;
     let voided = voided_keys
         .iter()
-        .map(|key| key.as_bytes().to_vec())
+        .map(|(key, role)| (key.as_bytes().to_vec(), *role))
         .collect::<Vec<_>>();
     let mut held = Vec::new();
     for binding in &installed {
         let fingerprint = binding.key().id()?.as_bytes().to_vec();
-        let previous = published
-            .iter()
-            .find(|published| published.key_fingerprint == fingerprint);
+        let previous = published.iter().find(|published| {
+            published.key_fingerprint == fingerprint && published.role == role_name(binding.role())
+        });
         attributes.push(KtAttribute::ExternalKeyRole(attribute(
             binding, previous, size,
         )?));
-        held.push(fingerprint);
+        held.push((fingerprint, binding.role()));
     }
     // A binding the log records that this endpoint does not hold yet (another device bound the
     // key and its evidence has not reached this one) stays as recorded. One whose complete
-    // grant this endpoint holds and disproved is not published again (§4.11).
+    // grant this endpoint holds and disproved is not published again (§4.11). Each role is
+    // separate: evidence about a controller grant does not disprove a recovery grant.
     attributes.extend(
         published
             .into_iter()
             .filter(|published| {
-                !held.contains(&published.key_fingerprint)
-                    && !voided.contains(&published.key_fingerprint)
+                !held.iter().chain(&voided).any(|(key, role)| {
+                    *key == published.key_fingerprint && role_name(*role) == published.role
+                })
             })
             .map(KtAttribute::ExternalKeyRole),
     );

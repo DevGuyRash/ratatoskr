@@ -835,13 +835,16 @@ pub(crate) fn recorded_revocations(
     Ok(recorded)
 }
 
-/// The keys of `principal` whose complete stored grant no longer verifies (§4.11), including
+/// The key and role of `principal` whose complete stored grant no longer verifies (§4.11), including
 /// its authorization dependencies and the controller direction of its two-way attestation.
 /// These are known-invalid evidence, unlike bindings another device has not delivered yet.
 pub(crate) fn publication(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
-) -> Result<(Vec<ExternalRoleBinding>, Vec<ControllerKeyId>)> {
+) -> Result<(
+    Vec<ExternalRoleBinding>,
+    Vec<(ControllerKeyId, rtk_proto::BindingRole)>,
+)> {
     let (records, histories) = stored(ctx, principal)?;
     let bindings = rebuild(principal, &records, &histories, None, ctx.inner.webauthn());
     let mut installed = Vec::new();
@@ -849,7 +852,14 @@ pub(crate) fn publication(
     for ((_, record), binding) in records.iter().zip(bindings) {
         match binding {
             Some(binding) => installed.push(binding),
-            None => voided.push(key_of(record)?),
+            None => {
+                let ControllerStatementBody::RoleBinding(binding) =
+                    &record.authorization.statement.body
+                else {
+                    return Err(Outcome::Malformed.into());
+                };
+                voided.push((binding.key.id()?, binding.role));
+            }
         }
     }
     Ok((installed, voided))
