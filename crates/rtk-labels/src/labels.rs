@@ -546,7 +546,7 @@ impl LabelHistory {
     ) -> Result<&HistoryRecord, Error> {
         // Wall clocks can step backwards and peers can be within the allowed skew (§17.3).
         // Sequence/epoch/generation fence the history; observation time only qualifies it.
-        let now = self.last_advance.map_or(now, |(_, _, at)| now.max(at));
+        let observed_at = self.last_advance.map_or(now, |(_, _, at)| now.max(at));
         let mut decision = evaluate(input, now);
         if let Some(facts) = facts {
             crate::combinations::apply_reductions(&mut decision, facts);
@@ -585,7 +585,7 @@ impl LabelHistory {
                 description: "MLS epoch must advance after removal of the weakening cause".into(),
             });
         }
-        self.last_advance = Some((from, generation, now));
+        self.last_advance = Some((from, generation, observed_at));
         self.regain_after_epoch = regain_after_epoch;
         let should_coalesce = self.current().is_some_and(|previous| {
             previous.decision == decision
@@ -600,7 +600,7 @@ impl LabelHistory {
         self.ranges.push(HistoryRecord {
             from,
             generation,
-            at: now,
+            at: observed_at,
             decision,
             host_exports_enabled: input.host_readable_exports_enabled,
             weakening_devices,

@@ -116,6 +116,61 @@ fn base_input() -> LabelInputs {
     }
 }
 
+/// PRD §3.5 inputs 1/3: clock correction restores live paths and fresh KT immediately,
+/// while the observer's append-only history timestamps remain monotone.
+#[test]
+fn a_clock_correction_evaluates_expiry_and_kt_at_the_actual_time() {
+    for with_join in [false, true] {
+        let mut input = base_input();
+        input.kt.max_staleness = rtk_types::DurationMs::from_secs(if with_join { 10 } else { 2 });
+        if with_join {
+            input.join_links.push(labels::JoinPath {
+                approve_on_redeem: false,
+                expires_at: Timestamp::from_millis(2_000),
+            });
+        }
+        let mut history = LabelHistory::new();
+        history
+            .advance(
+                Position {
+                    epoch: Epoch(1),
+                    seq: Seq(1),
+                },
+                Generation(1),
+                &input,
+                Timestamp::from_millis(5_000),
+            )
+            .unwrap();
+        let corrected = history
+            .advance(
+                Position {
+                    epoch: Epoch(2),
+                    seq: Seq(2),
+                },
+                Generation(1),
+                &input,
+                Timestamp::from_millis(1_000),
+            )
+            .unwrap();
+        assert_eq!(
+            corrected.decision.label,
+            if with_join {
+                ConfidentialityLabel::OpenSealed
+            } else {
+                ConfidentialityLabel::HostConfidential
+            }
+        );
+        assert_eq!(corrected.at, Timestamp::from_millis(5_000));
+        assert_eq!(history.ranges().len(), 2);
+        assert!(
+            history
+                .ranges()
+                .windows(2)
+                .all(|pair| pair[0].at <= pair[1].at)
+        );
+    }
+}
+
 #[test]
 fn a_single_current_sealed_range_has_a_visible_history_line() {
     let mut input = base_input();
