@@ -1709,6 +1709,182 @@ async fn refusals_that_cannot_be_recorded_hold_the_client_between_retryable_answ
     b.close().await;
 }
 
+/// A record of `kind` that does not decode, planted in a member's database until the handle takes
+/// it out.
+struct PlantedRecord {
+    database: rusqlite::Connection,
+    kind: &'static str,
+    key: Vec<u8>,
+}
+impl PlantedRecord {
+    fn undecodable(member: &Member, kind: &'static str) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database.busy_timeout(Duration::from_secs(5)).unwrap();
+        let key = vec![0xff; 4];
+        database
+            .execute(
+                "INSERT INTO sdk_records(kind, key, value) VALUES (?1, ?2, x'ffff')",
+                rusqlite::params![kind, key],
+            )
+            .unwrap();
+        Self {
+            database,
+            kind,
+            key,
+        }
+    }
+    fn lift(self) {
+        self.database
+            .execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
+                rusqlite::params![self.kind, self.key],
+            )
+            .unwrap();
+    }
+}
+
+/// A member's removal of itself from a space is queued on the client's pass over the outbox, by
+/// the peer that stays. A record of leave requests that does not decode is a fault of the
+/// endpoint's own storage: the pass does not queue the removal, and goes on for the rest, but it
+/// is no success. Corrupt records do not mend between tries, so the client holds after that pass,
+/// saying which space, with the queued message untouched; started again once the record is
+/// repaired, it sends the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leave_request_that_cannot_be_read_holds_the_client() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        a,
+        space,
+        ..
+    } = pair(205).await;
+    a.close().await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "waits for the record".into())
+        .await
+        .unwrap();
+
+    let planted = PlantedRecord::undecodable(&alice, "incoming-space-leave");
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let a = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    let status = held(&a, &sessions).await;
+    assert!(
+        matches!(
+            status,
+            ClientStatus::SendHeld {
+                space: Some(_),
+                entry: None,
+                outcome: Outcome::Failed,
+            }
+        ),
+        "{status:?}"
+    );
+    assert_eq!(sessions.load(Ordering::SeqCst), 1, "no retry mends it");
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    planted.lift();
+    let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    b.wait_accepted(id, WAIT).await.unwrap();
+    a.close().await;
+    b.close().await;
+}
+
+/// The same when the failure is the medium's and may pass: a write that fails while the removal of
+/// a member who left is queued is rolled back whole, and the pass goes on, so the other spaces
+/// still send. The failure is counted all the same, and after the bound the client holds. A client
+/// started once the medium works queues the removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_remove_that_keeps_failing_to_be_queued_holds_the_client_after_the_bound() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        pki,
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+    } = pair(207).await;
+    a.close().await;
+    // Bob asks to leave, and Alice has his request.
+    let cursor = alice.endpoint.space_info(space).await.unwrap().cursor;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let leave = bob.endpoint.request_space_leave(space).await.unwrap();
+    b.wait_accepted(leave, WAIT).await.unwrap();
+    b.close().await;
+    for delivery in items_after(&broker, space, cursor).await {
+        alice.endpoint.process_delivery(delivery).await.unwrap();
+    }
+    // Another space of Alice's has a message waiting.
+    let other = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let other_thread = alice.endpoint.space_info(other).await.unwrap().main_thread;
+    let waiting = alice
+        .endpoint
+        .send_text(other, other_thread, "another space sends".into())
+        .await
+        .unwrap();
+
+    let database = rusqlite::Connection::open(&alice.db).unwrap();
+    database.busy_timeout(Duration::from_secs(5)).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_self_remove BEFORE INSERT ON sdk_records
+             WHEN NEW.kind = 'automatic-self-remove'
+             BEGIN SELECT RAISE(ABORT, 'medium failure'); END;",
+        )
+        .unwrap();
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let a = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    // The other space goes on sending while the failures are counted.
+    a.wait_accepted(waiting, WAIT).await.unwrap();
+    assert_eq!(
+        held(&a, &sessions).await,
+        ClientStatus::SendHeld {
+            space: Some(space),
+            entry: None,
+            outcome: Outcome::Failed,
+        }
+    );
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize,
+        "one session for each attempt, and no more"
+    );
+
+    database
+        .execute_batch("DROP TRIGGER fail_self_remove")
+        .unwrap();
+    assert!(
+        alice
+            .endpoint
+            .outbox_batch(128)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, message)| {
+                message.header.statement.space == space
+                    && message.header.statement.op_class == rtk_types::OpClass::Membership
+            }),
+        "the removal is queued once the medium works"
+    );
+    a.close().await;
+}
+
 /// A control whose effect cannot be applied is void: the message stays in the history without it.
 /// That is a verdict on the control. A control that meets a record this endpoint cannot read is
 /// not void, whatever it would have done: the delivery rolls back, the cursor stays before it, and

@@ -1023,18 +1023,23 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// What a pass over the outbox was working on when it failed: the space, and the first open
 /// entry of it, which is the entry a space's sends wait for. A client charges a failed pass to it.
 #[derive(Default)]
-pub(crate) struct Working(std::sync::Mutex<(Option<SpaceId>, Option<OutboxId>)>);
+pub(crate) struct Working {
+    at: std::sync::Mutex<(Option<SpaceId>, Option<OutboxId>)>,
+    /// The first fault of this endpoint that kept a space's self-removes from being queued. The
+    /// pass goes on without them, so that the other spaces send, and reports it with its result.
+    unqueued: std::sync::Mutex<Option<PreparationFault>>,
+}
 
 impl Working {
     fn space(&self, space: SpaceId) {
         *self
-            .0
+            .at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = (Some(space), None);
     }
 
     fn entry(&self, entry: Option<OutboxId>) {
-        self.0
+        self.at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .1 = entry;
@@ -1044,7 +1049,7 @@ impl Working {
     fn finished<T>(&self, result: Result<T>) -> Result<T> {
         if result.is_ok() {
             *self
-                .0
+                .at
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = (None, None);
         }
@@ -1053,9 +1058,28 @@ impl Working {
 
     fn get(&self) -> (Option<SpaceId>, Option<OutboxId>) {
         *self
-            .0
+            .at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The self-removes of `space` could not be queued because of `error`.
+    fn unqueued(&self, space: SpaceId, error: SdkError) {
+        self.unqueued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(PreparationFault {
+                space: Some(space),
+                entry: None,
+                error,
+            });
+    }
+
+    fn take_unqueued(&self) -> Option<PreparationFault> {
+        self.unqueued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }
 
@@ -1083,13 +1107,18 @@ pub(crate) fn sendable(
         working.space(space.space);
         working.entry(first_open(ctx.tx, space.space)?.map(|entry| entry.id));
         // A failed self-remove must not block unrelated spaces (§5). Roll back its MLS and
-        // outbox writes together before continuing the outbound pass.
+        // outbox writes together before continuing the outbound pass. A fault of this endpoint's
+        // own storage or runtime is passed on with the pass's result, for the client to count
+        // (§10.1: retries are bounded): the self-remove is not queued while it lasts.
         ctx.tx.raw().execute_batch("SAVEPOINT self_remove")?;
         if let Err(error) = crate::space_management::queue_self_removes(ctx, space.space) {
             ctx.tx
                 .raw()
                 .execute_batch("ROLLBACK TO self_remove; RELEASE self_remove")?;
             tracing::warn!(space = %space.space, outcome = %error.outcome(), "self-remove could not be queued");
+            if !crate::receive::item_error(&error) {
+                working.unqueued(space.space, error);
+            }
             continue;
         }
         ctx.tx.raw().execute_batch("RELEASE self_remove")?;
@@ -1239,15 +1268,21 @@ impl Endpoint {
     }
 
     /// [`outbox_batch`](Self::outbox_batch) for the broker client, which bounds its retries of a
-    /// message it fails to prepare: a failure names the space and the entry it was working on.
+    /// message it fails to prepare: a failure names the space and the entry it was working on. A
+    /// pass that went on without a space's self-removes, because of a fault of this endpoint,
+    /// returns what it prepared with that fault.
     pub(crate) async fn prepare_sends(
         &self,
         limit: usize,
-    ) -> std::result::Result<Vec<(OutboxId, SendMessage)>, PreparationFault> {
+    ) -> std::result::Result<
+        (Vec<(OutboxId, SendMessage)>, Option<PreparationFault>),
+        PreparationFault,
+    > {
         let working = std::sync::Arc::new(Working::default());
         let at = working.clone();
         self.run(move |ctx| at.finished(sendable(ctx, limit, &at)))
             .await
+            .map(|ready| (ready, working.take_unqueued()))
             .map_err(|error| {
                 let (space, entry) = working.get();
                 PreparationFault {

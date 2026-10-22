@@ -27,7 +27,9 @@
 //! [`ClientStatus::SendHeld`]. The message stays queued and durable, so a client started again
 //! prepares and sends it. So does a message whose refusal by the broker the endpoint fails to
 //! record: it stays queued, is sent again with the next session and refused again, until the
-//! bound is spent.
+//! bound is spent. So does a member's removal of itself from a space that this endpoint's own
+//! storage or runtime keeps it from queueing: the pass goes on for the other spaces and sends
+//! what it prepared, and the failure ends the session and is counted against the space.
 //!
 //! The steps of a session that only this endpoint's own storage or runtime can fail are bounded
 //! in the same way: opening the session (reading the identity and the spaces), resuming the
@@ -151,11 +153,12 @@ pub enum ClientStatus {
         outcome: Outcome,
     },
     /// The endpoint could not prepare a queued message for sending, or record the broker's
-    /// refusal of it, in [`MAX_APPLY_ATTEMPTS`] sessions, or found its MLS state or a record it
-    /// stored corrupt, and the client stopped reconnecting. The message stays queued and durable,
-    /// and so does everything queued behind it in its space (sends in a space go in order);
-    /// nothing is failed or told to anyone. A client started again prepares it again and sends
-    /// it, and records the refusal if the broker refuses it again.
+    /// refusal of it, or queue the removal of a member that left a space, in
+    /// [`MAX_APPLY_ATTEMPTS`] sessions, or found its MLS state or a record it stored corrupt, and
+    /// the client stopped reconnecting. The message stays queued and durable, and so does
+    /// everything queued behind it in its space (sends in a space go in order); nothing is failed
+    /// or told to anyone. A client started again prepares it again and sends it, and records the
+    /// refusal if the broker refuses it again.
     SendHeld {
         /// The space of the message, when the failure was tied to one.
         space: Option<SpaceId>,
@@ -1373,8 +1376,8 @@ async fn flush<T: FrameTransport>(
     if inflight.sends.len() >= SEND_WINDOW {
         return Ok(None);
     }
-    let ready = match endpoint.prepare_sends(SEND_WINDOW * 2).await {
-        Ok(ready) => ready,
+    let (ready, unqueued) = match endpoint.prepare_sends(SEND_WINDOW * 2).await {
+        Ok(prepared) => prepared,
         Err(fault) => return sends.failed((fault.space, fault.entry), fault.error),
     };
     let mut frames = Vec::new();
@@ -1395,6 +1398,11 @@ async fn flush<T: FrameTransport>(
         inflight.ids.insert(id);
     }
     session.send(frames).await?;
+    // What a space's self-removes met is charged once the other spaces have sent: the pass
+    // went on without them, and did not prepare everything it had to.
+    if let Some(fault) = unqueued {
+        return sends.failed((fault.space, fault.entry), fault.error);
+    }
     // Everything this pass had to prepare, it prepared and put in a frame.
     sends.prepared();
     Ok(None)
