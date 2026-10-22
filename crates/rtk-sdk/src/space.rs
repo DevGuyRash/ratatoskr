@@ -656,12 +656,33 @@ struct InvitationFieldsV2 {
     broker_generation: Option<Generation>,
 
     join_intent: Option<Signed<crate::JoinIntent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sequencer: Option<rtk_proto::BrokerId>,
 }
 #[derive(Serialize)]
 struct InvitationRef<'a>(#[serde(with = "InvitationFieldsV2")] &'a Invitation);
-#[derive(Deserialize)]
-struct InvitationOwned(#[serde(with = "InvitationFieldsV2")] Invitation);
+struct InvitationOwned(Invitation);
+impl<'de> Deserialize<'de> for InvitationOwned {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = InvitationOwned;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("versioned Invitation fields")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                InvitationFieldsV2::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(InvitationOwned)
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
 impl Serialize for Invitation {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -747,12 +768,33 @@ struct JoinOfferFieldsV2 {
     consent: Signed<JoinConsent>,
 
     certificate: Signed<DeviceCertificate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     permission: Option<Signed<rtk_broker::identity_admission::JournalPermission>>,
 }
 #[derive(Serialize)]
 struct JoinOfferRef<'a>(#[serde(with = "JoinOfferFieldsV2")] &'a JoinOffer);
-#[derive(Deserialize)]
-struct JoinOfferOwned(#[serde(with = "JoinOfferFieldsV2")] JoinOffer);
+struct JoinOfferOwned(JoinOffer);
+impl<'de> Deserialize<'de> for JoinOfferOwned {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = JoinOfferOwned;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("versioned JoinOffer fields")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                JoinOfferFieldsV2::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(JoinOfferOwned)
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
 impl Serialize for JoinOffer {
     fn serialize<S: serde::Serializer>(
         &self,

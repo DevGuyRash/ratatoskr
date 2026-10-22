@@ -1,5 +1,6 @@
 //! Pinned pre-entitlement wire layouts (PRD §4.3, §19; architecture §4.2). New optional
-//! fields preserve old signed invitation bytes, join offers and rejoin requests exactly.
+//! fields preserve the versioned label contract's signed invitation bytes and join offers,
+//! and earlier rejoin requests, exactly. Unversioned invitations remain refused.
 
 mod common;
 
@@ -11,7 +12,8 @@ use rtk_types::{DeviceId, Generation, PrincipalId, SpaceId, ThreadId, Timestamp}
 use serde::Serialize;
 
 #[derive(Serialize)]
-struct EarlierInvitation {
+struct EarlierInvitationFields {
+    label_snapshot: rtk_sdk::LabelStateSnapshot,
     space: SpaceId,
     inviter: PrincipalId,
     inviter_device: DeviceId,
@@ -26,6 +28,17 @@ struct EarlierInvitation {
     broker_generation: Option<Generation>,
     join_intent: Option<Signed<rtk_sdk::JoinIntent>>,
 }
+struct Versioned<T>(T);
+impl<T: Serialize> Serialize for Versioned<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&self.0)?;
+        tuple.end()
+    }
+}
+type EarlierInvitation = Versioned<EarlierInvitationFields>;
 impl Statement for EarlierInvitation {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.invitation", rtk_crypto::KeyClass::Device)
@@ -33,6 +46,7 @@ impl Statement for EarlierInvitation {
 }
 #[derive(Serialize)]
 struct EarlierOffer<'a> {
+    egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     invitation: &'a Signed<EarlierInvitation>,
     #[serde(with = "serde_bytes")]
     key_package: Vec<u8>,
@@ -69,7 +83,8 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
         .await
         .unwrap()
         .statement;
-    let earlier = EarlierInvitation {
+    let earlier = Versioned(EarlierInvitationFields {
+        label_snapshot: current.label_snapshot,
         space: current.space,
         inviter: current.inviter,
         inviter_device: current.inviter_device,
@@ -83,7 +98,7 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
         revoked_grants: current.revoked_grants,
         broker_generation: current.broker_generation,
         join_intent: current.join_intent,
-    };
+    });
     let signed = Signed::sign(
         earlier,
         &alice
@@ -93,6 +108,11 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
             .unwrap(),
     )
     .unwrap();
+    // The labels lane's required record version remains a boundary, even with valid fields.
+    assert!(
+        rtk_codec::from_slice::<Invitation>(&rtk_codec::to_vec(&signed.statement.0).unwrap())
+            .is_err()
+    );
     let invitation_bytes = rtk_codec::to_vec(&signed).unwrap();
     let invitation: Signed<Invitation> = rtk_codec::from_slice(&invitation_bytes).unwrap();
     assert_eq!(invitation.statement.sequencer, None);
@@ -111,12 +131,13 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
             .unwrap(),
     )
     .unwrap();
-    let offer = rtk_codec::to_vec(&EarlierOffer {
+    let offer = rtk_codec::to_vec(&Versioned(EarlierOffer {
+        egress: None,
         invitation: &signed,
         key_package: vec![1, 2, 3],
         consent: &consent,
         certificate: &bob.facts.chain[0].certificate,
-    })
+    }))
     .unwrap();
     let decoded: JoinOffer = rtk_codec::from_slice(&offer).unwrap();
     assert_eq!(decoded.permission, None);
