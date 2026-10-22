@@ -1885,11 +1885,20 @@ async fn legacy_burn_page(env: Env) {
         }
     };
     let broker = env.start(Start::default()).await;
-    assert_eq!(env.journal_head(Db::Authority, event.scope()).await, original);
+    assert_eq!(
+        env.journal_head(Db::Authority, event.scope()).await,
+        original
+    );
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     // A member read loads the actor and repairs the legacy notice under its new fence.
     // The projections below must leave that resulting authority head untouched.
-    owner.call(&rtk_proto::CursorRead { space, after: Seq(0), max: 1 }).await;
+    owner
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(0),
+            max: 1,
+        })
+        .await;
     let before_serving = env.journal_head(Db::Authority, event.scope()).await;
     assert_eq!(before_serving.position, original.position);
     assert_eq!(before_serving.hash, original.hash);
@@ -2449,6 +2458,70 @@ async fn a_failed_member_actor_load_preserves_the_dormant_retention_wake() {
             tokio::task::yield_now().await;
         }
     }).await;
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn recovery_with_an_overdue_retention_deadline_does_not_advance_authority() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"read-only deadline", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(600)),
+        }]);
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"read-only deadline"))
+            .await,
+    )
+    .unwrap();
+    owner.close().await;
+    broker.stop().await;
+    let scope = rtk_proto::Scope::Space(space);
+    let before = env.journal_head(Db::Authority, scope).await;
+    clock.advance(DurationMs::from_secs(601));
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            restored: true,
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::EvidenceGap);
+    // No member connects to the recovered broker (PRD §19). HTTPS only supplies I/O barriers.
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        for _ in 0..6 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_millis(1001)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+    })
+    .await;
+    assert_eq!(env.journal_head(Db::Authority, scope).await, before);
+    assert!(
+        primary.take_reads().is_empty(),
+        "recovery starts no retention scan"
+    );
+    assert_eq!(env.query_count(Db::Primary,
+        "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=0 AND length(ciphertext)>0",
+        &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap())],
+    ).await, 1);
     broker.stop().await;
 }
 
