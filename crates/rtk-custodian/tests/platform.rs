@@ -1971,6 +1971,157 @@ async fn a_tier_l_failure_is_checked_with_the_reply_that_caused_it() {
     assert_eq!(fake.seen().len(), 2);
 }
 
+/// A Tier L token, `2347`, installed for socket uses of one platform, with a TLS gateway on
+/// loopback to serve them (§7.11 Tier L; §7.11 scrubbing: every match is recorded).
+struct Gateway {
+    env: Env,
+    custodian: Custodian,
+    fake: Fake,
+    listener: tokio::net::TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+    profile: Profile,
+    creator: Creator,
+    cell: Cell,
+    policy: UsePolicy,
+}
+type GatewaySocket =
+    tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>;
+impl Gateway {
+    async fn start(platform: &str) -> Self {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let certificate = ca.issue_localhost();
+        let pin = rtk_net::tls::SpkiPin::from_certificate(&certificate.chain()[0])
+            .unwrap()
+            .0;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = format!("wss://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let fake = Fake::start(&ca, {
+            let gateway = gateway.clone();
+            move |_| {
+                Reply::Json(
+                    200,
+                    json!({"ok": true, "url": format!("{gateway}/socket?ticket=ephemeral")}),
+                )
+            }
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin, &gateway], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: platform.into(),
+            account: "workspace".into(),
+            gateway,
+            gateway_pin: pin,
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            fake.destination(),
+            &Self::receive(),
+            Self::VALUE.as_bytes(),
+        )
+        .await;
+        Self {
+            env,
+            custodian,
+            fake,
+            listener,
+            tls: tokio_rustls::TlsAcceptor::from(Arc::new(certificate.server_config())),
+            profile,
+            creator,
+            cell,
+            policy,
+        }
+    }
+
+    const VALUE: &'static str = "2347";
+
+    fn receive() -> Request {
+        Request::Socket {
+            acknowledge: None,
+            resume: None,
+        }
+    }
+
+    /// The gateway's next client, upgraded to a WebSocket; Discord's hello and the client's
+    /// identification are exchanged first, when `hello` is set.
+    async fn accept(&self, hello: bool) -> GatewaySocket {
+        use futures::{SinkExt, StreamExt};
+        let (tcp, _) = self.listener.accept().await.unwrap();
+        let tls = self.tls.accept(tcp).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+        if hello {
+            // A long heartbeat interval: only the one sent at once is due during the test.
+            ws.send(ws_text(
+                json!({"op": 10, "d": {"heartbeat_interval": 120000}}),
+            ))
+            .await
+            .unwrap();
+            let identify = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&identify.into_data()).unwrap()["op"],
+                2
+            );
+        }
+        ws
+    }
+
+    async fn use_socket(&self, request: &Request) -> UseAnswer {
+        self.custodian
+            .use_secret(call(
+                &self.creator,
+                &self.cell,
+                &self.policy,
+                &self.profile,
+                request,
+                UseEffect::Internal,
+                &self.env,
+            ))
+            .await
+    }
+
+    /// `answer` returned the handle as a whole in place of what came back and recorded the echo,
+    /// in the use's signed record too; that ended the lineage's comparisons, so the next use is
+    /// refused `bound-violated: N_try` before the gateway is read again.
+    async fn assert_checked(&self, answer: UseAnswer, context: &str, connections: usize) {
+        if let UseResult::Refused(outcome) = &answer.result {
+            panic!("{context}: the use was refused: {outcome}");
+        }
+        assert_eq!(
+            done(&answer),
+            self.policy.handle.to_string().into_bytes(),
+            "{context}"
+        );
+        assert!(
+            matches!(
+                answer.result,
+                UseResult::Done {
+                    echo_detected: true,
+                    ..
+                }
+            ),
+            "{context}"
+        );
+        assert!(answer.ledger.unwrap().statement.echo_detected, "{context}");
+        assert_eq!(
+            refusal(&self.use_socket(&Self::receive()).await),
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::NTry
+            },
+            "{context}"
+        );
+        assert_eq!(
+            self.fake.seen().len(),
+            connections,
+            "{context}: connections"
+        );
+    }
+}
+
 /// A Tier L socket receive under the adapter's ordinary MRA-3 class (§7.11 Tier L; §7.11
 /// scrubbing: every match is recorded): after its handshake the `platform` gateway sends
 /// `frames`, the last a clean event, with the value `2347` somewhere outside what the event
@@ -1981,72 +2132,11 @@ async fn a_tier_l_receive_checks_every_frame(
     platform: &str,
     frames: Vec<tokio_tungstenite::tungstenite::Message>,
 ) {
-    use futures::{SinkExt, StreamExt};
-    let value = "2347";
-    let env = Env::new();
-    let ca = rtk_testkit::TestCa::new();
-    let certificate = ca.issue_localhost();
-    let pin = rtk_net::tls::SpkiPin::from_certificate(&certificate.chain()[0])
-        .unwrap()
-        .0;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gateway = format!("wss://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let fake = Fake::start(&ca, {
-        let gateway = gateway.clone();
-        move |_| {
-            Reply::Json(
-                200,
-                json!({"ok": true, "url": format!("{gateway}/socket?ticket=ephemeral")}),
-            )
-        }
-    })
-    .await;
-    let mut config = env.config();
-    config.network = Some(network(&ca, &[&fake.origin, &gateway], env.clock.clone()));
-    config.reviewed_adapters.insert(reviewed("bridge-platform"));
-    let custodian = Custodian::open(config).await.unwrap();
-    let profile = Profile {
-        platform: platform.into(),
-        account: "workspace".into(),
-        gateway,
-        gateway_pin: pin,
-    };
-    let request = Request::Socket {
-        acknowledge: None,
-        resume: None,
-    };
-    let (creator, cell, policy) = install(
-        &custodian,
-        &env,
-        &profile,
-        fake.destination(),
-        &request,
-        value.as_bytes(),
-    )
-    .await;
+    use futures::SinkExt;
+    let gateway = Gateway::start(platform).await;
     let done_reading = tokio::sync::Notify::new();
     let server = async {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(certificate.server_config()))
-            .accept(tcp)
-            .await
-            .unwrap();
-        let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
-        if platform == "discord" {
-            // A long heartbeat interval: only the one sent at once is due during the test.
-            ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                json!({"op": 10, "d": {"heartbeat_interval": 120000}})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-            let identify = ws.next().await.unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&identify.into_data()).unwrap()["op"],
-                2
-            );
-        }
+        let mut ws = gateway.accept(platform == "discord").await;
         for frame in frames {
             ws.send(frame).await.unwrap();
         }
@@ -2054,36 +2144,10 @@ async fn a_tier_l_receive_checks_every_frame(
         let _ = ws.close(None).await;
     };
     let uses = async {
-        let receive = || {
-            custodian.use_secret(call(
-                &creator,
-                &cell,
-                &policy,
-                &profile,
-                &request,
-                UseEffect::Internal,
-                &env,
-            ))
-        };
-        let echoed = receive().await;
-        assert_eq!(
-            done(&echoed),
-            policy.handle.to_string().into_bytes(),
-            "{platform}"
-        );
-        assert!(matches!(
-            echoed.result,
-            UseResult::Done {
-                echo_detected: true,
-                ..
-            }
-        ));
-        assert_eq!(
-            refusal(&receive().await),
-            Outcome::BoundViolated {
-                parameter: rtk_types::Param::NTry
-            }
-        );
+        let echoed = gateway.use_socket(&Gateway::receive()).await;
+        gateway
+            .assert_checked(echoed, platform, usize::from(platform == "slack"))
+            .await;
         done_reading.notify_one();
     };
     // A hang guard only.
@@ -2092,11 +2156,6 @@ async fn a_tier_l_receive_checks_every_frame(
     })
     .await
     .expect("the receives finish");
-    assert_eq!(
-        fake.seen().len(),
-        usize::from(platform == "slack"),
-        "one connection opened"
-    );
 }
 
 fn ws_text(value: serde_json::Value) -> tokio_tungstenite::tungstenite::Message {
