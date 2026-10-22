@@ -238,8 +238,11 @@ impl Endpoint {
             }
             if hash.finish() != selected.sealed.ciphertext_hash {
                 let prefix = key.clone();
-                self.run(move |ctx| ctx.tx.delete_prefix(CACHE, &prefix))
-                    .await?;
+                self.run(move |ctx| {
+                    ctx.tx.delete_prefix(CACHE, &prefix)?;
+                    ctx.tx.delete(VERIFIED, &prefix)
+                })
+                .await?;
                 return Err(Outcome::DecryptFailed.into());
             }
             let marker = key.clone();
