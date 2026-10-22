@@ -543,6 +543,21 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
             outcome,
         )?;
     }
+    if log.record_acked
+        && let (Some(record), Some(intent)) = (&log.record, &log.disclosure)
+    {
+        let event = rtk_proto::AttemptEvent::new(
+            record.clone(),
+            Some(intent.clone()),
+            log.approvals.clone(),
+        )?;
+        crate::label_state::record_event(ctx, log.space, &EvidenceEvent::Attempt(Box::new(event)))?;
+    }
+    if log.outcome_acked
+        && let Some(outcome) = &log.outcome
+    {
+        crate::label_state::record_event(ctx, log.space, &EvidenceEvent::Outcome(outcome.clone()))?;
+    }
     ctx.next_generation()?;
     Ok(())
 }
@@ -730,12 +745,13 @@ impl EffectRunner {
             .await
     }
 
-    fn classification(
+    async fn classification(
         &self,
         op: &str,
         declaration: ExternalDeclaration,
     ) -> Result<rtk_delivery::EffectClassification> {
         let descriptor = self.endpoint.inner.registry.resolve(op);
+        let settings = self.endpoint.operational_defaults().await?;
         Ok(classify_operation(Some(EffectDeclaration {
             class: Some(descriptor.effect_class),
             stance: descriptor.e3_stance,
@@ -745,9 +761,9 @@ impl EffectRunner {
             durable_external_keys: declaration.durable_external_keys,
             external_lookup: declaration.external_lookup,
             external_retention: declaration.external_retention,
-            retry_horizon: rtk_types::defaults::RETRY_HORIZON,
-            redrive_horizon: rtk_types::defaults::REDRIVE_WINDOW,
-            clock_skew: DurationMs::from_mins(5),
+            retry_horizon: settings.retry_horizon,
+            redrive_horizon: settings.redrive_window,
+            clock_skew: settings.signature_freshness,
         }))?)
     }
 
@@ -883,6 +899,20 @@ impl EffectRunner {
         request: RequestId,
         system: &S,
     ) -> Result<EffectOutcome> {
+        // The runner composes a generic adapter's crypto/storage futures. Keep that large
+        // state off each caller's poll stack instead of requiring a larger runtime stack.
+        // Retention has its own explicit/daemon owner. Cleanup failure after an acknowledged
+        // external call must not replace that effect's durable outcome with an unrelated error.
+        Box::pin(self.execute(client, space, request, system)).await
+    }
+
+    async fn execute<S: ExternalSystem>(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+        system: &S,
+    ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
         if self.endpoint.broker_regressed() {
             return Err(SdkError::Outcome(Outcome::BrokerRecordRegressed));
@@ -937,7 +967,7 @@ impl EffectRunner {
             }
         }
         self.adopt_resolutions(&mut log).await?;
-        let classification = self.classification(&held.op, system.declaration())?;
+        let classification = self.classification(&held.op, system.declaration()).await?;
         if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
@@ -1383,6 +1413,7 @@ impl EffectRunner {
         )?;
         // The machine checks the record against the effect it resolves.
         let descriptor = self.endpoint.inner.registry.resolve(&held.op);
+        let settings = self.endpoint.operational_defaults().await?;
         let classification = classify_operation(Some(EffectDeclaration {
             class: Some(descriptor.effect_class),
             stance: descriptor.e3_stance,
@@ -1392,9 +1423,9 @@ impl EffectRunner {
             durable_external_keys: false,
             external_lookup: false,
             external_retention: DurationMs::ZERO,
-            retry_horizon: rtk_types::defaults::RETRY_HORIZON,
-            redrive_horizon: rtk_types::defaults::REDRIVE_WINDOW,
-            clock_skew: DurationMs::from_mins(5),
+            retry_horizon: settings.retry_horizon,
+            redrive_horizon: settings.redrive_window,
+            clock_skew: settings.signature_freshness,
         }))?;
         let mut machine = EffectMachine::new(effect, request, classification)?;
         let mut epochs = Vec::new();
@@ -1449,7 +1480,7 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let reconciler = record.statement.reconciler;
     let principal = crate::facts::principal_of(ctx.tx, reconciler)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, principal, reconciler)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, reconciler)?;
     record.verify(&key)?;
     let held = space::load(ctx.tx, space)?;
     if !held.policy.holds(principal, "reconcile") {
@@ -1464,7 +1495,8 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
         record.statement.request_id,
         record.statement.resolution,
     )?;
-    ctx.tx.put(kind::RECONCILIATION, &storage, &record)
+    ctx.tx.put(kind::RECONCILIATION, &storage, &record)?;
+    crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record))
 }
 
 /// Record an executor's sealed attempt copy, keyed by its effect.
@@ -1502,9 +1534,23 @@ pub(crate) fn receive_attempt_copy(
     let principal = crate::facts::principal_of(ctx.tx, sender)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     attempt.verify(&crate::facts::device_key(
-        ctx.tx, ctx.now, principal, sender,
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        principal,
+        sender,
     )?)?;
-    record_attempt(ctx, kind::ATTEMPT_COPY, attempt)
+    record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
+    if let Some(id) = record.disclosure_ref {
+        let storage = [space.as_bytes().as_slice(), id.as_bytes()].concat();
+        if let Some(intent) = ctx
+            .tx
+            .get::<Signed<DisclosureIntent>>("disclosure-intent", &storage)?
+        {
+            record_disclosure(ctx, &intent)?;
+        }
+    }
+    Ok(())
 }
 
 /// After a restore (§4.6 rules 97–98): every effect this endpoint touched with no recorded
@@ -1574,7 +1620,8 @@ impl<S: ExternalSystem> Run<'_, S> {
                         .machine(
                             &log,
                             self.runner
-                                .classification(&self.held.op, self.system.declaration())?,
+                                .classification(&self.held.op, self.system.declaration())
+                                .await?,
                         )
                         .await?;
                     step = self.attempt(*log, machine).await?;
@@ -1748,6 +1795,26 @@ impl<S: ExternalSystem> Run<'_, S> {
                 .await?;
         }
 
+        // Prepare bounded encrypted detail before PB1: no local validation can strand an
+        // acknowledged at-most-once attempt between the journal and its call (§10.3).
+        if let Some(intent) = &log.disclosure {
+            let space = log.space;
+            let ledger = intent.statement.ledger_id;
+            let settings = self.endpoint().operational_defaults().await?;
+            let detail = rtk_labels::ledger::SinkDetail {
+                identity: rtk_net::Destination::parse_with_defaults(
+                    self.system.target(),
+                    &settings,
+                )
+                .map(|destination| destination.origin().as_str().to_owned())
+                .unwrap_or_else(|_| self.system.target().to_owned()),
+                url: self.system.target().to_owned(),
+            };
+            self.endpoint()
+                .run(move |ctx| crate::ledger_retention::seal(ctx, space, ledger, &detail))
+                .await?;
+        }
+
         let record = log
             .record
             .clone()
@@ -1766,7 +1833,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 persist_log(ctx, &mut saved)?;
                 crate::approval::consume(ctx.tx, &approvals, space, request)?;
                 if let Some(intent) = &saved.disclosure {
-                    record_disclosure(ctx.tx, intent)?;
+                    record_disclosure(ctx, intent)?;
                 }
                 Ok(saved.revision)
             })
@@ -2130,7 +2197,8 @@ impl<S: ExternalSystem> Run<'_, S> {
                 .machine(
                     &log,
                     self.runner
-                        .classification(&self.held.op, self.system.declaration())?,
+                        .classification(&self.held.op, self.system.declaration())
+                        .await?,
                 )
                 .await?;
             let permit = self.permit(&log, machine.external_key(&self.effect_key))?;
@@ -2221,10 +2289,8 @@ fn same_disclosure(
         _ => false,
     }
 }
-pub(crate) fn record_disclosure(
-    tx: &crate::store::Tx<'_>,
-    signed: &Signed<DisclosureIntent>,
-) -> Result<()> {
+pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>) -> Result<()> {
+    let tx = ctx.tx;
     let d = &signed.statement;
     let key = [d.space.as_bytes().to_vec(), d.ledger_id.as_bytes().to_vec()].concat();
     if let Some(old) = tx.get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?
@@ -2232,7 +2298,31 @@ pub(crate) fn record_disclosure(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    tx.put("disclosure-intent", &key, signed)
+    tx.put("disclosure-intent", &key, signed)?;
+    let attempt: Option<Signed<AttemptRecord>> = tx.get(
+        crate::evidence::ATTEMPT,
+        &crate::evidence::outcome_key(d.space, d.attempt_id),
+    )?;
+    let attempt = match attempt {
+        Some(attempt) => Some(attempt),
+        None => tx
+            .scan::<Signed<AttemptRecord>>(kind::ATTEMPT_COPY, &[])?
+            .into_iter()
+            .map(|(_, a)| a)
+            .find(|a| a.statement.attempt_id == d.attempt_id && a.statement.executor == d.actor),
+    };
+    if let Some(attempt) = attempt {
+        crate::label_state::record_event(
+            ctx,
+            d.space,
+            &EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
+                attempt,
+                Some(signed.clone()),
+                Default::default(),
+            )?)),
+        )?;
+    }
+    Ok(())
 }
 /// Endpoint-declared evidence is never presented as a broker observation. A missing or
 /// unknown outcome is a possible exposure; the intent is retained across burn and retries.
@@ -2287,10 +2377,11 @@ pub(crate) fn receive_disclosure(
     intent.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
+        &ctx.inner.trust,
         sender,
         intent.statement.actor,
     )?)?;
-    record_disclosure(ctx.tx, &intent)
+    record_disclosure(ctx, &intent)
 }
 
 /// Conservatively retained unresolved attempts for an operator force-close (§14.4).

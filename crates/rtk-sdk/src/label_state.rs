@@ -1,0 +1,822 @@
+//! Persisted inputs, immutable history, and two inventories for PRD §3.4–3.5 and §7.5.
+//! Admission facts are captured when an authenticated MLS Add commits; policy changes and
+//! declaration refreshes never reconstruct or clear them. All writes share the MLS transaction.
+use crate::{
+    Endpoint, Result, SdkError,
+    endpoint::{Ctx, with_mls_read},
+    space::{self, SpacePolicy, SpaceRecord},
+    store::Tx,
+};
+use rtk_labels::{
+    LabelHistory,
+    inventory::{
+        AdmissionProvenance, CryptographicMembershipInventory, Member, PlaintextInventory,
+    },
+    labels::{AdmissionPolicy, LabelInputs, Position},
+};
+use rtk_proto::{DeviceCertificate, EvidenceEvent, Signed};
+use rtk_types::{CustodianClass, DeviceId, HasOutcome, Outcome, Seq, SpaceId};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+const ADMISSION: &str = "label-admission";
+pub(crate) const MEMBER_HOST_PARTIES: &str = "label-member-host-parties";
+/// Prior label ranges and admission facts authenticated by an inviting device's signature.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelStateSnapshot {
+    pub history: LabelHistory,
+    pub admissions: BTreeMap<DeviceId, AdmissionProvenance>,
+    /// Inviter-declared observations by member; only fresh sequenced declarations replace them.
+    pub host_parties: BTreeMap<DeviceId, BTreeSet<rtk_types::OperatingParty>>,
+    pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
+    pub paths: Vec<crate::StandingPath>,
+    /// Independently authenticated broker statements, separate from member assertions.
+    pub operator_statements: Vec<rtk_kt::SignedOperatorStatement>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct SpaceInventories {
+    pub operator_statements: Vec<String>,
+    pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
+    pub egress_changes: Vec<crate::EgressGrowth>,
+    pub roster: CryptographicMembershipInventory,
+    pub plaintext: PlaintextInventory,
+    pub history: LabelHistory,
+    pub exported: rtk_labels::ledger::ExportedObjects,
+    pub combinations: rtk_labels::CombinationReport,
+}
+
+/// Disposable PRD §3.5 evaluation inputs. Evidence writes invalidate this transactionally;
+/// the time interval ends at the next freshness, posture or standing-path transition.
+#[derive(Serialize, Deserialize)]
+struct CachedInputs {
+    generation: rtk_types::Generation,
+    epoch: u64,
+    from: rtk_types::Timestamp,
+    until: Option<rtk_types::Timestamp>,
+    input: LabelInputs,
+    facts: rtk_labels::ConfigFacts,
+}
+
+fn cached_inputs(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    members: &[DeviceCertificate],
+    epoch: u64,
+) -> Result<CachedInputs> {
+    if let Some(cached) = ctx
+        .tx
+        .get::<CachedInputs>(crate::store::LABEL_INPUT_CACHE, record.space.as_bytes())?
+        && cached.generation == record.policy.generation
+        && cached.epoch == epoch
+        && cached.from <= ctx.now
+        && cached.until.is_none_or(|until| ctx.now < until)
+    {
+        return Ok(cached);
+    }
+    tracing::trace!(target: "rtk_sdk::label_inputs", "recompute label inputs");
+    let declarations = crate::egress::declarations(ctx, record.space)?;
+    let input = inputs(
+        ctx,
+        record.space,
+        &record.policy,
+        members,
+        epoch,
+        &declarations,
+    )?;
+    let generations = input
+        .roster
+        .iter()
+        .map(|m| {
+            (
+                (m.certificate.principal, m.certificate.device),
+                record.policy.generation,
+            )
+        })
+        .collect();
+    let inventory = rtk_labels::inventory::plaintext_inventory(
+        record.space,
+        &input.roster,
+        &declarations,
+        &generations,
+        ctx.now,
+    );
+    let facts =
+        crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
+    let mut from = rtk_types::Timestamp::UNIX_EPOCH;
+    let mut until = None;
+    let mut boundary = |at: rtk_types::Timestamp| {
+        if at <= ctx.now {
+            from = from.max(at);
+        } else {
+            until = Some(until.map_or(at, |old: rtk_types::Timestamp| old.min(at)));
+        }
+    };
+    // Inclusive age bounds become stale one millisecond after their deadlines. Include
+    // lower boundaries too: a clock correction must not reuse evidence from the future.
+    let tick = rtk_types::DurationMs::from_millis(1);
+    if let Some(at) = input.kt.head_at {
+        boundary(at);
+        boundary(
+            at.saturating_add(input.kt.max_staleness)
+                .saturating_add(tick),
+        );
+    }
+    for declaration in &declarations {
+        let d = declaration.declaration();
+        boundary(d.issued_at);
+        boundary(
+            d.issued_at
+                .saturating_add(d.refresh_interval)
+                .saturating_add(tick),
+        );
+    }
+    for member in members {
+        if let Some(posture) = ctx
+            .tx
+            .get::<Signed<crate::MemberPosture>>("member-posture", member.device.as_bytes())?
+        {
+            boundary(posture.statement.at);
+            boundary(posture.statement.expires);
+        }
+    }
+    for (_, path) in ctx
+        .tx
+        .scan::<crate::StandingPath>("standing-plaintext-path", record.space.as_bytes())?
+    {
+        boundary(path.expires);
+        if let Some(join) = path.join {
+            boundary(join.expires_at);
+        }
+    }
+    let cached = CachedInputs {
+        generation: record.policy.generation,
+        epoch,
+        from,
+        until,
+        input,
+        facts,
+    };
+    ctx.tx.put(
+        crate::store::LABEL_INPUT_CACHE,
+        record.space.as_bytes(),
+        &cached,
+    )?;
+    Ok(cached)
+}
+fn refused(error: rtk_labels::Error) -> SdkError {
+    error.outcome().into()
+}
+fn admission_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), device.as_bytes()].concat()
+}
+pub(crate) fn record_admission(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    certificate: &DeviceCertificate,
+    epoch: u64,
+    path: &str,
+    admitted_at: rtk_types::Timestamp,
+) -> Result<()> {
+    let value = provenance(
+        ctx,
+        record.space,
+        &record.policy,
+        certificate,
+        epoch,
+        path,
+        admitted_at,
+    )?;
+    // A re-admission after removal starts a new provenance at the new epoch. Existing leaves
+    // keep their original provenance even if policy or a join link has since changed.
+    ctx.tx.put(
+        ADMISSION,
+        &admission_key(record.space, certificate.device),
+        &value,
+    )
+}
+fn provenance(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+    certificate: &DeviceCertificate,
+    epoch: u64,
+    path: &str,
+    admitted_at: rtk_types::Timestamp,
+) -> Result<AdmissionProvenance> {
+    let enrollment_host = matches!(
+        certificate.admitted_by,
+        rtk_proto::Admitter::OrgEnrollment(_)
+    );
+    let independent = admission_policy(policy) == AdmissionPolicy::HostIndependent
+        && !ctx
+            .tx
+            .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
+            .iter()
+            .any(|(_, path)| {
+                !path.revoked
+                    && admitted_at < path.expires
+                    && path
+                        .join
+                        .as_ref()
+                        .is_some_and(|join| !join.approve_on_redeem)
+            });
+    Ok(AdmissionProvenance::new(
+        rtk_labels::Epoch(epoch),
+        path.into(),
+        independent,
+        enrollment_host,
+    ))
+}
+pub(crate) fn record_creator(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    certificate: &DeviceCertificate,
+) -> Result<()> {
+    record_admission(ctx, record, certificate, 0, "creator", ctx.now)
+}
+fn admission_policy(policy: &SpacePolicy) -> AdmissionPolicy {
+    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
+        AdmissionPolicy::Open
+    } else {
+        policy.labels.admission
+    }
+}
+// PRD §3.5/§7.5: per-member current assertions are replaced by authenticated
+// sequenced publications. A rejoin snapshot can add observations, never retract local ones.
+fn member_host_parties(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<DeviceId, BTreeSet<rtk_types::OperatingParty>>> {
+    let present: Option<BTreeSet<DeviceId>> =
+        ctx.tx.get("label-current-devices", space.as_bytes())?;
+    let mut parties: BTreeMap<_, _> = crate::gateway_inventory::records(ctx, space)?
+        .into_iter()
+        .map(|inventory| {
+            (
+                inventory.statement.declaration.statement.device,
+                inventory.statement.host_parties,
+            )
+        })
+        .collect();
+    for (key, value) in ctx
+        .tx
+        .scan::<BTreeSet<rtk_types::OperatingParty>>(MEMBER_HOST_PARTIES, space.as_bytes())?
+    {
+        let device: [u8; 16] = key
+            .get(16..)
+            .ok_or(SdkError::from(Outcome::Malformed))?
+            .try_into()
+            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+        parties.insert(DeviceId::from_bytes(device), value);
+    }
+    parties.retain(|device, _| {
+        present
+            .as_ref()
+            .is_none_or(|devices| devices.contains(device))
+    });
+    Ok(parties)
+}
+pub(crate) fn host_parties(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+) -> Result<BTreeSet<rtk_types::OperatingParty>> {
+    let mut parties = policy.labels.host_parties.clone();
+    parties.extend(
+        ctx.tx
+            .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", space.as_bytes())?
+            .unwrap_or_default(),
+    );
+    parties.extend(
+        ctx.tx
+            .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", b"broker")?
+            .unwrap_or_default(),
+    );
+    for observed in member_host_parties(ctx, space)?.into_values() {
+        parties.extend(observed);
+    }
+    Ok(parties)
+}
+pub(crate) fn inputs(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+    certificates: &[DeviceCertificate],
+    epoch: u64,
+    declarations: &[rtk_labels::inventory::SequencedDeclaration],
+) -> Result<LabelInputs> {
+    let marks = crate::facts::marks(ctx.tx)?;
+    let present: BTreeSet<_> = certificates.iter().map(|c| c.device).collect();
+    let inventories: Vec<_> = declarations
+        .iter()
+        .filter(|i| present.contains(&i.declaration().device))
+        .collect();
+    let mut roster = Vec::new();
+    let planned = !ctx.tx.exists(crate::store::kind::SPACE, space.as_bytes())?;
+    for certificate in certificates {
+        let class = crate::posture::current(ctx.tx, certificate.device, ctx.now)?
+            .map(|p| p.declaration.custodian);
+        let admission = match ctx
+            .tx
+            .get(ADMISSION, &admission_key(space, certificate.device))?
+        {
+            Some(admission) => admission,
+            None if planned
+                && epoch == 0
+                && certificate.device == ctx.inner.device
+                && certificate.principal == policy.creator =>
+            {
+                // A creation preview uses the exact rule materialization will record, without
+                // inventing historical facts for an already existing space or a remote member.
+                provenance(ctx, space, policy, certificate, 0, "creator", ctx.now)?
+            }
+            None => AdmissionProvenance::new(
+                rtk_labels::Epoch(epoch),
+                "admission provenance unavailable".into(),
+                false,
+                false,
+            ),
+        };
+        roster.push(Member {
+            certificate: certificate.clone(),
+            custodian_class: class.unwrap_or(CustodianClass::Sc3),
+            admission,
+        });
+    }
+    let plaintext_services: Vec<_> = inventories
+        .iter()
+        .flat_map(|i| i.declaration().destinations.iter().cloned())
+        .collect();
+    let host_parties = host_parties(ctx, space, policy)?;
+    let mut operator: rtk_labels::labels::OperatorStatementEffects = ctx
+        .tx
+        .get("label-operator-effects", space.as_bytes())?
+        .unwrap_or_default();
+    if let Some(broker) = ctx
+        .tx
+        .get::<rtk_labels::labels::OperatorStatementEffects>("label-operator-effects", b"broker")?
+    {
+        operator.statements.extend(broker.statements);
+        operator.declares_release_signer |= broker.declares_release_signer;
+        operator.declares_enrollment_service |= broker.declares_enrollment_service;
+        operator
+            .declares_plaintext_services
+            .extend(broker.declares_plaintext_services);
+        operator.declares_plaintext_services.sort();
+        operator.declares_plaintext_services.dedup();
+    }
+    let (join_links, standing_host_readable_paths) =
+        crate::egress::standing(ctx, space, &host_parties)?;
+    Ok(LabelInputs {
+        broker_readable: policy.policy.confidentiality == rtk_types::Confidentiality::Transparent,
+        admission: admission_policy(policy),
+        join_links,
+        roster,
+        plaintext_services,
+        host_parties,
+        standing_host_readable_paths,
+        host_readable_exports_enabled: policy
+            .authority
+            .values()
+            .any(|s| s.statement.rules.host_exports && !s.statement.rules.revoked),
+        kt: rtk_labels::labels::KtStatus {
+            head_at: marks.kt_at,
+            max_staleness: policy.kt_max_staleness,
+            required_witnesses: policy.witness_k,
+            independent_witnesses: marks.kt_witnesses,
+        },
+        release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
+        member_embedded_sequencer: ctx
+            .tx
+            .get("label-member-embedded", b"current")?
+            .unwrap_or(false),
+        operator,
+        violated_bounds: BTreeSet::new(),
+    })
+}
+/// Append through the store's existing immutable tables, in the caller's transaction.
+fn append<T: Serialize>(
+    tx: &Tx<'_>,
+    table: &str,
+    space: SpaceId,
+    key: &[u8],
+    value: &T,
+) -> Result<()> {
+    let bytes = rtk_codec::to_vec(value)?;
+    let old: Option<Vec<u8>> = tx
+        .raw()
+        .query_row(
+            &format!("SELECT value FROM {table} WHERE space_id=?1 AND key=?2"),
+            params![space.as_bytes(), key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(old) = old {
+        return if old == bytes {
+            Ok(())
+        } else {
+            Err(Outcome::Fenced.into())
+        };
+    }
+    tx.raw().execute(&format!("INSERT INTO {table}(space_id,key,value,position) SELECT ?1,?2,?3,COALESCE(MAX(position),0)+1 FROM {table} WHERE space_id=?1"), params![space.as_bytes(), key, bytes])?;
+    Ok(())
+}
+pub(crate) fn history(tx: &Tx<'_>, space: SpaceId) -> Result<LabelHistory> {
+    if let Some(current) = tx.get("label-current-history", space.as_bytes())? {
+        return Ok(current);
+    }
+    let bytes: Option<Vec<u8>> = tx
+        .raw()
+        .query_row(
+            "SELECT value FROM label_history WHERE space_id=?1 ORDER BY position DESC LIMIT 1",
+            params![space.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    bytes
+        .map(|b| crate::store::decode(&b))
+        .transpose()
+        .map(|h| h.unwrap_or_default())
+}
+pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapshot> {
+    space::load(ctx.tx, space)?;
+    let admissions = ctx
+        .tx
+        .scan::<AdmissionProvenance>(ADMISSION, space.as_bytes())?
+        .into_iter()
+        .map(|(key, value)| {
+            let id: [u8; 16] = key
+                .get(16..)
+                .ok_or(SdkError::from(Outcome::Malformed))?
+                .try_into()
+                .map_err(|_| SdkError::from(Outcome::Malformed))?;
+            Ok((DeviceId::from_bytes(id), value))
+        })
+        .collect::<Result<_>>()?;
+    Ok(LabelStateSnapshot {
+        history: ledger(ctx.tx, space)?.1,
+        admissions,
+        host_parties: member_host_parties(ctx, space)?,
+        operator_statements: crate::operator_labels::observations(ctx, space)?,
+        paths: ctx
+            .tx
+            .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect(),
+        declarations: ctx
+            .tx
+            .scan("egress-sequenced", space.as_bytes())?
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect(),
+    })
+}
+pub(crate) fn accept_snapshot(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    snapshot: &LabelStateSnapshot,
+) -> Result<()> {
+    if snapshot.admissions.len() > 4096
+        || snapshot.host_parties.len() > 4096
+        || snapshot.history.ranges().len() > 100_000
+        || snapshot.declarations.len() > 4096
+        || snapshot.paths.len() > 4096
+        || snapshot.operator_statements.len() > 4096
+        || snapshot
+            .host_parties
+            .values()
+            .any(|parties| parties.len() > 4096)
+        || snapshot
+            .host_parties
+            .values()
+            .map(BTreeSet::len)
+            .sum::<usize>()
+            > 4096
+        || snapshot.history.exposures().len() > 100_000
+    {
+        return Err(Outcome::Overloaded.into());
+    }
+    let record = space::load(ctx.tx, space)?;
+    if snapshot
+        .history
+        .current_position()
+        .is_some_and(|position| position.seq > record.cursor)
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    for (seq, d) in &snapshot.declarations {
+        if crate::facts::principal_of(ctx.tx, d.statement.device) != Some(d.statement.member) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let key = crate::evidence::historical_key(ctx, d.statement.device)?;
+        d.verify(&key)?;
+        if d.statement.space != space || *seq > record.cursor || d.statement.issued_at > ctx.now {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    let old = history(ctx.tx, space)?;
+    let imported = old
+        .merge_declared_snapshot(&snapshot.history)
+        .map_err(refused)?;
+    if imported.current().is_some() {
+        let key = rtk_crypto::sha256(&rtk_codec::to_vec(snapshot)?);
+        append(ctx.tx, "label_history", space, &key, &imported)?;
+        ctx.tx
+            .put("label-current-history", space.as_bytes(), &imported)?;
+    }
+    for (seq, d) in &snapshot.declarations {
+        ctx.tx.put(
+            "egress-sequenced",
+            &[space.as_bytes().as_slice(), d.statement.device.as_bytes()].concat(),
+            &(*seq, d),
+        )?;
+    }
+    for statement in &snapshot.operator_statements {
+        // No log proof is claimed by the inviter. The existing owner verifies the pinned
+        // broker signature and conservatively records the statement as unlogged.
+        crate::operator_labels::record(ctx, Some(space), statement.clone(), None, None)?;
+    }
+    let mut known_parties = member_host_parties(ctx, space)?;
+    for (device, observed) in &snapshot.host_parties {
+        if !record.acknowledged_devices.contains(device) {
+            continue;
+        }
+        let known = known_parties.entry(*device).or_default();
+        known.extend(observed.iter().cloned());
+        if known.len() > 4096 {
+            return Err(Outcome::Overloaded.into());
+        }
+        ctx.tx
+            .put(MEMBER_HOST_PARTIES, &admission_key(space, *device), known)?;
+    }
+    for path in &snapshot.paths {
+        let object = rtk_codec::to_vec(&path.id)?;
+        let storage = [space.as_bytes().as_slice(), object.as_slice()].concat();
+        if let Some(old) = ctx
+            .tx
+            .get::<crate::StandingPath>("standing-plaintext-path", &storage)?
+        {
+            if old != *path {
+                return Err(Outcome::Fenced.into());
+            }
+        } else {
+            ctx.tx.put("standing-plaintext-path", &storage, path)?;
+        }
+    }
+    for (device, provenance) in &snapshot.admissions {
+        for signed in provenance.reattestations() {
+            let attestation = &signed.statement;
+            signed.verify(&crate::evidence::historical_key(ctx, attestation.inviter)?)?;
+            if attestation.space != space
+                || attestation.device != *device
+                || !attestation.out_of_band_verified
+                || attestation.epoch < provenance.admitted_at
+            {
+                return Err(Outcome::NotAdmitted.into());
+            }
+        }
+        if let Some(old) = ctx
+            .tx
+            .get::<AdmissionProvenance>(ADMISSION, &admission_key(space, *device))?
+            && (provenance.admitted_at < old.admitted_at
+                || (provenance.admitted_at == old.admitted_at
+                    && (provenance.path != old.path
+                        || provenance.enrollment_host_operated != old.enrollment_host_operated
+                        || !provenance
+                            .reattestations()
+                            .starts_with(old.reattestations())
+                        || (old.host_satisfiable()
+                            && !provenance.host_satisfiable()
+                            && provenance.reattestations().is_empty()))))
+        {
+            return Err(Outcome::Fenced.into());
+        }
+
+        ctx.tx
+            .put(ADMISSION, &admission_key(space, *device), provenance)?;
+    }
+    Ok(())
+}
+pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    if matches!(
+        record.state,
+        crate::SpaceState::Removed | crate::SpaceState::Rejoining
+    ) {
+        return Ok(());
+    }
+    // Idempotent application of the same sequence must not fabricate a second transition.
+    let previous_seq: Option<Seq> = ctx.tx.get("label-last-sequence", space.as_bytes())?;
+    if previous_seq.is_some_and(|seq| seq >= record.cursor) {
+        return Ok(());
+    }
+    let snapshot = with_mls_read(
+        ctx,
+        |p, v| Ok(rtk_mls::Group::from_space(space).info(p, v)?),
+    )?;
+    let present: BTreeSet<_> = snapshot
+        .members
+        .iter()
+        .map(|member| member.device)
+        .collect();
+    if ctx
+        .tx
+        .get::<BTreeSet<DeviceId>>("label-current-devices", space.as_bytes())?
+        .as_ref()
+        != Some(&present)
+    {
+        ctx.tx
+            .put("label-current-devices", space.as_bytes(), &present)?;
+    }
+    let cached = cached_inputs(ctx, &record, &snapshot.members, snapshot.epoch)?;
+    let input = &cached.input;
+    let mut history = history(ctx.tx, space)?;
+    let previous = history.clone();
+    history
+        .advance_with_combinations(
+            Position {
+                epoch: rtk_labels::Epoch(snapshot.epoch),
+                seq: record.cursor,
+            },
+            record.policy.generation,
+            input,
+            Some(&cached.facts),
+            ctx.now,
+        )
+        .map_err(refused)?;
+    if previous.ranges() != history.ranges()
+        || previous.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
+            != history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
+    {
+        append(
+            ctx.tx,
+            "label_history",
+            space,
+            &record.cursor.0.to_be_bytes(),
+            &history,
+        )?;
+    }
+    // The per-item cursor is mutable; immutable storage grows only with actual transitions.
+    ctx.tx
+        .put("label-current-history", space.as_bytes(), &history)?;
+    if history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
+        && rtk_labels::labels::evaluate(input, ctx.now).label
+            == rtk_types::ConfidentialityLabel::HostConfidential
+    {
+        // The existing MLS maintenance driver advances the epoch before preparing new content.
+        let mut record = space::load(ctx.tx, space)?;
+        record.erasure_pending = true;
+        space::store(ctx.tx, &record)?;
+    }
+    ctx.tx
+        .put("label-last-sequence", space.as_bytes(), &record.cursor)
+}
+fn events(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<EvidenceEvent>> {
+    let mut statement = tx
+        .raw()
+        .prepare("SELECT value FROM exposure_marks WHERE space_id=?1 ORDER BY position")?;
+    let values = statement
+        .query_map(params![space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    values.iter().map(|b| crate::store::decode(b)).collect()
+}
+pub(crate) fn ledger(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<(rtk_labels::DisclosureLedger, LabelHistory)> {
+    let mut history = history(tx, space)?;
+    let mut ledger = rtk_labels::DisclosureLedger::new(space);
+    for (index, event) in events(tx, space)?.into_iter().enumerate() {
+        ledger
+            .replay(event, Seq(index as u64 + 1), &mut history)
+            .map_err(refused)?;
+    }
+    Ok((ledger, history))
+}
+pub(crate) fn record_event(ctx: &Ctx<'_>, space: SpaceId, event: &EvidenceEvent) -> Result<()> {
+    let (book, _) = ledger(ctx.tx, space)?;
+    match event {
+        EvidenceEvent::Attempt(a)
+            if a.disclosure()
+                .is_some_and(|d| book.entry(d.statement.ledger_id).is_some()) =>
+        {
+            let intent = a.disclosure().ok_or(SdkError::from(Outcome::Malformed))?;
+            let old = book
+                .entry(intent.statement.ledger_id)
+                .ok_or(SdkError::from(Outcome::Malformed))?;
+            return if old.intent() == &intent.statement && old.attempt() == &a.record().statement {
+                Ok(())
+            } else {
+                Err(Outcome::Fenced.into())
+            };
+        }
+        EvidenceEvent::Attempt(a) if a.disclosure().is_none() => return Ok(()),
+        EvidenceEvent::Outcome(o)
+            if !book
+                .entries()
+                .any(|e| e.attempt().attempt_id == o.statement.attempt_id) =>
+        {
+            return Ok(());
+        }
+        EvidenceEvent::Reconciliation(r)
+            if !book
+                .entries()
+                .any(|e| e.attempt().attempt_id == r.statement.attempt_id) =>
+        {
+            return Ok(());
+        }
+        EvidenceEvent::ApprovalConsumption(_) => return Ok(()),
+        _ => {}
+    }
+    let key = rtk_crypto::sha256(&rtk_codec::to_vec(event)?);
+    let existing: bool = ctx.tx.raw().query_row(
+        "SELECT EXISTS(SELECT 1 FROM exposure_marks WHERE space_id=?1 AND key=?2)",
+        params![space.as_bytes(), key.as_slice()],
+        |r| r.get(0),
+    )?;
+    if existing {
+        return Ok(());
+    }
+    let (mut replay, mut history) = ledger(ctx.tx, space)?;
+    replay
+        .replay(
+            event.clone(),
+            Seq(events(ctx.tx, space)?.len() as u64 + 1),
+            &mut history,
+        )
+        .map_err(refused)?;
+    append(ctx.tx, "exposure_marks", space, &key, event)
+}
+pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInventories> {
+    let record = space::load(ctx.tx, space)?;
+    let snapshot = with_mls_read(ctx, |p, v| {
+        match rtk_mls::Group::from_space(space).info(p, v) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(rtk_mls::Error::GroupNotFound)
+                if matches!(
+                    record.state,
+                    crate::SpaceState::Removed | crate::SpaceState::Rejoining
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    })?;
+    // Safe rejoin deliberately erases the old MLS group. Keep its immutable history readable
+    // without presenting the erased roster as current membership or swallowing storage faults.
+    let (epoch, members) = snapshot
+        .map(|snapshot| (snapshot.epoch, snapshot.members))
+        .unwrap_or_else(|| (0, Vec::new()));
+    let declarations = crate::egress::declarations(ctx, space)?;
+    let input = inputs(ctx, space, &record.policy, &members, epoch, &declarations)?;
+    let generations = input
+        .roster
+        .iter()
+        .map(|m| {
+            (
+                (m.certificate.principal, m.certificate.device),
+                record.policy.generation,
+            )
+        })
+        .collect();
+    let plaintext = rtk_labels::inventory::plaintext_inventory(
+        space,
+        &input.roster,
+        &declarations,
+        &generations,
+        ctx.now,
+    );
+    let combinations =
+        crate::runtime_facts::report(ctx, &record, &input, &plaintext, &declarations)?;
+    let (ledger, history) = ledger(ctx.tx, space)?;
+    let present: BTreeSet<_> = input.roster.iter().map(|m| m.certificate.device).collect();
+    let signed_declarations = declarations
+        .iter()
+        .filter(|d| present.contains(&d.declaration().device))
+        .map(|d| (d.sequence(), d.signed_declaration().clone()))
+        .collect();
+    let egress_changes = ctx
+        .tx
+        .scan("egress-growth-notification", space.as_bytes())?
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect();
+    Ok(SpaceInventories {
+        operator_statements: input.operator.statements.clone(),
+        declarations: signed_declarations,
+        egress_changes,
+        roster: CryptographicMembershipInventory::new(rtk_labels::Epoch(epoch), input.roster),
+        plaintext,
+        history,
+        exported: ledger.exported_objects(ctx.now),
+        combinations,
+    })
+}
+impl Endpoint {
+    pub async fn space_inventories(&self, space: SpaceId) -> Result<SpaceInventories> {
+        self.run(move |ctx| inventories(ctx, space)).await
+    }
+}

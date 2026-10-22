@@ -24,7 +24,8 @@ use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
 use rtk_sdk::{Endpoint, EndpointConfig, Identity, KtTrust, SpaceInfo, SpaceKind, TrustAnchors};
 use rtk_store::EndpointStore;
 use rtk_types::{
-    ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, Outcome, PrincipalId, Timestamp,
+    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, OrgId, Outcome, PrincipalId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -545,9 +546,17 @@ impl EndpointRuntime {
                 "embedded broker exited",
             ));
         }
+        self.endpoint
+            .record_member_embedded_sequencer(true)
+            .await
+            .map_err(domain)?;
         self.prepare_broker_spaces(&session.client).await?;
         session.client.flush();
         *slot = Some(session);
+        drop(slot);
+        if let Err(error) = self.refresh_broker_operator_labels().await {
+            tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
+        }
         Ok(())
     }
 
@@ -590,6 +599,10 @@ impl EndpointRuntime {
             .connected(std::time::Duration::from_secs(15))
             .await
             .map_err(|error| assembly(error, "remote broker session"))?;
+        self.endpoint
+            .record_member_embedded_sequencer(false)
+            .await
+            .map_err(domain)?;
         self.prepare_broker_spaces(&client).await?;
         if let Some(display_name) = load_display_name(&self.state_dir)? {
             client
@@ -604,6 +617,10 @@ impl EndpointRuntime {
             port: None,
             remote: Some(endpoint.to_owned()),
         });
+        drop(slot);
+        if let Err(error) = self.refresh_broker_operator_labels().await {
+            tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
+        }
         Ok(())
     }
 

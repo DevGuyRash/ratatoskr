@@ -26,14 +26,26 @@ impl<T: Serialize + DeserializeOwned> Rce<T> {
         if bytes.len() > MAX_BINARY_BYTES {
             return Err(ApiError::new(ErrorKind::SizeLimit));
         }
-        rtk_codec::from_slice::<T>(&bytes).map_err(|_| ApiError::new(ErrorKind::InvalidInput))?;
+        rtk_codec::from_slice::<T>(&bytes).map_err(|error| {
+            ApiError::new(if error.outcome() == Outcome::CapabilityAbsent {
+                ErrorKind::UnsupportedEncoding
+            } else {
+                ErrorKind::InvalidInput
+            })
+        })?;
         Ok(Self {
             bytes,
             marker: PhantomData,
         })
     }
     pub fn decode(&self) -> Result<T, ApiError> {
-        rtk_codec::from_slice(&self.bytes).map_err(|_| ApiError::new(ErrorKind::InvalidInput))
+        rtk_codec::from_slice(&self.bytes).map_err(|error| {
+            ApiError::new(if error.outcome() == Outcome::CapabilityAbsent {
+                ErrorKind::UnsupportedEncoding
+            } else {
+                ErrorKind::InvalidInput
+            })
+        })
     }
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes

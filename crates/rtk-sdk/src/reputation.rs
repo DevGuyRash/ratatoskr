@@ -186,6 +186,7 @@ impl Endpoint {
             signed.verify(&crate::facts::device_key(
                 ctx.tx,
                 ctx.now,
+                &ctx.inner.trust,
                 observer,
                 signal.observer,
             )?)?;
@@ -213,6 +214,7 @@ impl Endpoint {
                 response.verify(&crate::facts::device_key(
                     ctx.tx,
                     ctx.now,
+                    &ctx.inner.trust,
                     value.subject,
                     value.device,
                 )?)?;
@@ -339,7 +341,11 @@ impl Endpoint {
                 return Err(Outcome::Malformed.into());
             }
             response.verify(&crate::facts::device_key(
-                ctx.tx, ctx.now, r.subject, r.device,
+                ctx.tx,
+                ctx.now,
+                &ctx.inner.trust,
+                r.subject,
+                r.device,
             )?)?;
             let at = key(r.subject, r.signal);
             let mut signal: ReputationSignal = ctx
@@ -371,7 +377,13 @@ pub(crate) fn apply_response(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    response.verify(&crate::facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    response.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        device,
+    )?)?;
     let at = key(sender, value.signal);
     let Some(mut signal) = ctx.tx.get::<ReputationSignal>(SIGNAL, &at)? else {
         return Ok(());

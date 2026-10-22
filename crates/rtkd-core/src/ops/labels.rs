@@ -1,0 +1,232 @@
+//! Thin local API assembly for PRD §3.5, §7.5, and §7.10; the SDK owns every decision.
+use super::*;
+pub async fn dispatch(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let runtime = context.endpoint()?;
+    let endpoint = runtime.endpoint();
+    if matches!(
+        &request,
+        Request::SpaceLabelsSet(_)
+            | Request::EgressPublish(_)
+            | Request::EgressRefresh(_)
+            | Request::AdmissionReattest(_)
+    ) {
+        runtime
+            .sequencer()
+            .await?
+            .refresh_authority()
+            .await
+            .map_err(domain)?;
+    }
+    match request {
+        Request::SpaceInventory(input) => {
+            if let Err(e) = runtime.refresh_operator_labels(input.space).await
+                && !matches!(
+                    e.outcome(),
+                    Outcome::TargetUnavailable | Outcome::JournalUnavailable | Outcome::TimedOut
+                )
+            {
+                return Err(e);
+            }
+            let inventory = endpoint
+                .space_inventories(input.space)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::SpaceInventoryResult {
+                    operator_statements: inventory.operator_statements,
+                    egress_declarations: inventory
+                        .declarations
+                        .into_iter()
+                        .map(|(sequence, declaration)| {
+                            Ok(rtk_api::dto::SequencedEgressView {
+                                sequence,
+                                declaration: rtk_api::dto::Rce::new(&declaration)
+                                    .map_err(domain)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    egress_changes: inventory
+                        .egress_changes
+                        .into_iter()
+                        .map(|event| {
+                            Ok(rtk_api::dto::EgressExpansionView {
+                                member: event.member,
+                                device: event.device,
+                                sequence: event.sequence,
+                                added: event
+                                    .added
+                                    .into_keys()
+                                    .map(|id| rtk_api::dto::Rce::new(&id).map_err(domain))
+                                    .collect::<Result<Vec<_>>>()?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    roster: rtk_api::dto::Rce::new(&inventory.roster).map_err(domain)?,
+                    history: rtk_api::dto::Rce::new(&inventory.history).map_err(domain)?,
+                    declared_destinations: inventory.plaintext.render(),
+                    exported_objects: inventory.exported.render(),
+                    declarations: inventory
+                        .plaintext
+                        .members
+                        .into_iter()
+                        .map(|d| rtk_api::dto::DeclarationStatus {
+                            principal: d.member,
+                            device: d.device,
+                            freshness: match d.freshness {
+                                rtk_labels::inventory::DeclarationFreshness::Current => "current",
+                                rtk_labels::inventory::DeclarationFreshness::Stale => "stale",
+                                rtk_labels::inventory::DeclarationFreshness::Missing => "missing",
+                            }
+                            .into(),
+                            age: d.age,
+                            assurance: d.assurance.map(|a| {
+                                match a {
+                                    rtk_labels::inventory::EgressAssurance::Declared => "declared",
+                                    rtk_labels::inventory::EgressAssurance::LocallyEnforced => {
+                                        "locally-enforced"
+                                    }
+                                }
+                                .into()
+                            }),
+                        })
+                        .collect(),
+                    reductions: inventory
+                        .combinations
+                        .reductions
+                        .into_iter()
+                        .map(|r| format!("{}: {}", r.id, r.description))
+                        .collect(),
+                },
+            )
+        }
+        Request::SpaceLabelsSet(input) => {
+            let change = rtk_sdk::space_management::PolicyChange {
+                labels: Some(input.policy.decode().map_err(domain)?),
+                ..Default::default()
+            };
+            super::space::commit_policy(
+                operation,
+                input.space,
+                input.if_generation,
+                change,
+                &runtime,
+            )
+            .await
+        }
+        Request::EgressPrepareJoin(input) => {
+            let declaration = input.declaration.decode().map_err(domain)?;
+            if declaration.space != input.space {
+                return Err(Error::malformed("declaration space mismatch"));
+            }
+            if input.org_attestation.is_some() {
+                return Err(Error::malformed("join declaration is signed by its member"));
+            }
+            endpoint
+                .prepare_join_egress(declaration)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::Empty {})
+        }
+        Request::EgressPublish(input) => {
+            let d = input.declaration.decode().map_err(domain)?;
+            let space = d.space;
+            if space != input.space {
+                return Err(Error::malformed("declaration space mismatch"));
+            }
+            let org = input
+                .org_attestation
+                .map(|v| v.decode())
+                .transpose()
+                .map_err(domain)?;
+            let outbox = endpoint
+                .publish_egress_declaration(d, org)
+                .await
+                .map_err(domain)?;
+            let seq = runtime
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, std::time::Duration::from_secs(30))
+                .await
+                .map_err(domain)?;
+            committed(operation, endpoint, space, seq).await
+        }
+        Request::EgressRefresh(input) => {
+            let outbox = endpoint
+                .refresh_egress_declaration(input.space)
+                .await
+                .map_err(domain)?;
+            let seq = runtime
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, std::time::Duration::from_secs(30))
+                .await
+                .map_err(domain)?;
+            committed(operation, endpoint, input.space, seq).await
+        }
+        Request::EgressAcknowledge(input) => {
+            let id = endpoint
+                .propose_egress_acknowledgment(input.space)
+                .await
+                .map_err(domain)?;
+            let proposal = endpoint.proposal(id).await.map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::ProposalView {
+                    proposal: rtk_api::dto::Rce::new(&proposal.proposal).map_err(domain)?,
+                },
+            )
+        }
+        Request::AdmissionReattest(input) => {
+            if !input.out_of_band_verified {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "out-of-band verification required",
+                ));
+            }
+            let outbox = endpoint
+                .reattest_admission(input.space, input.device)
+                .await
+                .map_err(domain)?;
+            let seq = runtime
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, std::time::Duration::from_secs(30))
+                .await
+                .map_err(domain)?;
+            committed(operation, endpoint, input.space, seq).await
+        }
+        Request::DisclosureDetail(input) => {
+            let detail = endpoint
+                .disclosure_detail(input.space, input.ledger.into())
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::DisclosureDetailResult {
+                    detail: rtk_api::dto::Rce::new(&detail).map_err(domain)?,
+                },
+            )
+        }
+        _ => Err(Error::malformed("label operation mismatch")),
+    }
+}
+async fn committed(
+    operation: OperationId,
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    seq: rtk_types::Seq,
+) -> Result<Value> {
+    let info = endpoint.space_info(space).await.map_err(domain)?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: info.policy_generation,
+            seq,
+        },
+    )
+}

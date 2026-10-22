@@ -300,7 +300,7 @@ async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
 }
-#[cfg(feature = "broker")]
+#[cfg(any(unix, feature = "broker"))]
 fn service_error(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "daemon service")
 }
@@ -412,6 +412,11 @@ async fn run(
             ),
         )?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+        endpoint
+            .endpoint()
+            .configure_operational_defaults(config.operational().clone())
+            .await
+            .map_err(service_error)?;
         let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
@@ -430,10 +435,15 @@ async fn run(
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::open(bootstrap.id(), &tokens, &state_dir).await?,
+            agents: rtkd_core::api::AgentDirectory::open(bootstrap.id(), &tokens, &state_dir)
+                .await?,
             caller: None,
             lifecycle: Default::default(),
         });
+        context
+            .agents
+            .configure_operational_defaults(config.operational())
+            .await?;
         context.resume_joins().await;
         let executor = Arc::new(Control {
             context: context.clone(),
@@ -451,9 +461,56 @@ async fn run(
         )
         .await?;
         let mut signal_result = Ok(());
+        let operator_runtime = context.endpoint()?.clone();
+        let retention_endpoint = operator_runtime.endpoint().clone();
         let api_result = api
             .run(async {
-                tokio::select! { result = shutdown_signal() => signal_result = result, _ = context.lifecycle.shutdown.cancelled() => {} }
+                let signal = shutdown_signal();
+                tokio::pin!(signal);
+                loop {
+                    // Register the OS signal before admitting work, and stop admission when
+                    // shutdown is already requested. An admitted durable pass still finishes.
+                    tokio::select! {
+                        biased;
+                        result = &mut signal => { signal_result = result; break; },
+                        _ = context.lifecycle.shutdown.cancelled() => break,
+                        _ = std::future::ready(()) => {},
+                    }
+                    // Once admitted, the durable rewrap/removal pass finishes before shutdown
+                    // releases its endpoint, key store or compute pool (PRD §7.10, §25 C1).
+                    if let Err(error) = retention_endpoint.maintain_disclosure_details().await {
+                        tracing::error!(outcome = %error.outcome(), "disclosure retirement overdue; retrying at next tick");
+                    }
+                    if let Err(error) = context.agents.maintain_disclosure_details().await {
+                        tracing::error!(outcome = %error.outcome(), "managed disclosure retirement overdue; retrying at next tick");
+                    }
+                    let day = rtk_types::DurationMs::from_days(1).as_millis();
+                    let now = retention_endpoint.now().as_millis();
+                    let delay = (day - now % day).min(60_000);
+                    let deadline = tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(delay);
+                    // Monitor without requiring an inventory read. Failed reads retain the
+                    // last authenticated statement; they never improve a label (PRD §3.8).
+                    let monitor = async {
+                        if let Err(error) = operator_runtime.refresh_broker_operator_labels().await {
+                            tracing::warn!(outcome = %error.outcome(), "operator statement refresh failed");
+                        }
+                        context.agents.refresh_operator_labels().await;
+                    };
+                    let stopped = async {
+                        tokio::select! {
+                            biased;
+                            result = &mut signal => result,
+                            _ = context.lifecycle.shutdown.cancelled() => Ok(()),
+                        }
+                    };
+                    if let Some(result) = rtkd_core::wait_for_label_maintenance_tick(
+                        monitor, deadline, stopped,
+                    ).await {
+                        signal_result = result;
+                        break;
+                    }
+                }
             })
             .await;
         context.close_joins().await;

@@ -349,7 +349,8 @@ fn check_quote(
                     .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, record.space.as_bytes())
                     .map_err(|e| e.outcome())?
                     .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(record.space));
-                let roster = crate::dispatch::roster(ctx.tx, ctx.now).map_err(|e| e.outcome())?;
+                let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)
+                    .map_err(|e| e.outcome())?;
                 let source = rtk_retention::derivatives::SourceClass {
                     source: opened.annotation().statement.message_ref(),
                     sequenced_at: opened.annotation().statement.delivered_at,
@@ -616,7 +617,7 @@ pub(crate) fn operation_authority_constraints(
     let mut holders = vec![holder];
     if let Some(principal_facts) = facts::load(ctx.tx, sender.principal).map_err(|e| e.outcome())? {
         let device_set = principal_facts
-            .device_set(ctx.now)
+            .device_set_with_trust(ctx.now, &ctx.inner.trust)
             .map_err(|e| e.outcome())?;
         for key in device_set.active_device_keys() {
             if !holders.contains(&key) {
@@ -1023,6 +1024,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let mut record = space::load(ctx.tx, statement.space)?;
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
+    crate::label_state::advance(ctx, statement.space)?;
     Ok(Step::Applied)
 }
 
@@ -1045,7 +1047,7 @@ fn follow_chain(
     let Some(principal) = facts::principal_of(ctx.tx, sender) else {
         return Ok(());
     };
-    let Ok(key) = facts::device_key(ctx.tx, ctx.now, principal, sender) else {
+    let Ok(key) = facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, sender) else {
         return Ok(());
     };
     if header.verify(&key).is_err() {
@@ -1128,7 +1130,13 @@ fn header_only(
     let device = header.statement.sender_device;
     let sender =
         facts::principal_of(ctx.tx, device).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    header.verify(&facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    header.verify(&facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        device,
+    )?)?;
     let me = ctx.principal()?;
     let status = if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
         MessageStatus::Burned
@@ -1406,7 +1414,13 @@ fn foreign_delivery(
     let (plaintext, aad, sender) = match processed {
         Ok(Decrypted::Application(parts)) => *parts,
         Ok(Decrypted::Commit(summary)) => {
-            space::record_commit(ctx, space_id, &summary, seq)?;
+            space::record_commit(
+                ctx,
+                space_id,
+                &summary,
+                seq,
+                annotation.statement.delivered_at,
+            )?;
             ctx.tx.put(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),

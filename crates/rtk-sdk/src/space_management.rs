@@ -64,6 +64,7 @@ pub struct CreationOptions {
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
+    pub labels: Option<rtk_labels::labels::SpaceLabelPolicy>,
     pub policy: Option<TemplatePolicy>,
     pub confidentiality: Option<rtk_types::Confidentiality>,
     pub discoverability: Option<rtk_types::Discoverability>,
@@ -84,6 +85,10 @@ struct Change {
 }
 
 fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+    policy
+        .labels
+        .validate()
+        .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     // F1's product floor cannot be weakened by editing a built-in template.
     let mut document = TemplateDocument::builtin(policy.template);
     document.signature = vec![0; 64];
@@ -245,7 +250,7 @@ impl Endpoint {
                     invitation: Box::new(invitation),
                 },
                 ctx.now,
-                ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+                ctx.now.saturating_add(ctx.operational()?.airlock_window),
             )?;
             crate::ceremony::keep(ctx.tx, &proposal)?;
             Ok(proposal)
@@ -394,6 +399,9 @@ impl Endpoint {
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if let Some(labels) = options.labels {
+                next.labels = labels;
+            }
             if let Some(policy) = options.policy {
                 next.policy = policy;
             }
@@ -452,6 +460,14 @@ impl Endpoint {
                 next.rights.insert(principal, rights);
             }
             policy_shape(&next, &group)?;
+            if next.retention_ceiling.is_none()
+                && next
+                    .retention_options
+                    .as_ref()
+                    .is_some_and(|options| !options.allowed_triggers.is_empty())
+            {
+                next.retention_ceiling = Some(ctx.operational()?.burn_ceiling);
+            }
             next.envelope()?
                 .validate_default(&next.default_burn, ctx.now)?;
             if next.retention_options.as_ref().is_some_and(|options| {

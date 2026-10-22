@@ -314,7 +314,7 @@ impl Endpoint {
                 if owner.credential.statement.expiry <= ctx.now {
                     continue;
                 }
-                let devices = owner.device_set(ctx.now)?;
+                let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                 let mut valid = false;
                 for entry in &owner.chain {
                     let certificate = &entry.certificate.statement;
@@ -694,5 +694,28 @@ impl Endpoint {
                 .collect())
         })
         .await
+    }
+}
+
+impl Endpoint {
+    /// PRD §4.11: current external-role metadata must be included at the same fresh witnessed
+    /// head as this principal's device. Missing or stale evidence never establishes a live role.
+    pub async fn key_binding_kt_is_live(&self, key: rtk_proto::ControllerKeyId) -> Result<bool> {
+        self.run(move|ctx|{
+            use rtk_types::HasOutcome;
+            let principal=ctx.principal()?;
+            let facts=crate::facts::load(ctx.tx,principal)?.ok_or(SdkError::from(Outcome::NotAdmitted))?;
+            match facts.kt_evidence(ctx.inner.device,&ctx.inner.trust.kt,ctx.now,rtk_types::defaults::KT_MAX_STALENESS) {
+                Ok(_)=>{},
+                Err(error) if matches!(error.outcome(),Outcome::PolicyInputStale|Outcome::NotAdmitted)=>return Ok(false),
+                Err(error)=>return Err(error),
+            }
+            let certificate=ctx.identity()?.certificate.statement;
+            let Some(proof)=facts.kt.iter().filter(|p|p.lookup.entry.devices.contains(&certificate)).max_by_key(|p|p.lookup.head.size)else{return Ok(false);};
+            Ok(proof.lookup.entry.attributes.iter().any(|attribute|matches!(attribute,
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint.as_slice()==key.as_bytes()
+                        && rtk_kt::verify_role_binding(binding,proof.lookup.head.size,ctx.now).is_ok())))
+        }).await
     }
 }

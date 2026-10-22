@@ -146,7 +146,7 @@ impl Endpoint {
                 progress: JoinProgress {
                     space: request.sealed.key.space,
                     request: request.request,
-                    expires: ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+                    expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
                     status: JoinStatus::Pending,
                 },
                 phase: Phase::Submit(bytes),
@@ -433,6 +433,10 @@ impl Endpoint {
                             .find(|p| p.invitation.as_ref() == Some(&invitation));
                         if let Some(pending) = pending {
                             let offer = crate::JoinOffer {
+                                egress: ctx.tx.get(
+                                    "prepared-join-egress",
+                                    invitation.statement.space.as_bytes(),
+                                )?,
                                 invitation: invitation.clone(),
                                 key_package: pending.key_package,
                                 consent: pending.consent,

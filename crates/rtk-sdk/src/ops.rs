@@ -333,6 +333,15 @@ fn register_state(log: &RegisterLog, name: &str) -> Register {
     register
 }
 
+// PRD §6.4/§10.1: refuse invalid controls per item, but retry local runtime failures.
+fn denial_or_retry(error: SdkError) -> Result<Option<Outcome>> {
+    if receive::item_error(&error) {
+        Ok(Some(error.outcome()))
+    } else {
+        Err(error)
+    }
+}
+
 /// Apply the local effects of a sequenced message that passed validation (or this device's own
 /// accepted message). Returns a typed outcome for the sender's own entry when the effect was
 /// void (a lost conditional register write is `cas-conflict`).
@@ -375,7 +384,7 @@ pub(crate) fn apply_sequenced(
             crate::space_management::CONTROL if !history_only => {
                 if let Err(error) = crate::space_management::apply(ctx, record.space, sender, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::consent::PUBLISHED_CONTROL if !history_only => {
@@ -398,6 +407,19 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 )?;
+            }
+            #[cfg(feature = "gateway")]
+            "link-created" if !history_only => {
+                crate::egress::record_link_declaration(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::egress::REATTEST => {
+                crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;
             }
             crate::gateway_inventory::CONTROL => {
                 crate::gateway_inventory::apply(
@@ -428,7 +450,7 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) =
                     crate::admission_key::apply(ctx, record.space, sender, name, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::reporting::CONTROL if !history_only => {
@@ -445,7 +467,7 @@ pub(crate) fn apply_sequenced(
             }
             crate::authority::CONTROL if !history_only => {
                 if let Err(error) = crate::authority::check_update(ctx, record, bytes) {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
@@ -459,7 +481,7 @@ pub(crate) fn apply_sequenced(
                     message,
                     history_only,
                 ) {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::governance::NARROWING_CONTROL if !history_only => {
@@ -470,28 +492,33 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 ) {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::governance::ROLE_CONTROL if !history_only => {
                 if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
                 if let Err(error) =
                     crate::governance::apply_grant_revocation(ctx, record, sender, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
-            space::ADMISSION_CONTROL if !history_only => space::record_admission_data(
-                ctx,
-                record.space,
-                header.statement.sender_device,
-                bytes,
-            )?,
+            space::ADMISSION_CONTROL if !history_only => {
+                if let Err(error) = space::record_admission_data(
+                    ctx,
+                    record.space,
+                    header.statement.sender_device,
+                    annotation.statement.seq,
+                    bytes,
+                ) {
+                    return denial_or_retry(error);
+                }
+            }
             LOCATOR_KEY_CONTROL => {
                 // Every key is kept; a key becomes the one new locators use when it is the
                 // space's first, or a `space:admin` holder rotated to it (§6.12).
@@ -583,8 +610,10 @@ pub(crate) fn apply_sequenced(
             }
             crate::effect::RECONCILIATION_CONTROL if !history_only => {
                 // A resolution that does not verify is not one; the message stays history.
-                if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes) {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a reconciliation");
+                if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes)
+                    && let Some(outcome) = denial_or_retry(error)?
+                {
+                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a reconciliation");
                 }
             }
             _ => {}
@@ -699,8 +728,9 @@ pub(crate) fn apply_sequenced(
             {
                 // A request ID already held for another message is a conflicting identity:
                 // the first stands and this one is not executable.
-                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "refused a conflicting request identity");
-                return Ok(own.then(|| error.outcome()));
+                let denial = denial_or_retry(error)?;
+                tracing::warn!(target: "rtk_sdk", outcome = ?denial, "refused a conflicting request identity");
+                return Ok(denial.filter(|_| own));
             }
             let held_request =
                 crate::request::require(ctx.tx, record.space, header.statement.request_id)?;
@@ -1098,7 +1128,7 @@ impl Endpoint {
                 rtk_wake::check_auto_reply_depth(
                     claimed,
                     derived.map(|d| d.saturating_sub(1)),
-                    rtk_types::defaults::MAX_AUTO_REPLY_DEPTH,
+                    ctx.operational()?.max_auto_reply_depth,
                 )?;
                 if derived.is_none() {
                     let mut key = target.space.as_bytes().to_vec();
@@ -1106,9 +1136,10 @@ impl Endpoint {
                     key.extend_from_slice(thread.as_bytes());
                     let mut times: Vec<Timestamp> =
                         ctx.tx.get(kind::AUTO_REPLY, &key)?.unwrap_or_default();
-                    let window = rtk_types::defaults::UNVERIFIED_DEPTH_AUTO_REPLY_WINDOW;
+                    let window = ctx.operational()?.unverified_depth_auto_replies.per;
                     times.retain(|at| ctx.now.saturating_since(*at) < window);
-                    if times.len() as u64 >= rtk_types::defaults::UNVERIFIED_DEPTH_AUTO_REPLIES {
+                    if times.len() as u64 >= ctx.operational()?.unverified_depth_auto_replies.count
+                    {
                         return Err(SdkError::Wake(rtk_wake::WakeError::ReplyDepthLimit));
                     }
                     times.push(ctx.now);
@@ -1794,6 +1825,42 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if let crate::TypedDecision::EgressExpansion {
+                space,
+                sequence,
+                destinations,
+            } = crate::ceremony::decision(&pending)?
+            {
+                let principal = ctx.principal()?;
+                if pending.principal != principal {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let devices = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(Outcome::NotAdmitted)?
+                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                crate::ceremony::complete(
+                    &pending,
+                    &confirmation,
+                    &devices,
+                    crate::ceremony::Separation::Required,
+                    ctx.now,
+                )?;
+                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+                crate::egress::acknowledge(ctx, space, sequence, &destinations)?;
+                ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                let record = space::load(ctx.tx, space)?;
+                return outbox::queue(
+                    ctx,
+                    Compose::new(
+                        space,
+                        record.main_thread,
+                        Payload::Control(ControlPayload::Domain {
+                            name: "rtk-sdk.egress-growth-acknowledged".into(),
+                            body: rtk_codec::to_vec(&confirmation)?,
+                        }),
+                    ),
+                );
+            }
             if let crate::TypedDecision::SpaceFork {
                 sources,
                 destination,
@@ -1808,7 +1875,7 @@ impl Endpoint {
                 crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
                 let devices = crate::facts::load(ctx.tx, principal)?
                     .ok_or(Outcome::NotAdmitted)?
-                    .device_set(ctx.now)?;
+                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                 crate::ceremony::complete(
                     &pending,
                     &confirmation,
@@ -1857,7 +1924,7 @@ impl Endpoint {
             let principal = ctx.principal()?;
             let devices = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                .device_set(ctx.now)?;
+                .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
             crate::ceremony::complete(
                 &pending,
                 &confirmation,
@@ -2826,7 +2893,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(reply.space));
     // Redaction markers live in this endpoint's store and were checked above.
     let managed = rtk_retention::derivatives::ManagedQuotes::default();
-    let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+    let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let target_held = receive::message(ctx.tx, target.space, target.seq)?;
     if let Some(held_target) = &target_held {
         if held_target.reference().header_digest != target.header_digest {

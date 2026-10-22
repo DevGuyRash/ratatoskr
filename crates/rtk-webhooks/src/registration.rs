@@ -106,8 +106,9 @@ pub enum State {
     Lapsed,
     Removed,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Registration {
+    operational: rtk_types::OperationalDefaults,
     config: Config,
     declared: bool,
     verified_at: Option<Timestamp>,
@@ -116,13 +117,99 @@ pub struct Registration {
     rotation_due: bool,
     internal_exception: Option<String>,
 }
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Registration")]
+struct RegistrationFieldsV2 {
+    operational: rtk_types::OperationalDefaults,
+    config: Config,
+    declared: bool,
+    verified_at: Option<Timestamp>,
+    pending: Option<Challenge>,
+    removed: bool,
+    rotation_due: bool,
+    internal_exception: Option<String>,
+}
+#[derive(Serialize)]
+struct RegistrationRef<'a>(#[serde(with = "RegistrationFieldsV2")] &'a Registration);
+#[derive(Deserialize)]
+struct RegistrationOwned(#[serde(with = "RegistrationFieldsV2")] Registration);
+impl Serialize for Registration {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&RegistrationRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for Registration {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = Registration;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned Registration")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: RegistrationOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
+}
+
+/// PRD §10.2 and §25 C1: qualification must cover every window the driver can use.
+/// OutboundMachine still implements the fixed C1 lifetime/redrive windows. Requested
+/// shorter windows cannot reduce sink retention until that owner accepts timing inputs.
+pub(crate) fn retention_horizons(
+    settings: &rtk_types::OperationalDefaults,
+) -> (DurationMs, DurationMs) {
+    (
+        settings.retry_horizon.max(defaults::RETRY_HORIZON),
+        settings.redrive_window.max(defaults::REDRIVE_WINDOW),
+    )
+}
 impl Registration {
     pub async fn propose(
-        mut config: Config,
+        config: Config,
         checks: RegistrationChecks,
         network: &Network,
         now: Timestamp,
     ) -> Result<Self> {
+        Self::propose_with_defaults(config, checks, network, now, Default::default()).await
+    }
+    /// PRD §25 C1: pin the validated deployment choices to this registration's lifecycle.
+    pub async fn propose_with_defaults(
+        mut config: Config,
+        checks: RegistrationChecks,
+        network: &Network,
+        now: Timestamp,
+        operational: rtk_types::OperationalDefaults,
+    ) -> Result<Self> {
+        operational
+            .validate()
+            .map_err(|o| Error::new(o, "operational settings"))?;
         for check in [checks.right, checks.space_allows] {
             check.map_err(|o| Error::new(o, "registration authorization"))?;
         }
@@ -141,8 +228,9 @@ impl Registration {
                 "use ingest registration with verified sender profile",
             ));
         }
+        let (retry_horizon, redrive_window) = retention_horizons(&operational);
         if matches!(&config.stance, Stance::E2 { idempotency_window, .. }
-            if *idempotency_window <= defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW))
+            if *idempotency_window <= retry_horizon.saturating_add(redrive_window))
         {
             config.stance = Stance::AtMostOnce;
         }
@@ -164,22 +252,29 @@ impl Registration {
             idempotency_window,
         } = &config.stance
         {
-            let horizon = defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW);
+            let horizon = retry_horizon.saturating_add(redrive_window);
             defaults::check_dedup_retention(
                 *idempotency_window,
                 horizon,
-                defaults::SIGNATURE_FRESHNESS,
+                operational.signature_freshness,
             )
             .map_err(|o| Error::new(o, "E2 retention"))?;
             network
-                .validate(https(lookup_url)?, Limits::webhook())
+                .validate(
+                    https_with_defaults(lookup_url, &operational)?,
+                    Limits::webhook_with_defaults(&operational)?,
+                )
                 .await?;
         }
         let checked = network
-            .validate(https(&config.sink_url)?, Limits::webhook())
+            .validate(
+                https_with_defaults(&config.sink_url, &operational)?,
+                Limits::webhook_with_defaults(&operational)?,
+            )
             .await?;
         let internal_exception = checked.internal_exception().map(|o| o.as_str().to_owned());
         Ok(Self {
+            operational,
             config,
             declared: false,
             verified_at: None,
@@ -188,6 +283,18 @@ impl Registration {
             rotation_due: false,
             internal_exception,
         })
+    }
+    pub fn operational_defaults(&self) -> &rtk_types::OperationalDefaults {
+        &self.operational
+    }
+    pub(crate) fn retry_policy(&self) -> rtk_delivery::RetryPolicy {
+        rtk_delivery::RetryPolicy {
+            base: self.operational.retry_backoff_base,
+            cap: self.operational.retry_backoff_cap,
+            horizon: self.operational.retry_horizon,
+            max_attempts: u32::MAX,
+            poison_after: u32::MAX,
+        }
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -202,7 +309,7 @@ impl Registration {
             State::Proposed
         } else if let Some(verified) = self.verified_at {
             if now >= verified
-                && now < verified.saturating_add(defaults::CHALLENGE_REVERIFY_INTERVAL)
+                && now < verified.saturating_add(self.operational.challenge_reverify_interval)
             {
                 State::Verified
             } else {
@@ -295,8 +402,9 @@ impl Registration {
             && (self.rotation_due
                 || self.verified_at.is_none_or(|v| {
                     now >= v.saturating_add(
-                        defaults::CHALLENGE_REVERIFY_INTERVAL
-                            .saturating_sub(defaults::CHALLENGE_REVERIFY_LEAD),
+                        self.operational
+                            .challenge_reverify_interval
+                            .saturating_sub(self.operational.challenge_reverify_lead),
                     )
                 }))
     }
@@ -353,16 +461,16 @@ impl Registration {
             .ok_or_else(|| Error::policy("no pending challenge"))?;
         if now < challenge.signed.statement.issued
             || now.saturating_since(challenge.signed.statement.issued)
-                >= defaults::CHALLENGE_REVERIFY_LEAD
+                >= self.operational.challenge_reverify_lead
         {
             return Err(Error::signature("challenge expired"));
         }
-        let destination = https(&challenge.url())?;
+        let destination = https_with_defaults(&challenge.url(), &self.operational)?;
         let permit = workers.acquire(self.config.id, self.config.registrant, now)?;
         let response = network
             .send(
                 HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
-                Limits::webhook(),
+                Limits::webhook_with_defaults(&self.operational)?,
                 SendProgress::default(),
             )
             .await;
@@ -376,7 +484,7 @@ impl Registration {
         }
         if now < challenge.signed.statement.issued
             || now.saturating_since(challenge.signed.statement.issued)
-                >= defaults::CHALLENGE_REVERIFY_LEAD
+                >= self.operational.challenge_reverify_lead
             || now >= self.config.expires
         {
             return Err(Error::signature("challenge expired"));
@@ -485,7 +593,13 @@ impl Statement for ChallengeStatement {
     }
 }
 pub(crate) fn https(url: &str) -> Result<Destination> {
-    let d = Destination::parse(url)?;
+    https_with_defaults(url, &Default::default())
+}
+pub(crate) fn https_with_defaults(
+    url: &str,
+    settings: &rtk_types::OperationalDefaults,
+) -> Result<Destination> {
+    let d = Destination::parse_with_defaults(url, settings)?;
     if d.protocol() != Protocol::Https {
         return Err(Error::policy("HTTPS required"));
     }

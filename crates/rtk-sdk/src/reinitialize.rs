@@ -84,7 +84,11 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
     let principal = crate::facts::principal_of(ctx.tx, signer)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     plan.checkpoint.verify(&crate::facts::device_key(
-        ctx.tx, ctx.now, principal, signer,
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        principal,
+        signer,
     )?)?;
     let own: Signed<Checkpoint> = ctx
         .tx
@@ -169,7 +173,7 @@ impl Endpoint {
             crate::ceremony::complete(
                 &proposal,
                 &confirmation,
-                &facts.device_set(ctx.now)?,
+                &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
                 crate::ceremony::Separation::Required,
                 ctx.now,
             )?;
@@ -208,6 +212,7 @@ impl Endpoint {
                 signed.verify(&crate::facts::device_key(
                     ctx.tx,
                     ctx.now,
+                    &ctx.inner.trust,
                     a.principal,
                     a.device,
                 )?)?;

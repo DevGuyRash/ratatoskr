@@ -89,7 +89,7 @@ case "$*" in
     for argument in "$@"; do binary="$argument"; done
     printf "Found 'cargo auditable' data in %s (fake)\n" "$binary" >&2
     ;;
-  'deny '*|'clippy '*|'build --locked --package rtkd --no-default-features'|'tree '*|'test --locked --workspace'|'test --locked -p '* )
+  'deny '*|'clippy '*|'build --locked --package rtkd --no-default-features'|'tree '*|'test --locked --workspace --message-format=json'|'test --locked -p '* )
     [ "${FAKE_CI_MODE:-0}" = 1 ] || { echo 'unexpected invocation' >&2; exit 99; }
     ;;
   *) echo 'unexpected invocation' >&2; exit 99 ;;
@@ -188,7 +188,7 @@ esac
     let auditable = position_start(
         "auditable build --offline --locked --workspace --bins --all-features --release --message-format=json --target-dir ",
     );
-    let workspace_tests = position("test --locked --workspace");
+    let workspace_tests = position("test --locked --workspace --message-format=json");
     assert!(vendor < deny, "vendor must precede deny: {invocations}");
     assert!(
         deny < auditable,

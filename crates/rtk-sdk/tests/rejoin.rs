@@ -227,6 +227,8 @@ async fn restored_rejoin_case<P, J>(
     pki: &common::Pki,
     broker: &common::TestBroker<P, J>,
     deny_contact: bool,
+    label_clock: Option<&rtk_env::ManualClock>,
+    replay_host_assertion: bool,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -247,10 +249,75 @@ async fn restored_rejoin_case<P, J>(
     let mut bob = Member::enroll(pki, 122, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), connector());
-    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    let mut b = BrokerClient::start(bob.endpoint.clone(), connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let space = direct_space(pki, &alice, &a, &bob).await;
+    let space = if let Some(clock) = label_clock {
+        let space = alice
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        common::join(pki, &alice, &a, &bob, space).await;
+        b.close().await;
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        let (id, _) = alice
+            .endpoint
+            .change_space_policy(
+                space,
+                info.policy_generation,
+                rtk_sdk::space_management::PolicyChange {
+                    labels: Some(rtk_labels::labels::SpaceLabelPolicy {
+                        admission: rtk_labels::labels::AdmissionPolicy::Open,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        clock.advance(rtk_types::DurationMs::from_secs(1));
+        b = BrokerClient::start(bob.endpoint.clone(), connector());
+        b.connected(WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let local = bob.endpoint.space_inventories(space).await.unwrap().history;
+        let peer = alice
+            .endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .history;
+        assert_ne!(
+            local.ranges().last().unwrap().at,
+            peer.ranges().last().unwrap().at
+        );
+        space
+    } else {
+        direct_space(pki, &alice, &a, &bob).await
+    };
+    if replay_host_assertion {
+        let declaration = alice
+            .endpoint
+            .publish_gateway_inventory(
+                space,
+                vec![],
+                std::collections::BTreeSet::from(["snapshot host".parse().unwrap()]),
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(declaration, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let snapshot = bob.snapshot();
 
@@ -290,7 +357,23 @@ async fn restored_rejoin_case<P, J>(
     a.wait_accepted(removal, WAIT).await.unwrap();
     let pending = alice.endpoint.readmit_add(request).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    let mut welcome = alice.endpoint.welcome(pending).await.unwrap();
+    if replay_host_assertion {
+        use rtk_crypto::KeyStore;
+        let key = alice
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        // The inviter controls its snapshot, but cannot retract local observations.
+        welcome
+            .invitation
+            .statement
+            .label_snapshot
+            .host_parties
+            .clear();
+        welcome.invitation = rtk_proto::Signed::sign(welcome.invitation.statement, &key).unwrap();
+    }
     if deny_contact {
         bob.narrow_consent(
             pki,
@@ -361,6 +444,43 @@ async fn restored_rejoin_case<P, J>(
     broker.replay_evidence(&bob.endpoint, space).await;
     bob.endpoint.complete_resync().await.unwrap();
     assert!(!bob.endpoint.resync_pending().await.unwrap());
+    if replay_host_assertion {
+        let mut destination = rtk_labels::inventory::Destination {
+            id: rtk_labels::inventory::DestinationId([0; 16]),
+            name: "known host service".into(),
+            kind: rtk_labels::inventory::DestinationKind::Gateway,
+            placement: rtk_labels::inventory::Placement::Service {
+                operator: Some("snapshot host".parse().unwrap()),
+                infrastructure: None,
+            },
+        };
+        destination.id = destination.expected_id().unwrap();
+        assert_eq!(
+            bob.endpoint
+                .publish_gateway_inventory(space, vec![destination.clone()], Default::default())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        // A fresh sequenced declaration from the member can correct its own assertion.
+        let clear = alice
+            .endpoint
+            .publish_gateway_inventory(space, vec![], Default::default())
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(clear, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let allowed = bob
+            .endpoint
+            .publish_gateway_inventory(space, vec![destination], Default::default())
+            .await
+            .unwrap();
+        b.wait_accepted(allowed, WAIT).await.unwrap();
+    }
     a.close().await;
     b.close().await;
 }
@@ -370,8 +490,19 @@ async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
     let pki = common::system_pki();
     for deny in [false, true] {
         let broker = pki.sqlite_broker();
-        restored_rejoin_case(&pki, &broker, deny).await;
+        restored_rejoin_case(&pki, &broker, deny, None, false).await;
     }
+}
+
+/// PRD §4.6 and §3.5: peers retain different observation times for a shared policy change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_rejoin_preserves_observed_label_changes() {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    restored_rejoin_case(&pki, &broker, false, Some(&clock), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -381,7 +512,7 @@ async fn a_restored_direct_space_rejoins_with_current_consent_on_postgresql() {
         let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
             return;
         };
-        restored_rejoin_case(&pki, &broker, deny).await;
+        restored_rejoin_case(&pki, &broker, deny, None, false).await;
     }
 }
 
@@ -474,4 +605,15 @@ async fn a_view_recorded_after_a_snapshot_is_never_usable_again_after_its_restor
         Outcome::ViewConsumedUnconfirmed
     );
     a.close().await;
+}
+
+/// PRD §3.5/§7.5: inviter snapshots cannot clear locally observed host assertions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejoin_snapshot_cannot_retract_observed_host_parties() {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    restored_rejoin_case(&pki, &broker, false, Some(&clock), true).await;
 }

@@ -34,6 +34,15 @@ use crate::store::{Tx, kind};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum TypedDecision {
+    /// CER-6b for newly declared plaintext recipients, bound to the sequenced change.
+    EgressExpansion {
+        space: SpaceId,
+        sequence: rtk_types::Seq,
+        destinations: std::collections::BTreeMap<
+            rtk_labels::inventory::DestinationId,
+            rtk_labels::inventory::Destination,
+        >,
+    },
     /// An outgoing invitation is a proposal; it carries no Welcome or group key.
     OutgoingInvitation {
         invitation: Box<Signed<crate::Invitation>>,
@@ -82,6 +91,7 @@ impl TypedDecision {
             TypedDecision::RecoverySetup { .. } => CeremonyClass::FirstDeviceEnrollment,
             TypedDecision::MentionPull { .. } => CeremonyClass::ConsentLoosening,
             TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
+            TypedDecision::EgressExpansion { .. } => CeremonyClass::DestinationGrowth,
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
             TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
@@ -211,6 +221,21 @@ fn hex(bytes: &[u8]) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        TypedDecision::EgressExpansion {
+            space,
+            sequence,
+            destinations,
+        } => {
+            text.push_str(&format!("Resume sending to space {space} after its new destinations were declared at sequence {}:\n", sequence.0));
+            for destination in destinations.values() {
+                text.push_str(&format!(
+                    "+ {} ({:?})\n",
+                    destination.display_name(),
+                    destination.placement
+                ));
+            }
+            text.push_str("Declarations are statements by members, not verified facts.\n");
+        }
         TypedDecision::OutgoingInvitation { invitation } => {
             let i = &invitation.statement;
             text.push_str(&format!("Principal {} proposes that principal {} join space {}. No Welcome or group key is created until the recipient's endpoint signs join consent. Policy generation: {}. Membership kind: {:?}.\n", i.inviter, i.invitee, i.space, i.policy.generation.0, i.policy.kind));

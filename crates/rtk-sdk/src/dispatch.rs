@@ -405,12 +405,16 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
 }
 
 /// The device roster the retention verifiers need, from the recorded chains.
-pub(crate) fn roster(tx: &Tx<'_>, now: rtk_types::Timestamp) -> Result<DeviceRoster> {
+pub(crate) fn roster(
+    tx: &Tx<'_>,
+    now: rtk_types::Timestamp,
+    trust: &crate::endpoint::TrustAnchors,
+) -> Result<DeviceRoster> {
     let mut roster = BTreeMap::new();
     let records: Vec<(Vec<u8>, facts::PrincipalFacts)> = tx.scan(kind::PEER, &[])?;
     for (_, facts) in records {
         let principal = facts.principal();
-        if let Ok(set) = facts.device_set(now) {
+        if let Ok(set) = facts.device_set_with_trust(now, trust) {
             for device in set.active_devices().collect::<Vec<_>>() {
                 if let Some(entry) = set.device(device) {
                     roster.insert(
@@ -845,7 +849,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
         matches!(entry.state, InboxState::Dispatched(_))
             && claims
-                .acknowledge(&receipt, &roster(ctx.tx, ctx.now)?)
+                .acknowledge(&receipt, &roster(ctx.tx, ctx.now, &ctx.inner.trust)?)
                 .is_ok()
     } else {
         false
@@ -891,7 +895,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
             receive::burn_copy(ctx, message.space, message.seq)?;
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
-        let roster = roster(ctx.tx, ctx.now)?;
+        let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
         let permit = claims.record_attempt(&receipt, &roster)?;
         // A recorded view is rollback-sensitive state: the monotonic generation moves with it,
         // so a snapshot restored from before it is detected at startup (§4.6).
@@ -1282,7 +1286,7 @@ impl Endpoint {
             let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
             let key = seq_key(message.space, message.seq);
             if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
-                let roster = roster(ctx.tx, ctx.now)?;
+                let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 let exhausted = claims.acknowledge(&receipt, &roster)?;
                 ctx.tx.delete(VIEW_PARTS, &key)?;
                 ctx.tx.put(kind::CLAIM, &key, &claims)?;

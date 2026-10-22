@@ -238,6 +238,9 @@ impl OperationSpec {
                     F::DecryptFailed,
                 ]);
             }
+            SpaceInventory | DisclosureDetail | Evidence | Explain => {
+                result.extend([F::SignatureInvalid, F::DecryptFailed])
+            }
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
             HandleResolve => result.push(F::HandleRetired),
             _ => {}
@@ -567,9 +570,17 @@ pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError
 // Each line is one user-facing operation, including commands that remain build-gated.
 // Adding a row updates dispatch, typed client bindings and both generated documents.
 catalogue! {
+    SpaceInventory: "space.inventory", 1, SpaceRequest => SpaceInventoryResult, Read, false, "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.";
+    SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
+    EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
+    EgressPublish: "egress.publish", 1, EgressPublishRequest => Committed, Write, false, "Sign and sequence the local member's complete plaintext declaration before using new destinations.";
+    EgressRefresh: "egress.refresh", 1, SpaceRequest => Committed, Write, false, "Refresh the member declaration at the current time and policy generation.";
+    EgressAcknowledge: "egress.acknowledge", 1, SpaceRequest => ProposalView, Identity, false, "Prepare the exact sequenced destination growth for a separated confirmation.";
+    AdmissionReattest: "admission.reattest", 1, AdmissionReattestRequest => Committed, Identity, false, "Record an inviter's signed out-of-band re-attestation; historical ranges remain immutable.";
+    DisclosureDetail: "disclosure.detail", 1, DisclosureDetailRequest => DisclosureDetailResult, Read, false, "Read authorized sink detail while its per-entry data key remains live.";
     ConfigGet: "config.get", 1, Empty => ConfigResult, Read, false, "Read the persisted handle-only daemon configuration as canonical TOML.";
     ConfigSet: "config.set", 1, ConfigDocument => ConfigResult, Identity, false, "Validate and atomically replace handle-only daemon configuration; changed process settings require restart.";
-    Evidence: "evidence", 3, Empty => EvidenceResult, Read, false, "Read the exact build and configuration evidence manifest, including uncovered combinations.";
+    Evidence: "evidence", 4, Empty => EvidenceResult, Read, false, "Read the exact build and configuration evidence manifest, including uncovered combinations.";
     SpacePolicySetEnvelope: "space.policy.set_envelope", 2, EnvelopeRequest => Committed, Identity, false, "Sequence the complete retention envelope and burn, reporting and auditor policy.";
     SpaceLegalHoldApply: "space.legal_hold.apply", 2, LegalHoldRequest => Committed, Identity, false, "Raise the retention floor and, when required, ceiling for messages not already deleted.";
     CallSetSpeakingMode: "call.set_speaking_mode", 2, SpeakingModeRequest => Committed, Write, false, "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.";
@@ -579,16 +590,16 @@ catalogue! {
     ReputationRespond: "reputation.respond", 2, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
     HandleIssue: "handle.issue", 3, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
     HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
-    Up: "up", 2, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
+    Up: "up", 3, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
-    DaemonStart: "daemon.start", 2, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
-    DaemonStop: "daemon.stop", 2, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
-    DaemonStatus: "daemon.status", 2, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles and earned platform classes.";
+    DaemonStart: "daemon.start", 3, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
+    DaemonStop: "daemon.stop", 3, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
+    DaemonStatus: "daemon.status", 3, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles and earned platform classes.";
     Run: "run", 2, RunRequest => RunResult, Secret, false, "Launch an agent with scoped per-process secret mounts.";
-    SpaceCreate: "space.create", 3, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
-    SpaceList: "space.list", 2, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
-    SpaceGet: "space.get", 2, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
-    SpaceUpdate: "space.update", 3, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
+    SpaceCreate: "space.create", 4, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
+    SpaceList: "space.list", 3, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
+    SpaceGet: "space.get", 3, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
+    SpaceUpdate: "space.update", 4, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
     SpaceLeave: "space.leave", 2, SpaceRequest => Committed, Identity, false, "Leave a space, reporting pending removal honestly.";
     SpaceInvite: "space.invite", 2, MemberRequest => ProposalView, Identity, false, "Propose an invitation to a known principal.";
     SpaceRemove: "space.remove", 2, MemberRequest => Committed, Identity, false, "Remove a principal under membership policy.";
@@ -599,8 +610,8 @@ catalogue! {
     ThreadUnfollow: "thread.unfollow", 2, ThreadRequest => Empty, Write, false, "Stop following a thread.";
     TemplateList: "template.list", 2, PageRequest => Page<TemplateView>, Read, false, "List available space templates.";
     TemplateGet: "template.get", 2, TemplateRequest => TemplateView, Read, false, "Read a capability-identified template.";
-    TemplateApply: "template.apply", 3, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
-    Dm: "dm", 2, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent.";
+    TemplateApply: "template.apply", 4, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
+    Dm: "dm", 3, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
@@ -652,7 +663,7 @@ catalogue! {
     Reconcile: "reconcile", 4, ReconcileRequest => Committed, Request, false, "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.";
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
-    Explain: "explain", 4, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
+    Explain: "explain", 5, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
     Preflight: "preflight", 11, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 2, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";

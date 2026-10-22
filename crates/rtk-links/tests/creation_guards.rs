@@ -120,3 +120,82 @@ fn broker_refuses_dropbox_creation_without_the_holder_factor() {
         .is_err()
     );
 }
+
+#[test]
+fn configured_link_lifetimes_preserve_explicit_expiry_burn_caps_and_level_maxima() {
+    let settings = OperationalDefaults {
+        link_l0_lifetime: DurationMs::from_days(20),
+        link_l1_lifetime: DurationMs::from_days(2),
+        link_l2_lifetime: DurationMs::from_days(3),
+        link_l3_lifetime: DurationMs::from_mins(10),
+        ticket_lifetime: DurationMs::from_hours(4),
+        ..Default::default()
+    };
+    for (level, verb, duration) in [
+        (LinkLevel::L0, LinkVerb::View, DurationMs::from_days(20)),
+        (LinkLevel::L1, LinkVerb::View, DurationMs::from_days(2)),
+        (LinkLevel::L2, LinkVerb::View, DurationMs::from_days(3)),
+        (LinkLevel::L3, LinkVerb::View, DurationMs::from_mins(10)),
+        (
+            LinkLevel::L1,
+            LinkVerb::JoinGuest,
+            DurationMs::from_hours(4),
+        ),
+        (LinkLevel::L2, LinkVerb::Enroll, DurationMs::from_hours(4)),
+    ] {
+        let plan = prepare_with_defaults(
+            spec(99, level, verb),
+            &authority(),
+            NOW,
+            &registry(),
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(plan.declaration().expiry, NOW.saturating_add(duration));
+    }
+    let explicit = NOW.saturating_add(DurationMs::from_hours(12));
+    let mut input = spec(99, LinkLevel::L1, LinkVerb::View);
+    input.expiry = Some(explicit);
+    assert_eq!(
+        prepare_with_defaults(input, &authority(), NOW, &registry(), &settings)
+            .unwrap()
+            .declaration()
+            .expiry,
+        explicit
+    );
+    let mut auth = authority();
+    let ceiling = NOW.saturating_add(DurationMs::from_hours(1));
+    auth.ceiling_at = Some(ceiling);
+    assert_eq!(
+        prepare_with_defaults(
+            spec(99, LinkLevel::L1, LinkVerb::View),
+            &auth,
+            NOW,
+            &registry(),
+            &settings
+        )
+        .unwrap()
+        .declaration()
+        .expiry,
+        ceiling
+    );
+    let invalid = OperationalDefaults {
+        link_l3_lifetime: DurationMs::from_hours(25),
+        ..settings
+    };
+    assert_eq!(
+        prepare_with_defaults(
+            spec(99, LinkLevel::L3, LinkVerb::View),
+            &authority(),
+            NOW,
+            &registry(),
+            &invalid
+        )
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::LinkL3Lifetime
+        }
+    );
+}

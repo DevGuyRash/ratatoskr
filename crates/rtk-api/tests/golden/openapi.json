@@ -38,6 +38,26 @@
         ],
         "type": "object"
       },
+      "AdmissionReattestRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "out_of_band_verified": {
+            "type": "boolean"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "device",
+          "out_of_band_verified"
+        ],
+        "type": "object"
+      },
       "AndonControl": {
         "enum": [
           "pause-dispatch",
@@ -1981,6 +2001,10 @@
           "classes": {
             "$ref": "#/components/schemas/ClassReport"
           },
+          "retirement_overdue": {
+            "description": "A detail-key retirement pass failed and awaits retry (PRD §7.10/C1).",
+            "type": "boolean"
+          },
           "running": {
             "items": {
               "$ref": "#/components/schemas/DaemonRole"
@@ -1989,8 +2013,44 @@
           }
         },
         "required": [
+          "retirement_overdue",
           "running",
           "classes"
+        ],
+        "type": "object"
+      },
+      "DeclarationStatus": {
+        "properties": {
+          "age": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurationMs"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assurance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "freshness": {
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "device",
+          "freshness"
         ],
         "type": "object"
       },
@@ -2251,6 +2311,33 @@
         ],
         "type": "object"
       },
+      "DisclosureDetailRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "ledger": {
+            "$ref": "#/components/schemas/LedgerId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "ledger"
+        ],
+        "type": "object"
+      },
+      "DisclosureDetailResult": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/Rce"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "type": "object"
+      },
       "Discoverability": {
         "enum": [
           "listed",
@@ -2334,6 +2421,59 @@
           "E3"
         ],
         "type": "string"
+      },
+      "EgressExpansionView": {
+        "description": "A concrete destination-growth notification; all added IDs name immutable destination data.",
+        "properties": {
+          "added": {
+            "items": {
+              "$ref": "#/components/schemas/Rce"
+            },
+            "type": "array"
+          },
+          "device": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "member": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "sequence": {
+            "$ref": "#/components/schemas/Seq"
+          }
+        },
+        "required": [
+          "member",
+          "device",
+          "sequence",
+          "added"
+        ],
+        "type": "object"
+      },
+      "EgressPublishRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "declaration": {
+            "$ref": "#/components/schemas/Rce"
+          },
+          "org_attestation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "declaration"
+        ],
+        "type": "object"
       },
       "Empty": {
         "type": "object"
@@ -4004,6 +4144,26 @@
           "seq",
           "label",
           "reasons"
+        ],
+        "type": "object"
+      },
+      "LabelPolicyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "if_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/Rce"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "if_generation",
+          "policy"
         ],
         "type": "object"
       },
@@ -7865,6 +8025,79 @@
           }
         ]
       },
+      "Reply_DisclosureDetailResult": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/DisclosureDetailResult"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DisclosureDetailResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_Empty": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -10712,6 +10945,79 @@
           }
         ]
       },
+      "Reply_SpaceInventoryResult": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/SpaceInventoryResult"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SpaceInventoryResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_SpaceView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -11844,6 +12150,26 @@
         ],
         "type": "object"
       },
+      "Response_DisclosureDetailResult": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_DisclosureDetailResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_Empty": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -12612,6 +12938,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_SendResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_SpaceInventoryResult": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_SpaceInventoryResult"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -14143,6 +14489,22 @@
         "minimum": 0,
         "type": "integer"
       },
+      "SequencedEgressView": {
+        "description": "Full signed declaration, including operators, infrastructure, backups and unknown paths.",
+        "properties": {
+          "declaration": {
+            "$ref": "#/components/schemas/Rce"
+          },
+          "sequence": {
+            "$ref": "#/components/schemas/Seq"
+          }
+        },
+        "required": [
+          "sequence",
+          "declaration"
+        ],
+        "type": "object"
+      },
       "ShortenerInput": {
         "additionalProperties": false,
         "properties": {
@@ -14264,6 +14626,64 @@
       "SpaceId": {
         "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
+      },
+      "SpaceInventoryResult": {
+        "properties": {
+          "declarations": {
+            "items": {
+              "$ref": "#/components/schemas/DeclarationStatus"
+            },
+            "type": "array"
+          },
+          "declared_destinations": {
+            "type": "string"
+          },
+          "egress_changes": {
+            "items": {
+              "$ref": "#/components/schemas/EgressExpansionView"
+            },
+            "type": "array"
+          },
+          "egress_declarations": {
+            "items": {
+              "$ref": "#/components/schemas/SequencedEgressView"
+            },
+            "type": "array"
+          },
+          "exported_objects": {
+            "type": "string"
+          },
+          "history": {
+            "$ref": "#/components/schemas/Rce"
+          },
+          "operator_statements": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reductions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "roster": {
+            "$ref": "#/components/schemas/Rce"
+          }
+        },
+        "required": [
+          "operator_statements",
+          "egress_declarations",
+          "egress_changes",
+          "roster",
+          "history",
+          "declared_destinations",
+          "exported_objects",
+          "declarations",
+          "reductions"
+        ],
+        "type": "object"
       },
       "SpaceRequest": {
         "additionalProperties": false,
@@ -14403,6 +14823,11 @@
           },
           "label": {
             "$ref": "#/components/schemas/ConfidentialityLabel"
+          },
+          "label_text": {
+            "default": "",
+            "description": "Current claim followed by declared destinations, immutable history and exported objects.",
+            "type": "string"
           },
           "name": {
             "type": "string"
@@ -15830,6 +16255,158 @@
           "durably-queued",
           "failed",
           "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/admission.reattest": {
+      "post": {
+        "operationId": "admission.reattest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdmissionReattestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Committed"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "admission.reattest"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.admission.reattest/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Record an inviter's signed out-of-band re-attestation; historical ranges remain immutable.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.admission.reattest/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
           "journal-unavailable",
           "leave-pending",
           "malformed",
@@ -23172,7 +23749,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.start/2"
+                          "const": "cli.json.daemon.start/3"
                         }
                       }
                     }
@@ -23197,7 +23774,7 @@
         },
         "summary": "Start a daemon role through the supervisor.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.start/2",
+        "x-rtk-json-capability": "cli.json.daemon.start/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -23324,7 +23901,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.status/2"
+                          "const": "cli.json.daemon.status/3"
                         }
                       }
                     }
@@ -23349,7 +23926,7 @@
         },
         "summary": "Read daemon roles and earned platform classes.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.status/2",
+        "x-rtk-json-capability": "cli.json.daemon.status/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23468,7 +24045,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.stop/2"
+                          "const": "cli.json.daemon.stop/3"
                         }
                       }
                     }
@@ -23493,7 +24070,7 @@
         },
         "summary": "Stop a daemon role with owned-task cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.stop/2",
+        "x-rtk-json-capability": "cli.json.daemon.stop/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -24564,6 +25141,152 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/disclosure.detail": {
+      "post": {
+        "operationId": "disclosure.detail",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisclosureDetailRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_DisclosureDetailResult"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "disclosure.detail"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.disclosure.detail/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read authorized sink detail while its per-entry data key remains live.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.disclosure.detail/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "decrypt-failed",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "signature-invalid",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/dm": {
       "post": {
         "operationId": "dm",
@@ -24656,7 +25379,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.dm/2"
+                          "const": "cli.json.dm/3"
                         }
                       }
                     }
@@ -24681,7 +25404,7 @@
         },
         "summary": "Open a direct space with contact consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.dm/2",
+        "x-rtk-json-capability": "cli.json.dm/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24695,6 +25418,602 @@
           "fenced",
           "handle-retired",
           "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/egress.acknowledge": {
+      "post": {
+        "operationId": "egress.acknowledge",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_ProposalView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "egress.acknowledge"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.egress.acknowledge/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Prepare the exact sequenced destination growth for a separated confirmation.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.egress.acknowledge/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/egress.prepare_join": {
+      "post": {
+        "operationId": "egress.prepare_join",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EgressPublishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Empty"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "egress.prepare_join"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.egress.prepare_join/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Prepare the member declaration carried by a signed join offer, before approved-destination admission.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.egress.prepare_join/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/egress.publish": {
+      "post": {
+        "operationId": "egress.publish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EgressPublishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Committed"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "egress.publish"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.egress.publish/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Sign and sequence the local member's complete plaintext declaration before using new destinations.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.egress.publish/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/egress.refresh": {
+      "post": {
+        "operationId": "egress.refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Committed"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "egress.refresh"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.egress.refresh/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Refresh the member declaration at the current time and policy generation.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.egress.refresh/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
           "journal-unavailable",
           "leave-pending",
           "malformed",
@@ -24960,7 +26279,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.evidence/3"
+                          "const": "cli.json.evidence/4"
                         }
                       }
                     }
@@ -24985,11 +26304,12 @@
         },
         "summary": "Read the exact build and configuration evidence manifest, including uncovered combinations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.evidence/3",
+        "x-rtk-json-capability": "cli.json.evidence/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "decrypt-failed",
           "failed",
           "malformed",
           "not-admitted",
@@ -25002,6 +26322,7 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "signature-invalid",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
@@ -25104,7 +26425,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.explain/4"
+                          "const": "cli.json.explain/5"
                         }
                       }
                     }
@@ -25129,11 +26450,12 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.explain/4",
+        "x-rtk-json-capability": "cli.json.explain/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "decrypt-failed",
           "failed",
           "malformed",
           "not-admitted",
@@ -25146,6 +26468,7 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "signature-invalid",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
@@ -38741,7 +40064,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.create/3"
+                          "const": "cli.json.space.create/4"
                         }
                       }
                     }
@@ -38766,7 +40089,7 @@
         },
         "summary": "Create a space from a template and explicit policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.create/3",
+        "x-rtk-json-capability": "cli.json.space.create/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -39065,7 +40388,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.get/2"
+                          "const": "cli.json.space.get/3"
                         }
                       }
                     }
@@ -39090,7 +40413,7 @@
         },
         "summary": "Read a visible space and its earned label.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.get/2",
+        "x-rtk-json-capability": "cli.json.space.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -39107,6 +40430,152 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/space.inventory": {
+      "post": {
+        "operationId": "space.inventory",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_SpaceInventoryResult"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "space.inventory"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.space.inventory/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.space.inventory/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "decrypt-failed",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "signature-invalid",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
@@ -39235,6 +40704,158 @@
         "summary": "Propose an invitation to a known principal.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.space.invite/2",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/space.labels.set": {
+      "post": {
+        "operationId": "space.labels.set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LabelPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Committed"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "space.labels.set"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.space.labels.set/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Sequence admission and approved-destination policy before it affects labels or admissions.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.space.labels.set/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -39665,7 +41286,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.list/2"
+                          "const": "cli.json.space.list/3"
                         }
                       }
                     }
@@ -39690,7 +41311,7 @@
         },
         "summary": "List spaces visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.list/2",
+        "x-rtk-json-capability": "cli.json.space.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40113,7 +41734,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.update/3"
+                          "const": "cli.json.space.update/4"
                         }
                       }
                     }
@@ -40138,7 +41759,7 @@
         },
         "summary": "Sequence a space policy change under its generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.update/3",
+        "x-rtk-json-capability": "cli.json.space.update/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -41195,7 +42816,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.apply/3"
+                          "const": "cli.json.template.apply/4"
                         }
                       }
                     }
@@ -41220,7 +42841,7 @@
         },
         "summary": "Instantiate a space template after policy checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.apply/3",
+        "x-rtk-json-capability": "cli.json.template.apply/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -42224,7 +43845,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.up/2"
+                          "const": "cli.json.up/3"
                         }
                       }
                     }
@@ -42249,7 +43870,7 @@
         },
         "summary": "Bootstrap identity, recovery ceremony and a solo space.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.up/2",
+        "x-rtk-json-capability": "cli.json.up/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",

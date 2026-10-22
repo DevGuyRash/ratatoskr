@@ -92,10 +92,14 @@ pub enum Error {
 }
 
 impl HasOutcome for Error {
-    /// `malformed` for every refusal of input or value. [`Error::Unsupported`] is `failed`: the
+    /// `malformed` for invalid input; an explicit unsupported record revision is `capability-absent`.
+    /// [`Error::Unsupported`] is `failed`: the
     /// type being coded asks for a serde feature RCE lacks, whatever the bytes are.
     fn outcome(&self) -> Outcome {
         match self {
+            Self::Custom(message) if message == crate::UNSUPPORTED_RECORD_VERSION => {
+                Outcome::CapabilityAbsent
+            }
             Error::Unsupported(_) => Outcome::Failed,
             Error::UnexpectedEnd
             | Error::TrailingBytes(_)

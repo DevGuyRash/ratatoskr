@@ -256,15 +256,43 @@ pub struct VettingRecord {
     pub release: String,
     pub enabled_features: Vec<String>,
     pub review_scope: String,
+    pub reviewer: String,
     pub reviewed_at: Timestamp,
     pub open_findings: Vec<String>,
     pub update_policy: String,
 }
 impl VettingRecord {
-    pub fn require(component: &str, record: Option<&Self>) -> Result<(), Error> {
-        if record
-            .is_some_and(|record| record.component == component && record.open_findings.is_empty())
-        {
+    /// A current record matches the installed component, exact release and feature set.
+    /// Open findings remain part of that record; "vetted" does not claim an absence of findings.
+    pub fn require(
+        component: &str,
+        release: &str,
+        enabled_features: &BTreeSet<String>,
+        now: Timestamp,
+        record: Option<&Self>,
+    ) -> Result<(), Error> {
+        let valid_text = |text: &str| {
+            !text.trim().is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control)
+        };
+        if record.is_some_and(|r| {
+            let features: BTreeSet<_> = r.enabled_features.iter().cloned().collect();
+            r.component == component
+                && r.release == release
+                && features == *enabled_features
+                && features.len() == r.enabled_features.len()
+                && features.iter().all(|f| valid_text(f))
+                && [
+                    r.component.as_str(),
+                    r.release.as_str(),
+                    r.review_scope.as_str(),
+                    r.reviewer.as_str(),
+                    r.update_policy.as_str(),
+                ]
+                .iter()
+                .all(|s| valid_text(s))
+                && r.reviewed_at <= now
+                && r.open_findings.iter().all(|finding| valid_text(finding))
+        }) {
             Ok(())
         } else {
             Err(Error::new(

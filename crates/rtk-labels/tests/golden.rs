@@ -63,6 +63,7 @@ fn owned_signed_wire_records_match_golden_vectors() {
     };
     let attestation = Signed::sign(
         OrgEgressAttestation {
+            org_managed_policy: true,
             org: OrgId::from_bytes([4; 16]),
             declaration_digest: rtk_proto::tagged_digest(
                 "ratatoskr.egress-declaration",
@@ -115,4 +116,29 @@ fn owned_signed_wire_records_match_golden_vectors() {
     manifest
         .verify(&release_key.verifying_key(), &[6; 32], "golden")
         .unwrap();
+}
+
+/// PRD §4.2/§22.8: the ca52d187 org signature layout cannot assert the new policy bit.
+#[test]
+fn old_org_attestations_are_refused_with_the_record_version_outcome() {
+    use rtk_types::{HasOutcome, Outcome};
+    let old = include_bytes!("golden/ca52d187-org-egress-attestation.rce");
+    assert_eq!(
+        rtk_codec::from_slice::<Signed<OrgEgressAttestation>>(old)
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+}
+
+proptest::proptest! {
+    /// PRD §22.8: unsupported record revisions are bounded typed refusals, never payload parses.
+    #[test]
+    fn unsupported_attestation_revisions_are_refused(version in proptest::num::u32::ANY) {
+        use rtk_types::{HasOutcome, Outcome};
+        proptest::prop_assume!(version != rtk_codec::RECORD_VERSION);
+        let bytes = rtk_codec::to_vec(&(version, 0u8)).unwrap();
+        let error = rtk_codec::from_slice::<OrgEgressAttestation>(&bytes).unwrap_err();
+        proptest::prop_assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    }
 }

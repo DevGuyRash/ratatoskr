@@ -249,6 +249,7 @@ pub struct IngestConfig {
 }
 #[derive(Clone)]
 pub struct IngestRegistration {
+    operational: rtk_types::OperationalDefaults,
     config: IngestConfig,
     removed: bool,
     profile: VerifiedProfile,
@@ -267,8 +268,41 @@ impl IngestRegistration {
         deployment_retention: DurationMs,
         keys: Vec<TrustedKey>,
     ) -> Result<Self> {
+        // C1 permits an adapter's signed declaration to select a larger default body
+        // (up to 25 MiB). An explicit deployment cap uses new_with_defaults instead.
+        let settings = rtk_types::OperationalDefaults {
+            ingest_body_max_size: profile.0.max_body,
+            ..Default::default()
+        };
+        Self::new_with_defaults(
+            config,
+            profile,
+            placement,
+            host_confidential,
+            right,
+            deployment_retention,
+            keys,
+            settings,
+        )
+    }
+    /// PRD §25 C1: the durable-accept deadline, body cap and signature window are
+    /// deployment inputs, while the signed sender profile remains a separate ceiling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_defaults(
+        config: IngestConfig,
+        profile: VerifiedProfile,
+        placement: Placement,
+        host_confidential: bool,
+        right: core::result::Result<(), Outcome>,
+        deployment_retention: DurationMs,
+        keys: Vec<TrustedKey>,
+        operational: rtk_types::OperationalDefaults,
+    ) -> Result<Self> {
+        operational
+            .validate()
+            .map_err(|o| Error::new(o, "operational settings"))?;
         right.map_err(|o| Error::new(o, "webhook:register:ingest"))?;
-        let destination = crate::registration::https(&config.origin)?;
+        let destination = crate::registration::https_with_defaults(&config.origin, &operational)?;
         if config.origin.trim_end_matches('/') != destination.origin().as_str() {
             return Err(Error::policy(
                 "ingest callback must be a credential-free origin",
@@ -301,7 +335,7 @@ impl IngestRegistration {
             .0
             .retry_and_redrive_horizon
             .unwrap_or_default()
-            .checked_add(defaults::SIGNATURE_FRESHNESS)
+            .checked_add(operational.signature_freshness)
             .ok_or_else(|| Error::bound(Param::DedupRetention))?;
         let retention = deployment_retention
             .max(defaults::DEDUP_RETENTION)
@@ -309,10 +343,11 @@ impl IngestRegistration {
         defaults::check_dedup_retention(
             retention,
             profile.0.retry_and_redrive_horizon.unwrap_or_default(),
-            defaults::SIGNATURE_FRESHNESS,
+            operational.signature_freshness,
         )
         .map_err(|o| Error::new(o, "ingest retention"))?;
         Ok(Self {
+            operational,
             config,
             removed: false,
             profile,
@@ -422,20 +457,21 @@ impl IngestRegistration {
             return Err(Error::policy("ingest registration removed"));
         }
         let p = &self.profile.0;
-        if body.len() as u64 > p.max_body {
+        if body.len() as u64 > p.max_body.min(self.operational.ingest_body_max_size) {
             return Err(Error::bound(Param::IngestBodyMaxSize));
         }
         let signed_id = match p.scheme {
             Scheme::Standard { headers: names, .. } => {
                 let [id, ts, sig] = names.names();
                 Some(
-                    signing::verify(
+                    signing::verify_with_freshness(
                         signing::header(headers, id)?,
                         signing::header(headers, ts)?,
                         signing::header(headers, sig)?,
                         &body,
                         &self.keys,
                         now,
+                        self.operational.signature_freshness,
                         mac,
                         compute,
                     )
@@ -468,7 +504,11 @@ impl IngestRegistration {
             }
             Scheme::Telnyx => {
                 let timestamp = signing::header(headers, "telnyx-timestamp")?;
-                if !signing::fresh(signing::parse_timestamp(timestamp)?, now) {
+                if !signing::fresh_for(
+                    signing::parse_timestamp(timestamp)?,
+                    now,
+                    self.operational.signature_freshness,
+                ) {
                     return Err(Error::signature("Telnyx freshness"));
                 }
                 let bytes = data_encoding::BASE64
@@ -528,7 +568,7 @@ impl IngestRegistration {
             .map(|field| creation(&json, field))
             .transpose()?;
         if let Some(created) = creation
-            && (created > now.saturating_add(defaults::SIGNATURE_FRESHNESS)
+            && (created > now.saturating_add(self.operational.signature_freshness)
                 || now >= created.saturating_add(self.retention))
         {
             return Err(Error::new(
@@ -678,7 +718,7 @@ pub async fn receive(
     compute: &rtk_crypto::ComputePool,
 ) -> Result<Acceptance> {
     tokio::time::timeout(
-        std::time::Duration::from_millis(defaults::INGEST_ACK_DEADLINE.as_millis()),
+        std::time::Duration::from_millis(registration.operational.ingest_ack_deadline.as_millis()),
         async {
             let event = registration
                 .verify(headers, body, now, mac, compute)

@@ -105,7 +105,11 @@ pub(crate) fn apply(
             return Err(Outcome::PolicyDenied.into());
         }
         receiver.verify(&crate::facts::device_key(
-            ctx.tx, ctx.now, sender, r.device,
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            sender,
+            r.device,
         )?)?;
         // A receiver key is stable for the device's membership. A replacement must use a
         // new device identity; no stale control can change where a future secret is sealed.
@@ -120,7 +124,11 @@ pub(crate) fn apply(
     let distribution: Signed<Distribution> = rtk_codec::from_slice(bytes)?;
     let d = &distribution.statement;
     distribution.verify(&crate::facts::device_key(
-        ctx.tx, ctx.now, sender, d.issuer,
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        d.issuer,
     )?)?;
     if d.public.space != space
         || d.holders != holder_digest(ctx, space)?
@@ -353,6 +361,7 @@ pub(crate) fn open_join_request_ctx(
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
+        &ctx.inner.trust,
         request.requester,
         request.device,
     )?)?;

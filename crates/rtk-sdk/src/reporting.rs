@@ -53,6 +53,7 @@ fn check_recipient(ctx: &Ctx<'_>, value: &Signed<ReportRecipient>) -> Result<()>
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
+        &ctx.inner.trust,
         c.principal,
         c.device,
     )?)?;
@@ -352,7 +353,7 @@ impl ExternalSystem for ReportSystem {
                 };
                 let mut reportability =
                     rtk_retention::report::Reportability::new(plan.source, ctx.principal()?);
-                let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+                let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 if plan.preserve {
                     reportability.preserve(
                         right,

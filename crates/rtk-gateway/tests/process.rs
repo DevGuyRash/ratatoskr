@@ -265,12 +265,14 @@ async fn scenario(mut env: Env) {
             attributes: Vec::new(),
         },
     );
+    let mut template = pki.template(rtk_policy::SpaceTemplate::Team);
+    // Delegate-owned fetch services below have unknown placement. This ordinary private
+    // sealed group explicitly permits host exports; it does not claim host confidentiality.
+    template.policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+    let template = template.sign(&pki.release).unwrap();
     let space = member
         .endpoint
-        .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Team),
-            SpaceKind::Group,
-        )
+        .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
     let core_identity = common::Identity {
@@ -311,6 +313,19 @@ async fn scenario(mut env: Env) {
         .connected(WAIT)
         .await
         .unwrap_or_else(|e| panic!("broker session {e}; {:?}", *client.status().borrow()));
+    let export = member
+        .endpoint
+        .publish_authority(
+            space,
+            member.principal,
+            rtk_sdk::AuthorityRules {
+                host_exports: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(export, WAIT).await.unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
     let sender_identity = sender.endpoint.identity().await.unwrap();
@@ -828,7 +843,14 @@ async fn scenario(mut env: Env) {
             rtk_labels::inventory::DestinationKind::FetchService
         )
     }));
-    assert!(inventory.host_parties.is_empty());
+    assert_eq!(
+        inventory.host_parties,
+        [
+            "broker operator".parse().unwrap(),
+            "broker account".parse().unwrap()
+        ]
+        .into()
+    );
     for destination in destinations.iter().filter(|destination| {
         matches!(
             destination.kind,
@@ -868,6 +890,10 @@ async fn scenario(mut env: Env) {
     })
     .await;
     let member_label = sender.endpoint.space_info(space).await.unwrap();
+    assert_ne!(
+        member_label.label,
+        rtk_types::ConfidentialityLabel::HostConfidential
+    );
     for recipient in [
         "gateway gateway test operator",
         "custodian gateway test operator",
@@ -1636,7 +1662,8 @@ async fn scenario(mut env: Env) {
     stop(child).await;
     #[cfg(feature = "acme")]
     tls_renewal::exercise(&config, &path("config.json")).await;
-    // A host-operated declaration cannot be installed into this host-confidential space.
+    // This sealed group explicitly sequenced host-export authority above. Host placement is
+    // therefore permitted here; protected Team-space rejection is checked by label_contract.
     let mut host_declaration = config.declaration.as_ref().unwrap().statement.clone();
     host_declaration.host_operator = host_declaration.operator.clone();
     config.declaration = Some(Signed::sign(host_declaration, &controller).unwrap());
@@ -1644,17 +1671,8 @@ async fn scenario(mut env: Env) {
         .delegates
         .retain(|delegate| delegate.token_file == path("no-claim.token"));
     json(&path("config.json"), &config);
-    let host = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
-        .arg("run")
-        .arg(path("config.json"))
-        .output()
-        .await
-        .unwrap();
-    assert!(!host.status.success());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&host.stderr).unwrap()["outcome"],
-        "policy-denied"
-    );
+    let host = start(&path("config.json")).await;
+    stop(host).await;
     sender_client.close().await;
     broker.stop().await;
 }

@@ -153,6 +153,71 @@ impl AgentDirectory {
         drop(state);
         Ok(directory)
     }
+    /// PRD C1: all persisted endpoint identities, including revoked clients, keep the same
+    /// active deployment settings and participate in detail-key retirement.
+    pub async fn configure_operational_defaults(
+        &self,
+        settings: &rtk_types::OperationalDefaults,
+    ) -> Result<()> {
+        let endpoints = self
+            .0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, _)| endpoint.clone())
+            .collect::<Vec<_>>();
+        for endpoint in endpoints {
+            endpoint
+                .endpoint()
+                .configure_operational_defaults(settings.clone())
+                .await
+                .map_err(crate::ops::domain)?;
+        }
+        Ok(())
+    }
+    pub async fn maintain_disclosure_details(&self) -> Result<()> {
+        let endpoints = self
+            .0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, _)| endpoint.clone())
+            .collect::<Vec<_>>();
+        let mut failure = None;
+        for endpoint in endpoints {
+            if let Err(error) = endpoint.endpoint().maintain_disclosure_details().await {
+                tracing::error!(outcome = %error.outcome(), "managed disclosure retirement overdue");
+                failure = Some(crate::ops::domain(error));
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+    pub async fn disclosure_retirement_overdue(&self) -> bool {
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .any(|(_, endpoint, _)| endpoint.endpoint().disclosure_retirement_overdue())
+    }
+    /// PRD §3.8: every managed endpoint monitors its own authenticated broker connection.
+    pub async fn refresh_operator_labels(&self) {
+        let endpoints = self
+            .0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, _)| endpoint.clone())
+            .collect::<Vec<_>>();
+        for endpoint in endpoints {
+            if let Err(error) = endpoint.refresh_broker_operator_labels().await {
+                tracing::warn!(outcome = %error.outcome(), "managed endpoint operator statement read failed");
+            }
+        }
+    }
     pub async fn is_managed(&self) -> bool {
         self.0.lock().await.owner.is_some()
     }
@@ -191,6 +256,11 @@ impl AgentDirectory {
             .join("agents")
             .join(rtk_types::PrincipalId::from_bytes(random).to_string());
         let endpoint = Arc::new(crate::endpoint::EndpointRuntime::open(&directory).await?);
+        endpoint
+            .endpoint()
+            .configure_operational_defaults(context.config.active_operational().clone())
+            .await
+            .map_err(crate::ops::domain)?;
         let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
         if let Err(error) = endpoint
             .endpoint()

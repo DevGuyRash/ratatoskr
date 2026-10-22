@@ -37,6 +37,9 @@ pub struct SpaceCreateRequest {
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    /// Current claim followed by declared destinations, immutable history and exported objects.
+    #[serde(default)]
+    pub label_text: String,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub name: String,

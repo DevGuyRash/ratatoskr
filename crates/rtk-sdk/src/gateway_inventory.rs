@@ -9,11 +9,70 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.gateway-inventory";
 const RECORD: &str = "gateway-inventory";
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct GatewayInventory {
     pub declaration: Signed<EgressDeclaration>,
     pub host_parties: BTreeSet<OperatingParty>,
+
+    pub org_attestation: Option<Signed<rtk_labels::inventory::OrgEgressAttestation>>,
 }
+// PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
+// migrate a signed field layout; legacy records are refused before decoding the payload.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "GatewayInventory")]
+struct GatewayInventoryFieldsV2 {
+    declaration: Signed<EgressDeclaration>,
+    host_parties: BTreeSet<OperatingParty>,
+    org_attestation: Option<Signed<rtk_labels::inventory::OrgEgressAttestation>>,
+}
+#[derive(Serialize)]
+struct GatewayInventoryRef<'a>(#[serde(with = "GatewayInventoryFieldsV2")] &'a GatewayInventory);
+#[derive(Deserialize)]
+struct GatewayInventoryOwned(#[serde(with = "GatewayInventoryFieldsV2")] GatewayInventory);
+impl Serialize for GatewayInventory {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&GatewayInventoryRef(self))?;
+        tuple.end()
+    }
+}
+impl<'de> Deserialize<'de> for GatewayInventory {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = GatewayInventory;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned GatewayInventory")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let version: u32 = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
+                if version != rtk_codec::RECORD_VERSION {
+                    return Err(serde::de::Error::custom(
+                        rtk_codec::UNSUPPORTED_RECORD_VERSION,
+                    ));
+                }
+                let value: GatewayInventoryOwned = sequence
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing record payload"))?;
+                Ok(value.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, RecordVisitor)
+    }
+}
+
 impl Statement for GatewayInventory {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.gateway-inventory/1", KeyClass::Device)
@@ -104,8 +163,10 @@ impl Endpoint {
                 },
                 ctx.inner.keys.signing(),
             )?;
+            crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
                 GatewayInventory {
+                    org_attestation: None,
                     declaration,
                     host_parties: old
                         .map(|inventory| inventory.statement.host_parties)
@@ -136,11 +197,9 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let record = crate::space::load(ctx.tx, space)?;
-            if !host_parties.is_empty()
-                && record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
+            let mut host = record.policy.labels.host_parties.clone();
+            host.extend(host_parties.iter().cloned());
+            if destinations.iter().any(|d|d.placement.host_operated(&host)) { crate::space::host_export_gate(ctx,&record)?; }
             if host_parties.len() > 16 {
                 return Err(Outcome::Malformed.into());
             }
@@ -166,8 +225,9 @@ impl Endpoint {
             SequencedDeclaration::verify(
                 declaration.clone(), &ctx.inner.keys.verifying_key(), Seq(0), None,
             ).map_err(|e| SdkError::from(e.outcome()))?;
+            crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
-                GatewayInventory { declaration, host_parties }, ctx.inner.keys.signing(),
+                GatewayInventory { declaration, host_parties, org_attestation: None }, ctx.inner.keys.signing(),
             )?;
             crate::outbox::queue(ctx, Compose::new(
                 space,
@@ -213,10 +273,55 @@ pub(crate) fn apply(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, d.device)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, d.device)?;
     signed.verify(&key)?;
     SequencedDeclaration::verify(value.declaration.clone(), &key, seq, None)
         .map_err(|e| SdkError::from(e.outcome()))?;
+    let record = crate::space::load(ctx.tx, space)?;
+    let mut host = record.policy.labels.host_parties.clone();
+    host.extend(value.host_parties.iter().cloned());
+    if d.destinations
+        .iter()
+        .any(|d| d.placement.host_operated(&host))
+    {
+        crate::space::host_export_for(&record, sender)?;
+    }
+    crate::egress::check_publication(ctx, space, &value.declaration)?;
+    crate::egress::applied(ctx, space, seq, &value.declaration)?;
+    let attestation_key = [space.as_bytes().as_slice(), d.device.as_bytes()].concat();
+    // A fresh sequenced statement replaces this member's assertions, including
+    // conservative observations imported from an inviter (PRD §3.5 input 3, §7.5).
+    ctx.tx.put(
+        crate::label_state::MEMBER_HOST_PARTIES,
+        &attestation_key,
+        &value.host_parties,
+    )?;
+    if let Some(attestation) = &value.org_attestation {
+        let org = crate::facts::load(ctx.tx, sender)?
+            .ok_or(SdkError::from(Outcome::NotAdmitted))?
+            .credential
+            .statement
+            .org;
+        let posture = crate::posture::current(ctx.tx, d.device, ctx.now)?
+            .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
+        SequencedDeclaration::verify(
+            value.declaration.clone(),
+            &key,
+            seq,
+            Some((
+                attestation,
+                &ctx.inner.trust.root(org)?.key(),
+                posture.declaration.enforcement,
+                attestation.statement.org_managed_policy,
+                &org,
+            )),
+        )
+        .map_err(|e| SdkError::from(e.outcome()))?;
+        ctx.tx
+            .put("egress-org-attestation", &attestation_key, attestation)?;
+    } else {
+        ctx.tx.delete("egress-org-attestation", &attestation_key)?;
+    }
     ctx.tx.put(
         "egress-sequenced",
         &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),

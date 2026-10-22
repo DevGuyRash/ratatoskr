@@ -103,7 +103,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** structured logging and spans everywhere (architecture §3.1 rule 7), with secret-bearing types kept out of fields by construction.
 - **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
 - **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `default-features = false`; `std`. `rtk-custodian`, `rtk-broker` and `rtk-sdk` use event and span macros, so the `attributes` default and its `tracing-attributes` proc macro are not built.
+- **Features:** `default-features = false`; `std`. `rtk-custodian`, `rtk-broker`, `rtk-sdk`, `rtkd-core` and `rtkd` use event and span macros, so the `attributes` default and its `tracing-attributes` proc macro are not built. The daemon records only typed outcomes when an authenticated operator-statement refresh fails.
 
 ### `tracing-subscriber`
 

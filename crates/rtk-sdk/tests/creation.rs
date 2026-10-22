@@ -175,3 +175,20 @@ fn durable_config(
     config.keystore = keys;
     config
 }
+
+/// PRD §4.2/§4.6: a new schema marker is metadata, not an orphaned device or MLS state.
+#[tokio::test]
+async fn a_versioned_empty_store_can_initialize_and_reopen() {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let keys = Arc::new(MemoryKeyStore::new());
+    let store = EndpointStore::in_memory().unwrap();
+    let first = Endpoint::open_or_create(store.clone(), pki.config(keys.clone(), 9021))
+        .await
+        .unwrap();
+    let reopened = Endpoint::open_or_create(store, pki.config(keys, 9022))
+        .await
+        .unwrap();
+    assert_eq!(reopened.device(), first.device());
+    assert_eq!(reopened.device_key(), first.device_key());
+}

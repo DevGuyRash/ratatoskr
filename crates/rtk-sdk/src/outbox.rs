@@ -420,6 +420,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     }
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
+    crate::egress::check_send(ctx, compose.space, &compose.payload)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
     if let Some(right) = space::post_right(&compose.payload.kind())
         && !record.policy.holds(ctx.principal()?, right)
@@ -677,6 +678,11 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     }
     if let Some(bytes) = body(ctx.tx, entry)? {
         let body = SealedBody::from_plaintext(&bytes)?;
+        match crate::egress::check_send(ctx, entry.space, &body.payload) {
+            Ok(()) => {}
+            Err(SdkError::CeremonyRequired(id)) => return Ok(SendGate::Paused(id)),
+            Err(error) => return Err(error),
+        }
         if crate::derivation::send_check(ctx, &body.payload).is_err() {
             return Ok(SendGate::Refused);
         }

@@ -52,6 +52,7 @@ pub(crate) async fn outbox_frame(
                     crate::facts::device_key(
                         ctx.tx,
                         ctx.now,
+                        &ctx.inner.trust,
                         candidate,
                         certificate.statement.device,
                     )?;

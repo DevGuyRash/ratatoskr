@@ -42,3 +42,8 @@ pub use error::{Error, Result};
 
 #[cfg(unix)]
 pub mod ingest_http;
+
+#[cfg(unix)]
+mod label_runtime;
+#[cfg(unix)]
+pub use label_runtime::wait_for_label_maintenance_tick;

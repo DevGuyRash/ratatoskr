@@ -77,6 +77,7 @@ impl DelegatedEndpoint {
                 let active = crate::facts::device_key(
                     ctx.tx,
                     ctx.now,
+                    &ctx.inner.trust,
                     declaration.creator,
                     declaration.device,
                 )
@@ -215,6 +216,7 @@ impl DelegatedEndpoint {
                     || crate::facts::device_key(
                         ctx.tx,
                         ctx.now,
+                        &ctx.inner.trust,
                         declaration.creator,
                         declaration.device,
                     )
@@ -304,14 +306,12 @@ impl DelegatedEndpoint {
                     .put(kind::SINGLETON, b"gateway-read-position", &position)?;
                 ctx.tx
                     .put("gateway-read-events", &position.to_be_bytes(), &event)?;
-                let mut ledger = rtk_labels::DisclosureLedger::new(declaration.space);
-                ledger
-                    .replay(
-                        rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
-                        rtk_types::Seq(position),
-                        &mut rtk_labels::LabelHistory::new(),
-                    )
-                    .map_err(|e| SdkError::from(e.outcome()))?;
+                crate::label_state::record_event(
+                    ctx,
+                    declaration.space,
+                    &rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
+                )?;
+                let (ledger, _) = crate::label_state::ledger(ctx.tx, declaration.space)?;
                 let read =
                     GatewayRead::authorized(&declaration, &ledger, id, body, &effect_key, ctx.now)
                         .map_err(|e| SdkError::from(e.outcome()))?;
@@ -343,7 +343,8 @@ impl crate::Endpoint {
     }
 }
 fn persist(ctx: &Ctx<'_>, disclosure: GatewayDisclosure) -> Result<()> {
-    crate::effect::record_disclosure(ctx.tx, &disclosure.intent)?;
+    crate::effect::record_disclosure(ctx, &disclosure.intent)?;
+
     let key = [
         disclosure.intent.statement.space.as_bytes().as_slice(),
         disclosure.intent.statement.ledger_id.as_bytes(),
@@ -384,6 +385,46 @@ fn record(
         possible: true,
     };
     persist(ctx, disclosure.clone())?;
+    let request = ctx
+        .delegate
+        .as_ref()
+        .ok_or(Outcome::PolicyDenied)?
+        .request();
+    let effect_key = rtk_crypto::EffectKey::generate(ctx.rng);
+    let effect = rtk_crypto::effect_id(
+        &space,
+        &request,
+        disclosure.intent.statement.ledger_id.as_bytes(),
+    );
+    let attempt = Signed::sign(
+        rtk_proto::AttemptRecord {
+            attempt_id: disclosure.intent.statement.attempt_id,
+            effect_id: effect,
+            request_id: request,
+            claim_generation: rtk_types::Generation(0),
+            effect_class: rtk_types::EffectClass::E1,
+            executor: ctx.inner.device,
+            time: ctx.now,
+            disclosure_ref: Some(disclosure.intent.statement.ledger_id),
+            args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
+                &effect_key,
+                GATEWAY_READ,
+                &disclosure.intent.statement.object,
+                &disclosure.recipients,
+                &effect,
+            )?),
+        },
+        ctx.inner.keys.signing(),
+    )?;
+    crate::label_state::record_event(
+        ctx,
+        space,
+        &rtk_proto::EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
+            attempt,
+            Some(disclosure.intent.clone()),
+            Default::default(),
+        )?)),
+    )?;
     Ok(disclosure)
 }
 fn content(
@@ -572,17 +613,15 @@ impl crate::BrokerClient {
                     .certificate
                     .statement
                     .clone();
-                crate::facts::device_key(ctx.tx, ctx.now, d.creator, d.device)?;
-                let mut ledger = rtk_labels::DisclosureLedger::new(d.space);
-                ledger
-                    .replay(
-                        rtk_proto::EvidenceEvent::Attempt(Box::new(
-                            creation.statement.attempt.clone(),
-                        )),
-                        rtk_types::Seq(1),
-                        &mut rtk_labels::LabelHistory::new(),
-                    )
-                    .map_err(|e| SdkError::from(e.outcome()))?;
+                crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, d.creator, d.device)?;
+                crate::label_state::record_event(
+                    ctx,
+                    d.space,
+                    &rtk_proto::EvidenceEvent::Attempt(Box::new(
+                        creation.statement.attempt.clone(),
+                    )),
+                )?;
+                let (ledger, _) = crate::label_state::ledger(ctx.tx, d.space)?;
                 let (link, _) = rtk_links::wire::CreateRequest::verify(
                     creation,
                     &certificate,

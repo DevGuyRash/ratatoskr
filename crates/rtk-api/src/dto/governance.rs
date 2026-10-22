@@ -63,6 +63,8 @@ pub struct DaemonRequest {
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    /// A detail-key retirement pass failed and awaits retry (PRD §7.10/C1).
+    pub retirement_overdue: bool,
     pub running: Vec<DaemonRole>,
     pub classes: ClassReport,
 }

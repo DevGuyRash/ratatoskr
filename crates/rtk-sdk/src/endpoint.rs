@@ -1,7 +1,7 @@
 //! The endpoint: its key store, private database, clock, randomness and trust anchors (§4.1,
 //! §4.2, §4.4), and the one way work runs: a transaction on the compute pool.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rtk_crypto::{ComputePool, KeyStore, Rng, SigningKey, VerifyingKey};
@@ -13,7 +13,7 @@ use rtk_mls::{ApprovedProfiles, Provider, RustCrypto};
 use rtk_policy::OperationRegistry;
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalCredential, Signed};
 use rtk_store::EndpointStore;
-use rtk_types::{CapabilityId, DeviceId, Outcome, PrincipalId, Timestamp};
+use rtk_types::{CapabilityId, DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -96,6 +96,10 @@ pub(crate) const IDENTITY: &[u8] = b"identity";
 // startup distinguish an unpublished key from a lost database belonging to a live device.
 const CREATING_KEY: &str = "rtk-sdk.creating-device";
 
+/// Verified §7.5 declarations and authenticated input digests, keyed by space and device.
+type VerifiedEgressCache =
+    BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>;
+
 pub(crate) struct Inner {
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
@@ -112,6 +116,8 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    pub retirement_overdue: std::sync::atomic::AtomicBool,
+    pub verified_egress: Mutex<VerifiedEgressCache>,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
@@ -289,8 +295,8 @@ impl Endpoint {
                         let local: Option<LocalDevice> = tx.get(kind::SINGLETON, LOCAL)?;
                         if local.is_none() {
                             let has_data: bool = tx.raw().query_row(
-                                "SELECT EXISTS(SELECT 1 FROM sdk_records) OR EXISTS(SELECT 1 FROM mls_kv)",
-                                [],
+                                "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind != ?1 OR key != ?2) OR EXISTS(SELECT 1 FROM mls_kv)",
+                                rusqlite::params![kind::SINGLETON, crate::store::RECORD_VERSION_KEY],
                                 |row| row.get(0),
                             )?;
                             if has_data {
@@ -443,6 +449,8 @@ impl Endpoint {
                 trust: config.trust,
                 changes,
                 startup: Mutex::new(startup),
+                retirement_overdue: std::sync::atomic::AtomicBool::new(false),
+                verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
@@ -790,6 +798,11 @@ impl Endpoint {
 }
 
 impl Inner {
+    pub(crate) fn maintain_disclosure_details(&self) -> Result<()> {
+        rtk_env::failpoint!("endpoint.maintain_disclosure_details")?;
+        let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
+    }
     pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
         let now = self.clock.now();
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);

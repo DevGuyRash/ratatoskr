@@ -40,3 +40,17 @@ pub trait LabelRecordStore: PrimaryStore {
         max: usize,
     ) -> impl Future<Output = StoreResult<Vec<LabelRecord>>> + Send;
 }
+
+/// Install the same immutable record tables in broker and endpoint SQLite stores (§3.5).
+pub(crate) fn initialize_sqlite(connection: &rusqlite::Connection) -> StoreResult<()> {
+    for table in [StateTable::LabelHistory, StateTable::ExposureMarks] {
+        let name = table.name();
+        connection.execute_batch(&format!("
+            CREATE TABLE IF NOT EXISTS {name}(space_id BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,position INTEGER NOT NULL CHECK(position>0),PRIMARY KEY(space_id,key),UNIQUE(space_id,position));
+            CREATE TRIGGER IF NOT EXISTS {name}_no_update BEFORE UPDATE ON {name} BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+            CREATE TRIGGER IF NOT EXISTS {name}_no_delete BEFORE DELETE ON {name} BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+            CREATE TRIGGER IF NOT EXISTS {name}_no_replace BEFORE INSERT ON {name} WHEN EXISTS(SELECT 1 FROM {name} WHERE space_id=NEW.space_id AND (key=NEW.key OR position=NEW.position)) BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+        ")).map_err(|e| crate::StoreError::Backend(e.to_string()))?;
+    }
+    Ok(())
+}

@@ -47,6 +47,7 @@ pub async fn prepare<N: PasteNotes>(
     now: Timestamp,
     rates: crate::discovery::RateDecision,
     registry: &rtk_policy::OperationRegistry,
+    operational: &rtk_types::OperationalDefaults,
 ) -> Result<PasteDraft> {
     if !rates.allowed() {
         return Err(Error::new(
@@ -68,14 +69,14 @@ pub async fn prepare<N: PasteNotes>(
         LinkLevel::L1
     };
     // Check rights and bounds before the first persistent operation.
-    crate::machine::prepare(spec.clone(), authority, now, registry)?;
+    crate::machine::prepare_with_defaults(spec.clone(), authority, now, registry, operational)?;
     let note = notes.store_note(spec.creator, content.clone()).await?;
     let message = note.message;
     if message.space != spec.space || !note.derivative_allowed {
         return Err(Error::denied());
     }
     spec.sources = vec![note];
-    let plan = crate::machine::prepare(spec, authority, now, registry)?;
+    let plan = crate::machine::prepare_with_defaults(spec, authority, now, registry, operational)?;
     let d = plan.declaration();
     let provenance = Provenance {
         link: d.link,

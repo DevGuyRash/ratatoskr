@@ -105,9 +105,31 @@ struct RawConfig {
     broker_endpoint: Option<String>,
     credentials: BTreeMap<String, SecretHandleId>,
     bounds: BTreeMap<Param, String>,
+    #[serde(deserialize_with = "operational_settings")]
+    operational: rtk_types::OperationalDefaults,
     loopback: LoopbackConfig,
     agent: Option<AgentConfig>,
     trust: TrustConfig,
+}
+// PRD §25 C1 / Appendix I: omission defaults belong to the human-readable config,
+// not persisted RCE records, whose complete field layouts are canonical.
+fn operational_settings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<rtk_types::OperationalDefaults, D::Error> {
+    let supplied = serde_json::Value::deserialize(deserializer)?;
+    let fields = supplied
+        .as_object()
+        .ok_or_else(|| serde::de::Error::custom("operational table"))?;
+    let mut full = serde_json::to_value(rtk_types::OperationalDefaults::default())
+        .map_err(serde::de::Error::custom)?;
+    for (name, value) in fields {
+        if full.get(name).is_none() {
+            return Err(serde::de::Error::custom("unknown operational setting"));
+        }
+        full[name] = value.clone();
+    }
+    serde_json::from_value(full)
+        .map_err(|_| serde::de::Error::custom("invalid operational setting"))
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -131,7 +153,46 @@ impl<'de> Deserialize<'de> for DaemonConfig {
 }
 impl TryFrom<RawConfig> for DaemonConfig {
     type Error = Error;
-    fn try_from(raw: RawConfig) -> Result<Self> {
+    fn try_from(mut raw: RawConfig) -> Result<Self> {
+        let mut settings = serde_json::to_value(&raw.operational)
+            .map_err(|_| Error::malformed("operational settings"))?;
+        let mut aliases = Vec::new();
+        for (parameter, text) in &raw.bounds {
+            if parameter.spec().kind != rtk_types::defaults::BoundKind::Operational {
+                continue;
+            }
+            let value = bound_value(*parameter, text)?;
+            parameter
+                .check(value)
+                .map_err(|outcome| Error::refused(outcome, "configured operational setting"))?;
+            tracing::warn!(parameter = %parameter, "legacy operational setting in [bounds]; prefer [operational] where supported");
+            // Backup retention is an operator-declared duration (§3.9), kept in the
+            // original table until its owner consumes a typed operational field.
+            if *parameter == Param::BackupRetention {
+                continue;
+            }
+            let key = parameter.to_string();
+            if settings.get(&key).is_none() {
+                return Err(Error::malformed("operational parameter"));
+            }
+            settings[&key] = match value {
+                Value::Duration(duration) => serde_json::json!(duration.as_millis()),
+                Value::Count(count) | Value::Bytes(count) => {
+                    serde_json::json!(count)
+                }
+                Value::Bits(bits) => serde_json::json!(bits),
+                Value::Rate { count, per } => {
+                    serde_json::json!({"count": count, "per": per.as_millis()})
+                }
+                Value::Coverage(_) => return Err(Error::malformed("operational parameter unit")),
+            };
+            aliases.push(*parameter);
+        }
+        raw.operational = serde_json::from_value(settings)
+            .map_err(|_| Error::malformed("operational settings"))?;
+        for parameter in aliases {
+            raw.bounds.remove(&parameter);
+        }
         let config = Self(raw);
         config.validate()?;
         Ok(config)
@@ -198,6 +259,10 @@ impl DaemonConfig {
     pub fn loopback(&self) -> &LoopbackConfig {
         &self.0.loopback
     }
+    /// Active on the next daemon start; duration fields use whole milliseconds.
+    pub fn operational(&self) -> &rtk_types::OperationalDefaults {
+        &self.0.operational
+    }
     pub fn bounds(&self) -> &BTreeMap<Param, String> {
         &self.0.bounds
     }
@@ -206,6 +271,10 @@ impl DaemonConfig {
     }
     pub fn validate(&self) -> Result<()> {
         self.0.loopback.validate()?;
+        self.0
+            .operational
+            .validate()
+            .map_err(|outcome| Error::refused(outcome, "operational settings"))?;
         if self.0.trust.release_signers.len() > 32
             || self
                 .0
@@ -419,6 +488,7 @@ fn quantity(text: &str, units: &[(&str, u64)]) -> Result<u64> {
 pub struct ConfigStore {
     path: PathBuf,
     active: String,
+    active_operational: rtk_types::OperationalDefaults,
     current: std::sync::Arc<std::sync::Mutex<DaemonConfig>>,
     pool: std::sync::Arc<rtk_crypto::ComputePool>,
 }
@@ -436,9 +506,15 @@ impl ConfigStore {
         Ok(Self {
             path,
             active: active.to_toml()?,
+            active_operational: active.operational().clone(),
             current: std::sync::Arc::new(std::sync::Mutex::new(current)),
             pool,
         })
+    }
+    /// The deployment values in force for this running daemon, including newly minted agents.
+    /// A pending replacement becomes active only after the advertised restart.
+    pub fn active_operational(&self) -> &rtk_types::OperationalDefaults {
+        &self.active_operational
     }
     pub fn get(&self) -> Result<rtk_api::dto::ConfigResult> {
         let current = self
@@ -450,6 +526,85 @@ impl ConfigStore {
             restart_required: toml != self.active,
             toml,
         })
+    }
+    /// PRD §21.4/§23.2: exact running bytes and active configuration, with optional evidence
+    /// signed by an installer-pinned release key. A CI collector's self-published key is ignored.
+    /// Compact identity for the canonical configuration currently active in this daemon.
+    /// The executable digest separately binds compiled features, target and release bytes.
+    pub fn evidence_configuration(&self) -> String {
+        format!(
+            "daemon-config-sha256:{}",
+            rtk_crypto::sha256(self.active.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+    pub async fn evidence(&self, state_dir: &Path) -> Result<rtk_labels::EvidenceManifest> {
+        let active = self.active.clone();
+        let configuration = self.evidence_configuration();
+        let pool = self.pool.clone();
+        let artifact = state_dir.join("evidence-manifest.json");
+        pool.submit(move || {
+            use std::io::Read;
+            #[cfg(target_os = "linux")]
+            let executable = PathBuf::from("/proc/self/exe");
+            #[cfg(not(target_os = "linux"))]
+            let executable = std::env::current_exe()?;
+            let file = std::fs::File::open(executable)?;
+            if file.metadata()?.len() > 512 * 1024 * 1024 {
+                return Err(Error::malformed("running executable size"));
+            }
+            let mut bytes = Vec::new();
+            file.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > 512 * 1024 * 1024 {
+                return Err(Error::malformed("running executable size"));
+            }
+            let build = rtk_crypto::sha256(&bytes);
+            let file = match std::fs::File::open(artifact) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(rtk_labels::EvidenceManifest::new(build, configuration));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let mut bytes = Vec::new();
+            file.take(rtk_api::dto::MAX_JSON_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > rtk_api::dto::MAX_JSON_BYTES {
+                return Err(Error::malformed("evidence artifact size"));
+            }
+            #[derive(Deserialize)]
+            struct Published {
+                manifest: rtk_labels::EvidenceManifest,
+            }
+            let published: Published = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::malformed("evidence artifact"))?;
+            let active = DaemonConfig::from_toml(&active)?;
+            if published.manifest.build_hash != build
+                || published.manifest.configuration != configuration
+            {
+                return Err(Error::refused(
+                    rtk_types::Outcome::PolicyInputStale,
+                    "evidence build or active configuration mismatch",
+                ));
+            }
+            if !active.release_signers().iter().any(|key| {
+                published
+                    .manifest
+                    .verify(key, &build, &configuration)
+                    .is_ok()
+            }) {
+                return Err(Error::refused(
+                    rtk_types::Outcome::SignatureInvalid,
+                    "evidence release signer",
+                ));
+            }
+            Ok(published.manifest)
+        })
+        .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
+        .await
+        .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence worker"))?
     }
     pub async fn replace(&self, text: String) -> Result<rtk_api::dto::ConfigResult> {
         let this = self.clone();

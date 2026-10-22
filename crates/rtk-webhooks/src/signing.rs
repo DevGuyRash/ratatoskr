@@ -312,8 +312,34 @@ pub async fn verify(
     mac: &impl MacAdapter,
     compute: &rtk_crypto::ComputePool,
 ) -> Result<VerifiedWebhook> {
+    verify_with_freshness(
+        id,
+        timestamp,
+        signature,
+        body,
+        keys,
+        now,
+        defaults::SIGNATURE_FRESHNESS,
+        mac,
+        compute,
+    )
+    .await
+}
+/// PRD §25 C1: verify the signed attempt under the deployment's replay window.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_with_freshness(
+    id: &str,
+    timestamp: &str,
+    signature: &str,
+    body: &[u8],
+    keys: &[TrustedKey],
+    now: Timestamp,
+    freshness: rtk_types::DurationMs,
+    mac: &impl MacAdapter,
+    compute: &rtk_crypto::ComputePool,
+) -> Result<VerifiedWebhook> {
     let ts = parse_timestamp(timestamp)?;
-    if !fresh(ts, now) {
+    if !fresh_for(ts, now, freshness) {
         return Err(Error::signature("timestamp outside freshness window"));
     }
     let content = signed_content(id, timestamp, body)?;
@@ -400,9 +426,12 @@ pub fn parse_timestamp(text: &str) -> Result<i64> {
     text.parse().map_err(|_| Error::malformed("timestamp"))
 }
 pub fn fresh(timestamp: i64, now: Timestamp) -> bool {
+    fresh_for(timestamp, now, defaults::SIGNATURE_FRESHNESS)
+}
+pub fn fresh_for(timestamp: i64, now: Timestamp, freshness: rtk_types::DurationMs) -> bool {
     timestamp >= 0
         && (i128::from(timestamp) * 1000 - i128::from(now.as_millis())).unsigned_abs()
-            <= u128::from(defaults::SIGNATURE_FRESHNESS.as_millis())
+            <= u128::from(freshness.as_millis())
 }
 pub fn validate_event_id(id: &str) -> Result<()> {
     if id.is_empty()

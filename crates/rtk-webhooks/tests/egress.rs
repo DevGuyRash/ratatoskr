@@ -1802,3 +1802,215 @@ async fn stale_consent_and_burn_feed_defer_without_skip_reports() {
         assert!(f.origin.sink.deliveries().is_empty());
     }
 }
+
+#[tokio::test]
+async fn configured_challenge_lapse_and_retry_backoff_survive_registration_storage() {
+    let f = Fixture::new().await;
+    let settings = OperationalDefaults {
+        challenge_reverify_interval: DurationMs::from_hours(2),
+        challenge_reverify_lead: DurationMs::from_mins(30),
+        retry_backoff_base: DurationMs::from_millis(1),
+        retry_backoff_cap: DurationMs::from_millis(1),
+        ..Default::default()
+    };
+    let mut reg = registration::Registration::propose_with_defaults(
+        config(&f.origin.url, registration::Kind::Ping, 1),
+        checks(),
+        &f.dispatcher.network,
+        f.clock.now(),
+        settings.clone(),
+    )
+    .await
+    .unwrap();
+    reg.publish(&f.host, f.clock.now()).await.unwrap();
+    f.challenge(&mut reg).await;
+    let stored = rtk_codec::to_vec(&reg).unwrap();
+    let reg: registration::Registration = rtk_codec::from_slice(&stored).unwrap();
+    assert_eq!(reg.operational_defaults(), &settings);
+    assert!(!reg.challenge_due(common::now().saturating_add(DurationMs::from_mins(89))));
+    assert!(reg.challenge_due(common::now().saturating_add(DurationMs::from_mins(90))));
+    assert_eq!(
+        reg.state(common::now().saturating_add(DurationMs::from_mins(119))),
+        State::Verified
+    );
+    assert_eq!(
+        reg.state(common::now().saturating_add(DurationMs::from_hours(2))),
+        State::Lapsed
+    );
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(429));
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rtk_crypto::SeededRng::from_u64(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Queued);
+    assert!(
+        job.machine()
+            .next_attempt_at()
+            .unwrap()
+            .saturating_since(f.clock.now())
+            <= DurationMs::from_millis(1)
+    );
+    assert_eq!(f.origin.sink.deliveries().len(), 1);
+}
+
+#[tokio::test]
+async fn configured_webhook_retention_covers_implemented_and_requested_horizons() {
+    let f = Fixture::new().await;
+    let mut conf = config(&f.origin.url, registration::Kind::Egress, 1);
+    conf.stance = Stance::E2 {
+        lookup_url: format!("{}/lookup", f.origin.url),
+        idempotency_window: DurationMs::from_days(7),
+    };
+    let settings = OperationalDefaults {
+        retry_horizon: DurationMs::from_hours(1),
+        redrive_window: DurationMs::from_hours(1),
+        egress_event_max_size: 1,
+        ..Default::default()
+    };
+    let reg = registration::Registration::propose_with_defaults(
+        conf,
+        checks(),
+        &f.dispatcher.network,
+        f.clock.now(),
+        settings,
+    )
+    .await
+    .unwrap();
+    // C1's still-implemented 24-hour retry plus 7-day redrive window exceeds
+    // this sink's seven days. Requesting two hours cannot silently strengthen E3 to E2.
+    assert_eq!(reg.config().stance, Stance::AtMostOnce);
+    let payload = event(&reg, 1);
+    let error = dispatcher::DeliveryJob::new(
+        &reg,
+        payload,
+        RequestId::from_bytes([1; 16]),
+        Generation(1),
+        common::now(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::EgressEventMaxSize
+        }
+    );
+    assert!(
+        error.skipped().is_some(),
+        "oversize events must be reported, never truncated"
+    );
+    for (retention_days, qualifies) in [(11, false), (14, true)] {
+        let mut config = config(&f.origin.url, registration::Kind::Egress, 2);
+        config.stance = Stance::E2 {
+            lookup_url: format!("{}/lookup", f.origin.url),
+            idempotency_window: DurationMs::from_days(retention_days),
+        };
+        // The requested 2-day retry plus 10-day redrive window is 12 days.
+        let reg = registration::Registration::propose_with_defaults(
+            config,
+            checks(),
+            &f.dispatcher.network,
+            f.clock.now(),
+            OperationalDefaults {
+                retry_horizon: DurationMs::from_days(2),
+                redrive_window: DurationMs::from_days(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(matches!(reg.config().stance, Stance::E2 { .. }), qualifies);
+        let job = dispatcher::DeliveryJob::new(
+            &reg,
+            event(&reg, 2),
+            RequestId::from_bytes([2; 16]),
+            Generation(1),
+            common::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            job.machine().effect().classification().class(),
+            if qualifies {
+                EffectClass::E2
+            } else {
+                EffectClass::E3
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn configured_egress_size_allows_a_larger_complete_event_and_preserves_its_exact_outbox_bytes()
+ {
+    use rtk_webhooks::event::{Content, Egress, EventId, FrozenEvent};
+    let text = "a".repeat(2 * 1024 * 1024 + 1);
+    let settings = OperationalDefaults {
+        egress_event_max_size: 3 * 1024 * 1024,
+        ..Default::default()
+    };
+    let f = Fixture::new().await;
+    let reg = registration::Registration::propose_with_defaults(
+        config(&f.origin.url, registration::Kind::Egress, 1),
+        checks(),
+        &f.dispatcher.network,
+        f.clock.now(),
+        settings.clone(),
+    )
+    .await
+    .unwrap();
+    let message = MessageRef {
+        space: space(),
+        seq: Seq(1),
+        header_digest: HeaderDigest::from_bytes([1; 32]),
+    };
+    let event = FrozenEvent::egress_with_defaults(
+        Egress {
+            id: EventId::egress(reg.config().id, message, Generation(1)).unwrap(),
+            source: "https://endpoint.example/",
+            created: common::now(),
+            message: MessageRef {
+                space: space(),
+                seq: Seq(1),
+                header_digest: HeaderDigest::from_bytes([1; 32]),
+            },
+            ledger: rtk_proto::LedgerId([1; 16]),
+            provenance: "member",
+            content: Content::Text(&text),
+            attachment_handles: &[],
+            burn: &BurnClass::none(),
+            burn_by: None,
+        },
+        None,
+        &settings,
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(event.bytes()).unwrap();
+    assert_eq!(json["data"]["text"].as_str(), Some(text.as_str()));
+    let restored =
+        FrozenEvent::restore_with_defaults(&event.snapshot().unwrap(), event.digest(), &settings)
+            .unwrap();
+    assert_eq!(restored.bytes(), event.bytes());
+    assert_eq!(restored.digest(), event.digest());
+    let job = dispatcher::DeliveryJob::new(
+        &reg,
+        event,
+        RequestId::from_bytes([1; 16]),
+        Generation(1),
+        common::now(),
+    )
+    .unwrap();
+    let restored =
+        dispatcher::DeliveryJob::restore(&reg, &job.snapshot().unwrap(), job.event().digest())
+            .unwrap();
+    assert_eq!(restored.event().bytes(), job.event().bytes());
+}

@@ -1,37 +1,23 @@
-//! §21.4/§23.2: collect actual result artifacts into the existing rtk-labels manifest.
-//! Ordinary test success is only implementation evidence. Statuses and combination coverage
-//! are derived by rtk-labels; xtask never accepts an edited status or a forged review claim.
+//! PRD §21.4/§23.2: publish actual capability-bound results for exact artifact/configuration
+//! pairs. Ordinary test success never grants runtime-fault, interoperability or review status.
 use rtk_crypto::{KeyClass, SigningKey, StatementClass};
 use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, ResultRecord, RunOutcome};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-/// Generate and sign evidence for the exact executable bytes and configuration. Only RCE
-/// `EvidenceRun` files are admitted; the trusted pipeline owns this fresh result directory.
-/// Reviews deliberately cannot come from that writable test directory.
-pub fn generate(
-    artifact: &Path,
-    configuration: &str,
-    results: &Path,
-    signer: &SigningKey,
-) -> Result<EvidenceManifest, String> {
-    if configuration.trim().is_empty() {
-        return Err("evidence configuration must not be empty".into());
-    }
-    let build_hash = rtk_crypto::sha256(
-        &std::fs::read(artifact)
-            .map_err(|e| format!("build artifact {}: {e}", artifact.display()))?,
-    );
+fn read_records(directory: &Path, skipped_backend: bool) -> Result<Vec<ResultRecord>, String> {
     let mut records = Vec::new();
-    let skipped = crate::results::unproven(results)?;
-    for entry in std::fs::read_dir(results).map_err(|e| format!("result directory: {e}"))? {
+    for entry in std::fs::read_dir(directory).map_err(|e| format!("result directory: {e}"))? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
         if entry.file_name() == crate::results::POSTGRES_SKIPPED {
             continue;
         }
+        let path = entry.path();
         if !entry.file_type().map_err(|e| e.to_string())?.is_file()
-            || path.extension().is_none_or(|ext| ext != "rce")
+            || path.extension().is_none_or(|e| e != "rce")
         {
             return Err(format!(
                 "unrecognized result artifact {} (expected a regular .rce file)",
@@ -39,9 +25,15 @@ pub fn generate(
             ));
         }
         if entry.metadata().map_err(|e| e.to_string())?.len() > 64 * 1024 {
-            return Err(format!("result artifact too large: {}", path.display()));
+            return Err("result artifact exceeds its size limit".into());
         }
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .map_err(|e| e.to_string())?
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
         let record = ResultRecord::from_artifact(entry.file_name().to_string_lossy(), &bytes)
             .map_err(|e| e.to_string())?;
         if matches!(record.run().kind, EvidenceKind::IndependentReview { .. }) {
@@ -49,23 +41,34 @@ pub fn generate(
         }
         records.push(record);
     }
-    if !skipped.is_empty() {
-        // Backend skips must not be hidden by a passing suite exit code. Preserve each
-        // original result and append the actual skip as a separate failed coverage input.
+    if skipped_backend {
         let originals = records.clone();
         for (index, original) in originals.iter().enumerate() {
             let mut run = original.run().clone();
             run.case = "PostgreSQL backend skipped; unproven in this build".into();
             run.outcome = RunOutcome::Skipped;
-            let bytes = rtk_codec::to_vec(&run).map_err(|e| e.to_string())?;
             records.push(
-                ResultRecord::from_artifact(format!("postgres-skipped-{index}"), &bytes)
-                    .map_err(|e| e.to_string())?,
+                ResultRecord::from_artifact(
+                    format!("postgres-skipped-{index}"),
+                    &rtk_codec::to_vec(&run).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?,
             );
         }
     }
-    let mut manifest = EvidenceManifest::from_results(build_hash, configuration, records)
-        .map_err(|e| e.to_string())?;
+    Ok(records)
+}
+fn sign_records(
+    build: [u8; 32],
+    configuration: &str,
+    records: Vec<ResultRecord>,
+    signer: &SigningKey,
+) -> Result<EvidenceManifest, String> {
+    if configuration.trim().is_empty() {
+        return Err("evidence configuration must not be empty".into());
+    }
+    let mut manifest =
+        EvidenceManifest::from_results(build, configuration, records).map_err(|e| e.to_string())?;
     manifest.signature = Some(
         signer
             .sign(
@@ -75,29 +78,38 @@ pub fn generate(
             .map_err(|e| e.to_string())?,
     );
     manifest
-        .verify(&signer.verifying_key(), &build_hash, configuration)
+        .verify(&signer.verifying_key(), &build, configuration)
         .map_err(|e| e.to_string())?;
     Ok(manifest)
 }
-
-/// Publish CI evidence using a fresh collector key, never a fabricated release-authority
-/// identity. The public key accompanies the artifact; trust in it comes from the CI job.
-/// Release authorities call `generate` with their established signer instead.
-pub fn publish(
+/// Generate evidence from actual result artifacts. A trusted release pipeline supplies its
+/// established signer; the writable test directory cannot supply independent reviews.
+pub fn generate(
     artifact: &Path,
     configuration: &str,
     results: &Path,
+    signer: &SigningKey,
+) -> Result<EvidenceManifest, String> {
+    let build = rtk_crypto::sha256(
+        &std::fs::read(artifact)
+            .map_err(|e| format!("build artifact {}: {e}", artifact.display()))?,
+    );
+    let records = read_records(results, !crate::results::unproven(results)?.is_empty())?;
+    sign_records(build, configuration, records, signer)
+}
+fn save(
+    manifest: &EvidenceManifest,
+    signer: &SigningKey,
+    backend_gaps: &[String],
     output: &Path,
 ) -> Result<(), String> {
-    let signer = SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::ReleaseSigner);
-    let manifest = generate(artifact, configuration, results, &signer)?;
     #[derive(Serialize)]
     struct Published<'a> {
         manifest: &'a EvidenceManifest,
         verification_key: rtk_crypto::VerifyingKey,
         signer_scope: &'static str,
         unproven: Vec<String>,
-        backend_gaps: Vec<String>,
+        backend_gaps: &'a [String],
     }
     let unproven = manifest
         .capabilities
@@ -106,11 +118,11 @@ pub fn publish(
         .map(|(id, _)| id.to_string())
         .collect();
     let published = Published {
-        manifest: &manifest,
+        manifest,
         verification_key: signer.verifying_key(),
         signer_scope: "CI collector key; not a registered release-authority key",
         unproven,
-        backend_gaps: crate::results::unproven(results)?,
+        backend_gaps,
     };
     std::fs::write(
         output,
@@ -118,10 +130,25 @@ pub fn publish(
     )
     .map_err(|e| e.to_string())
 }
-
-/// Publish conservative CI manifests and workspace backend gaps even after test failure.
-/// No current suite emits capability-bound records; the standalone CLI consumes those when
-/// supplied explicitly. A publication error must never replace the primary test failure.
+/// Publish a CI artifact without presenting the ephemeral collector as a release authority.
+pub fn publish(
+    artifact: &Path,
+    configuration: &str,
+    results: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    let signer = SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::ReleaseSigner);
+    let manifest = generate(artifact, configuration, results, &signer)?;
+    save(
+        &manifest,
+        &signer,
+        &crate::results::unproven(results)?,
+        output,
+    )
+}
+/// Publish every actual test/runtime artifact and the requested release binaries. Only exact
+/// build/configuration matches contribute records to a requested binary; absent matches remain
+/// explicitly unproven. Publication also runs after failure, preserving that primary failure.
 pub fn publish_builds(
     binaries: &[PathBuf],
     configuration: &str,
@@ -135,20 +162,258 @@ pub fn publish_builds(
             serde_json::to_vec_pretty(&gaps).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        let empty = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let signer = SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::ReleaseSigner);
+        let mut actual = BTreeMap::new();
+        let runs = results.join("capability-runs");
+        if runs.is_dir() {
+            for scope in std::fs::read_dir(runs).map_err(|e| e.to_string())? {
+                let scope = scope.map_err(|e| e.to_string())?;
+                if !scope.file_type().map_err(|e| e.to_string())?.is_dir() {
+                    return Err("unexpected capability result scope".into());
+                }
+                let records = read_records(&scope.path(), !gaps.is_empty())?;
+                let Some(first) = records.first() else {
+                    continue;
+                };
+                let build = first.run().build_hash;
+                let envelope = first.run().configuration.clone();
+                let manifest = sign_records(build, &envelope, records, &signer)?;
+                save(
+                    &manifest,
+                    &signer,
+                    &gaps,
+                    &results.join(format!(
+                        "{}-evidence.json",
+                        scope.file_name().to_string_lossy()
+                    )),
+                )?;
+                if actual.insert((build, envelope), manifest).is_some() {
+                    return Err("duplicate build/configuration result scope".into());
+                }
+            }
+        }
         for binary in binaries {
             let name = binary
                 .file_name()
-                .and_then(|n| n.to_str())
+                .and_then(|v| v.to_str())
                 .ok_or("non UTF-8 binary name")?;
-            publish(
-                binary,
-                configuration,
-                empty.path(),
+            let build = rtk_crypto::sha256(&std::fs::read(binary).map_err(|e| e.to_string())?);
+            let key = (build, configuration.to_owned());
+            let manifest = match actual.get(&key) {
+                Some(manifest) => manifest.clone(),
+                None => sign_records(build, configuration, Vec::new(), &signer)?,
+            };
+            save(
+                &manifest,
+                &signer,
+                &gaps,
                 &results.join(format!("{name}-evidence.json")),
             )?;
         }
         Ok(())
     })();
-    test_result.and(publication)
+    match (test_result, publication) {
+        (Err(test), Err(publication)) => {
+            eprintln!("evidence publication after test failure: {publication}");
+            Err(test)
+        }
+        (Err(test), _) => Err(test),
+        (Ok(()), result) => result,
+    }
+}
+
+/// Explicit capability bindings for behavioral suites. A name is included only when the test
+/// exercises that capability's public contract; a passing crate never proves all its features.
+const CASES: &[(&str, &str, &str, &str)] = &[
+    (
+        "rtk-types",
+        "bounds",
+        "every_section_3_9_row_has_its_prd_default_and_bound",
+        "core.security-bounds",
+    ),
+    (
+        "rtk-types",
+        "bounds",
+        "stricter_values_pass_and_looser_values_fail_bound_violated",
+        "core.security-bounds",
+    ),
+    (
+        "rtk-types",
+        "bounds",
+        "a_value_of_the_wrong_unit_fails_closed",
+        "core.security-bounds",
+    ),
+    (
+        "rtk-sdk",
+        "label_contract",
+        "the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy",
+        "core.admission-validation",
+    ),
+];
+
+/// Run real Cargo tests and collect their individual completion lines. Cargo's JSON artifact
+/// records bind each test to its exact executable bytes and enabled features. These are ordinary
+/// implementation results, never rehearsal, runtime-fault, review or interoperability evidence.
+/// An uncompleted mapped case is skipped, including after an earlier process aborts the suite.
+pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut command = crate::workspace::cargo();
+    command
+        .args(args)
+        .arg("--message-format=json")
+        .env(crate::results::RESULTS_ENV, results)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start tests: {e}"))?;
+    let output = child.stdout.take().ok_or("missing test output")?;
+    let mut artifacts = BTreeMap::<(String, String), ([u8; 32], String)>::new();
+    let mut completed = BTreeSet::new();
+    let mut collection = Ok(());
+    for line in BufReader::new(output).lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(e) => {
+                collection = Err(e.to_string());
+                break;
+            }
+        };
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+            if value["reason"] == "compiler-artifact" && value["profile"]["test"] == true {
+                if let (Some(package), Some(target), Some(executable)) = (
+                    value["package_id"].as_str(),
+                    value["target"]["name"].as_str(),
+                    value["executable"].as_str(),
+                ) {
+                    for (expected, suite, _, _) in CASES {
+                        if target == *suite
+                            && value["target"]["src_path"].as_str().is_some_and(|path| {
+                                std::path::Path::new(path)
+                                    == crate::workspace::root()
+                                        .join("crates")
+                                        .join(expected)
+                                        .join("tests")
+                                        .join(format!("{suite}.rs"))
+                            })
+                            && (package
+                                .rsplit('#')
+                                .next()
+                                .is_some_and(|id| id.starts_with(&format!("{expected}@")))
+                                || package.split('#').next().and_then(|p| p.rsplit('/').next())
+                                    == Some(*expected))
+                        {
+                            match std::fs::read(executable) {
+                                Ok(bytes) => {
+                                    let features = value["features"].to_string();
+                                    artifacts.insert(((*expected).into(),target.into()),(rtk_crypto::sha256(&bytes),format!("{envelope};test-executable;features={features};{}-{}",std::env::consts::ARCH,std::env::consts::OS)));
+                                }
+                                Err(e) => collection = Err(format!("test artifact: {e}")),
+                            }
+                        }
+                    }
+                }
+            } else if value["reason"] == "compiler-message"
+                && let Some(rendered) = value["message"]["rendered"].as_str()
+            {
+                eprint!("{rendered}");
+            }
+            continue;
+        }
+        println!("{line}");
+        if let Some((case, status)) = line
+            .strip_prefix("test ")
+            .and_then(|s| s.split_once(" ... "))
+        {
+            let outcome = match status.trim() {
+                "ok" => RunOutcome::Passed,
+                "FAILED" => RunOutcome::Failed,
+                s if s.starts_with("ignored") => RunOutcome::Skipped,
+                _ => continue,
+            };
+            for (package, suite, expected, capability) in CASES {
+                if case != *expected {
+                    continue;
+                }
+                if let Some((hash, configuration)) =
+                    artifacts.get(&((*package).into(), (*suite).into()))
+                {
+                    let result =
+                        write_test_result(results, *hash, configuration, case, capability, outcome);
+                    if let Err(e) = result {
+                        collection = Err(e);
+                    }
+                    completed.insert(((*package).to_owned(), (*suite).to_owned(), case.to_owned()));
+                }
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    for (package, suite, case, capability) in CASES {
+        if !completed.contains(&((*package).into(), (*suite).into(), (*case).into()))
+            && let Some((hash, configuration)) =
+                artifacts.get(&((*package).into(), (*suite).into()))
+        {
+            write_test_result(
+                results,
+                *hash,
+                configuration,
+                case,
+                capability,
+                RunOutcome::Skipped,
+            )?;
+        }
+    }
+    if !status.success() {
+        return Err(format!("cargo {} failed ({status})", args.join(" ")));
+    }
+    collection
+}
+fn write_test_result(
+    results: &Path,
+    hash: [u8; 32],
+    configuration: &str,
+    case: &str,
+    capability: &str,
+    outcome: RunOutcome,
+) -> Result<(), String> {
+    let hash_text = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let config_hash = rtk_crypto::sha256(configuration.as_bytes());
+    let config_text = config_hash
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let scope = results
+        .join("capability-runs")
+        .join(format!("{hash_text}-{config_text}"));
+    std::fs::create_dir_all(&scope).map_err(|e| e.to_string())?;
+    let completed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis();
+    let run = rtk_labels::evidence::EvidenceRun {
+        build_hash: hash,
+        configuration: configuration.into(),
+        case: case.into(),
+        completed_at: rtk_types::Timestamp::from_millis(
+            u64::try_from(completed_at).map_err(|e| e.to_string())?,
+        ),
+        target: rtk_labels::evidence::ResultTarget::Capability(
+            capability
+                .parse()
+                .map_err(|e: rtk_types::ParseError| e.to_string())?,
+        ),
+        kind: EvidenceKind::Implementation,
+        outcome,
+    };
+    let bytes = rtk_codec::to_vec(&run).map_err(|e| e.to_string())?;
+    // Case names are static registry entries, not external file paths.
+    let result_hash = rtk_crypto::sha256(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    std::fs::write(scope.join(format!("{case}-{result_hash}.rce")), bytes)
+        .map_err(|e| e.to_string())
 }

@@ -144,7 +144,7 @@ pub(crate) fn hold(
             subject: payload.subject,
             note: String::new(),
             proposed_space: payload.proposed_space,
-            until: ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+            until: ctx.now.saturating_add(ctx.operational()?.airlock_window),
         },
     )
 }

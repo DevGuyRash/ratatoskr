@@ -1,7 +1,7 @@
 //! Read-only send previews over authenticated endpoint state (PRD §21.5).
 use crate::{Endpoint, Result, SdkError, SpaceInfo};
 use rtk_proto::HeaderBurnClass;
-use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId, ThreadId, WakeLevel};
+use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId, WakeLevel};
 use std::collections::BTreeSet;
 
 /// Metadata needed by the daemon's send preflight; no body, token or private recipient rule.
@@ -271,7 +271,7 @@ impl Endpoint {
                 return Err(Outcome::NotFound.into());
             }
             let roster = crate::space::roster(ctx, space)?;
-            let labels =
+            let (labels, declarations) =
                 crate::space::label_inputs(ctx, record.space, &record.policy, &roster, info.epoch)?;
             let rules = record
                 .policy
@@ -315,49 +315,9 @@ impl Endpoint {
             } else {
                 None
             };
-            let mut inventories = Vec::new();
-            for (_, (seq, declaration)) in
-                ctx.tx.scan::<(
-                    rtk_types::Seq,
-                    rtk_proto::Signed<rtk_labels::inventory::EgressDeclaration>,
-                )>("egress-sequenced", space.as_bytes())?
-            {
-                if !info.devices.contains(&declaration.statement.device) {
-                    continue;
-                }
-                let key = crate::facts::device_key(
-                    ctx.tx,
-                    ctx.now,
-                    declaration.statement.member,
-                    declaration.statement.device,
-                )?;
-                inventories.push(
-                    rtk_labels::inventory::SequencedDeclaration::verify(
-                        declaration,
-                        &key,
-                        seq,
-                        None,
-                    )
-                    .map_err(|error| SdkError::Outcome(error.outcome()))?,
-                );
-            }
-            let mut history: rtk_labels::LabelHistory = ctx
-                .tx
-                .get("label-history", space.as_bytes())?
-                .unwrap_or_default();
-            if history.current().is_none() {
-                history
-                    .advance(
-                        rtk_labels::labels::Position {
-                            epoch: rtk_labels::Epoch(info.epoch),
-                            seq: info.cursor,
-                        },
-                        record.policy.generation,
-                        &labels,
-                        ctx.now,
-                    )
-                    .map_err(|error| SdkError::Outcome(error.outcome()))?;
-            }
+            let (ledger, history) = crate::label_state::ledger(ctx.tx, space)?;
+            let actual_inventory = crate::label_state::inventories(ctx, space)?;
+            let labels_for_combinations = labels.clone();
             let snapshot = PolicySnapshot {
                 id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
                     &record.policy,
@@ -439,23 +399,18 @@ impl Endpoint {
                     message_seq: None,
                 },
                 labels: LabelSnapshot {
-                    inventory: rtk_labels::inventory::plaintext_inventory(
-                        space,
-                        &labels.roster,
-                        &inventories,
-                        &Default::default(),
-                        ctx.now,
-                    ),
+                    inventory: actual_inventory.plaintext.clone(),
                     inputs: labels,
                     history,
-                    exported_objects: rtk_labels::ledger::ExportedObjects {
-                        live: Default::default(),
-                        historical: Default::default(),
-                        revoked: Default::default(),
-                        host_readable_disclosures: 0,
-                    },
+                    exported_objects: ledger.exported_objects(ctx.now),
                 },
-                combinations: Default::default(),
+                combinations: crate::runtime_facts::facts(
+                    ctx,
+                    &declarations,
+                    &record.policy,
+                    &labels_for_combinations,
+                    &actual_inventory.plaintext,
+                )?,
                 bounds: rtk_labels::Bounds::ok(),
                 unmet_conditions: Default::default(),
                 approvals: rtk_delivery::ApprovalBook::default(),

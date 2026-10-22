@@ -26,6 +26,7 @@ impl rtk_proto::Statement for JoinIntent {
 pub(crate) fn verify_intent(
     tx: &crate::store::Tx<'_>,
     now: Timestamp,
+    trust: &crate::endpoint::TrustAnchors,
     intent: &Signed<JoinIntent>,
     space: SpaceId,
     requester: PrincipalId,
@@ -34,7 +35,13 @@ pub(crate) fn verify_intent(
     if value.space != space || value.requester != requester || value.expires <= now {
         return Err(Outcome::NotAdmitted.into());
     }
-    intent.verify(&crate::facts::device_key(tx, now, requester, value.device)?)?;
+    intent.verify(&crate::facts::device_key(
+        tx,
+        now,
+        trust,
+        requester,
+        value.device,
+    )?)?;
     Ok(())
 }
 
@@ -142,7 +149,7 @@ impl Endpoint {
                         space,
                         requester: ctx.principal()?,
                         device: ctx.inner.device,
-                        expires: ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+                        expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
                     },
                     ctx.inner.keys.signing(),
                 )?;
@@ -277,7 +284,14 @@ pub(crate) fn store_join_request(
     data: crate::JoinRequestData,
     intent: Signed<JoinIntent>,
 ) -> Result<()> {
-    verify_intent(ctx.tx, ctx.now, &intent, data.space, data.requester)?;
+    verify_intent(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        &intent,
+        data.space,
+        data.requester,
+    )?;
     if intent.statement.request != request
         || intent.statement.device != data.device
         || intent.statement.expires != data.expires
@@ -370,7 +384,7 @@ impl crate::BrokerClient {
                 let facts = crate::facts::load(ctx.tx, value.owner)?
                     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
                 if !facts
-                    .device_set(ctx.now)?
+                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
                     .active_device_keys()
                     .any(|key| card.verify(&key).is_ok())
                 {

@@ -196,6 +196,16 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
+    pub fn kt_with_attributes(
+        &self,
+        certificate: rtk_proto::DeviceCertificate,
+        attributes: Vec<rtk_kt::KtAttribute>,
+    ) -> rtk_sdk::KtProof {
+        self.kt_log
+            .lock()
+            .unwrap()
+            .record_with_attributes(certificate, attributes, self.now())
+    }
 
     /// Fresh authority feed heads, as the broker would serve them.
     pub fn feeds(&self, position: u64) -> Signed<AuthorityFeeds> {
@@ -417,6 +427,27 @@ impl Member {
         feeds: Signed<AuthorityFeeds>,
         custody: KeyCustody,
     ) -> Member {
+        Self::enroll_mode(pki, seed, kind, feeds, custody, false).await
+    }
+    pub async fn enroll_org_managed(pki: &Pki, seed: u64) -> Member {
+        Self::enroll_mode(
+            pki,
+            seed,
+            PrincipalKind::Agent,
+            pki.feeds(1),
+            KeyCustody::PrincipalHeld,
+            true,
+        )
+        .await
+    }
+    async fn enroll_mode(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+        org_managed: bool,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
@@ -430,7 +461,11 @@ impl Member {
             TicketIssuer::Org(pki.org),
             pki.org,
             None,
-            EnrollmentMode::AgentTicket,
+            if org_managed {
+                EnrollmentMode::OrgManaged
+            } else {
+                EnrollmentMode::AgentTicket
+            },
             now,
             &mut rng,
         )
@@ -448,7 +483,16 @@ impl Member {
                 Some(claim.device),
             )
             .unwrap();
-        let certificate = endpoint.certify_device(template).await.unwrap();
+        let certificate = if org_managed {
+            Signed::sign(template, &pki.authority).unwrap()
+        } else {
+            endpoint.certify_device(template).await.unwrap()
+        };
+        let certificate_signer = if org_managed {
+            pki.authority.verifying_key()
+        } else {
+            endpoint.device_key()
+        };
         let credential = Signed::sign(
             PrincipalCredential {
                 principal_id: principal,
@@ -465,7 +509,7 @@ impl Member {
         endpoint
             .install_identity(Identity {
                 certificate: certificate.clone(),
-                certificate_signer: endpoint.device_key(),
+                certificate_signer,
                 credential: credential.clone(),
                 authority: pki.authority_cert.clone(),
             })
@@ -476,7 +520,7 @@ impl Member {
             authority: pki.authority_cert.clone(),
             chain: vec![ChainEntry {
                 certificate,
-                signer: endpoint.device_key(),
+                signer: certificate_signer,
             }],
             recovery_key: None,
             recovery_binding: None,

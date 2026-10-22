@@ -1,4 +1,4 @@
-//! Publish the gateway, its custodian, A2A adapter, delegates and known services to each space.
+//! Publish the gateway, its custodian, A2A adapter, delegates and known services (PRD §7.5, §17.4).
 use crate::{Declaration, Error, Gateway, Result};
 use rtk_sdk::services::{
     labels::inventory::{Destination, DestinationId, DestinationKind, Placement},
@@ -16,12 +16,16 @@ fn destination(name: String, kind: DestinationKind, placement: Placement) -> Res
     value.id = value.expected_id().map_err(|e| Error::from(e.outcome()))?;
     Ok(value)
 }
-fn host_parties(declaration: &Declaration) -> BTreeSet<OperatingParty> {
-    if declaration.gateway().independent() {
-        BTreeSet::new()
-    } else {
-        BTreeSet::from([declaration.operator.clone()])
-    }
+fn host_parties(declaration: &Declaration) -> Result<BTreeSet<OperatingParty>> {
+    Ok(BTreeSet::from([
+        declaration.host_operator.clone(),
+        declaration.host_infrastructure.parse().map_err(|_| {
+            Error::new(
+                Outcome::Malformed,
+                "host infrastructure must name its operating party",
+            )
+        })?,
+    ]))
 }
 impl Gateway {
     pub(crate) async fn publish_inventory(&self) -> Result<()> {
@@ -39,7 +43,7 @@ impl Gateway {
             })?;
         let placement = Placement::Service {
             operator: Some(self.declaration.operator.clone()),
-            infrastructure: Some(infrastructure),
+            infrastructure: Some(infrastructure.clone()),
         };
         for (space, delegates) in spaces {
             let mut destinations = BTreeMap::new();
@@ -62,7 +66,15 @@ impl Gateway {
                     },
                 ),
             ] {
-                let value = destination(name, kind, placement.clone())?;
+                let service_placement = if matches!(kind, DestinationKind::SecretCustodian { .. }) {
+                    Placement::Service {
+                        operator: Some(self.declaration.custodian_operator.clone()),
+                        infrastructure: Some(infrastructure.clone()),
+                    }
+                } else {
+                    placement.clone()
+                };
+                let value = destination(name, kind, service_placement)?;
                 destinations.insert(value.id, value);
             }
             for delegate in delegates {
@@ -71,10 +83,9 @@ impl Gateway {
                     DestinationKind::Delegate {
                         class: DelegateClass::Gd,
                     },
-                    Placement::Service {
-                        operator: None,
-                        infrastructure: None,
-                    },
+                    // This is the gateway-managed credential/read path. The delegate's own
+                    // external services are separately declared below, where known.
+                    placement.clone(),
                 )?;
                 destinations.insert(value.id, value);
                 for service in delegate.services {
@@ -89,7 +100,7 @@ impl Gateway {
                     destinations.insert(value.id, value);
                 }
             }
-            let host_parties = host_parties(&self.declaration);
+            let host_parties = host_parties(&self.declaration)?;
             let id = self
                 .endpoint
                 .publish_gateway_inventory(
@@ -132,33 +143,25 @@ mod tests {
     }
 
     #[test]
-    fn host_operated_declarations_name_the_host_party() {
-        assert!(
-            host_parties(&declaration(
-                "gateway",
-                "gateway account",
-                "host",
-                "host account"
-            ))
-            .is_empty()
-        );
-        assert_eq!(
-            host_parties(&declaration(
-                "host",
-                "gateway account",
-                "host",
-                "host account"
-            )),
-            BTreeSet::from(["host".parse::<OperatingParty>().unwrap()])
-        );
-        assert_eq!(
-            host_parties(&declaration(
-                "gateway",
-                "host account",
-                "host",
-                "host account"
-            )),
-            BTreeSet::from(["gateway".parse::<OperatingParty>().unwrap()])
-        );
+    fn host_identities_are_named_separately_from_service_placement() {
+        for (operator, infrastructure) in [
+            ("gateway", "gateway account"),
+            ("host", "gateway account"),
+            ("gateway", "host account"),
+        ] {
+            assert_eq!(
+                host_parties(&declaration(
+                    operator,
+                    infrastructure,
+                    "host",
+                    "host account"
+                ))
+                .unwrap(),
+                BTreeSet::from([
+                    "host".parse::<OperatingParty>().unwrap(),
+                    "host account".parse().unwrap()
+                ])
+            );
+        }
     }
 }

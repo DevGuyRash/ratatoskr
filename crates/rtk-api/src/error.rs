@@ -11,6 +11,8 @@ pub enum ErrorKind {
     BoundViolated(rtk_types::Param),
     #[error("unknown local API operation")]
     UnknownOperation,
+    #[error("unsupported canonical record version")]
+    UnsupportedEncoding,
     #[error("local API connection unavailable")]
     Connect,
     #[error("local API exchange interrupted")]
@@ -32,7 +34,7 @@ impl HasOutcome for ErrorKind {
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::UnknownOperation => Outcome::CapabilityAbsent,
+            Self::UnknownOperation | Self::UnsupportedEncoding => Outcome::CapabilityAbsent,
             Self::Connect => Outcome::TargetUnavailable,
             Self::Authentication => Outcome::PolicyDenied,
             Self::Timeout => Outcome::TimedOut,

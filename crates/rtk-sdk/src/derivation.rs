@@ -372,7 +372,41 @@ pub(crate) fn seed_fork(
                 },
                 ctx.inner.keys.signing(),
             )?;
-            crate::effect::record_disclosure(ctx.tx, &intent)?;
+            crate::effect::record_disclosure(ctx, &intent)?;
+            // This E1 projection queues local state atomically. Its actual signed attempt
+            // and intent commit before any queued ciphertext can leave for the other group.
+            let request = rtk_types::RequestId::from_bytes(ctx.random());
+            let effect = rtk_crypto::effect_id(&source, &request, destination.as_bytes());
+            let key = rtk_crypto::EffectKey::generate(ctx.rng);
+            let attempt = Signed::sign(
+                rtk_proto::AttemptRecord {
+                    attempt_id: intent.statement.attempt_id,
+                    effect_id: effect,
+                    request_id: request,
+                    claim_generation: rtk_types::Generation(0),
+                    effect_class: rtk_types::EffectClass::E1,
+                    executor: ctx.inner.device,
+                    time: ctx.now,
+                    disclosure_ref: Some(intent.statement.ledger_id),
+                    args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
+                        &key,
+                        "projection",
+                        &plan,
+                        &destination,
+                        &effect,
+                    )?),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::label_state::record_event(
+                ctx,
+                source,
+                &rtk_proto::EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
+                    attempt,
+                    Some(intent.clone()),
+                    Default::default(),
+                )?)),
+            )?;
             let main = crate::space::load(ctx.tx, source)?.main_thread;
             Some(crate::outbox::queue(
                 ctx,
@@ -774,7 +808,13 @@ pub(crate) fn record(
     if manifest.attachments.len() > 64 || content.payloads.len() > 64 {
         return Err(Outcome::Malformed.into());
     }
-    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, manifest.projector)?;
+    let key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        manifest.projector,
+    )?;
     content.manifest.verify(&key)?;
     if manifest.selection.destination != reference.space
         || manifest.content_digest

@@ -268,3 +268,103 @@ fn failed_tests_keep_their_error_and_publish_unproven_manifests_and_backend_gaps
     );
     assert!(publish(&blocked, Ok(())).is_err());
 }
+
+#[test]
+fn real_cargo_results_are_published_for_the_executed_binary_only() {
+    let dir = tempfile::tempdir().unwrap();
+    evidence::run_tests(
+        &["test", "--locked", "-p", "rtk-types", "--test", "bounds"],
+        dir.path(),
+        "default-features",
+    )
+    .unwrap();
+    let scopes = std::fs::read_dir(dir.path().join("capability-runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(scopes.len(), 1);
+    let records = std::fs::read_dir(&scopes[0])
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            rtk_labels::evidence::ResultRecord::from_artifact(
+                e.file_name().to_string_lossy(),
+                &std::fs::read(e.path()).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        records.len(),
+        3,
+        "only explicitly mapped cases contribute capability evidence"
+    );
+    for record in &records {
+        assert_eq!(record.run().outcome, RunOutcome::Passed);
+        assert!(matches!(record.run().kind, EvidenceKind::Implementation));
+        assert_eq!(
+            record.run().target,
+            ResultTarget::Capability("core.security-bounds".parse().unwrap())
+        );
+        assert_ne!(
+            record.run().build_hash,
+            context().build_hash,
+            "the collector executable is not the test executable"
+        );
+    }
+    evidence::publish_builds(
+        &[Path::new(env!("CARGO_BIN_EXE_xtask")).to_path_buf()],
+        "release-fixture",
+        dir.path(),
+        Ok(()),
+    )
+    .unwrap();
+    let published = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .map(|p| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    let expected = &records[0].run().build_hash;
+    let test = published
+        .iter()
+        .find(|v| {
+            v.get("manifest")
+                .is_some_and(|m| m["build_hash"] == serde_json::json!(expected))
+        })
+        .expect("actual test executable manifest");
+    assert_eq!(test["manifest"]["results"].as_array().unwrap().len(), 3);
+    assert!(
+        published.iter().any(|v| v
+            .get("manifest")
+            .is_some_and(|m| m["configuration"] == "release-fixture"
+                && m["results"].as_array().is_some_and(|r| r.is_empty()))),
+        "a passing test executable cannot qualify an unrelated release binary"
+    );
+    let mut fake = records[0].run().clone();
+    fake.kind = EvidenceKind::IndependentReview {
+        reviewer: "untrusted test record".into(),
+        scope: "self-published input".into(),
+        usability_record: None,
+    };
+    std::fs::write(
+        scopes[0].join("fake-review.rce"),
+        rtk_codec::to_vec(&fake).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        evidence::publish_builds(&[], "release-fixture", dir.path(), Ok(()))
+            .unwrap_err()
+            .contains("independent reviewed")
+    );
+    assert_eq!(
+        evidence::publish_builds(
+            &[],
+            "release-fixture",
+            dir.path(),
+            Err("primary test failure".into())
+        )
+        .unwrap_err(),
+        "primary test failure"
+    );
+}

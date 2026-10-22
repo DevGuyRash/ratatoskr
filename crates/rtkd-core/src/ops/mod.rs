@@ -29,6 +29,7 @@ pub mod governance;
 pub mod handle;
 pub mod integration;
 pub mod key;
+mod labels;
 pub mod link;
 pub mod message;
 pub mod notification;
@@ -314,6 +315,10 @@ pub async fn dispatch_with_caller(
     }
     let joins = context.clone();
     let result = match operation {
+        SpaceInventory | SpaceLabelsSet | EgressPrepareJoin | EgressPublish | EgressRefresh
+        | EgressAcknowledge | AdmissionReattest | DisclosureDetail => {
+            labels::dispatch(operation, request, context).await
+        }
         ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
         DaemonStart | DaemonStop | DaemonStatus | Install => {
             daemon::dispatch(operation, request, context).await
@@ -463,6 +468,7 @@ fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        label_text: info.label_text.clone(),
         space: info.space,
         name: info.name.clone(),
         confidentiality: info.confidentiality,

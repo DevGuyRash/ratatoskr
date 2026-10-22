@@ -804,6 +804,19 @@ async fn an_unaccepted_introduction_burns_after_the_airlock_window() {
     let pki = Pki::new(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 191, PrincipalKind::Human).await;
     let erin = Member::enroll(&pki, 192, PrincipalKind::Human).await;
+    let settings = rtk_types::OperationalDefaults {
+        airlock_window: rtk_types::DurationMs::from_days(7),
+        ..Default::default()
+    };
+    alice
+        .endpoint
+        .configure_operational_defaults(settings.clone())
+        .await
+        .unwrap();
+    erin.endpoint
+        .configure_operational_defaults(settings.clone())
+        .await
+        .unwrap();
     introduce(&alice, &erin).await;
     let DirectSpace::Proposed { space, invitation } = alice
         .endpoint
@@ -826,7 +839,7 @@ async fn an_unaccepted_introduction_burns_after_the_airlock_window() {
         JoinDecision::Held { .. }
     ));
     let confirmation = common::confirm_airlock(&erin, space).await;
-    clock.advance(rtk_types::defaults::AIRLOCK_WINDOW);
+    clock.advance(settings.airlock_window);
     assert!(erin.endpoint.airlock().await.unwrap().is_empty());
     assert_eq!(
         erin.endpoint

@@ -230,6 +230,13 @@ impl LabelTrace {
     pub fn evaluate(snapshot: &crate::preflight::PolicySnapshot) -> Self {
         let mut decision = rtk_labels::labels::evaluate(&snapshot.labels.inputs, snapshot.now);
         rtk_labels::combinations::apply_reductions(&mut decision, &snapshot.combinations);
+        if let Some(position) = snapshot.labels.history.current_position() {
+            snapshot.labels.history.qualify_current(
+                &snapshot.labels.inputs,
+                position.epoch,
+                &mut decision,
+            );
+        }
         let lines = decision.render_lines(
             &snapshot.labels.history,
             &snapshot.labels.inventory,

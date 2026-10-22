@@ -3,7 +3,7 @@ use crate::{
     error::{Error, ErrorKind, Result},
     tls::ClientTls,
 };
-use rtk_types::{DurationMs, Param, defaults};
+use rtk_types::{DurationMs, OperationalDefaults, Param, defaults};
 use std::{
     future::Future,
     io,
@@ -78,6 +78,37 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    /// PRD §25 C1: apply deployment time and size choices at the connection boundary.
+    pub fn webhook_with_defaults(settings: &OperationalDefaults) -> Result<Self> {
+        settings.validate().map_err(|outcome| match outcome {
+            rtk_types::Outcome::BoundViolated { parameter } => {
+                Error::bound(ErrorKind::InvalidRequest, parameter)
+            }
+            _ => Error::new(ErrorKind::InvalidRequest),
+        })?;
+        let limits = Self {
+            absolute: settings.webhook_attempt_deadline,
+            connect_tls: settings.webhook_connect_deadline,
+            request_bytes: usize::try_from(settings.egress_event_max_size)
+                .map_err(|_| Error::bound(ErrorKind::InvalidRequest, Param::EgressEventMaxSize))?,
+            request_parameter: Param::EgressEventMaxSize,
+            response_bytes: usize::try_from(settings.response_body_read_max)
+                .map_err(|_| Error::bound(ErrorKind::InvalidRequest, Param::ResponseBodyReadMax))?,
+        };
+        limits.deadlines()?;
+        Ok(limits)
+    }
+    /// The ping cap is independent of the egress-event cap (PRD §25 C1).
+    pub fn ping_with_defaults(settings: &OperationalDefaults) -> Result<Self> {
+        let limits = Self {
+            request_bytes: usize::try_from(settings.ping_max_size)
+                .map_err(|_| Error::bound(ErrorKind::InvalidRequest, Param::PingMaxSize))?,
+            request_parameter: Param::PingMaxSize,
+            ..Self::webhook_with_defaults(settings)?
+        };
+        limits.deadlines()?;
+        Ok(limits)
+    }
     pub fn webhook() -> Self {
         Self {
             absolute: defaults::WEBHOOK_ATTEMPT_DEADLINE,
