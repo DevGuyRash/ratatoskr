@@ -457,7 +457,10 @@ pub(crate) fn apply_sequenced(
                     annotation.statement.seq,
                     bytes,
                 ) {
-                    return Ok(Some(error.outcome()));
+                    if crate::receive::item_error(&error) {
+                        return Ok(Some(error.outcome()));
+                    }
+                    return Err(error);
                 }
             }
             LOCATOR_KEY_CONTROL => {

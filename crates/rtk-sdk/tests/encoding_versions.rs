@@ -487,3 +487,132 @@ async fn legacy_admission_data_is_refused_without_stalling_following_items() {
         }
     }
 }
+
+/// PRD §6.4/§19 and ARCHITECTURE §5: local write failures roll back the receive
+/// transaction; an authenticated admission carrier remains retryable at the same sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_storage_failures_roll_back_and_the_same_carrier_can_retry() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10971, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 10972, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 10973, PrincipalKind::Human).await;
+    for (left, right) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        common::introduce(left, right).await;
+    }
+    let a = rtk_sdk::BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = rtk_sdk::BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(common::WAIT).await.unwrap();
+    b.connected(common::WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    b.close().await;
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&carol, space).await,
+        other => panic!("unexpected invitation decision: {other:?}"),
+    };
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    let carrier_seq = a
+        .wait_accepted(pending.admission_data, common::WAIT)
+        .await
+        .unwrap();
+    let commit_seq = a.wait_accepted(pending.commit, common::WAIT).await.unwrap();
+    let mut carrier = None;
+    let mut commit = None;
+    for delivery in broker.log(space).await {
+        let seq = delivery.annotation.statement.seq;
+        if seq == carrier_seq {
+            carrier = Some(delivery);
+        } else if seq == commit_seq {
+            commit = Some(delivery);
+        } else if seq < carrier_seq && seq > bob.endpoint.space_info(space).await.unwrap().cursor {
+            bob.endpoint.process_delivery(delivery).await.unwrap();
+        }
+    }
+    let carrier = carrier.unwrap();
+    let reference = carrier.annotation.statement.message_ref();
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    assert_eq!(cursor.0 + 1, carrier_seq.0);
+    let database = rusqlite::Connection::open(&bob.db).unwrap();
+    let admission_rows = || {
+        database
+            .query_row(
+                "SELECT COUNT(*) FROM sdk_records WHERE kind='admission'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let before = admission_rows();
+    // Fail after the committer authorization has been written, before the carrier's data.
+    // The fault affects only this receiver's real store and bypasses no protocol checks.
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_admission_data BEFORE INSERT ON sdk_records
+         WHEN NEW.kind='admission-data'
+         BEGIN SELECT RAISE(ABORT, 'injected admission write failure'); END;",
+        )
+        .unwrap();
+    let error = bob
+        .endpoint
+        .process_delivery(carrier.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)));
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(
+        bob.endpoint
+            .history_entry(reference)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        admission_rows(),
+        before,
+        "no partial authorization survives rollback"
+    );
+    database
+        .execute_batch("DROP TRIGGER fail_admission_data")
+        .unwrap();
+    let reports = bob.endpoint.process_delivery(carrier).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].denial.is_none());
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        carrier_seq
+    );
+    assert_eq!(admission_rows(), before + 1);
+    let reports = bob
+        .endpoint
+        .process_delivery(commit.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].denial.is_none());
+    assert!(
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&carol.principal)
+    );
+    carol
+        .endpoint
+        .accept_welcome(alice.endpoint.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    a.close().await;
+}
