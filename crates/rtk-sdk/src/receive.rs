@@ -211,7 +211,7 @@ fn validate_steps(
     // cannot revoke an acceptance already observed by another member.
     let certificate_at = if matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::request_lifecycle::CONTROL)
+            if name == crate::request_lifecycle::CONTROL || name == crate::acceptance::CONTROL)
     {
         opened.annotation().statement.delivered_at
     } else {

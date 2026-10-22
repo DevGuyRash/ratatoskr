@@ -120,7 +120,7 @@ pub(crate) fn submit(
     )
 }
 
-fn authorize(
+pub(crate) fn authorize(
     ctx: &Ctx<'_>,
     held: &crate::request::RequestRecord,
     sender: PrincipalId,
@@ -176,8 +176,7 @@ fn apply(
             )?;
         }
         Change::Accept(statement) => {
-            let key = crate::facts::device_key(ctx.tx, at, &ctx.inner.trust, sender, device)?;
-            lifecycle.accept(statement, &key, sender, &BTreeSet::from([sender]), at)?;
+            return crate::acceptance::record(ctx, space, sender, device, statement, at);
         }
         Change::DeadLetter { reason, .. } => {
             lifecycle.apply(
@@ -331,13 +330,16 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
                 lifecycle.redrive(preview_at)?;
             }
         }
-        Change::Accept(a) => lifecycle.accept(
-            a.clone(),
-            &ctx.inner.keys.signing().verifying_key(),
-            principal,
-            &BTreeSet::from([principal]),
-            preview_at,
-        )?,
+        Change::Accept(a) => {
+            crate::acceptance::check_evidence(ctx, &held, &a.statement.evidence, preview_at, true)?;
+            lifecycle.accept(
+                a.clone(),
+                &ctx.inner.keys.signing().verifying_key(),
+                principal,
+                &BTreeSet::from([principal]),
+                preview_at,
+            )?;
+        }
         Change::DeadLetter { reason, .. } => {
             lifecycle.apply(
                 LifecycleEvent::OperationalClose {

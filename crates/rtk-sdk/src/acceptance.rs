@@ -1,11 +1,11 @@
 //! Signed acceptance records and burned evidence citations (PRD §6.5, §8.4, §8.7).
 use crate::endpoint::Ctx;
-use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
+use crate::{Endpoint, OutboxId, Result, SdkError};
 use rtk_delivery::{
     AcceptanceEvidence, AcceptanceStatement, CloseReason, LifecycleEvent, RequestLifecycle,
     RequestState,
 };
-use rtk_proto::{ControlPayload, Payload, Signed};
+use rtk_proto::Signed;
 use rtk_types::{Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -28,7 +28,7 @@ pub(crate) fn check_creation(
     Ok(())
 }
 
-fn check_evidence(
+pub(crate) fn check_evidence(
     ctx: &Ctx<'_>,
     request: &crate::request::RequestRecord,
     evidence: &[AcceptanceEvidence],
@@ -119,9 +119,9 @@ struct LifecycleInputs {
     closed: Option<Timestamp>,
 }
 impl LifecycleInputs {
-    fn build(&self, request: RequestId) -> Result<RequestLifecycle> {
+    fn build(&self, request: RequestId, generation: Generation) -> Result<RequestLifecycle> {
         let mut lifecycle =
-            RequestLifecycle::submit(request, Generation(1), self.submitted, self.deadline)?;
+            RequestLifecycle::submit(request, generation, self.submitted, self.deadline)?;
         if let Some(at) = self.closed {
             lifecycle.apply(
                 LifecycleEvent::OperationalClose {
@@ -170,37 +170,43 @@ pub(crate) fn receive(
     let signed: Signed<AcceptanceStatement> = rtk_codec::from_slice(bytes)?;
     let carrier = crate::receive::message(ctx.tx, carrier.space, carrier.seq)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    if signed.statement.authority != sender
-        || signed.statement.at > carrier.annotation.statement.delivered_at
-    {
+    record(
+        ctx,
+        carrier.header.statement.space,
+        sender,
+        device,
+        signed,
+        carrier.annotation.statement.delivered_at,
+    )
+}
+
+/// Both shipped acceptance controls retain the same evidence and advance the owning lifecycle.
+pub(crate) fn record(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: rtk_types::DeviceId,
+    signed: Signed<AcceptanceStatement>,
+    at: Timestamp,
+) -> Result<()> {
+    if signed.statement.authority != sender || signed.statement.at > at {
         return Err(Outcome::PolicyDenied.into());
     }
     let request = signed.statement.request;
-    let space = carrier.header.statement.space;
     let held = crate::request::require(ctx.tx, space, request)?;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, device)?;
-    let policy = crate::space::load(ctx.tx, space)?;
-    let eligible = if sender == held.requester || policy.policy.holds(sender, "accept") {
-        BTreeSet::from([sender])
-    } else {
-        BTreeSet::new()
-    };
-    let inputs = lifecycle_inputs(ctx, space, request)?;
-    check_evidence(
+    crate::request_lifecycle::authorize(
         ctx,
         &held,
-        &signed.statement.evidence,
-        carrier.annotation.statement.delivered_at,
-        false,
-    )?;
-    let mut lifecycle = inputs.build(request)?;
-    lifecycle.accept(
-        signed.clone(),
-        &key,
         sender,
-        &eligible,
-        carrier.annotation.statement.delivered_at,
+        device,
+        &crate::request_lifecycle::Change::Accept(signed.clone()),
+        at,
     )?;
+    let key = crate::facts::device_key(ctx.tx, at, &ctx.inner.trust, sender, device)?;
+    let inputs = lifecycle_inputs(ctx, space, request)?;
+    check_evidence(ctx, &held, &signed.statement.evidence, at, false)?;
+    let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
+    lifecycle.accept(signed.clone(), &key, sender, &BTreeSet::from([sender]), at)?;
     let storage_key = crate::request::key(space, request);
     if let Some(old) = ctx.tx.get::<Accepted>(ACCEPTED, &storage_key)? {
         if old.signed != signed {
@@ -213,12 +219,12 @@ pub(crate) fn receive(
             &Accepted {
                 signed,
                 signer: key,
-                at: carrier.annotation.statement.delivered_at,
+                at,
                 lifecycle: inputs,
             },
         )?;
     }
-    Ok(())
+    crate::request_lifecycle::store(ctx, space, &lifecycle)
 }
 
 impl Endpoint {
@@ -228,48 +234,7 @@ impl Endpoint {
         request: RequestId,
         evidence: Vec<AcceptanceEvidence>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            let held = crate::request::require(ctx.tx, space, request)?;
-            let principal = ctx.principal()?;
-            let record = crate::space::load(ctx.tx, space)?;
-            let eligible =
-                if held.requester == principal || record.policy.holds(principal, "accept") {
-                    BTreeSet::from([principal])
-                } else {
-                    BTreeSet::new()
-                };
-            let mut lifecycle = lifecycle_inputs(ctx, space, request)?.build(request)?;
-            check_evidence(ctx, &held, &evidence, ctx.now, true)?;
-            let acceptance = Signed::sign(
-                AcceptanceStatement {
-                    request,
-                    generation: Generation(1),
-                    authority: principal,
-                    evidence,
-                    at: ctx.now,
-                },
-                ctx.inner.keys.signing(),
-            )?;
-            lifecycle.accept(
-                acceptance.clone(),
-                &ctx.inner.keys.verifying_key(),
-                principal,
-                &eligible,
-                ctx.now,
-            )?;
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    held.header.statement.thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&acceptance)?,
-                    }),
-                ),
-            )
-        })
-        .await
+        self.accept_request(space, request, evidence).await
     }
 
     pub async fn acceptance_evidence(
@@ -285,7 +250,9 @@ impl Endpoint {
                 return Ok(None);
             };
             let signed = accepted.signed;
-            let mut lifecycle = accepted.lifecycle.build(request)?;
+            let mut lifecycle = accepted
+                .lifecycle
+                .build(request, signed.statement.generation)?;
             lifecycle.accept(
                 signed.clone(),
                 &accepted.signer,
@@ -293,7 +260,10 @@ impl Endpoint {
                 &BTreeSet::from([signed.statement.authority]),
                 accepted.at,
             )?;
-            let closed = lifecycle.tick(ctx.now)? == RequestState::DisputeClosed;
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
+            let closed = lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?
+                == RequestState::DisputeClosed;
             let mut evidence = Vec::new();
             for item in &signed.statement.evidence {
                 let target = match item {

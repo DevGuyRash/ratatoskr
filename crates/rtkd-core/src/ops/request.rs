@@ -145,21 +145,7 @@ pub async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let mut view = view(snapshot);
-            let evidence = endpoint
-                .endpoint()
-                .acceptance_evidence(input.space, input.request)
-                .await
-                .map_err(domain)?;
-            if let Some(evidence) = evidence {
-                view.accepted = true;
-                view.state = if evidence.dispute_closed {
-                    rtk_api::dto::RequestStateView::DisputeClosed
-                } else {
-                    rtk_api::dto::RequestStateView::Accepted
-                };
-            }
-            crate::api::completed(operation, view)
+            crate::api::completed(operation, view(snapshot))
         }
         (OperationId::Accept, Request::Accept(input)) => {
             let mut evidence = Vec::new();
@@ -200,10 +186,7 @@ pub async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "accepted request"))?;
-            let mut view = view(snapshot);
-            view.accepted = true;
-            view.state = rtk_api::dto::RequestStateView::Accepted;
-            crate::api::completed(operation, view)
+            crate::api::completed(operation, view(snapshot))
         }
         (OperationId::Claim, Request::Claim(input))
         | (OperationId::ClaimRenew, Request::ClaimRenew(input)) => {
@@ -738,49 +721,6 @@ pub async fn dispatch(
             let outbox = endpoint
                 .endpoint()
                 .redrive_request(input.space, input.request)
-                .await
-                .map_err(domain)?;
-            endpoint
-                .sequencer()
-                .await?
-                .wait_accepted(outbox, BROKER_WAIT)
-                .await
-                .map_err(domain)?;
-            let snapshot = endpoint
-                .endpoint()
-                .request_snapshot(input.space, input.request)
-                .await
-                .map_err(domain)?
-                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            crate::api::completed(operation, view(snapshot))
-        }
-        (OperationId::Accept, Request::Accept(input)) => {
-            let evidence = input
-                .evidence
-                .into_iter()
-                .map(|evidence| {
-                    Ok(match evidence {
-                        rtk_api::dto::EvidenceRef::Message(m) => {
-                            rtk_delivery::AcceptanceEvidence::Message(m)
-                        }
-                        rtk_api::dto::EvidenceRef::ArtifactHash(h) => {
-                            rtk_delivery::AcceptanceEvidence::ArtifactHash(h)
-                        }
-                        rtk_api::dto::EvidenceRef::Locator(l) => {
-                            rtk_delivery::AcceptanceEvidence::Locator(
-                                l.decode()
-                                    .map_err(|_| Error::malformed("acceptance locator"))?,
-                            )
-                        }
-                        rtk_api::dto::EvidenceRef::TestOutput(m) => {
-                            rtk_delivery::AcceptanceEvidence::TestOutput(m)
-                        }
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let outbox = endpoint
-                .endpoint()
-                .accept_request(input.space, input.request, evidence)
                 .await
                 .map_err(domain)?;
             endpoint

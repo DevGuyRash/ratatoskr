@@ -169,7 +169,43 @@ impl Team {
         self.through(client.wait_accepted(id, WAIT).await.unwrap())
             .await;
     }
-    async fn sequence_forged_control(mut self, name: &str, body: Vec<u8>) -> Self {
+    async fn complete(&self, request: RequestId) {
+        EffectRunner::new(self.bob.endpoint.clone())
+            .claim(&self.b, self.space, request, Generation(1))
+            .await
+            .unwrap();
+        let thread = self
+            .bob
+            .endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let id = self
+            .bob
+            .endpoint
+            .send_result(
+                self.space,
+                thread,
+                request,
+                ResultStatus::Completed,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        self.through(self.b.wait_accepted(id, WAIT).await.unwrap())
+            .await;
+    }
+    async fn sequence_forged_control(self, name: &str, body: Vec<u8>) -> Self {
+        self.sequence_refused_control(name, body, Outcome::PolicyDenied)
+            .await
+    }
+    async fn sequence_refused_control(
+        mut self,
+        name: &str,
+        body: Vec<u8>,
+        expected: Outcome,
+    ) -> Self {
         // Queue a generic sealed control, bypassing the lifecycle/safety/workflow API preview,
         // then submit its immutable bytes through a raw authenticated broker session.
         self.c.close().await;
@@ -230,12 +266,12 @@ impl Team {
                     .find(|row| row.message == message)
                     .unwrap()
                     .status,
-                rtk_sdk::HistoryStatus::Denied(Outcome::PolicyDenied)
+                rtk_sdk::HistoryStatus::Denied(expected.clone())
             );
         }
         assert_eq!(
             self.carol.endpoint.outbox_status(id).await.unwrap(),
-            rtk_sdk::OutboxStatus::Failed(Outcome::PolicyDenied)
+            rtk_sdk::OutboxStatus::Failed(expected)
         );
         self
     }
@@ -563,6 +599,306 @@ async fn a_lifecycle_write_failure_preserves_the_delivery_for_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupt_write_failure_preserves_the_delivery_for_retry() {
     delivery_write_failure(DeliveryWriteFailure::Interrupt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_controls_share_evidence_and_dispute_state() {
+    let team = Team::new(7920).await;
+    for control in 0..3 {
+        let request = team.submit().await;
+        team.complete(request).await;
+        team.coordinate_as(
+            &team.alice,
+            &team.a,
+            Coordinate::AcceptanceAuthority {
+                request,
+                authority: team.bob.principal,
+            },
+        )
+        .await;
+        let evidence = vec![AcceptanceEvidence::ArtifactHash([92; 32])];
+        let id = match control {
+            0 => team
+                .bob
+                .endpoint
+                .accept_request(team.space, request, evidence.clone())
+                .await
+                .unwrap(),
+            1 => team
+                .bob
+                .endpoint
+                .accept_result(team.space, request, evidence.clone())
+                .await
+                .unwrap(),
+            _ => {
+                let key =
+                    rtk_crypto::KeyStore::signing_key(&*team.bob.keystore, rtk_sdk::DEVICE_KEY)
+                        .unwrap()
+                        .unwrap();
+                let signed = rtk_proto::Signed::sign(
+                    rtk_delivery::AcceptanceStatement {
+                        request,
+                        generation: Generation(1),
+                        authority: team.bob.principal,
+                        evidence: evidence.clone(),
+                        at: team.pki.now(),
+                    },
+                    &key,
+                )
+                .unwrap();
+                let thread = team
+                    .bob
+                    .endpoint
+                    .space_info(team.space)
+                    .await
+                    .unwrap()
+                    .main_thread;
+                team.bob
+                    .endpoint
+                    .send(rtk_sdk::Compose::new(
+                        team.space,
+                        thread,
+                        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                            name: "rtk-sdk.acceptance".into(),
+                            body: rtk_codec::to_vec(&signed).unwrap(),
+                        }),
+                    ))
+                    .await
+                    .unwrap()
+            }
+        };
+        team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+            .await;
+        for member in [&team.alice, &team.bob, &team.carol] {
+            let snapshot = member
+                .endpoint
+                .request_snapshot(team.space, request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (snapshot.state, snapshot.accepted),
+                (RequestState::Accepted, true)
+            );
+            let retained = member
+                .endpoint
+                .acceptance_evidence(team.space, request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.statement.statement.evidence, evidence);
+            assert!(!retained.dispute_closed);
+        }
+        for resolve in [false, true] {
+            let id = team
+                .alice
+                .endpoint
+                .dispute_request(
+                    team.space,
+                    request,
+                    "review retained evidence".into(),
+                    resolve,
+                )
+                .await
+                .unwrap();
+            team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+                .await;
+            for member in [&team.alice, &team.bob, &team.carol] {
+                let retained = member
+                    .endpoint
+                    .acceptance_evidence(team.space, request)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    retained.dispute_closed, resolve,
+                    "evidence follows the sequenced dispute state"
+                );
+            }
+        }
+    }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
+    let mut team = Team::new(7930).await;
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let capability = team
+        .alice
+        .endpoint
+        .grant_capability(
+            team.space,
+            team.alice.endpoint.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(),
+            DurationMs::from_hours(2),
+        )
+        .await
+        .unwrap();
+    let (id, request) = team
+        .alice
+        .endpoint
+        .request_with_contract_idempotent(
+            RequestSpec {
+                space: team.space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: team.pki.now().saturating_add(DurationMs::from_hours(2)),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::None,
+                wake_targets: Default::default(),
+            },
+            None,
+            RequestId::from_bytes([93; 16]),
+            [93; 32],
+            true,
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    team.complete(request).await;
+    let mut short = rtk_sdk::Compose::new(
+        team.space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "expires before dispute close".into(),
+            supersedes: None,
+        }),
+    );
+    short.retention =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)));
+    let id = team.alice.endpoint.send(short).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let evidence = vec![AcceptanceEvidence::Message(
+        team.alice.endpoint.sent_ref(id).await.unwrap(),
+    )];
+    for result_api in [false, true] {
+        let refused = if result_api {
+            team.alice
+                .endpoint
+                .accept_result(team.space, request, evidence.clone())
+                .await
+        } else {
+            team.alice
+                .endpoint
+                .accept_request(team.space, request, evidence.clone())
+                .await
+        };
+        assert_eq!(
+            refused.unwrap_err().outcome(),
+            Outcome::BurnConflictsAcceptanceContract
+        );
+    }
+    team.coordinate_as(
+        &team.alice,
+        &team.a,
+        Coordinate::AcceptanceAuthority {
+            request,
+            authority: team.carol.principal,
+        },
+    )
+    .await;
+    let key = rtk_crypto::KeyStore::signing_key(&*team.carol.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let signed = rtk_proto::Signed::sign(
+        rtk_delivery::AcceptanceStatement {
+            request,
+            generation: Generation(1),
+            authority: team.carol.principal,
+            evidence,
+            at: team.pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    for (name, body) in [
+        ("rtk-sdk.acceptance", rtk_codec::to_vec(&signed).unwrap()),
+        (
+            "rtk-sdk.request-lifecycle",
+            rtk_codec::to_vec(&ForgedLifecycle::Accept(signed)).unwrap(),
+        ),
+    ] {
+        team = team
+            .sequence_refused_control(name, body, Outcome::BurnConflictsAcceptanceContract)
+            .await;
+        for member in [&team.alice, &team.bob, &team.carol] {
+            let snapshot = member
+                .endpoint
+                .request_snapshot(team.space, request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (snapshot.state, snapshot.accepted),
+                (RequestState::OperationallyClosed, false)
+            );
+            assert!(
+                member
+                    .endpoint
+                    .acceptance_evidence(team.space, request)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_acceptance_refuses_bystanders_at_every_receiver() {
+    let team = Team::new(7940).await;
+    let request = team.submit().await;
+    team.complete(request).await;
+    let key = rtk_crypto::KeyStore::signing_key(&*team.carol.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let signed = rtk_proto::Signed::sign(
+        rtk_delivery::AcceptanceStatement {
+            request,
+            generation: Generation(1),
+            authority: team.carol.principal,
+            evidence: vec![AcceptanceEvidence::ArtifactHash([94; 32])],
+            at: team.pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    let team = team
+        .sequence_forged_control("rtk-sdk.acceptance", rtk_codec::to_vec(&signed).unwrap())
+        .await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert!(
+            !member
+                .endpoint
+                .request_snapshot(team.space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .accepted
+        );
+        assert!(
+            member
+                .endpoint
+                .acceptance_evidence(team.space, request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    team.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
