@@ -914,7 +914,7 @@ async fn a_configuration_the_pinned_root_did_not_sign_never_starts_the_authority
     let mut org = Org::new();
     org.configuration.organization.statement.version += 1;
     org.write_configuration();
-    let mut daemon = Daemon::spawn(org.state.path()).await;
+    let mut daemon = Daemon::spawn(org.state.path(), &support::binary()).await;
     let status = tokio::time::timeout(std::time::Duration::from_secs(120), daemon.child.wait())
         .await
         .expect("the daemon fails closed instead of running without its required authority")
@@ -922,4 +922,36 @@ async fn a_configuration_the_pinned_root_did_not_sign_never_starts_the_authority
     assert!(!status.success());
     assert!(!org.directory().join("primary.db").exists());
     assert!(!org.directory().join("journal.db").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_authority_keeps_its_state_in_postgres_across_restarts() {
+    let mut org = Org::new();
+    let postgres = support::Postgres::start(&org.directory()).await;
+    org.configuration.postgres = Some(postgres.configuration.clone());
+    org.write_configuration();
+    let binary = rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["postgres"]);
+    let daemon = Daemon::start_with(org.state.path(), &binary).await;
+    let AuthorityResponse::Status {
+        independent,
+        fail_closed,
+        head: first,
+        ..
+    } = daemon.call(AuthorityRequest::Status).await.unwrap().0
+    else {
+        panic!("a status")
+    };
+    // Both databases live on one cluster, so the journal does not claim independence.
+    assert!(!fail_closed && !independent);
+    let (human, result) = org.enroll_human(&daemon, 2).await;
+    daemon.stop().await;
+    assert!(!org.directory().join("primary.db").exists());
+    let daemon = Daemon::start_with(org.state.path(), &binary).await;
+    assert_eq!(
+        org.kt_devices(&daemon, human.principal).await,
+        vec![result.certificate.statement]
+    );
+    let second = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
+    assert!(second.generation > first.generation && second.position > first.position);
+    daemon.stop().await;
 }

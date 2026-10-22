@@ -160,7 +160,10 @@ pub struct Daemon {
 }
 impl Daemon {
     pub async fn start(state: &Path) -> Self {
-        let mut daemon = Self::spawn(state).await;
+        Self::start_with(state, &binary()).await
+    }
+    pub async fn start_with(state: &Path, binary: &Path) -> Self {
+        let mut daemon = Self::spawn(state, binary).await;
         let mut client = rtk_api::LocalClient::new(&daemon.socket, nix::unistd::geteuid().as_raw());
         client.set_token(clone_token(&daemon.token));
         tokio::time::timeout(Duration::from_secs(120), async {
@@ -187,11 +190,11 @@ impl Daemon {
         daemon
     }
     /// Start without waiting for readiness, for configurations the daemon must refuse.
-    pub async fn spawn(state: &Path) -> Self {
+    pub async fn spawn(state: &Path, binary: &Path) -> Self {
         use tokio::io::AsyncWriteExt;
         let seed = zeroize::Zeroizing::new([33; 32]);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
-        let mut child = tokio::process::Command::new(binary())
+        let mut child = tokio::process::Command::new(binary)
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
@@ -604,5 +607,61 @@ impl StatusSource {
 impl Drop for StatusSource {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// A PostgreSQL server with TLS 1.3 and two databases, as the role is configured to reach them.
+pub struct Postgres {
+    _cluster: rtk_testkit::PgCluster,
+    pub configuration: rtkd_core::roles::AuthorityPostgres,
+}
+impl Postgres {
+    /// Store the CA the role verifies the server against in `directory`.
+    pub async fn start(directory: &Path) -> Self {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let ca = rtk_testkit::TestCa::new();
+        let certificate = ca.issue_localhost();
+        let mut cluster = rtk_testkit::PgCluster::start().await.unwrap();
+        let data = cluster.primary().data_dir().to_owned();
+        cluster.stop("primary").await;
+        std::fs::write(data.join("server.crt"), certificate.cert_pem()).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(data.join("server.key"))
+            .unwrap()
+            .write_all(certificate.key_pem().as_bytes())
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(data.join("postgresql.conf"))
+            .unwrap()
+            .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\n")
+            .unwrap();
+        cluster.restart("primary").await;
+        let authority = directory.join("postgres-ca.pem");
+        std::fs::write(&authority, ca.cert_pem()).unwrap();
+        let mut database = || {
+            let name = cluster.create_database();
+            let port = cluster.primary().port();
+            let authority = authority.clone();
+            async move {
+                rtkd_core::roles::AuthorityDatabase {
+                    connection: format!(
+                        "host=localhost hostaddr=127.0.0.1 port={port} user=postgres dbname={} connect_timeout=10",
+                        name.await
+                    ),
+                    ca: authority,
+                }
+            }
+        };
+        let primary = database().await;
+        let journal = database().await;
+        Self {
+            configuration: rtkd_core::roles::AuthorityPostgres { primary, journal },
+            _cluster: cluster,
+        }
     }
 }
