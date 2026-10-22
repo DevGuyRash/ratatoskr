@@ -449,13 +449,17 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(error.outcome()));
                 }
             }
-            space::ADMISSION_CONTROL if !history_only => space::record_admission_data(
-                ctx,
-                record.space,
-                header.statement.sender_device,
-                annotation.statement.seq,
-                bytes,
-            )?,
+            space::ADMISSION_CONTROL if !history_only => {
+                if let Err(error) = space::record_admission_data(
+                    ctx,
+                    record.space,
+                    header.statement.sender_device,
+                    annotation.statement.seq,
+                    bytes,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             LOCATOR_KEY_CONTROL => {
                 // Every key is kept; a key becomes the one new locators use when it is the
                 // space's first, or a `space:admin` holder rotated to it (§6.12).

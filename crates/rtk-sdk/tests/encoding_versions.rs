@@ -145,6 +145,15 @@ struct LegacyJoinOffer {
     certificate: Signed<DeviceCertificate>,
 }
 
+/// The four-field admission record at ca52d187, before the version and egress field.
+#[derive(Serialize, Deserialize)]
+struct LegacyAdmissionData {
+    consent: Signed<JoinConsent>,
+    certificate: Signed<DeviceCertificate>,
+    committer: Signed<rtk_identity::CommitterAdmission>,
+    join_intent: Option<Signed<JoinIntent>>,
+}
+
 fn fixture<T: Serialize + for<'de> Deserialize<'de>>(name: &str, value: &T) -> Vec<u8> {
     let bytes = rtk_codec::to_vec(value).unwrap();
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -314,4 +323,167 @@ async fn legacy_gateway_inventory_is_refused_before_interpreting_its_signature()
             .outcome(),
         Outcome::CapabilityAbsent
     );
+}
+
+/// PRD §6.4/§4.3 and ARCHITECTURE §4.2: an incompatible admission control is denied
+/// as one sequenced item, preserving the receive cursor and subsequent MLS processing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_admission_data_is_refused_without_stalling_following_items() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{
+        AncestryDigest, Audience, ControlPayload, IdempotencyKey, Payload, PublicHeader,
+        SealedBody, TextPayload,
+    };
+    use rtk_types::{Kind, OpClass, RequestId};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10961, PrincipalKind::Human).await;
+    // An older peer can seal its original admission layout even though today's SDK
+    // correctly refuses to prepare that outgoing control.
+    let mut raw = common::raw::RawDevice::new(&pki, 10962);
+    alice
+        .endpoint
+        .record_principal(raw.facts.clone())
+        .await
+        .unwrap();
+    raw.know(&alice.facts);
+    broker.register_device(raw.device, raw.signer.verifying_key().unwrap());
+    let a = rtk_sdk::BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(common::WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, raw.principal).await.unwrap();
+    let offer = raw.offer(&pki, invitation);
+    let key_package_ref = offer.consent.statement.key_package_ref;
+    let alice_key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let legacy = LegacyAdmissionData {
+        consent: offer.consent.clone(),
+        certificate: offer.certificate.clone(),
+        committer: Signed::sign(
+            rtk_identity::CommitterAdmission {
+                space,
+                candidate_principal: raw.principal,
+                committer_principal: alice.principal,
+                committer: alice.device,
+                right: rtk_identity::AdmissionRight::Invite,
+                key_package_ref,
+                policy_generation: alice
+                    .endpoint
+                    .space_info(space)
+                    .await
+                    .unwrap()
+                    .policy_generation
+                    .0,
+            },
+            &alice_key,
+        )
+        .unwrap(),
+        join_intent: None,
+    };
+    let old = fixture("ca52d187-admission-data.rce", &legacy);
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, common::WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    raw.join(&pki, &welcome);
+    a.close().await;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    let cases = [
+        (
+            Payload::Control(ControlPayload::Domain {
+                name: "rtk-sdk.admission".into(),
+                body: old,
+            }),
+            Some(Outcome::CapabilityAbsent),
+        ),
+        (
+            Payload::Control(ControlPayload::Domain {
+                name: "rtk-sdk.admission".into(),
+                body: Vec::new(),
+            }),
+            Some(Outcome::Malformed),
+        ),
+        (
+            Payload::Text(TextPayload {
+                text: "after refused admission".into(),
+                supersedes: None,
+            }),
+            None,
+        ),
+    ];
+    for (index, (payload, expected)) in cases.into_iter().enumerate() {
+        let request_id = RequestId::from_bytes([index as u8 + 61; 16]);
+        let header = PublicHeader {
+            thread: info.main_thread,
+            sender_device: raw.device,
+            kind: payload.kind(),
+            op_class: OpClass::Inform,
+            request_id,
+            parent_request: None,
+            ancestry_digest: AncestryDigest::root(&space, &request_id),
+            hop_count: 0,
+            claimed_state_change: None,
+            claim_generation: Generation(0),
+            effect_class: None,
+            audience: Audience::ThreadSubscribers,
+            policy_generation: info.policy_generation,
+            capability_ref: None,
+            idempotency_key: IdempotencyKey([index as u8 + 61; 16]),
+            ..welcome.commit_header.statement.clone()
+        };
+        assert!(matches!(header.kind, Kind::Control | Kind::Text));
+        let body = SealedBody::new(payload, raw.franking());
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reference = accepted.annotation.statement.message_ref();
+        let delivery = broker
+            .log(space)
+            .await
+            .into_iter()
+            .find(|d| d.annotation.statement.seq == reference.seq)
+            .unwrap();
+        let reports = alice.endpoint.process_delivery(delivery).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0]
+                .denial
+                .as_ref()
+                .map(|denial| denial.outcome.clone()),
+            expected
+        );
+        assert_eq!(
+            alice.endpoint.space_info(space).await.unwrap().cursor,
+            reference.seq
+        );
+        let entry = alice
+            .endpoint
+            .history_entry(reference)
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(outcome) = expected {
+            assert_eq!(entry.status, rtk_sdk::HistoryStatus::Denied(outcome));
+            assert!(
+                alice
+                    .endpoint
+                    .inbox_entry(reference)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert_eq!(entry.status, rtk_sdk::HistoryStatus::Validated);
+            let visible = alice.endpoint.visible_message(reference).await.unwrap();
+            assert!(
+                matches!(visible.payload, Payload::Text(ref text) if text.text == "after refused admission")
+            );
+        }
+    }
 }
