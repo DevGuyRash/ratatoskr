@@ -440,6 +440,62 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
             )
             .await;
         publisher.running.checkpoint_journals().await.unwrap();
+        // Outgoing authority readiness suffices to mirror: the peer may still be
+        // replaying its incoming authority lane (PRD §19).
+        let mut peer = FakePeer::connect_unsynced(&site, &ca, &certificate, peer_key.clone()).await;
+        while !matches!(
+            peer.recv(WAIT).await.expect("outgoing authority barrier"),
+            PeerMessage::AuthoritySynced
+        ) {}
+        peer.send(&PeerMessage::AuthorityReady).await;
+        while !matches!(
+            peer.recv(WAIT).await.expect("initial retained heads"),
+            PeerMessage::JournalHeads(_)
+        ) {}
+        assert!(
+            !publisher.running.peered(peer.id),
+            "the incoming replay is still pending"
+        );
+        let spare = env.org.device_of(laptop_id.principal);
+        let mut laptop = Client::connect(publisher.addr, &env.ca, &laptop_id).await;
+        open_or_refusal::<rtk_broker::wire::AuthorityAck>(
+            &laptop
+                .call(&rtk_broker::wire::RevokeSubmit {
+                    id: rtk_proto::RevocationId::from_bytes(random16()),
+                    target: rtk_proto::RevocationTarget::Device {
+                        principal: laptop_id.principal,
+                        device: spare.device,
+                    },
+                    compromised_since: None,
+                    requested_at: now(),
+                })
+                .await,
+        )
+        .unwrap();
+        laptop.close().await;
+        let expected = publisher.running.checkpoint_journals().await.unwrap();
+        let mirrored = loop {
+            if let PeerMessage::JournalHeads(heads) = peer
+                .recv(WAIT)
+                .await
+                .expect("new heads during incoming replay")
+            {
+                break *heads;
+            }
+        };
+        assert_eq!(mirrored, expected);
+        assert!(!publisher.running.peered(peer.id));
+        peer.send(&PeerMessage::AuthoritySynced).await;
+        wait_peered(&publisher, peer.id).await;
+        let peer_id = peer.id;
+        drop(peer);
+        tokio::time::timeout(WAIT, async {
+            while publisher.running.peered(peer_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         let retained = std::fs::read(&configuration.retained_heads).unwrap();
         for _ in 0..2 {
             let mut peer =
@@ -473,6 +529,28 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
             std::fs::read(&configuration.retained_heads).unwrap(),
             retained
         );
+        // Failure to read an informational retained snapshot must not flap the link.
+        let saved = configuration.retained_heads.with_extension("saved");
+        std::fs::rename(&configuration.retained_heads, &saved).unwrap();
+        std::fs::create_dir(&configuration.retained_heads).unwrap();
+        let mut peer = FakePeer::connect(&site, &ca, &certificate, peer_key.clone(), None).await;
+        wait_peered(&publisher, peer.id).await;
+        peer.send(&PeerMessage::Locate {
+            id: 701,
+            space: rtk_types::SpaceId::from_bytes(random16()),
+            path: vec![peer.id],
+        })
+        .await;
+        loop {
+            if let PeerMessage::Located { id: 701, relays } = peer.recv(WAIT).await.expect("peering survives the retained-file read failure") {
+                assert_eq!(relays, None);
+                break;
+            }
+        }
+        assert!(publisher.running.peered(peer.id));
+        std::fs::remove_dir(&configuration.retained_heads).unwrap();
+        std::fs::rename(saved, &configuration.retained_heads).unwrap();
+        drop(peer);
         publisher.stop().await;
     }
     // A record-log rollback fails before serving even when the primary journals are intact.

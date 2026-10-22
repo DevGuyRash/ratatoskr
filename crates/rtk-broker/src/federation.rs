@@ -458,22 +458,23 @@ impl rtk_net::Dns for PeerDns {
 
 impl Federation {
     pub(crate) fn mirror_heads(&self, heads: &crate::WitnessedHeads) {
-        let peers: Vec<_> = self
+        let links: Vec<_> = self
             .links
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
+            .iter()
+            .filter(|(_, link)| link.ready.outgoing.load(Ordering::Acquire))
+            .map(|(peer, link)| (*peer, link.clone()))
             .collect();
-        for peer in peers {
-            if let Some(link) = self.link(peer)
+        for (peer, link) in links {
+            if self.require_trust(peer).is_ok()
                 && link
                     .normal
                     .try_send(PeerMessage::JournalHeads(Box::new(heads.clone())))
                     .is_err()
             {
-                // A missed snapshot must be replayed when this link comes back up (§19).
-                link.reset.cancel();
+                // Informational snapshots use the ordinary best-effort lane (§19).
+                tracing::warn!(?peer, "journal head mirror lane unavailable");
             }
         }
     }
@@ -1779,11 +1780,13 @@ where
                             .try_send(PeerMessage::JournalHeads(Box::new(heads)))
                             .is_err()
                         {
-                            return false;
+                            tracing::warn!(?peer, "retained journal head mirror lane unavailable");
                         }
                     }
                     Ok(None) => {}
-                    Err(_) => return false,
+                    Err(error) => {
+                        tracing::warn!(?peer, %error, "retained journal head mirror unavailable");
+                    }
                 }
             }
         }
