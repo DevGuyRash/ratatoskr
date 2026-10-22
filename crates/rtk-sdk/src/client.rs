@@ -1462,12 +1462,26 @@ async fn flush<T: FrameTransport>(
         inflight.retry.remove(&id);
     }
     let mut frames = Vec::new();
+    let admitted: Vec<_> = ready.iter().map(|(id, _)| *id).collect();
     for (id, message) in ready {
         let space = message.header.statement.space;
         let corr = session.corr();
         match send_frame(endpoint, id, message, corr, native).await {
             Ok(frame) => frames.push(frame),
-            Err(error) => return sends.failed((Some(space), Some(id)), error),
+            Err(error) => {
+                if let Err(fault) = endpoint
+                    .run(move |ctx| {
+                        for id in admitted {
+                            crate::transmission::unadmit(ctx.tx, id, ctx.now)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                {
+                    return sends.failed((Some(space), Some(id)), fault);
+                }
+                return sends.failed((Some(space), Some(id)), error);
+            }
         }
         inflight.sends.insert(corr, id);
         inflight.ids.insert(id);
@@ -1769,6 +1783,11 @@ async fn refuse(
             Ok(commit)
         }
         other => {
+            // The broker proved this send was refused. Its network attempt is settled even
+            // when this endpoint cannot yet record the refusal in the outbox (§10.1).
+            endpoint
+                .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
+                .await?;
             endpoint
                 .run_changed(move |ctx| {
                     if let Some(mut entry) = outbox::load(ctx.tx, id)? {

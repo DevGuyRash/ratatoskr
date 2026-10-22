@@ -30,6 +30,8 @@
 mod common;
 #[path = "common/damage.rs"]
 mod damage;
+#[path = "common/retry.rs"]
+mod retry;
 
 use common::{Member, Pki, WAIT, introduce, join};
 use damage::DamagedBody;
@@ -99,6 +101,18 @@ async fn pair(seed: u64) -> Pair {
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    // These cases prove local failure counts, independently of the network retry schedule.
+    // Bound that schedule explicitly; the client reconnect backoff remains in force.
+    for member in [&alice, &bob] {
+        retry::set_retry_policy(
+            member,
+            rtk_delivery::RetryPolicy {
+                base: rtk_types::DurationMs::from_millis(1),
+                cap: rtk_types::DurationMs::from_millis(1),
+                ..rtk_delivery::RetryPolicy::webhook(8, 5).unwrap()
+            },
+        );
+    }
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());

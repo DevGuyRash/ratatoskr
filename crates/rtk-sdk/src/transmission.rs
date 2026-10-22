@@ -117,6 +117,24 @@ pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     }
     Ok(())
 }
+
+/// A frame could not be built, so this admission never reached the transport (§10.1).
+/// Keep earlier actual transmissions and the original redrive window, but charge this failure
+/// only to the client's preparation bound, not to the network's transmission budget.
+pub(crate) fn unadmit(tx: &Tx<'_>, id: OutboxId, now: Timestamp) -> Result<()> {
+    if let Some(mut retry) = tx.get::<Retry>(RETRY, &id.0)? {
+        retry.attempts = retry.attempts.saturating_sub(1);
+        if retry.attempts == 0 {
+            tx.delete(RETRY, &id.0)?;
+        } else {
+            retry.exhausted = false;
+            retry.due = now;
+            tx.put(RETRY, &id.0, &retry)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let previous = current(ctx, id)?.ok_or(Outcome::NotFound)?;
     if !previous.exhausted {
