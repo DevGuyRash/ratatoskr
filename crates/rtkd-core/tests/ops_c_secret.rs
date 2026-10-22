@@ -618,8 +618,8 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     else {
         panic!("up");
     };
-    // Token imports are single-line. Preserve 256 random bits while guaranteeing the
-    // declared token alphabet, rather than occasionally sending a forbidden newline.
+    // Token imports are single-line. Encode the deterministic, quota-supporting fixture
+    // in the declared token alphabet rather than allowing a forbidden newline.
     let prefix = b"Aa0_";
     let mut metadata = import_metadata(&up);
     metadata.value_len = (prefix.len() + data_encoding::BASE64URL_NOPAD.encode_len(32)) as u64;
@@ -647,8 +647,10 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         connection.await.unwrap();
     }));
-    let mut entropy = zeroize::Zeroizing::new([0; 32]);
-    OsRng.fill_bytes(&mut *entropy);
+    // PRD §7.11: accidental patterns in random input must not invalidate this fixture.
+    let entropy = zeroize::Zeroizing::new(std::array::from_fn::<_, 32, _>(|index| {
+        (index as u8).wrapping_mul(7).wrapping_add(128)
+    }));
     let encoded = zeroize::Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(&*entropy));
     let mut value = zeroize::Zeroizing::new(prefix.to_vec());
     value.extend_from_slice(encoded.as_bytes());
