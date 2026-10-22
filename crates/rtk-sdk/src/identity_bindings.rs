@@ -11,7 +11,9 @@
 //! grant more than its evidence proves where the journal holds it.
 //! A revocation is an authority event the principal's sequencer journals before it is recorded
 //! here, once the replay of the journal found its proof authorizes it at its journal position;
-//! its `compromised-since` time makes statements signed by the key after it suspect.
+//! its `compromised-since` time makes statements signed by the key after it suspect, also those
+//! the journal holds before the revocation: a grant or renewal one of them makes counts for
+//! nothing, and no other step counts the key's signature from that time on.
 
 use rtk_identity::{
     BindingEvidence, BindingRevocation, BindingRevocationProof, ExternalRoleBinding,
@@ -403,6 +405,70 @@ fn grant(
     Ok(built)
 }
 
+/// The key a stored record binds.
+fn key_of(record: &BindingRecord) -> Result<ControllerKeyId> {
+    let ControllerStatementBody::RoleBinding(binding) = &record.authorization.statement.body else {
+        return Err(Outcome::Malformed.into());
+    };
+    Ok(binding.key.id()?)
+}
+
+/// The keys `records` bind whose binding a stored revocation declares compromised, each from the
+/// earliest `compromised-since` time declared for it (§4.11). The compromise holds from that
+/// time wherever the revocation that declares it lies in the journal.
+fn compromised(records: &[([u8; 32], BindingRecord)]) -> Vec<(ControllerKeyId, Timestamp)> {
+    let mut compromised: Vec<(ControllerKeyId, Timestamp)> = Vec::new();
+    for (_, record) in records {
+        let Ok(key) = key_of(record) else {
+            continue;
+        };
+        for since in (record.revocations.iter())
+            .filter_map(|revocation| revocation.statement.compromised_since)
+        {
+            match compromised.iter_mut().find(|(id, _)| *id == key) {
+                Some((_, earliest)) => *earliest = (*earliest).min(since),
+                None => compromised.push((key, since)),
+            }
+        }
+    }
+    compromised
+}
+
+/// Whether `statement`, which the journal holds at `at` and which `set` was in force for, is
+/// suspect (§4.11): a key of the set signed it at or after the key's declared compromise, as
+/// the principal's journal replay decides for every controller statement. It has no effect.
+fn suspect_statement(
+    statement: &SignedControllerStatement,
+    set: &ControllerSet,
+    at: rtk_identity::JournalPoint,
+    compromised: &[(ControllerKeyId, Timestamp)],
+) -> bool {
+    statement.signatures.iter().any(|(signer, _)| {
+        set.keys()
+            .iter()
+            .any(|key| key.id().ok().as_ref() == Some(signer))
+            && compromised
+                .iter()
+                .any(|(key, since)| key == signer && at.at >= *since)
+    })
+}
+
+/// `binding` with every revocation `record` holds for it applied, also those the journal holds
+/// after the step being decided: a revocation is in force only for what the journal holds after
+/// it, but the compromise it declares makes its key's signatures from `compromised-since` on
+/// count for nothing wherever the step lies (§4.11). One that does not apply refuses the record
+/// at its own step.
+fn with_revocations(
+    mut binding: ExternalRoleBinding,
+    record: &BindingRecord,
+    history: &History,
+) -> ExternalRoleBinding {
+    for (revocation, point) in record.revocations.iter().zip(&history.revocations) {
+        let _ = binding.record_journaled_revocation(&revocation.statement, *point);
+    }
+    binding
+}
+
 /// One step of a stored binding's history.
 #[derive(Clone, Copy)]
 enum Step {
@@ -428,7 +494,11 @@ impl Step {
 /// revoked before it, so a binding granted later never authorizes an earlier one and bindings
 /// that only authorize each other are never granted; a renewal, against the bindings as they
 /// stand where the journal holds it, its own included, so a binding's later renewal never holds
-/// back its earlier grant; a revocation ends its binding from its point. A renewal that does not
+/// back its earlier grant; a revocation ends its binding from its point. A compromise a
+/// revocation declares reaches back to its `compromised-since` time: a grant or renewal a key
+/// signed from then on is suspect and counts for nothing, so the grant is refused rather than
+/// put in force after a window the journal never opened, and every binding a step is verified
+/// against carries its compromise, as the binding verifier requires. A renewal that does not
 /// verify leaves its binding as it stood; a step that cannot be applied refuses its record. With
 /// `until`, only the steps the journal holds before that point: the bindings as they stood
 /// there. In the order of `records`; `None` where a record's binding is refused, or not granted
@@ -452,6 +522,7 @@ fn rebuild(
         );
     }
     steps.sort_by_key(|(at, index, step)| (*at, *index, step.rank()));
+    let compromised = compromised(records);
     let mut bindings: Vec<Option<ExternalRoleBinding>> = vec![None; records.len()];
     let mut refused = vec![false; records.len()];
     for (at, index, step) in steps {
@@ -464,19 +535,30 @@ fn rebuild(
         let record = &records[index].1;
         let others: Vec<ExternalRoleBinding> = (bindings.iter().enumerate())
             .filter(|(other, _)| *other != index)
-            .filter_map(|(_, binding)| binding.clone())
+            .filter_map(|(other, binding)| {
+                Some(with_revocations(
+                    binding.clone()?,
+                    &records[other].1,
+                    &histories[other],
+                ))
+            })
             .collect();
         let applied = match (step, bindings[index].as_mut()) {
+            (Step::Grant, None)
+                if suspect_statement(&record.authorization, &record.set, at, &compromised) =>
+            {
+                Err(SdkError::Outcome(Outcome::PolicyDenied))
+            }
             (Step::Grant, None) => grant(principal, record, at, &others, verifier).map(Some),
             (Step::Renewal(n), Some(binding)) => {
-                if let Err(error) = renew(
-                    binding,
-                    principal,
-                    &record.renewals[n],
-                    at,
-                    &others,
-                    verifier,
-                ) {
+                let renewal = &record.renewals[n];
+                let renewed =
+                    if suspect_statement(&renewal.authorization, &renewal.set, at, &compromised) {
+                        Err(SdkError::Outcome(Outcome::PolicyDenied))
+                    } else {
+                        renew(binding, principal, renewal, at, &others, verifier)
+                    };
+                if let Err(error) = renewed {
                     tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding's renewal does not verify; the binding stands as it was");
                 }
                 Ok(None)
@@ -678,6 +760,26 @@ pub(crate) fn recorded_revocations(
         }
     }
     Ok(recorded)
+}
+
+/// The keys of `principal` whose binding this endpoint holds the record of but whose grant is
+/// suspect: a key of its set signed it inside that key's declared compromise range, so it counts
+/// for nothing (§4.11).
+pub(crate) fn voided(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<ControllerKeyId>> {
+    let (records, histories) = stored(ctx, principal)?;
+    let compromised = compromised(&records);
+    let mut voided = Vec::new();
+    for ((_, record), history) in records.iter().zip(&histories) {
+        if suspect_statement(
+            &record.authorization,
+            &record.set,
+            history.grant,
+            &compromised,
+        ) {
+            voided.push(key_of(record)?);
+        }
+    }
+    Ok(voided)
 }
 
 /// Controller keys of `principal` whose binding declares a `compromised-since` time.
@@ -1304,6 +1406,18 @@ mod tests {
         attester: &SigningKey,
         authorized: JournalPoint,
     ) -> BindingRecord {
+        record_until(external, set, signers, attester, authorized, 48 * HOUR)
+    }
+
+    /// As [`record`], valid until hour `until`.
+    fn record_until(
+        external: &SigningKey,
+        set: &ControllerSet,
+        signers: &[&SigningKey],
+        attester: &SigningKey,
+        authorized: JournalPoint,
+        until: u64,
+    ) -> BindingRecord {
         let key = KeyMaterial::ExternalEd25519(external.verifying_key());
         let authorization = SignedControllerStatement::sign_ed25519(
             rtk_proto::ControllerStatement {
@@ -1313,7 +1427,7 @@ mod tests {
                     role: rtk_proto::BindingRole::Controller,
                     key: key.clone(),
                     validity_start: at(0),
-                    expiry: at(48 * HOUR),
+                    expiry: at(until),
                     status_sources: vec![],
                 }),
             },
@@ -1324,7 +1438,7 @@ mod tests {
             PRINCIPAL,
             key,
             at(0),
-            at(48 * HOUR),
+            at(until),
             attester,
             external,
             None,
@@ -1373,8 +1487,18 @@ mod tests {
 
     /// `record` with a revocation the journal holds at `revoked`.
     fn revoked(record: &BindingRecord, revoked: JournalPoint) -> BindingRecord {
+        compromised_since(record, revoked, None)
+    }
+
+    /// `record` with a revocation the journal holds at `revoked`, declaring its key compromised
+    /// since `since`.
+    fn compromised_since(
+        record: &BindingRecord,
+        revoked: JournalPoint,
+        since: Option<Timestamp>,
+    ) -> BindingRecord {
         let binding = grant(PRINCIPAL, record, record.authorized.unwrap(), &[], None).unwrap();
-        let statement = binding.revocation_statement(None).unwrap();
+        let statement = binding.revocation_statement(since).unwrap();
         let mut record = record.clone();
         record.revocations.push(RevocationRecord {
             proof: BindingRevocationProof::Controllers {
@@ -1707,5 +1831,83 @@ mod tests {
             crate::store::encode(&revoked(&grant, point(20, 6))).unwrap(),
             stored
         );
+    }
+
+    #[test]
+    fn a_step_a_compromised_key_signed_counts_for_nothing() {
+        let (working, offline) = (controller(1), controller(2));
+        let (external, target, renewed) = (controller(3), controller(4), controller(5));
+        let natives = set(1, &[&working, &offline]);
+        let with_e = with_external(2, &working, &offline, &[&external]);
+        let key = |key: &SigningKey| KeyMaterial::ExternalEd25519(key.verifying_key());
+        // The native keys grant E at hour 1, and R to hour 100. At hour 2 the working key and E
+        // grant T; the native keys grant T2, whose attestation's controller direction E signs;
+        // the working key and E renew R to hour 200. Each outlives a one-key window from hour 2.
+        // At hour 3 the native keys revoke E's binding.
+        let e = record(
+            &external,
+            &natives,
+            &[&working, &offline],
+            &working,
+            point(HOUR, 1),
+        );
+        let t = record_until(
+            &target,
+            &with_e,
+            &[&working, &external],
+            &working,
+            point(2 * HOUR, 3),
+            30 * 24 * HOUR,
+        );
+        let t2 = record_until(
+            &controller(6),
+            &with_e,
+            &[&working, &offline],
+            &external,
+            point(2 * HOUR, 4),
+            30 * 24 * HOUR,
+        );
+        let mut r = record_until(
+            &renewed,
+            &natives,
+            &[&working, &offline],
+            &working,
+            point(HOUR, 2),
+            100 * HOUR,
+        );
+        r.renewals.push(renewal(
+            &renewed,
+            &with_e,
+            &[&working, &external],
+            &working,
+            point(2 * HOUR, 5),
+            200 * HOUR,
+        ));
+        let expiry_of = |held: &[ExternalRoleBinding], bound: &SigningKey| {
+            (held.iter())
+                .find(|binding| binding.key() == &key(bound))
+                .map(ExternalRoleBinding::expiry)
+        };
+        // Revoked as compromised since hour 1.5, every one of those steps is suspect: T and T2
+        // are never granted, now or after a window, and R keeps its expiry. Revoked as
+        // compromised since hour 2.5, or with no compromise, they all stand.
+        for (since, stands) in [
+            (Some(at(HOUR + HOUR / 2)), false),
+            (Some(at(2 * HOUR + HOUR / 2)), true),
+            (None, true),
+        ] {
+            let e = compromised_since(&e, point(3 * HOUR, 6), since);
+            for records in [[&e, &t, &t2, &r], [&r, &t2, &t, &e]] {
+                let held = bindings(&records, &[]).unwrap();
+                let granted = |bound| expiry_of(&held, bound).is_some();
+                assert!(granted(&external));
+                assert_eq!(
+                    (granted(&target), granted(&controller(6))),
+                    (stands, stands)
+                );
+                let renewed_to = if stands { 200 * HOUR } else { 100 * HOUR };
+                assert_eq!(expiry_of(&held, &renewed), Some(at(renewed_to)));
+            }
+        }
     }
 }
