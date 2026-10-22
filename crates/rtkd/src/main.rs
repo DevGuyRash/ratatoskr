@@ -64,8 +64,65 @@ enum Command {
         platform: String,
     },
     ExtHost,
+    /// Compact burned headers after every current member has signed the same checkpoint.
+    #[cfg(unix)]
+    CompactTombstones {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        space: rtk_types::SpaceId,
+        #[arg(long)]
+        checkpoints: PathBuf,
+    },
+    /// Read the signed metadata-only audit stream from operator-owned broker state.
+    AuditLog {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        space: rtk_types::SpaceId,
+        #[arg(long, default_value_t = 1)]
+        from: u64,
+    },
+    /// Show acceptance evidence, including the retained attestation after a content burn.
+    #[cfg(unix)]
+    AcceptanceEvidence {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        space: rtk_types::SpaceId,
+        #[arg(long)]
+        request: rtk_types::RequestId,
+    },
+    /// Show persisted self-monitoring alerts and operator-statement changes.
+    #[cfg(unix)]
+    TransparencyStatus {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Refresh the installer-pinned release channel and install a verified native artifact.
+    #[cfg(unix)]
+    ReleaseUpdate {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        channel: PathBuf,
+        #[arg(long)]
+        install: PathBuf,
+    },
+    /// Provision an encrypted witness role key and print its public C2SP key.
+    #[cfg(unix)]
+    WitnessKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
     Authority,
-    Witness,
+    Witness {
+        /// Run a standalone supervised witness using state_dir/witness/configuration.rce.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
     Verifier,
     /// Generate reviewable files, or explicitly install/uninstall as root.
     Install {
@@ -116,11 +173,139 @@ fn entry() -> Result<()> {
             rtkd_core::custody::run,
         ));
     }
+    #[cfg(unix)]
+    if matches!(cli.command, Command::Witness { state_dir: None }) {
+        let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Witness)?;
+        return runtime()?.block_on(rtkd_core::supervisor::run_child(
+            bootstrap,
+            rtkd_core::roles::witness,
+        ));
+    }
     match cli.command {
         #[cfg(unix)]
         Command::SecretConfirm { state_dir, reveal } => runtime()?.block_on(
             rtkd_core::secret_confirmation::confirm_device(&state_dir, reveal),
         ),
+        #[cfg(unix)]
+        Command::Witness {
+            state_dir: Some(state_dir),
+        } => runtime()?.block_on(async {
+            use rtkd_core::supervisor::{ChildSpec, RestartPolicy, Supervisor, SupervisorPlan};
+            let supervisor = Supervisor::start_in(
+                SupervisorPlan {
+                    executable: std::env::current_exe()?,
+                    children: vec![ChildSpec {
+                        role: ProcessRole::Witness,
+                        required: true,
+                    }],
+                },
+                RestartPolicy::default(),
+                Arc::new(rtk_env::SystemClock),
+                state_dir,
+            )?;
+            let mut role = supervisor.role(ProcessRole::Witness)?;
+            let result = async {
+                role.wait_running().await?;
+                shutdown_signal().await.map_err(Error::from)
+            }
+            .await;
+            let stopped = supervisor.shutdown().await;
+            result.and(stopped)
+        }),
+        #[cfg(unix)]
+        Command::CompactTombstones {
+            state_dir,
+            space,
+            checkpoints,
+        } => runtime()?.block_on(async {
+            if std::fs::metadata(&checkpoints)?.len() > rtk_proto::MAX_FRAME_LEN as u64 {
+                return Err(Error::refused(Outcome::Malformed, "checkpoint input size"));
+            }
+            let checkpoints = rtk_codec::from_slice(&std::fs::read(checkpoints)?)
+                .map_err(|_| Error::refused(Outcome::Malformed, "covering checkpoints"))?;
+            let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+            let count = endpoint
+                .endpoint()
+                .compact_tombstones(space, checkpoints)
+                .await
+                .map_err(|e| Error::refused(e.outcome(), "tombstone compaction"));
+            endpoint.stop_monitoring().await;
+            serde_json::to_writer(std::io::stdout().lock(), &count?)
+                .map_err(|_| Error::refused(Outcome::Failed, "compaction output"))
+        }),
+        Command::AuditLog {
+            database,
+            space,
+            from,
+        } => {
+            #[cfg(feature = "broker")]
+            {
+                if !database.is_file() {
+                    return Err(Error::refused(Outcome::NotFound, "audit database"));
+                }
+                let audit = rtk_broker::audit::AuditStore::open(database)
+                    .map_err(|e| Error::refused(e.outcome(), "audit database"))?;
+                let records = audit
+                    .read(rtk_proto::Scope::Space(space), from, 256)
+                    .map_err(|e| Error::refused(e.outcome(), "audit stream"))?;
+                serde_json::to_writer(std::io::stdout().lock(), &records)
+                    .map_err(|_| Error::refused(Outcome::Failed, "audit output"))
+            }
+            #[cfg(not(feature = "broker"))]
+            {
+                let _ = (database, space, from);
+                Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "broker audit feature",
+                ))
+            }
+        }
+        #[cfg(unix)]
+        Command::AcceptanceEvidence {
+            state_dir,
+            space,
+            request,
+        } => runtime()?.block_on(async {
+            let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+            let evidence = endpoint
+                .endpoint()
+                .acceptance_evidence(space, request)
+                .await
+                .map_err(|e| Error::refused(e.outcome(), "acceptance evidence"))?;
+            endpoint.stop_monitoring().await;
+            serde_json::to_writer(std::io::stdout().lock(), &evidence)
+                .map_err(|_| Error::refused(Outcome::Failed, "acceptance evidence output"))
+        }),
+        #[cfg(unix)]
+        Command::TransparencyStatus { state_dir } => runtime()?.block_on(async {
+            let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+            let status = endpoint
+                .endpoint()
+                .transparency_status()
+                .await
+                .map_err(|e| Error::refused(e.outcome(), "transparency status"))?;
+            endpoint.stop_monitoring().await;
+            serde_json::to_writer(std::io::stdout().lock(), &status)
+                .map_err(|_| Error::refused(Outcome::Failed, "transparency status output"))
+        }),
+        #[cfg(unix)]
+        Command::ReleaseUpdate {
+            state_dir,
+            channel,
+            install,
+        } => {
+            let accepted =
+                runtime()?.block_on(rtkd_core::release::refresh(&state_dir, &channel, &install))?;
+            serde_json::to_writer(std::io::stdout().lock(), &accepted)
+                .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
+        }
+        #[cfg(unix)]
+        Command::WitnessKey { state_dir, name } => {
+            let key =
+                runtime()?.block_on(rtkd_core::roles::witness_public_key(&state_dir, &name))?;
+            serde_json::to_writer(std::io::stdout().lock(), &key)
+                .map_err(|_| Error::refused(Outcome::Failed, "witness public key output"))
+        }
         #[cfg(unix)]
         Command::Token {
             state_dir,
@@ -279,7 +464,7 @@ fn entry() -> Result<()> {
             Outcome::CapabilityAbsent,
             "custodian IPC construction",
         )),
-        Command::ExtHost | Command::Authority | Command::Witness | Command::Verifier => {
+        Command::ExtHost | Command::Authority | Command::Witness { .. } | Command::Verifier => {
             Err(Error::refused(
                 Outcome::TargetUnavailable,
                 "role requires authenticated deployment configuration",
@@ -518,6 +703,7 @@ async fn run(
             .await;
         context.close_joins().await;
         context.gateway.shutdown().await;
+        context.endpoint()?.stop_monitoring().await;
         api_result?;
         signal_result.map_err(Error::from)
     }

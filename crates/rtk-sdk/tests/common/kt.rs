@@ -35,6 +35,9 @@ impl Log {
             devices: BTreeMap::new(),
         }
     }
+    pub fn consistency(&self, old: &rtk_kt::LogHead) -> Vec<u8> {
+        self.log.consistency_proof(old).unwrap()
+    }
     pub fn record(&mut self, certificate: DeviceCertificate, now: Timestamp) -> KtProof {
         self.record_with_attributes(certificate, Vec::new(), now)
     }

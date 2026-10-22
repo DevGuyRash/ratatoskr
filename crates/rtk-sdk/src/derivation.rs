@@ -619,19 +619,21 @@ fn prepare(
                 rtk_policy::DerivativeKind::CrossPost
             },
         )?;
+        let retention =
+            crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?
+                .retention;
         classes.push(rtk_retention::derivatives::SourceClass {
             source: *reference,
             sequenced_at: held.annotation.statement.delivered_at,
             burn: held.header.statement.burn_class,
-            retention: held.header.statement.retention_class,
+            retention,
         });
         payloads.push(body.payload);
     }
     let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, ctx.now)?;
-    if dest.policy.retention_floor < retention.floor()
-        || retention
-            .ceiling()
-            .is_some_and(|c| dest.policy.retention_floor > c)
+    if retention
+        .ceiling()
+        .is_some_and(|c| dest.policy.retention_floor > c)
     {
         return Err(Outcome::BurnConflictsRetentionFloor.into());
     }
@@ -735,6 +737,7 @@ impl ExternalSystem for ExportSystem {
                 );
                 compose.derived_from.extend(plan.sources.iter().copied());
                 compose.attachments = attachments;
+                compose.retention = Some(retained);
                 compose.burn = Some(burn);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
                 // cannot reset the source's lifetime.
@@ -1299,6 +1302,44 @@ fn author_consent_at(
     };
     if decision != rtk_policy::DerivativeExportDecision::Allowed {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
+    }
+    Ok(())
+}
+
+/// Check ordinary in-space quote consent without requiring permission to export outside
+/// the space (PRD §6.7, §8.8, §12.9). A published narrowing remains effective at creation.
+pub(crate) fn quote_consent(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    author: PrincipalId,
+    body: &SealedBody,
+) -> Result<()> {
+    if body.derivative_policy.quote == DerivativeValue::Deny {
+        return Err(Outcome::QuoteDeniedByAuthor.into());
+    }
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
+        .ok_or(Outcome::NotFound)?;
+    crate::governance::derivative_narrowing_gate(
+        ctx,
+        &record,
+        author,
+        held.header.statement.thread,
+    )?;
+    if let Some(projection) = ctx.tx.get::<rtk_policy::ConsentProjection>(
+        CONSENT,
+        &rtk_codec::to_vec(&(reference.space, author))?,
+    )? {
+        if ctx
+            .now
+            .checked_since(projection.published_at)
+            .is_none_or(|age| age > rtk_types::defaults::CONSENT_FRESHNESS)
+        {
+            return Err(Outcome::PolicyStaleSyncRequired.into());
+        }
+        if projection.value == DerivativeValue::Deny {
+            return Err(Outcome::QuoteDeniedByAuthor.into());
+        }
     }
     Ok(())
 }

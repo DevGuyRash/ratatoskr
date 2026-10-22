@@ -13,6 +13,52 @@ const VIEW: &str = "verification-view";
 const OWN: &str = "own-checkpoint";
 pub(crate) const KT_NOTE: &[u8] = b"known-kt-checkpoint";
 
+/// Admission proofs and explicit checkpoint refreshes share one monotonic log anchor (§7.6).
+pub(crate) fn known_kt_head(tx: &Tx<'_>) -> Result<Option<rtk_kt::CheckpointNote>> {
+    let verified: Option<rtk_kt::CheckpointNote> =
+        tx.get(kind::SINGLETON, b"verified-kt-checkpoint")?;
+    let known: Option<rtk_kt::CheckpointNote> = tx.get(kind::SINGLETON, KT_NOTE)?;
+    Ok([verified, known]
+        .into_iter()
+        .flatten()
+        .max_by_key(|note| note.head().size))
+}
+
+/// Authenticate any same-position disagreement across the two retained sources and input.
+/// The owning KT evaluator verifies both log signatures before constructing fork evidence.
+pub(crate) fn kt_conflict(
+    tx: &Tx<'_>,
+    trust: &crate::KtTrust,
+    input: &rtk_kt::CheckpointNote,
+    now: Timestamp,
+) -> Result<Option<(rtk_kt::CheckpointNote, rtk_kt::CheckpointNote)>> {
+    let mut notes = vec![input.clone()];
+    for key in [KT_NOTE, b"verified-kt-checkpoint"] {
+        if let Some(note) = tx.get::<rtk_kt::CheckpointNote>(kind::SINGLETON, key)? {
+            for previous in &notes {
+                if note.head().size == previous.head().size
+                    && note.head().root != previous.head().root
+                    && let rtk_kt::KtFreshness::Contradicted { left, right } =
+                        rtk_kt::evaluate_freshness(
+                            &note,
+                            Some(previous),
+                            &[],
+                            &trust.witnesses,
+                            now,
+                            rtk_types::defaults::KT_MAX_STALENESS,
+                            &trust.origin,
+                            &trust.log_key,
+                        )?
+                {
+                    return Ok(Some((left, right)));
+                }
+            }
+            notes.push(note);
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Compared {
     at: Timestamp,

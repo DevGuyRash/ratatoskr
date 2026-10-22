@@ -676,6 +676,21 @@ async fn a_burned_request_loses_its_arguments_and_effect_key() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_quoting_reply_loses_its_excerpt_when_its_target_burns_even_where_never_held() {
+    never_held_quote_burn(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_proofless_notices_redact_quotes_only_where_the_target_was_never_held() {
+    never_held_quote_burn(Some(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_proofless_notices_redact_quotes_only_where_the_target_was_never_held() {
+    never_held_quote_burn(Some(true)).await;
+}
+
+// None exercises the legacy snapshot; Some selects the native or direct ordered replay (§8.5).
+async fn never_held_quote_burn(native: Option<bool>) {
     let pki = Pki::new(Arc::new(SystemClock));
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 521, PrincipalKind::Human).await;
@@ -728,7 +743,76 @@ async fn a_quoting_reply_loses_its_excerpt_when_its_target_burns_even_where_neve
 
     // The author burns the target; the feed carries it to Carol, who never held it.
     let feeds = pki.global_burn(&broker, &bob, target, 2).await;
-    carol.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+    if let Some(native) = native {
+        let notice = feeds.statement.tombstones[0].statement.notice().unwrap();
+        let event = rtk_proto::AuthorityEvent::Burn(notice.clone());
+        let entry = rtk_proto::JournalEntry::after(
+            &rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space)),
+            Generation(1),
+            event.dedup_key().unwrap(),
+            rtk_codec::to_vec(&event).unwrap(),
+        )
+        .unwrap();
+        let head = rtk_proto::Signed::sign(
+            rtk_retention::feed::BurnFeedHead {
+                space,
+                journal: rtk_proto::FeedHead {
+                    position: entry.position(),
+                    hash: entry.hash().0,
+                },
+                through: reply.seq,
+                at: pki.now(),
+            },
+            &pki.broker,
+        )
+        .unwrap();
+        if native {
+            broker.burn_sync_page(
+                space,
+                Ok(rtk_broker::burn_feed::Page {
+                    query: rtk_broker::burn_feed::Query {
+                        space,
+                        after: 0,
+                        nonce: [0; 32],
+                    },
+                    entries: vec![
+                        rtk_proto::Signed::sign(
+                            rtk_retention::feed::BurnFeedRecord {
+                                head: entry.head(),
+                                prev_hash: entry.prev_hash(),
+                                notice: Some(notice),
+                                proof: None,
+                            },
+                            &pki.broker,
+                        )
+                        .unwrap(),
+                    ],
+                    head,
+                }),
+            );
+            c.synchronize_burns().await.unwrap();
+        } else {
+            carol
+                .endpoint
+                .apply_burn_feed(
+                    space,
+                    vec![rtk_sdk::BurnFeedEntry {
+                        entry,
+                        tombstone: None,
+                        annotation: None,
+                    }],
+                    head,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            alice.endpoint.body(target).await.is_ok(),
+            "notice-only replay supplies no deletion authority for a held target"
+        );
+    } else {
+        carol.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+    }
     assert_eq!(
         carol.endpoint.reply_state(reply).await.unwrap(),
         ReplyState::TargetBurned

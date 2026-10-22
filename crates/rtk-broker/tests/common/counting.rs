@@ -1,0 +1,312 @@
+//! Count real store reads for retention scheduling and audit collection (PRD §8.1, §9.3).
+use super::{Env, Start, TestBroker};
+use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
+use rtk_store::*;
+use rtk_types::{Generation, Outcome, Seq, SpaceId, Timestamp};
+use std::sync::{Arc, Mutex};
+
+struct ApplyFailure {
+    scope: Scope,
+    outcome: Outcome,
+    remaining: usize,
+    observed: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+struct RegisterStall {
+    space: SpaceId,
+    observed: tokio::sync::oneshot::Sender<()>,
+    released: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[derive(Clone)]
+pub struct Counting<S> {
+    inner: S,
+    reads: Arc<Mutex<Vec<(Scope, u64)>>>,
+    apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
+    apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
+    scopes_before_failure: Arc<Mutex<Option<usize>>>,
+    register_stall: Arc<Mutex<Option<RegisterStall>>>,
+    register_failure: Arc<Mutex<Option<SpaceId>>>,
+}
+
+impl<S> Counting<S> {
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            reads: Arc::default(),
+            apply_failure: Arc::default(),
+            apply_calls: Arc::default(),
+            scopes_before_failure: Arc::default(),
+            register_stall: Arc::default(),
+            register_failure: Arc::default(),
+        }
+    }
+
+    pub fn take_reads(&self) -> Vec<(Scope, u64)> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
+    pub fn fail_scopes_after(&self, successes: usize) {
+        *self.scopes_before_failure.lock().unwrap() = Some(successes);
+    }
+
+    pub fn fail_next_register_read(&self, space: SpaceId) {
+        *self.register_failure.lock().unwrap() = Some(space);
+    }
+
+    pub fn hold_next_register_read(
+        &self,
+        space: SpaceId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (observed, seen) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.register_stall.lock().unwrap() = Some(RegisterStall {
+            space,
+            observed,
+            released,
+        });
+        (seen, release)
+    }
+
+    pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
+        self.fail_applies(scope, Outcome::JournalUnavailable, 1)
+    }
+
+    pub fn apply_calls(&self, scope: Scope) -> usize {
+        self.apply_calls
+            .lock()
+            .unwrap()
+            .get(&scope)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn fail_applies(
+        &self,
+        scope: Scope,
+        outcome: Outcome,
+        remaining: usize,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        assert!(remaining > 0);
+        let (sent, observed) = tokio::sync::oneshot::channel();
+        *self.apply_failure.lock().unwrap() = Some(ApplyFailure {
+            scope,
+            outcome,
+            remaining,
+            observed: Some(sent),
+        });
+        observed
+    }
+}
+
+pub async fn start(
+    env: &Env,
+    options: Start,
+) -> (
+    TestBroker,
+    Counting<SqlitePrimaryStore>,
+    Counting<SqliteJournalStore>,
+) {
+    let primary = Counting::new(SqlitePrimaryStore::open(env.path("primary.db")).unwrap());
+    let authority = Counting::new(SqliteJournalStore::open(env.path("authority.db")).unwrap());
+    let evidence = Counting::new(SqliteJournalStore::open(env.path("evidence.db")).unwrap());
+    let broker = env
+        .run(
+            primary.clone(),
+            authority.clone(),
+            evidence,
+            options,
+            false,
+            env.seed,
+            "state",
+            None,
+        )
+        .await
+        .unwrap();
+    (broker, primary, authority)
+}
+
+impl<S: PrimaryStore> PrimaryStore for Counting<S> {
+    type Txn = S::Txn;
+
+    fn claims_since(
+        &self,
+        since: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<(SpaceId, SeqClaim)>>> + Send {
+        self.inner.claims_since(since)
+    }
+
+    fn ensure_space(&self, space: SpaceId) -> impl Future<Output = StoreResult<()>> + Send {
+        self.inner.ensure_space(space)
+    }
+
+    fn advance_generation(
+        &self,
+        space: SpaceId,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        self.inner.advance_generation(space, generation, holder)
+    }
+
+    fn read_space_from(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+    ) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((Scope::Space(space), from.0));
+        self.inner.read_space_from(space, from, max)
+    }
+
+    async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        {
+            let mut failure = self.register_failure.lock().unwrap();
+            if *failure == Some(space) {
+                failure.take();
+                return Err(StoreError::Refused(Outcome::JournalUnavailable));
+            }
+        }
+        let stall = {
+            let mut stall = self.register_stall.lock().unwrap();
+            if stall.as_ref().is_some_and(|stall| stall.space == space) {
+                stall.take()
+            } else {
+                None
+            }
+        };
+        let value = self.inner.read_register(space, key).await;
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        value
+    }
+
+    fn sequenced(
+        &self,
+        space: SpaceId,
+        lease: SequencerLease,
+    ) -> impl Future<Output = StoreResult<Self::Txn>> + Send {
+        self.inner.sequenced(space, lease)
+    }
+}
+
+impl<S: JournalApplier> JournalApplier for Counting<S> {
+    type ApplyTxn = S::ApplyTxn;
+
+    async fn begin_apply(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        lease: Option<SequencerLease>,
+    ) -> StoreResult<Self::ApplyTxn> {
+        *self.apply_calls.lock().unwrap().entry(scope).or_default() += 1;
+        let failed = {
+            let mut failure = self.apply_failure.lock().unwrap();
+            if let Some(target) = failure.as_mut().filter(|target| target.scope == scope) {
+                let result = (target.outcome.clone(), target.observed.take());
+                target.remaining -= 1;
+                if target.remaining == 0 {
+                    *failure = None;
+                }
+                Some(result)
+            } else {
+                None
+            }
+        };
+        if let Some((outcome, observed)) = failed {
+            if let Some(observed) = observed {
+                let _ = observed.send(());
+            }
+            return Err(StoreError::Refused(outcome));
+        }
+        self.inner.begin_apply(kind, scope, lease).await
+    }
+
+    fn applied_head(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+    ) -> impl Future<Output = StoreResult<JournalHead>> + Send {
+        self.inner.applied_head(kind, scope)
+    }
+
+    fn state(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
+        self.inner.state(kind, scope, key)
+    }
+}
+
+impl<S: JournalStore> JournalStore for Counting<S> {
+    async fn scopes(&self) -> StoreResult<Vec<Scope>> {
+        {
+            let mut remaining = self.scopes_before_failure.lock().unwrap();
+            if let Some(remaining) = remaining.as_mut() {
+                if *remaining == 0 {
+                    return Err(StoreError::Refused(Outcome::JournalUnavailable));
+                }
+                *remaining -= 1;
+            }
+        }
+        self.inner.scopes().await
+    }
+
+    fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send {
+        self.inner.head(scope)
+    }
+
+    fn read_from(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+        self.reads.lock().unwrap().push((scope, position));
+        self.inner.read_from(scope, position, max)
+    }
+
+    fn find_dedup(
+        &self,
+        scope: Scope,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<JournalEntry>>> + Send {
+        self.inner.find_dedup(scope, key)
+    }
+
+    fn advance_generation(
+        &self,
+        scope: Scope,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        self.inner.advance_generation(scope, generation, holder)
+    }
+
+    fn append_cas(
+        &self,
+        scope: Scope,
+        position: u64,
+        lease: SequencerLease,
+        prev_hash: EntryHash,
+        dedup_key: DedupKey,
+        body: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<AppendOutcome>> + Send {
+        self.inner
+            .append_cas(scope, position, lease, prev_hash, dedup_key, body)
+    }
+
+    fn qualification(&self) -> Qualification {
+        self.inner.qualification()
+    }
+}

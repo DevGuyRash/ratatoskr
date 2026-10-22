@@ -1799,6 +1799,14 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
         )
     };
     check(&read, &head).unwrap();
+    check(
+        &read,
+        &JournalHead {
+            generation: Generation(3),
+            ..head
+        },
+    )
+    .unwrap();
     for current in [
         JournalHead {
             position: 4,
@@ -1810,6 +1818,11 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
             ..head
         },
         JournalHead {
+            hash: EntryHash([8; 32]),
+            ..head
+        },
+        JournalHead {
+            generation: Generation(3),
             hash: EntryHash([8; 32]),
             ..head
         },

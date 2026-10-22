@@ -1,0 +1,415 @@
+//! Broker deadline recovery, sequenced time/ceiling burns and retained trigger proofs (PRD §8.1, §8.3–§8.6).
+use super::*;
+use rtk_retention::{
+    copy::RecipientCopy,
+    policy::{BurnCause, BurnDecision, Envelope, TriggerFacts},
+};
+
+/// One broker-owned timer wakes dormant spaces at their earliest deadline (PRD §8.1).
+pub(crate) async fn start<P, J>(shared: &Arc<Shared<P, J>>) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // Recovery/read-only modes cannot append burn authority (PRD §19).
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return Ok(());
+    }
+    // Recover only the stored schedule. A space whose deadline is not due must not
+    // acquire a lease, advance a fence or publish a new witnessed head (§8.1, §19).
+    for scope in shared.journals.authority.scopes().await? {
+        let Scope::Space(space) = scope else { continue };
+        match stored_deadline(shared, space).await {
+            Ok(Some(at)) => {
+                shared
+                    .retention_deadlines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(space, at);
+            }
+            Ok(None) => {}
+            Err(error) => retry(shared, space, &error),
+        }
+    }
+    let worker = shared.clone();
+    shared.tracker.spawn(async move {
+        loop {
+            let changed = worker.retention_changed.notified();
+            let next = worker
+                .retention_deadlines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(space, at)| (*space, *at));
+            let deadline = async {
+                match next {
+                    Some((_, at)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            at.saturating_since(worker.now()).as_millis().min(60_000),
+                        ))
+                        .await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                () = worker.cancel.cancelled() => break,
+                () = changed => continue,
+                () = deadline => {}
+            }
+            let Some((space, at)) = next else { continue };
+            if at > worker.now() {
+                continue;
+            }
+            let removed = {
+                let mut deadlines = worker
+                    .retention_deadlines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if deadlines.get(&space) == Some(&at) {
+                    deadlines.remove(&space);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                // The actor owns the scan; one large space cannot delay another's tick.
+                if let Err(error) = handle(&worker, space).submit(
+                    Command::RetentionTick,
+                    DurationMs::from_millis(worker.limits.retry_after_ms),
+                ) {
+                    retry(&worker, space, &error);
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Pre-schedule stores have no register: derive their deadline with reads only, until
+/// a writable actor load persists it. All policy decisions remain in rtk-retention.
+pub(super) async fn stored_deadline<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+) -> BrokerResult<Option<Timestamp>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if let Some(bytes) = shared
+        .journals
+        .primary
+        .read_register(space, crate::retention_policy::deadline_key())
+        .await?
+    {
+        return decode(&bytes);
+    }
+    let policy = shared
+        .journals
+        .primary
+        .state(
+            JournalKind::Authority,
+            Scope::Space(space),
+            crate::retention_policy::key(),
+        )
+        .await?
+        .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+        .transpose()?;
+    let mut next = None;
+    let mut from = Seq(1);
+    loop {
+        let page = shared
+            .journals
+            .primary
+            .read_space_from(space, from, 128)
+            .await?;
+        if page.is_empty() {
+            return Ok(next);
+        }
+        for item in page {
+            from = Seq(item
+                .seq
+                .0
+                .checked_add(1)
+                .ok_or_else(|| BrokerError::refused(Outcome::Overloaded))?);
+            let LogRecord::Message(message) = LogRecord::decode(&item.ciphertext)? else {
+                continue;
+            };
+            if let Some(at) = rtk_retention::policy::next_deadline(
+                &retention_envelope(&message.header.statement, policy)?,
+                &message.header.statement.burn_class,
+                message.accepted_at,
+                None,
+                None,
+            )
+            .map_err(|e| BrokerError::from_outcome(&e))?
+            {
+                next = Some(next.map_or(at, |old: Timestamp| old.min(at)));
+            }
+        }
+    }
+}
+
+pub(super) fn retry<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId, error: &BrokerError)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let outcome = rtk_types::HasOutcome::outcome(error);
+    tracing::warn!(%space, %outcome, "retention maintenance refused");
+    // A deposed sequencer leaves maintenance to its successor; transient load/store
+    // failures retain a deadline instead of losing the only dormant-space wakeup.
+    if outcome != Outcome::Fenced {
+        let delay = {
+            let mut retries = shared
+                .retention_retry_delay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let delay = retries.entry(space).or_insert(DurationMs::from_millis(500));
+            *delay = delay.saturating_add(*delay).min(DurationMs::from_secs(60));
+            *delay
+        };
+        shared
+            .retention_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(space, shared.now().saturating_add(delay));
+        shared.retention_changed.notify_one();
+    } else {
+        shared
+            .retention_retry_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space);
+    }
+}
+
+fn retention_envelope(
+    header: &rtk_proto::PublicHeader,
+    policy: Option<(Generation, rtk_types::RetentionClass)>,
+) -> BrokerResult<Envelope> {
+    Ok(match policy {
+        Some((generation, retention)) => Envelope {
+            retention: rtk_retention::policy::live_retention(retention, header.retention_class)
+                .map_err(|e| BrokerError::from_outcome(&e))?,
+            generation,
+        },
+        None => Envelope {
+            retention: header.retention_class,
+            generation: header.policy_generation,
+        },
+    })
+}
+
+impl<P, J> Actor<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    pub(super) fn retention_deadline(
+        &self,
+        header: &rtk_proto::PublicHeader,
+        sequenced_at: Timestamp,
+    ) -> BrokerResult<Option<Timestamp>> {
+        let deadline = rtk_retention::policy::next_deadline(
+            &retention_envelope(header, self.retention_policy)?,
+            &header.burn_class,
+            sequenced_at,
+            None,
+            None,
+        )
+        .map_err(|e| BrokerError::from_outcome(&e))?;
+        Ok(match (self.retention_next, deadline) {
+            (Some(old), Some(at)) => Some(old.min(at)),
+            (old, at) => old.or(at),
+        })
+    }
+
+    /// A handoff checks only its requested rows; maintenance visits the full retained log.
+    /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
+    pub(super) async fn expire_content(
+        &mut self,
+        targets: Option<BTreeSet<Seq>>,
+    ) -> BrokerResult<()> {
+        if !self.exists() {
+            return Ok(());
+        }
+        let shared = self.shared.clone();
+        let now = self.now();
+        let full_scan = targets.is_none();
+        if full_scan && self.retention_next.is_none_or(|at| at > now) {
+            return Ok(());
+        }
+        self.retention_policy = shared
+            .journals
+            .authority_state(Scope::Space(self.space), crate::retention_policy::key())
+            .await?
+            .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+            .transpose()?;
+        let mut next_deadline = None;
+
+        let mut from = Seq(1);
+        let mut requested = targets.map(BTreeSet::into_iter);
+        // Each page is bounded. The space actor owns the full scan so sends, delivery and
+        // burns cannot interleave between a decision and its journal-first commit.
+        loop {
+            let page = match requested.as_mut() {
+                Some(requested) => {
+                    let Some(seq) = requested.next() else { break };
+                    let mut page = shared
+                        .journals
+                        .primary
+                        .read_space_from(self.space, seq, 1)
+                        .await?;
+                    page.retain(|item| item.seq == seq);
+                    page
+                }
+                None => {
+                    shared
+                        .journals
+                        .primary
+                        .read_space_from(self.space, from, 128)
+                        .await?
+                }
+            };
+            if page.is_empty() {
+                if requested.is_some() {
+                    continue;
+                }
+                break;
+            }
+            for item in page {
+                from = Seq(item
+                    .seq
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| BrokerError::refused(Outcome::Overloaded))?);
+                let record = LogRecord::decode(&item.ciphertext)?;
+                let LogRecord::Message(message) = &record else {
+                    continue;
+                };
+                let header = &message.header.statement;
+                let target = MessageRef {
+                    space: self.space,
+                    seq: item.seq,
+                    header_digest: message.header.digest()?,
+                };
+                let envelope = retention_envelope(header, self.retention_policy)?;
+                let mut copy = RecipientCopy::new(
+                    target,
+                    self.roster
+                        .members
+                        .get(&header.sender_device)
+                        .map_or(PrincipalId::from_bytes([0; 16]), |member| member.principal),
+                    record.accepted_at(),
+                );
+                let decision = copy
+                    .evaluate(&envelope, &header.burn_class, now, TriggerFacts::default())
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let authorization = match decision.burn {
+                    BurnDecision::Delete(BurnCause::Ceiling) => BurnAuthorization::Ceiling {
+                        policy_generation: envelope.generation,
+                    },
+                    BurnDecision::Delete(BurnCause::Trigger(
+                        rtk_types::BurnTrigger::AtTime { .. }
+                        | rtk_types::BurnTrigger::AfterDuration { .. },
+                    )) => BurnAuthorization::TimeBased {
+                        sequenced_at: record.accepted_at(),
+                        fired_at: now,
+                    },
+                    _ => {
+                        if let Some(at) = rtk_retention::policy::next_deadline(
+                            &envelope,
+                            &header.burn_class,
+                            record.accepted_at(),
+                            None,
+                            None,
+                        )
+                        .map_err(|e| BrokerError::from_outcome(&e))?
+                        {
+                            next_deadline =
+                                Some(next_deadline.map_or(at, |old: Timestamp| old.min(at)));
+                        }
+                        continue;
+                    }
+                };
+                let lease = self.writable().await?;
+                let tombstone = Signed::sign(
+                    rtk_proto::Tombstone {
+                        seq: item.seq,
+                        signed_header: message.header.clone(),
+                        burn_authorization: authorization,
+                        time: now,
+                    },
+                    shared.keys.signing(),
+                )?;
+                let annotation = shared.signer().annotation(
+                    self.space,
+                    item.seq,
+                    item.generation,
+                    &record,
+                    WakeLevel::None,
+                )?;
+                let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
+                let history_key = crate::delivery_outcome::key(item.seq);
+                let mut tx = self.begin(lease).await?;
+                let (prior, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                drop(tx);
+                shared
+                    .journals
+                    .commit_authority_data(
+                        lease,
+                        &event,
+                        event.dedup_key()?,
+                        crate::journal::AuthorityData {
+                            delivery: Some(history),
+                            burn_proof: Some(Box::new((tombstone, annotation))),
+                            ..Default::default()
+                        },
+                        move |tx| {
+                            Box::pin(async move {
+                                if rtk_store::ApplyTxn::get_sequenced(
+                                    tx,
+                                    StateTable::Registers,
+                                    history_key,
+                                )
+                                .await?
+                                    != prior
+                                {
+                                    return Err(rtk_store::StoreError::Refused(
+                                        Outcome::CasConflict,
+                                    ));
+                                }
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await?;
+                self.burns.burn(item.seq);
+            }
+        }
+        if full_scan && self.retention_next != next_deadline {
+            let lease = self.writable().await?;
+            let mut tx = self.begin(lease).await?;
+            tx.put(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+                encode(&next_deadline)?,
+            )
+            .await?;
+            tx.commit().await?;
+            self.retention_next = next_deadline;
+        }
+        self.publish_notices().await?;
+        if full_scan {
+            shared
+                .retention_retry_delay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.space);
+        }
+        Ok(())
+    }
+}

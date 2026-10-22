@@ -640,12 +640,25 @@ impl Endpoint {
     /// chain from KT, with KT inclusion evidence for its devices). The chain is append-only: a
     /// shorter or diverging chain than the one recorded is refused.
     pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
-        self.run_changed(move |ctx| {
-            facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
-            // A commit waiting for these facts can be taken now.
-            crate::receive::retry_waiting(ctx)
-        })
-        .await
+        self.run_changed(
+            move |ctx| match facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
+                Ok(()) => {
+                    crate::receive::retry_waiting(ctx)?;
+                    Ok(Ok(()))
+                }
+                Err(SdkError::Kt(rtk_kt::KtError::Contradicted)) => {
+                    let (left, right) = ctx
+                        .tx
+                        .get(kind::SINGLETON, b"kt-contradiction")?
+                        .ok_or(SdkError::Invalid("KT contradiction without evidence"))?;
+                    crate::transparency::record_conflict(ctx, left, right)?;
+                    Ok(Err(Outcome::PolicyDenied))
+                }
+                Err(error) => Err(error),
+            },
+        )
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Apply an authenticated device-set removal. Every later admission, message, approval
@@ -701,8 +714,13 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let trust = &ctx.inner.trust.kt;
-            let previous: Option<rtk_kt::CheckpointNote> =
-                ctx.tx.get(kind::SINGLETON, b"verified-kt-checkpoint")?;
+            let previous = crate::verification::known_kt_head(ctx.tx)?;
+            if let Some((left, right)) =
+                crate::verification::kt_conflict(ctx.tx, trust, &checkpoint, ctx.now)?
+            {
+                crate::transparency::record_conflict(ctx, left, right)?;
+                return Ok(Err(Outcome::PolicyDenied));
+            }
             let max_age = rtk_types::defaults::KT_MAX_STALENESS;
             let verified = rtk_kt::evaluate_freshness(
                 &checkpoint,
@@ -715,11 +733,7 @@ impl Endpoint {
                 &trust.log_key,
             )?;
             if let rtk_kt::KtFreshness::Contradicted { left, right } = &verified {
-                ctx.tx
-                    .put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
-                for space in crate::space::all(ctx.tx)? {
-                    crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
-                }
+                crate::transparency::record_conflict(ctx, left.clone(), right.clone())?;
                 return Ok(Err(Outcome::PolicyDenied));
             }
             let head = verified.require_fresh(ctx.now)?;

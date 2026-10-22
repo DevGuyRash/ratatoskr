@@ -86,6 +86,8 @@ async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api()
         daemon.call::<ops::SpacePolicySetEnvelope>(&envelope).await,
         Outcome::PolicyInputStale,
     );
+    // The envelope operation synchronized real authority heads. Keep those monotonic
+    // observations rather than replacing them with the fixture's initial zero heads.
     let held = completed(
         daemon
             .call::<ops::SpaceLegalHoldApply>(&LegalHoldRequest {

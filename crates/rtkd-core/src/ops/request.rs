@@ -23,20 +23,26 @@ pub async fn dispatch(
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
             // The preferred request ID is selected on the first submission; it is not a
             // different logical intent when a retry supplies a fresh ID (§10.1, §10.3).
-            let intent = super::message::intent_digest(
-                operation,
-                &(
-                    input.space,
-                    input.thread,
-                    &input.operation,
-                    &input.args,
-                    &input.capability_ref,
-                    input.parent_request,
-                    input.deadline,
-                    input.wake,
-                    &input.targets,
-                ),
-            )?;
+            let fields = (
+                input.space,
+                input.thread,
+                &input.operation,
+                &input.args,
+                &input.capability_ref,
+                input.parent_request,
+                input.deadline,
+                input.wake,
+                &input.targets,
+            );
+            let intent = if input.independently_reproducible_evidence {
+                super::message::intent_digest(
+                    operation,
+                    &(fields, "independently-reproducible-evidence"),
+                )?
+            } else {
+                // Existing clients and persisted retry keys retain their original intent.
+                super::message::intent_digest(operation, &fields)?
+            };
             let previous = endpoint
                 .endpoint()
                 .request_submission(input.space, input.idempotency_key, intent)
@@ -45,6 +51,16 @@ pub async fn dispatch(
             let (outbox, request_id) = if let Some(previous) = previous {
                 previous
             } else {
+                endpoint
+                    .endpoint()
+                    .check_acceptance_contract(
+                        input.space,
+                        input.thread,
+                        input.deadline,
+                        input.independently_reproducible_evidence,
+                    )
+                    .await
+                    .map_err(domain)?;
                 let capability = match input.capability_ref {
                     Some(capability) => capability
                         .decode()
@@ -77,7 +93,7 @@ pub async fn dispatch(
                 };
                 endpoint
                     .endpoint()
-                    .request_with_id_idempotent(
+                    .request_with_contract_idempotent(
                         RequestSpec {
                             space: input.space,
                             thread: input.thread,
@@ -93,6 +109,7 @@ pub async fn dispatch(
                         Some(input.request),
                         input.idempotency_key,
                         intent,
+                        input.independently_reproducible_evidence,
                     )
                     .await
                     .map_err(domain)?
@@ -128,7 +145,65 @@ pub async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            crate::api::completed(operation, view(snapshot))
+            let mut view = view(snapshot);
+            let evidence = endpoint
+                .endpoint()
+                .acceptance_evidence(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            if let Some(evidence) = evidence {
+                view.accepted = true;
+                view.state = if evidence.dispute_closed {
+                    rtk_api::dto::RequestStateView::DisputeClosed
+                } else {
+                    rtk_api::dto::RequestStateView::Accepted
+                };
+            }
+            crate::api::completed(operation, view)
+        }
+        (OperationId::Accept, Request::Accept(input)) => {
+            let mut evidence = Vec::new();
+            for item in input.evidence {
+                evidence.push(match item {
+                    rtk_api::dto::EvidenceRef::Message(reference) => {
+                        rtk_delivery::AcceptanceEvidence::Message(reference)
+                    }
+                    rtk_api::dto::EvidenceRef::TestOutput(reference) => {
+                        rtk_delivery::AcceptanceEvidence::TestOutput(reference)
+                    }
+                    rtk_api::dto::EvidenceRef::ArtifactHash(hash) => {
+                        rtk_delivery::AcceptanceEvidence::ArtifactHash(hash)
+                    }
+                    rtk_api::dto::EvidenceRef::Locator(locator) => {
+                        rtk_delivery::AcceptanceEvidence::Locator(
+                            locator
+                                .decode()
+                                .map_err(|_| Error::malformed("acceptance locator"))?,
+                        )
+                    }
+                });
+            }
+            let outbox = endpoint
+                .endpoint()
+                .accept_result(input.space, input.request, evidence)
+                .await
+                .map_err(domain)?;
+            endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "accepted request"))?;
+            let mut view = view(snapshot);
+            view.accepted = true;
+            view.state = rtk_api::dto::RequestStateView::Accepted;
+            crate::api::completed(operation, view)
         }
         (OperationId::Claim, Request::Claim(input))
         | (OperationId::ClaimRenew, Request::ClaimRenew(input)) => {

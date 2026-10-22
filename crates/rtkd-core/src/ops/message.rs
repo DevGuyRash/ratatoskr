@@ -23,18 +23,6 @@ pub async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::MessageSend, Request::MessageSend(input)) => {
-            if !input.attachments.is_empty() {
-                return unavailable(
-                    operation,
-                    "authenticated SDK blob transport is not assembled",
-                );
-            }
-            if input.retention.is_some() || input.quote.is_some() {
-                return unavailable(
-                    operation,
-                    "SDK composed quote and retention overrides are not assembled",
-                );
-            }
             let intent = intent_digest(operation, &input)?;
             let info = endpoint
                 .endpoint()
@@ -50,6 +38,42 @@ pub async fn dispatch(
                 }),
             );
             compose.reply_to = input.reply_to;
+            compose.quote = input
+                .quote
+                .map(|quote| {
+                    Ok::<_, Error>(rtk_proto::Quote {
+                        excerpt_digest: rtk_sdk::excerpt_digest(&quote.excerpt).map_err(domain)?,
+                        excerpt: quote.excerpt,
+                    })
+                })
+                .transpose()?;
+            compose.retention = input.retention;
+            if !input.attachments.is_empty() {
+                let blobs = endpoint.sequencer().await?;
+                for attachment in input.attachments {
+                    let rtk_api::dto::AttachmentSource::Inline { data } = attachment.source else {
+                        return unavailable(
+                            operation,
+                            "attachment staging or stored-copy source is unavailable",
+                        );
+                    };
+                    let reader = std::io::Cursor::new(zeroize::Zeroizing::new(data));
+                    compose.attachments.push(
+                        endpoint
+                            .endpoint()
+                            .prepare_attachment(
+                                input.space,
+                                reader,
+                                attachment.name,
+                                attachment.media_type,
+                                64 * 1024 * 1024,
+                                blobs.as_ref(),
+                            )
+                            .await
+                            .map_err(domain)?,
+                    );
+                }
+            }
             compose.mentions = input.mentions;
             compose.refs = input
                 .refs

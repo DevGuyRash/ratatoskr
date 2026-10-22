@@ -131,11 +131,34 @@ impl SqliteStore {
         let connection = Connection::open(path)?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS kt_leaf (origin TEXT NOT NULL, position INTEGER NOT NULL, leaf BLOB NOT NULL, PRIMARY KEY(origin,position));
+            CREATE INDEX IF NOT EXISTS kt_leaf_value ON kt_leaf(origin,leaf,position);
             CREATE TABLE IF NOT EXISTS kt_witness_head (witness TEXT NOT NULL, origin TEXT NOT NULL, size INTEGER NOT NULL, root BLOB NOT NULL, PRIMARY KEY(witness,origin));
             CREATE TABLE IF NOT EXISTS kt_witness_checkpoint (witness TEXT NOT NULL, origin TEXT NOT NULL, note BLOB NOT NULL, PRIMARY KEY(witness,origin));")?;
         Ok(Self { connection })
     }
 }
+impl SqliteStore {
+    /// Snapshot a stopped legacy log into separately retained storage, including its WAL.
+    pub fn copy_to(&self, path: &std::path::Path) -> Result<(), KtError> {
+        let path = path.to_str().ok_or(KtError::Storage)?;
+        self.connection.execute("VACUUM INTO ?1", [path])?;
+        Ok(())
+    }
+
+    pub(crate) fn find_leaf(&self, origin: &str, leaf: &[u8]) -> Result<Option<u64>, KtError> {
+        let position: Option<i64> = self.connection.query_row(
+            "SELECT position FROM kt_leaf WHERE origin=?1 AND leaf=?2 ORDER BY position LIMIT 1",
+            params![origin, leaf], |row| row.get(0),
+        ).optional()?;
+        position
+            .map(|position| {
+                let index = position.checked_sub(1).ok_or(KtError::Storage)?;
+                u64::try_from(index).map_err(|_| KtError::Storage)
+            })
+            .transpose()
+    }
+}
+
 fn read_head(
     connection: &Connection,
     witness: &str,

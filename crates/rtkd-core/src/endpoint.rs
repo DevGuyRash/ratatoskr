@@ -56,6 +56,7 @@ pub struct EndpointRuntime {
     state_dir: PathBuf,
     root: rtk_crypto::VerifyingKey,
     broker: Arc<Mutex<Option<BrokerSession>>>,
+    monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
     keystore: Option<Arc<FileKeyStore>>,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
@@ -109,6 +110,7 @@ impl Drop for BrokerSession {
 impl EndpointRuntime {
     /// Open or create the endpoint in `state_dir`, then ensure a local agent identity exists.
     pub async fn open(state_dir: &Path) -> Result<Self> {
+        let monitoring = crate::monitoring::load(state_dir)?;
         std::fs::create_dir_all(state_dir)?;
         let key_dir = state_dir.join("endpoint");
         rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
@@ -164,7 +166,9 @@ impl EndpointRuntime {
         )
         .map_err(domain)?;
         let local_trust = TrustAnchors {
-            kt: local_kt_trust(),
+            kt: monitoring
+                .as_ref()
+                .map_or_else(local_kt_trust, |config| config.kt.clone()),
             org_roots: vec![OrgRoot::new(org, root.verifying_key())],
             broker: rtk_sdk::local_broker::key(&state_dir.join("broker")).map_err(domain)?,
             release_signers: vec![release.verifying_key()],
@@ -288,6 +292,12 @@ impl EndpointRuntime {
         )
         .await?;
         runtime.keystore = Some(keystore);
+        if let Some(config) = monitoring {
+            *runtime.monitor.lock().await = Some(crate::monitoring::Monitor::start(
+                runtime.endpoint.clone(),
+                config,
+            )?);
+        }
         Ok(runtime)
     }
 
@@ -315,12 +325,18 @@ impl EndpointRuntime {
                 remote: None,
             }))),
             keystore: None,
+            monitor: Default::default(),
             identity_authority: Default::default(),
         })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+    pub async fn stop_monitoring(&self) {
+        if let Some(monitor) = self.monitor.lock().await.take() {
+            monitor.shutdown().await;
+        }
     }
     pub(super) fn identity_keys(&self) -> Result<Arc<FileKeyStore>> {
         self.keystore.clone().ok_or_else(|| {

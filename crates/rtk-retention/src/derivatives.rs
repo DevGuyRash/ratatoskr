@@ -95,10 +95,24 @@ fn at_least_as_strict(candidate: &SourceClass, source: &SourceClass) -> Result<b
         return Ok(false);
     }
     if let Some(c) = source.retention.ceiling() {
-        let Some(cc) = candidate.retention.ceiling() else {
+        // A derivative can wait in an outbox before it is sequenced. Its relative ceiling
+        // alone would restart that wait; an inherited absolute time trigger also caps its
+        // lifetime, even when the sequencer timestamp is later than composition (§8.8).
+        let mut deadline = candidate
+            .retention
+            .ceiling()
+            .map(|ceiling| add(candidate.sequenced_at, ceiling))
+            .transpose()?;
+        for trigger in candidate.burn.triggers.triggers() {
+            if let Some(at) = trigger_deadline(*trigger, candidate.sequenced_at)? {
+                let at = at.max(a_floor);
+                deadline = Some(deadline.map_or(at, |old| old.min(at)));
+            }
+        }
+        let Some(deadline) = deadline else {
             return Ok(false);
         };
-        if add(candidate.sequenced_at, cc)? > add(source.sequenced_at, c)? {
+        if deadline > add(source.sequenced_at, c)? {
             return Ok(false);
         }
     }

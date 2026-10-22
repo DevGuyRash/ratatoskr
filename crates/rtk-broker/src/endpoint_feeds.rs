@@ -56,7 +56,7 @@ pub struct AuthorityFeeds {
 }
 impl Statement for AuthorityFeeds {
     fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.authority-feeds", KeyClass::Broker)
+        StatementClass::new("ratatoskr.sdk.authority-feeds/2", KeyClass::Broker)
     }
 }
 #[derive(Serialize, Deserialize)]

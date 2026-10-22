@@ -558,10 +558,13 @@ fn burn_feed_is_ordered_first_in_catchup_and_every_gate_checks_freshness() {
         feed.finish_sync(&signed_head, &f.broker_public, day(1)),
         Err(Error::Unverifiable(_))
     ));
-    assert!(matches!(
-        feed.apply(&entry, None, false),
-        Err(Error::Unverifiable(_))
-    ));
+    let mut legacy = feed.clone();
+    assert!(legacy.apply(&entry, None, false).unwrap().is_none());
+    assert!(!legacy.catch_up_ready());
+    legacy
+        .finish_sync(&signed_head, &f.broker_public, day(1))
+        .unwrap();
+    assert!(legacy.catch_up_ready());
     let effects = feed.apply(&entry, Some(&t), true).unwrap().unwrap();
     assert!(
         effects.remove_shared_ciphertext

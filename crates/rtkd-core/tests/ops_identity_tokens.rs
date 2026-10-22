@@ -991,12 +991,11 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
         .await
         .unwrap();
     let checkpoint = a
-        .identity_facts(alice.runtime.principal())
+        .monitoring_inputs()
         .await
         .unwrap()
-        .kt[0]
-        .checkpoint
-        .clone();
+        .2
+        .expect("authenticated admission head");
     a.apply_kt_checkpoint(checkpoint, vec![]).await.unwrap();
     let mut create = support_create();
     create.template = "template.team".parse().unwrap();

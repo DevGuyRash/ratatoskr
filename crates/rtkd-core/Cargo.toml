@@ -69,6 +69,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tokio-rustls.workspace = true
 toml = { workspace = true, features = ["display"] }
 rand_core.workspace = true
 zeroize.workspace = true
@@ -96,7 +97,6 @@ rtk-retention.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
-tokio-rustls.workspace = true
 rustls.workspace = true
 tokio-tungstenite.workspace = true
 http-body-util.workspace = true

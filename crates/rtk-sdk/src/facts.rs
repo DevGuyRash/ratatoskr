@@ -32,7 +32,7 @@ pub struct ChainEntry {
 }
 
 /// Installer-pinned key-transparency authority and independent witness policy (§7.6).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KtTrust {
     /// C2SP log origin.
     pub origin: String,
@@ -358,7 +358,7 @@ pub struct AuthorityFeeds {
 
 impl Statement for AuthorityFeeds {
     fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.authority-feeds", KeyClass::Broker)
+        StatementClass::new("ratatoskr.sdk.authority-feeds/2", KeyClass::Broker)
     }
 }
 
@@ -443,8 +443,13 @@ pub(crate) fn record(
         if entry.principal != credential.principal_id {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
-        let known: Option<rtk_kt::CheckpointNote> =
-            tx.get(kind::SINGLETON, crate::verification::KT_NOTE)?;
+        if let Some((left, right)) =
+            crate::verification::kt_conflict(tx, &trust.kt, &proof.checkpoint, now)?
+        {
+            tx.put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
+            return Err(rtk_kt::KtError::Contradicted.into());
+        }
+        let known = crate::verification::known_kt_head(tx)?;
         if known
             .as_ref()
             .is_none_or(|old| old.head().size <= proof.checkpoint.head().size)
@@ -642,16 +647,34 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     let mut marks = marks(ctx.tx)?;
+    let (mut revocation_private, mut burn_private): (bool, bool) = ctx
+        .tx
+        .get(kind::SINGLETON, b"private-authority-heads-v2")?
+        .unwrap_or_default();
+    // Version 2 blinds private journal digests. Rebind each hash namespace once, while
+    // retaining the existing position and timestamp checks for old endpoint stores (§8.5).
+    let check_head =
+        |old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp), private: bool| {
+            let old = old.map(|(mut head, at)| {
+                if !private {
+                    head.hash = new.0.hash;
+                }
+                (head, at)
+            });
+            advance(old, new)
+        };
     if let Some(head) = feeds.revocation_head {
-        advance(marks.revocation, head)?;
+        check_head(marks.revocation, head, revocation_private)?;
         marks.revocation = Some(head);
+        revocation_private = true;
     } else if !feeds.revoked_tokens.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     marks.revoked.extend(feeds.revoked_tokens);
     if let Some(head) = feeds.burn_head {
-        advance(marks.burn, head)?;
+        check_head(marks.burn, head, burn_private)?;
         marks.burn = Some(head);
+        burn_private = true;
     } else if !feeds.tombstones.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -683,6 +706,11 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
                 .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
         }
     }
+    ctx.tx.put(
+        kind::SINGLETON,
+        b"private-authority-heads-v2",
+        &(revocation_private, burn_private),
+    )?;
     Ok(())
 }
 
@@ -692,6 +720,11 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
 /// nothing and acts on no loosening. Every such action calls this first; the refusal is
 /// `policy-input-stale`.
 pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
+    // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
+    // Every effect/secret boundary using this common gate stops with the affected spaces.
+    if tx.exists(kind::SINGLETON, b"kt-contradiction")? {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
     let marks = marks(tx)?;
     let fresh = |at: Option<Timestamp>, bound: rtk_types::DurationMs| {
         at.is_some_and(|at| at <= now && now.saturating_since(at) <= bound)
@@ -713,7 +746,8 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
 /// Verify a broker-signed tombstone's authorization (§8.6) against the target's broker
 /// annotation and signed header: the held copy's when this endpoint holds it, otherwise the
 /// annotation the feed carried. The target's author, and holders of `burn` in the space, may
-/// burn it; the space's envelope bounds when. `Ok(None)`: the space is not held here.
+/// burn it; the space's envelope bounds when. `Ok(None)` supplies no deletion authority:
+/// the space is absent or the policy predates this endpoint's retained history.
 pub(crate) fn verify_tombstone_with(
     ctx: &Ctx<'_>,
     tombstone: &Signed<Tombstone>,
@@ -737,8 +771,68 @@ pub(crate) fn verify_tombstone_with(
         Some(held) => Some(held.sender),
         None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
     };
-    let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    let envelope = record.policy.envelope()?;
+    // Explicit/time authorizations do not carry a policy generation. Keep only a reference
+    // to the authenticated history used at first verification; later holds cannot invalidate
+    // an already committed burn (PRD §8.3, §8.6).
+    let proof_digest = rtk_proto::tagged_digest("ratatoskr.sdk.burn-policy-generation", tombstone)?;
+    let verified_generation: Option<rtk_types::Generation> =
+        ctx.tx.get("burn-policy-generation", &proof_digest)?;
+    let roster = if verified_generation.is_some() {
+        historical_burn_roster(ctx.tx, statement)?
+    } else {
+        let mut roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
+        if held.is_some()
+            && !roster.contains_key(&statement.signed_header.statement.sender_device)
+            && matches!(
+                statement.burn_authorization,
+                rtk_proto::BurnAuthorization::Ceiling { .. }
+                    | rtk_proto::BurnAuthorization::TimeBased { .. }
+            )
+        {
+            // The held header was authenticated before retirement. Automatic expiry needs
+            // its historical signature, not a currently active sender (PRD §8.5–§8.6).
+            roster.extend(historical_burn_roster(ctx.tx, statement)?);
+        }
+        roster
+    };
+    let generation = match statement.burn_authorization {
+        rtk_proto::BurnAuthorization::Ceiling { policy_generation } => policy_generation,
+        _ => verified_generation.unwrap_or(record.policy.generation),
+    };
+    let mut envelope = match statement.burn_authorization {
+        rtk_proto::BurnAuthorization::Ceiling { .. } => {
+            let policy_generation = generation;
+            if policy_generation == record.policy.generation
+                || policy_generation < statement.signed_header.statement.policy_generation
+            {
+                record.policy.envelope()?
+            } else if policy_generation > record.policy.generation {
+                return Err(rtk_retention::Error::Unverifiable(
+                    "future ceiling policy is unavailable",
+                )
+                .into());
+            } else {
+                let Some(envelope) =
+                    crate::space::retention_envelope(ctx.tx, space, policy_generation)?
+                else {
+                    // Upgrade/join prehistory cannot be reconstructed from the notice. Keep
+                    // it as metadata without deleting content or stalling native catch-up.
+                    return Ok(None);
+                };
+                envelope
+            }
+        }
+        _ if generation != record.policy.generation => {
+            crate::space::retention_envelope(ctx.tx, space, generation)?.ok_or(
+                rtk_retention::Error::Unverifiable("verified burn policy history is unavailable"),
+            )?
+        }
+        _ => record.policy.envelope()?,
+    };
+    envelope.retention = rtk_retention::policy::live_retention(
+        envelope.retention,
+        statement.signed_header.statement.retention_class,
+    )?;
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     burners.extend(
         record
@@ -748,6 +842,13 @@ pub(crate) fn verify_tombstone_with(
             .filter(|principal| record.policy.holds(**principal, "burn"))
             .copied(),
     );
+    if verified_generation.is_some()
+        && let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
+        && let Some(requester) = roster.get(&request.statement.requester)
+    {
+        // The exact proof was already authorized, before any later rights withdrawal.
+        burners.insert(requester.principal);
+    }
     let context = rtk_retention::integrity::BurnVerification {
         broker_key: &ctx.inner.trust.broker,
         devices: &roster,
@@ -763,13 +864,83 @@ pub(crate) fn verify_tombstone_with(
         state_messages: &[],
         authorized_space_close: None,
     };
-    Ok(Some(rtk_retention::integrity::verify_tombstone(
-        tombstone, &context,
-    )?))
+    let verified = rtk_retention::integrity::verify_tombstone(tombstone, &context)?;
+    ctx.tx.put(
+        "burn-policy-generation",
+        &proof_digest,
+        &envelope.generation,
+    )?;
+    Ok(Some(verified))
+}
+
+/// Resolve authenticated historical keys for an already verified proof or the held header
+/// of an automatic expiry (PRD §8.6). New explicit proofs still need active devices.
+fn historical_burn_roster(
+    tx: &Tx<'_>,
+    tombstone: &Tombstone,
+) -> Result<rtk_retention::integrity::DeviceRoster> {
+    let sender = tombstone.signed_header.statement.sender_device;
+    let request = match &tombstone.burn_authorization {
+        rtk_proto::BurnAuthorization::Explicit(request) => Some(request),
+        _ => None,
+    };
+    let mut needed = BTreeSet::from([sender]);
+    if let Some(request) = request {
+        needed.insert(request.statement.requester);
+    }
+    let mut roster = rtk_retention::integrity::DeviceRoster::new();
+    for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        for entry in &facts.chain {
+            let certificate = &entry.certificate.statement;
+            if !needed.contains(&certificate.device)
+                || (certificate.device == sender
+                    && tombstone
+                        .signed_header
+                        .verify(&certificate.device_key)
+                        .is_err())
+                || request.is_some_and(|request| {
+                    request.statement.requester == certificate.device
+                        && request.verify(&certificate.device_key).is_err()
+                })
+            {
+                continue;
+            }
+            roster.insert(
+                certificate.device,
+                rtk_retention::integrity::DeviceAuthority {
+                    principal: facts.principal(),
+                    key: certificate.device_key,
+                },
+            );
+        }
+    }
+    if roster.len() != needed.len() {
+        return Err(
+            rtk_retention::Error::Unverifiable("historical burn signer unavailable").into(),
+        );
+    }
+    Ok(roster)
+}
+
+/// Exact proof identity in the trusted endpoint store preserves a committed burn (PRD §8.6).
+pub(crate) fn has_verified_tombstone(tx: &Tx<'_>, tombstone: &Signed<Tombstone>) -> Result<bool> {
+    let statement = &tombstone.statement;
+    Ok(tx
+        .get::<Signed<Tombstone>>(
+            "burn-tombstone",
+            &seq_key(statement.signed_header.statement.space, statement.seq),
+        )?
+        .as_ref()
+        == Some(tombstone))
 }
 
 fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
     let statement = &tombstone.statement;
+    // A native authority refresh follows full ordered replay. Reuse the already verified
+    // proof, including for a target outside the audience or a compacted historical range.
+    if has_verified_tombstone(ctx.tx, tombstone)? {
+        return Ok(Some(statement.notice()?));
+    }
     let held = crate::receive::message(
         ctx.tx,
         statement.signed_header.statement.space,
@@ -823,8 +994,25 @@ pub(crate) fn apply_burn_feed(
         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
     for item in entries {
         let verified = match &item.tombstone {
-            Some(tombstone) => verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?,
-            None => None,
+            Some(tombstone)
+                if crate::receive::message(ctx.tx, space, tombstone.statement.seq)?.is_some() =>
+            {
+                if has_verified_tombstone(ctx.tx, tombstone)? {
+                    // A trusted proof already committed its erasure, but can stand only
+                    // for its own canonical burn notice (PRD §8.6).
+                    let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
+                    if item.entry.body() != rtk_codec::to_vec(&event)? {
+                        return Err(rtk_retention::Error::Contradicted(
+                            "burn notice/tombstone mismatch",
+                        )
+                        .into());
+                    }
+                    None
+                } else {
+                    verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?
+                }
+            }
+            _ => None,
         };
         if let Some(effects) = feed.apply(&item.entry, verified.as_ref(), true)? {
             let target = effects.target;
@@ -839,6 +1027,10 @@ pub(crate) fn apply_burn_feed(
                 ctx.tx
                     .put(kind::BURN, &seq_key(target.space, target.seq), &notice)?;
             }
+        } else if let rtk_proto::AuthorityEvent::Burn(notice) =
+            rtk_codec::from_slice(item.entry.body())?
+        {
+            record_burn_notice_only(ctx, &notice)?;
         }
     }
     feed.finish_sync(head, &ctx.inner.trust.broker, ctx.now)?;
@@ -848,6 +1040,7 @@ pub(crate) fn apply_burn_feed(
 /// After a restart every space's burn feed needs a newly verified head before it gates
 /// anything again (rtk-retention's resume rule).
 pub(crate) fn resume_burn_feeds(tx: &Tx<'_>) -> Result<()> {
+    tx.delete_prefix("checked-burn-inputs", &[])?;
     let feeds: Vec<(Vec<u8>, rtk_retention::feed::BurnFeed)> = tx.scan(kind::BURN_FEED, &[])?;
     for (key, feed) in feeds {
         tx.put(
@@ -862,4 +1055,15 @@ pub(crate) fn resume_burn_feeds(tx: &Tx<'_>) -> Result<()> {
 /// The global burn notice for a message, if the burn feed carried one.
 pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<BurnNotice>> {
     tx.get(kind::BURN, &seq_key(space, seq))
+}
+
+/// Keep an authenticated notice without using it as deletion authority (PRD §8.5–§8.6).
+/// An endpoint that never held the target still removes excerpts and records its tombstone view.
+pub(crate) fn record_burn_notice_only(ctx: &mut Ctx<'_>, notice: &BurnNotice) -> Result<()> {
+    let key = seq_key(notice.space, notice.seq);
+    if crate::receive::message(ctx.tx, notice.space, notice.seq)?.is_none() {
+        crate::receive::apply_burn_notice(ctx, notice)?;
+        ctx.tx.put(kind::BURN, &key, notice)?;
+    }
+    Ok(())
 }

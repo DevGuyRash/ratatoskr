@@ -8,7 +8,7 @@ use rtk_env::Clock;
 use rtk_policy::{BrokerConsentFilter, OperationRegistry};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, OrgId, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, SpaceId, Timestamp};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -64,7 +64,13 @@ pub(crate) struct Shared<P, J> {
     pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<BrokerConsentFilter>>>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
+    pub(crate) retention_deadlines: Mutex<HashMap<SpaceId, Timestamp>>,
+    pub(crate) retention_retry_delay: Mutex<HashMap<SpaceId, DurationMs>>,
+    pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
+    pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
+    pub(crate) mirror_directory: std::path::PathBuf,
+    pub(crate) audit: crate::audit::AuditStore,
     pub(crate) blobs: crate::blob::BlobStore,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
     pub(crate) pools: crate::pool::Pools,

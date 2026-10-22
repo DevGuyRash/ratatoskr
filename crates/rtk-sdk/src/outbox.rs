@@ -146,6 +146,8 @@ pub struct Compose {
     pub wake_targets: BTreeSet<PrincipalId>,
     /// Burn triggers; `None` takes the space default.
     pub burn: Option<HeaderBurnClass>,
+    /// Message-level tightening of the enclosing thread/space envelope (PRD §8.2).
+    pub retention: Option<rtk_types::RetentionClass>,
     /// The request lineage and authority, for typed requests and their results.
     pub request: Option<RequestHeader>,
     /// A claim or request-state transition, with its fencing generation.
@@ -173,6 +175,7 @@ impl Compose {
             wake: WakeLevel::None,
             wake_targets: BTreeSet::new(),
             burn: None,
+            retention: None,
             request: None,
             state_change: None,
             budget_claim: None,
@@ -414,7 +417,8 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 
 /// Queue a composed message. The body is sealed into the outbox's secret column; nothing is
 /// encrypted to the group until the entry is prepared.
-pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
+pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+    crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
     }
@@ -435,11 +439,21 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
         .unwrap_or_else(|| record.policy.default_burn.clone());
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
     crate::space_management::check_send(&record, &burn_class)?;
-    rtk_retention::policy::check_send(
-        &crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?,
-        &burn_class,
-        ctx.now,
-    )?;
+    let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
+    if let Some(retention) = compose.retention {
+        envelope.retention =
+            rtk_retention::policy::tighten_retention(envelope.retention, retention)?;
+    }
+    rtk_retention::policy::check_send(&envelope, &burn_class, ctx.now)?;
+    if let Payload::Request(request) = &compose.payload
+        && request.independently_reproducible_evidence
+    {
+        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check(
+            &envelope,
+            &burn_class,
+            ctx.now,
+        )?;
+    }
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {
@@ -462,6 +476,9 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
         }
     }
     let id = OutboxId(ctx.random());
+    if compose.retention.is_some() {
+        ctx.tx.put("outbox-retention", &id.0, &envelope.retention)?;
+    }
     let delegated_capability = crate::delegate::record(ctx, &compose, id)?;
     if matches!(compose.payload, Payload::Request(_)) {
         let capability = delegated_capability
@@ -941,8 +958,24 @@ fn prepare_entry(
         wake_targets: meta.wake_targets.clone(),
         budget_claim: meta.budget_claim.clone(),
         burn_class: meta.burn_class.clone(),
-        retention_class: crate::space_management::thread_envelope(ctx.tx, record, meta.thread)?
-            .retention,
+        retention_class: ctx
+            .tx
+            .get::<rtk_types::RetentionClass>("outbox-retention", &entry.id.0)?
+            .map_or_else(
+                || {
+                    Ok::<_, SdkError>(
+                        crate::space_management::thread_envelope(ctx.tx, record, meta.thread)?
+                            .retention,
+                    )
+                },
+                |retention| {
+                    Ok(rtk_retention::policy::tighten_retention(
+                        crate::space_management::thread_envelope(ctx.tx, record, meta.thread)?
+                            .retention,
+                        retention,
+                    )?)
+                },
+            )?,
         effect_class: meta.effect_class,
         idempotency_key: entry.id.key(),
         content_commitment: ContentCommitment([0; 32]),

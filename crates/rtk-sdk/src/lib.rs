@@ -45,6 +45,8 @@
 #![forbid(unsafe_code)]
 
 pub mod public_fetch;
+/// Canonical managed-quote digest from the retention implementation (PRD §6.7).
+pub use rtk_retention::derivatives::excerpt_digest;
 
 /// Public service contracts for the separately built gateway (PRD B2). These are the
 /// same implementations the SDK builds on; no daemon implementation is linked.
@@ -74,7 +76,9 @@ pub mod services {
     pub use rtk_webhooks::http_signatures;
 }
 
+mod acceptance;
 mod admission_key;
+pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
 mod approval;
 mod archive;
@@ -84,9 +88,11 @@ mod backup;
 mod budget;
 mod bundle;
 mod burn;
+mod burn_sync;
 mod ceremony;
 mod chain;
 mod client;
+mod compaction;
 mod conformance;
 mod consent;
 mod coordination;
@@ -102,6 +108,8 @@ mod error;
 mod evidence;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
+mod transparency;
+pub use transparency::{MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
 pub mod identity_ops;
@@ -209,7 +217,7 @@ pub use ops::{
     web_locator,
 };
 pub use outbound::OutboundEvent;
-pub use outbox::{Compose, OutboxId, OutboxStatus};
+pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};

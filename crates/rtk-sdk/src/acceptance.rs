@@ -1,0 +1,363 @@
+//! Signed acceptance records and burned evidence citations (PRD §6.5, §8.4, §8.7).
+use crate::endpoint::Ctx;
+use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
+use rtk_delivery::{
+    AcceptanceEvidence, AcceptanceStatement, CloseReason, LifecycleEvent, RequestLifecycle,
+    RequestState,
+};
+use rtk_proto::{ControlPayload, Payload, Signed};
+use rtk_types::{Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub(crate) const CONTROL: &str = "rtk-sdk.acceptance";
+const ACCEPTED: &str = "request-acceptance";
+
+pub(crate) fn check_creation(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    thread: rtk_types::ThreadId,
+    request_deadline: Timestamp,
+    independently_reproducible: bool,
+) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let envelope = crate::space_management::thread_envelope(ctx.tx, &record, thread)?;
+    let mut contract = rtk_retention::policy::AcceptanceContract::c1(request_deadline);
+    contract.independently_reproducible = independently_reproducible;
+    contract.check(&envelope, &record.policy.default_burn, ctx.now)?;
+    Ok(())
+}
+
+fn check_evidence(
+    ctx: &Ctx<'_>,
+    request: &crate::request::RequestRecord,
+    evidence: &[AcceptanceEvidence],
+    at: Timestamp,
+    creating: bool,
+) -> Result<()> {
+    if !ctx
+        .tx
+        .get::<bool>(
+            "request-evidence-contract",
+            &crate::request::key(request.space, request.request_id()),
+        )?
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    // Acceptance starts the actual dispute window. Use each citation's original sequencing
+    // time, so an old message's lifetime cannot restart when it is selected as evidence.
+    let contract = rtk_retention::policy::AcceptanceContract {
+        independently_reproducible: true,
+        request_deadline: at,
+        acceptance_deadline: rtk_types::DurationMs::ZERO,
+        dispute_window: rtk_types::defaults::DISPUTE_WINDOW,
+    };
+    for item in evidence {
+        let target = match item {
+            AcceptanceEvidence::Message(target) | AcceptanceEvidence::TestOutput(target) => *target,
+            // These attest externally held artifacts, rather than a managed message copy.
+            AcceptanceEvidence::ArtifactHash(_) | AcceptanceEvidence::Locator(_) => continue,
+        };
+        let held = crate::receive::message(ctx.tx, target.space, target.seq)?
+            .filter(|held| held.reference() == target)
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+        if creating && !held.has_content() {
+            return Err(Outcome::BurnConflictsAcceptanceContract.into());
+        }
+        let space = crate::space::load(ctx.tx, target.space)?;
+        let header = &held.header.statement;
+        if header
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&rtk_types::BurnTrigger::OnDisputeClose)
+            && (target.space != request.space
+                || (header.request_id != request.request_id()
+                    && header.parent_request != Some(request.request_id())))
+        {
+            return Err(Outcome::BurnConflictsAcceptanceContract.into());
+        }
+        let mut envelope = space.policy.envelope()?;
+        envelope.retention = rtk_retention::policy::live_retention(
+            envelope.retention,
+            held.header.statement.retention_class,
+        )?;
+        contract.check(
+            &envelope,
+            &held.header.statement.burn_class,
+            held.annotation.statement.delivered_at,
+        )?;
+        if let Some(tombstone) = ctx.tx.get::<Signed<rtk_proto::Tombstone>>(
+            "burn-tombstone",
+            &crate::store::seq_key(target.space, target.seq),
+        )? && tombstone.statement.time < contract.retain_until()?
+        {
+            return Err(Outcome::BurnConflictsAcceptanceContract.into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceCitation {
+    pub evidence: AcceptanceEvidence,
+    pub available: bool,
+    pub attestation: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptanceView {
+    pub statement: Signed<AcceptanceStatement>,
+    pub evidence: Vec<EvidenceCitation>,
+    pub dispute_closed: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LifecycleInputs {
+    submitted: Timestamp,
+    deadline: Timestamp,
+    closed: Option<Timestamp>,
+}
+impl LifecycleInputs {
+    fn build(&self, request: RequestId) -> Result<RequestLifecycle> {
+        let mut lifecycle =
+            RequestLifecycle::submit(request, Generation(1), self.submitted, self.deadline)?;
+        if let Some(at) = self.closed {
+            lifecycle.apply(
+                LifecycleEvent::OperationalClose {
+                    reason: CloseReason::Completed,
+                    at,
+                },
+                Ok(()),
+            )?;
+        }
+        Ok(lifecycle)
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Accepted {
+    signed: Signed<AcceptanceStatement>,
+    signer: rtk_crypto::VerifyingKey,
+    at: Timestamp,
+    lifecycle: LifecycleInputs,
+}
+fn lifecycle_inputs(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<LifecycleInputs> {
+    let held = crate::request::require(ctx.tx, space, request)?;
+    let closed = match held.result {
+        Some((_, result)) => Some(
+            crate::receive::message(ctx.tx, space, result.seq)?
+                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
+                .annotation
+                .statement
+                .delivered_at,
+        ),
+        None => None,
+    };
+    Ok(LifecycleInputs {
+        submitted: held.annotation.statement.delivered_at,
+        deadline: held.deadline,
+        closed,
+    })
+}
+
+pub(crate) fn receive(
+    ctx: &Ctx<'_>,
+    carrier: MessageRef,
+    sender: PrincipalId,
+    device: rtk_types::DeviceId,
+    bytes: &[u8],
+) -> Result<()> {
+    let signed: Signed<AcceptanceStatement> = rtk_codec::from_slice(bytes)?;
+    let carrier = crate::receive::message(ctx.tx, carrier.space, carrier.seq)?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    if signed.statement.authority != sender
+        || signed.statement.at > carrier.annotation.statement.delivered_at
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let request = signed.statement.request;
+    let space = carrier.header.statement.space;
+    let held = crate::request::require(ctx.tx, space, request)?;
+    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, device)?;
+    let policy = crate::space::load(ctx.tx, space)?;
+    let eligible = if sender == held.requester || policy.policy.holds(sender, "accept") {
+        BTreeSet::from([sender])
+    } else {
+        BTreeSet::new()
+    };
+    let inputs = lifecycle_inputs(ctx, space, request)?;
+    check_evidence(
+        ctx,
+        &held,
+        &signed.statement.evidence,
+        carrier.annotation.statement.delivered_at,
+        false,
+    )?;
+    let mut lifecycle = inputs.build(request)?;
+    lifecycle.accept(
+        signed.clone(),
+        &key,
+        sender,
+        &eligible,
+        carrier.annotation.statement.delivered_at,
+    )?;
+    let storage_key = crate::request::key(space, request);
+    if let Some(old) = ctx.tx.get::<Accepted>(ACCEPTED, &storage_key)? {
+        if old.signed != signed {
+            return Err(Outcome::CasConflict.into());
+        }
+    } else {
+        ctx.tx.put(
+            ACCEPTED,
+            &storage_key,
+            &Accepted {
+                signed,
+                signer: key,
+                at: carrier.annotation.statement.delivered_at,
+                lifecycle: inputs,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    pub async fn accept_result(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        evidence: Vec<AcceptanceEvidence>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let principal = ctx.principal()?;
+            let record = crate::space::load(ctx.tx, space)?;
+            let eligible =
+                if held.requester == principal || record.policy.holds(principal, "accept") {
+                    BTreeSet::from([principal])
+                } else {
+                    BTreeSet::new()
+                };
+            let mut lifecycle = lifecycle_inputs(ctx, space, request)?.build(request)?;
+            check_evidence(ctx, &held, &evidence, ctx.now, true)?;
+            let acceptance = Signed::sign(
+                AcceptanceStatement {
+                    request,
+                    generation: Generation(1),
+                    authority: principal,
+                    evidence,
+                    at: ctx.now,
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            lifecycle.accept(
+                acceptance.clone(),
+                &ctx.inner.keys.verifying_key(),
+                principal,
+                &eligible,
+                ctx.now,
+            )?;
+            crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    held.header.statement.thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: CONTROL.into(),
+                        body: rtk_codec::to_vec(&acceptance)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    pub async fn acceptance_evidence(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<AcceptanceView>> {
+        self.run(move |ctx| {
+            let Some(accepted) = ctx
+                .tx
+                .get::<Accepted>(ACCEPTED, &crate::request::key(space, request))?
+            else {
+                return Ok(None);
+            };
+            let signed = accepted.signed;
+            let mut lifecycle = accepted.lifecycle.build(request)?;
+            lifecycle.accept(
+                signed.clone(),
+                &accepted.signer,
+                signed.statement.authority,
+                &BTreeSet::from([signed.statement.authority]),
+                accepted.at,
+            )?;
+            let closed = lifecycle.tick(ctx.now)? == RequestState::DisputeClosed;
+            let mut evidence = Vec::new();
+            for item in &signed.statement.evidence {
+                let target = match item {
+                    AcceptanceEvidence::Message(reference)
+                    | AcceptanceEvidence::TestOutput(reference) => Some(*reference),
+                    _ => None,
+                };
+                let burned = match target {
+                    Some(target) => {
+                        crate::facts::burn_notice(ctx.tx, target.space, target.seq)?
+                            .is_some_and(|n| n.header_digest == target.header_digest)
+                            || crate::receive::message(ctx.tx, target.space, target.seq)?
+                                .is_some_and(|m| {
+                                    m.reference() == target
+                                        && m.status == crate::receive::MessageStatus::Burned
+                                })
+                    }
+                    None => false,
+                };
+                evidence.push(EvidenceCitation {
+                    evidence: item.clone(),
+                    available: match target {
+                        Some(target) => {
+                            !burned
+                                && crate::receive::message(ctx.tx, target.space, target.seq)?
+                                    .is_some_and(|m| m.reference() == target && m.has_content())
+                        }
+                        None => false,
+                    },
+                    attestation: burned.then(|| {
+                        rtk_retention::derivatives::burned_citation(
+                            signed.statement.authority.to_string(),
+                            signed.statement.at,
+                        )
+                    }),
+                });
+            }
+            Ok(Some(AcceptanceView {
+                statement: signed,
+                evidence,
+                dispute_closed: closed,
+            }))
+        })
+        .await
+    }
+
+    /// Evaluate the PRD acceptance contract before request creation, through the same pure
+    /// retention checker used by envelopes. The request lane supplies its evidence classes.
+    pub async fn check_acceptance_contract(
+        &self,
+        space: SpaceId,
+        thread: rtk_types::ThreadId,
+        request_deadline: Timestamp,
+        independently_reproducible: bool,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            check_creation(
+                ctx,
+                space,
+                thread,
+                request_deadline,
+                independently_reproducible,
+            )
+        })
+        .await
+    }
+}

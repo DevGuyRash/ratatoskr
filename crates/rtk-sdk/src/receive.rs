@@ -262,7 +262,16 @@ fn validate_steps(
         .map_err(|o| (4, o))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
-            check_request(ctx, record, &header, sender, payload, boundary).map_err(|o| (4, o))?;
+            check_request(
+                ctx,
+                record,
+                &header,
+                sender,
+                payload,
+                boundary,
+                opened.annotation().statement.delivered_at,
+            )
+            .map_err(|o| (4, o))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
@@ -429,6 +438,7 @@ fn check_request(
     sender: &DeviceCertificate,
     payload: &rtk_proto::RequestPayload,
     boundary: Boundary,
+    sequenced_at: rtk_types::Timestamp,
 ) -> std::result::Result<(), Outcome> {
     if payload.deadline <= ctx.now {
         return Err(Outcome::TimedOut);
@@ -464,7 +474,17 @@ fn check_request(
         &payload.op,
         &payload.args,
         boundary,
-    )
+    )?;
+    if payload.independently_reproducible_evidence {
+        // Admission uses the actual parent envelope and original sequencing time, before
+        // validation receipts or request records can attest the contract (PRD §8.4).
+        let envelope = crate::space_management::message_envelope(ctx.tx, record, header)
+            .map_err(|error| error.outcome())?;
+        rtk_retention::policy::AcceptanceContract::c1(payload.deadline)
+            .check(&envelope, &header.burn_class, sequenced_at)
+            .map_err(|error| error.outcome())?;
+    }
+    Ok(())
 }
 
 /// The authority of a typed request at one action boundary (§4.10 rule 144, §12.1): its
@@ -755,13 +775,23 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
         source: opened.annotation().statement.message_ref(),
         sequenced_at: opened.annotation().statement.delivered_at,
         burn: opened.header().statement.burn_class.clone(),
-        retention: opened.header().statement.retention_class,
+        retention: crate::space_management::message_envelope(
+            ctx.tx,
+            record,
+            &opened.header().statement,
+        )?
+        .retention,
     };
     let target_class = rtk_retention::derivatives::SourceClass {
         source: held.reference(),
         sequenced_at: held.annotation.statement.delivered_at,
         burn: held.header.statement.burn_class.clone(),
-        retention: held.header.statement.retention_class,
+        retention: crate::space_management::message_envelope(
+            ctx.tx,
+            record,
+            &held.header.statement,
+        )?
+        .retention,
     };
     let envelope = record.policy.envelope()?;
     Ok(matches!(

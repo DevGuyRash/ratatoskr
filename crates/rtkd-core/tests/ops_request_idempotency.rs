@@ -17,6 +17,7 @@ async fn request_retries_survive_restart_and_never_create_a_second_request() {
             .await,
     );
     let mut input = RequestSubmitRequest {
+        independently_reproducible_evidence: false,
         space,
         thread: threads.items[0].thread,
         request: RequestId::from_bytes([161; 16]),

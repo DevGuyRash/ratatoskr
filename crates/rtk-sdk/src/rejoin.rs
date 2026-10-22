@@ -343,6 +343,11 @@ impl Endpoint {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             for space in space::all(ctx.tx)? {
+                if space.state == crate::SpaceState::Active
+                    && ctx.tx.exists("burn-sync-error", space.space.as_bytes())?
+                {
+                    return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+                }
                 if !crate::evidence::complete(ctx, space.space, since)? {
                     return Err(SdkError::Outcome(Outcome::OutcomeUnknown {
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),

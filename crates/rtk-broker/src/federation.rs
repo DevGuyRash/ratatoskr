@@ -196,6 +196,8 @@ pub struct Origin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PeerMessage {
+    /// Witness-authenticated historical heads, retained on the peer outside sender backups.
+    JournalHeads(Box<crate::WitnessedHeads>),
     /// Every revocation in the sender's startup snapshot has preceded this marker.
     AuthoritySynced,
     /// Resume the sender journal after the last fully applied batch in each scope.
@@ -455,6 +457,27 @@ impl rtk_net::Dns for PeerDns {
 }
 
 impl Federation {
+    pub(crate) fn mirror_heads(&self, heads: &crate::WitnessedHeads) {
+        let links: Vec<_> = self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, link)| link.ready.outgoing.load(Ordering::Acquire))
+            .map(|(peer, link)| (*peer, link.clone()))
+            .collect();
+        for (peer, link) in links {
+            if self.require_trust(peer).is_ok()
+                && link
+                    .normal
+                    .try_send(PeerMessage::JournalHeads(Box::new(heads.clone())))
+                    .is_err()
+            {
+                // Informational snapshots use the ordinary best-effort lane (§19).
+                tracing::warn!(?peer, "journal head mirror lane unavailable");
+            }
+        }
+    }
     #[cfg(feature = "raft")]
     pub(crate) fn is_pinned(&self, peer: BrokerId) -> bool {
         self.peers.contains_key(&peer)
@@ -1737,6 +1760,35 @@ where
         PeerMessage::AuthoritySynced => return authority.send(ForeignEvent::Synced).await.is_ok(),
         PeerMessage::AuthorityReady => {
             ready.outgoing.store(true, Ordering::Release);
+            if let Some(publisher) = shared.publisher.clone() {
+                let retained =
+                    crate::space::run_compute(shared, move || publisher.retained_heads()).await;
+                match retained {
+                    Ok(Some(heads)) => {
+                        // The peer has acknowledged our authority replay. Its incoming
+                        // replay may still be finishing, so the bidirectional gate used
+                        // for member traffic need not be open yet.
+                        let link = federation
+                            .links
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&peer)
+                            .cloned();
+                        let Some(link) = link else { return false };
+                        if link
+                            .normal
+                            .try_send(PeerMessage::JournalHeads(Box::new(heads)))
+                            .is_err()
+                        {
+                            tracing::warn!(?peer, "retained journal head mirror lane unavailable");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(?peer, %error, "retained journal head mirror unavailable");
+                    }
+                }
+            }
         }
         #[cfg(feature = "raft")]
         PeerMessage::RaftAnswer { id, .. } => federation.answer(peer, id, message),
@@ -1762,6 +1814,39 @@ where
                 }
                 drop(permit);
             });
+        }
+        PeerMessage::JournalHeads(heads) => {
+            let Some(configured) = federation.peers.get(&peer) else {
+                return false;
+            };
+            let Some(pinned) = configured.kt.values().find(|p| p.log_key == heads.log_key) else {
+                return false;
+            };
+            if pinned.witnesses != heads.policy {
+                return false;
+            }
+            let snapshot = *heads;
+            let now = shared.now();
+            let path = shared.mirror_directory.join(format!(
+                "{}.rce",
+                data_encoding::HEXLOWER.encode(peer.as_bytes())
+            ));
+            // Await this bounded storage job; an arbitrary peer cannot create detached tasks.
+            let result = crate::space::run_compute(shared, move || {
+                let old = if path.exists() {
+                    Some(crate::wire::decode::<crate::WitnessedHeads>(
+                        &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
+                    )?)
+                } else {
+                    None
+                };
+                snapshot.check_extension(old.as_ref(), now)?;
+                crate::witnessing::persist(&path, &rtk_codec::to_vec(&snapshot)?)
+            })
+            .await;
+            if result.is_err() {
+                return false;
+            }
         }
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
         PeerMessage::Located { id, .. }

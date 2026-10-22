@@ -378,6 +378,15 @@ pub(crate) fn apply_sequenced(
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::acceptance::CONTROL if !history_only => {
+                crate::acceptance::receive(
+                    ctx,
+                    message,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::space_management::LEAVE_CONTROL if !own && !history_only => {
                 crate::space_management::apply_leave(ctx, record, sender, bytes)?;
             }
@@ -994,6 +1003,70 @@ fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
     Ok(Some(depth))
 }
 
+/// Prepare a managed quote through the same checks for every composition surface
+/// (PRD §6.7, §8.8). Absolute deadlines prevent an outbox wait from renewing its source.
+pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
+    let Some(quote) = &compose.quote else {
+        return Ok(());
+    };
+    let target = compose.reply_to.ok_or(Outcome::HeaderMismatch)?;
+    if target.space != compose.space {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let held = receive::message(ctx.tx, target.space, target.seq)?
+        .filter(|held| held.reference() == target && held.has_content())
+        .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+    if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
+        return Err(outcome.into());
+    }
+    let bytes = receive::message_body(ctx.tx, target.space, target.seq)?
+        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+    let body = SealedBody::from_plaintext(&bytes)?;
+    let member = match (&body.payload, &quote.excerpt) {
+        (Payload::Text(text), Excerpt::Text(excerpt)) => text.text.contains(excerpt),
+        (Payload::Secret(secret), Excerpt::SecretHandle(handle)) => secret.handle.id() == *handle,
+        _ => false,
+    };
+    if !member
+        || quote.excerpt_digest != rtk_retention::derivatives::excerpt_digest(&quote.excerpt)?
+    {
+        return Err(Outcome::QuoteNotInTarget.into());
+    }
+    crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
+    let policy = space::load(ctx.tx, compose.space)?;
+    let source_retention =
+        crate::space_management::message_envelope(ctx.tx, &policy, &held.header.statement)?
+            .retention;
+    let (triggers, retention) = rtk_retention::derivatives::inherit(
+        &[rtk_retention::derivatives::SourceClass {
+            source: target,
+            sequenced_at: held.annotation.statement.delivered_at,
+            burn: held.header.statement.burn_class,
+            retention: source_retention,
+        }],
+        ctx.now,
+    )?;
+    let mut triggers = triggers.triggers().to_vec();
+    if let Some(ceiling) = retention.ceiling() {
+        triggers.push(rtk_types::BurnTrigger::AtTime {
+            at: ctx.now.checked_add(ceiling).ok_or(Outcome::Malformed)?,
+        });
+    }
+    let inherited = rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(triggers),
+        hide_until_floor: false,
+    };
+    let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
+    compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
+    compose.retention = Some(rtk_retention::policy::tighten_retention(
+        compose.retention.unwrap_or(retention),
+        retention,
+    )?);
+    compose.reply_depth = u32::try_from(derived_depth(ctx.tx, target)?.unwrap_or(1))
+        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+    Ok(())
+}
+
 fn locator_aad(id: &LocatorKeyId) -> Vec<u8> {
     let mut aad = b"ratatoskr.locator".to_vec();
     aad.extend_from_slice(&id.0);
@@ -1087,18 +1160,13 @@ impl Endpoint {
                 let excerpt = match &body.payload {
                     // A secret envelope is never quoted: only its handle.
                     Payload::Secret(secret) => Excerpt::SecretHandle(secret.handle.id()),
-                    Payload::Text(t) if t.text.contains(&excerpt) => Excerpt::Text(excerpt),
-                    _ => return Err(SdkError::Outcome(Outcome::QuoteNotInTarget)),
+                    _ => Excerpt::Text(excerpt),
                 };
-                if body.derivative_policy.quote == rtk_proto::DerivativeValue::Deny {
-                    return Err(SdkError::Outcome(Outcome::QuoteDeniedByAuthor));
-                }
                 let excerpt_digest = rtk_retention::derivatives::excerpt_digest(&excerpt)?;
                 compose.quote = Some(Quote {
                     excerpt,
                     excerpt_digest,
                 });
-                compose.burn = Some(held.header.statement.burn_class.clone());
             }
             outbox::queue(ctx, compose).map(Ok)
         })
@@ -1457,7 +1525,7 @@ impl Endpoint {
         spec: RequestSpec,
         request_id: RequestId,
     ) -> Result<(OutboxId, RequestId)> {
-        self.run_changed(move |ctx| queue_request(ctx, spec, None, Some(request_id)))
+        self.run_changed(move |ctx| queue_request(ctx, spec, None, Some(request_id), false))
             .await
     }
 
@@ -1468,7 +1536,7 @@ impl Endpoint {
         spec: RequestSpec,
         budget: Option<rtk_proto::BudgetClaim>,
     ) -> Result<(OutboxId, RequestId)> {
-        self.run_changed(move |ctx| queue_request(ctx, spec, budget, None))
+        self.run_changed(move |ctx| queue_request(ctx, spec, budget, None, false))
             .await
     }
 
@@ -1511,9 +1579,30 @@ impl Endpoint {
         key: RequestId,
         intent: [u8; 32],
     ) -> Result<(OutboxId, RequestId)> {
+        self.request_with_contract_idempotent(spec, requested_id, key, intent, false)
+            .await
+    }
+
+    /// Persist the PRD §8.4 evidence contract inside the signed, sealed request, with the
+    /// same atomic admission and idempotency decision as an ordinary request.
+    pub async fn request_with_contract_idempotent(
+        &self,
+        spec: RequestSpec,
+        requested_id: Option<RequestId>,
+        key: RequestId,
+        intent: [u8; 32],
+        independently_reproducible_evidence: bool,
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
-                queue_request(ctx, spec, None, requested_id).map(|(id, _)| id)
+                queue_request(
+                    ctx,
+                    spec,
+                    None,
+                    requested_id,
+                    independently_reproducible_evidence,
+                )
+                .map(|(id, _)| id)
             })?;
             let entry = outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             Ok((id, entry.meta.request_id))
@@ -2987,11 +3076,19 @@ fn queue_request(
     spec: RequestSpec,
     budget: Option<rtk_proto::BudgetClaim>,
     requested_id: Option<RequestId>,
+    independently_reproducible_evidence: bool,
 ) -> Result<(OutboxId, RequestId)> {
     let descriptor = ctx.inner.registry.resolve(&spec.op);
     if spec.deadline <= ctx.now {
         return Err(SdkError::Outcome(Outcome::TimedOut));
     }
+    crate::acceptance::check_creation(
+        ctx,
+        spec.space,
+        spec.thread,
+        spec.deadline,
+        independently_reproducible_evidence,
+    )?;
     let request_id = requested_id
         .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
         .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
@@ -3020,6 +3117,7 @@ fn queue_request(
             op: spec.op.clone(),
             args: spec.args,
             deadline: spec.deadline,
+            independently_reproducible_evidence,
         }),
     );
     compose.budget_claim = budget;

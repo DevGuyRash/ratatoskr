@@ -248,6 +248,7 @@ async fn request_result_honors_the_supplied_fence_and_does_not_claim_acceptance(
     let submitted = completed(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: false,
                 space,
                 thread,
                 request,

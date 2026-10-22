@@ -649,16 +649,32 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        let policy = self
-            .run(move |ctx| crate::local_broker::initial_policy(&space::load(ctx.tx, space)?))
+        let (policy, retention) = self
+            .run(move |ctx| {
+                let record = space::load(ctx.tx, space)?;
+                Ok((
+                    crate::local_broker::initial_policy(&record)?,
+                    record.policy.envelope()?.retention,
+                ))
+            })
             .await?;
         let generation = policy.generation;
         let mut changes = self.changes();
         let budget = std::time::Duration::from_secs(15);
         tokio::time::timeout(budget, async {
-            let _: rtk_broker::wire::AuthorityAck = client
-                .request(&rtk_broker::wire::PolicyChange { space, policy }, budget)
+            let frame = client
+                .domain_request(
+                    rtk_proto::caps::SIGNATURE_BINDING
+                        .parse()
+                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+                    "retention.policy".into(),
+                    rtk_broker::retention_policy::Change {
+                        policy: rtk_broker::wire::PolicyChange { space, policy },
+                        retention,
+                    },
+                )
                 .await?;
+            let _: rtk_broker::wire::AuthorityAck = frame.open()?;
             // Wait for the policy notice to install the acknowledged broker fence before
             // allowing subsequent writes to use it.
             loop {
@@ -711,6 +727,19 @@ pub(crate) fn thread_envelope(
         envelope.retention =
             RetentionClass::new(floor, ceiling).ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
     }
+    Ok(envelope)
+}
+
+/// A sent object's stricter class stays anchored to its own sequencing timestamp. Later
+/// legal holds are resolved by the same retention rule used at the broker (§8.2–§8.3).
+pub(crate) fn message_envelope(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_retention::policy::Envelope> {
+    let mut envelope = thread_envelope(tx, record, header.thread)?;
+    envelope.retention =
+        rtk_retention::policy::live_retention(envelope.retention, header.retention_class)?;
     Ok(envelope)
 }
 

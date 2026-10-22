@@ -258,15 +258,88 @@ pub struct IntroductionPayload {
 /// `request{op, args, capability_ref, parent_request}` (§6.4): the operation and its arguments
 /// are sealed here; `capability_ref` and `parent_request` are in the header. Every request has a
 /// deadline.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestPayload {
     /// The registry operation (core or namespaced extension).
     pub op: String,
     /// The arguments, RCE-encoded per the operation's schema.
-    #[serde(with = "serde_bytes")]
     pub args: Vec<u8>,
     /// The deadline; when it passes the outcome is `timed-out (state unknown)`.
     pub deadline: Timestamp,
+    /// The acceptance contract requires evidence reproducible through dispute closure (§8.4).
+    /// Ordinary requests retain their original three-field wire representation.
+    pub independently_reproducible_evidence: bool,
+}
+
+impl Serialize for RequestPayload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = serializer.serialize_struct(
+            "RequestPayload",
+            3 + usize::from(self.independently_reproducible_evidence),
+        )?;
+        fields.serialize_field("op", &self.op)?;
+        fields.serialize_field("args", serde_bytes::Bytes::new(&self.args))?;
+        fields.serialize_field("deadline", &self.deadline)?;
+        if self.independently_reproducible_evidence {
+            fields.serialize_field("independently_reproducible_evidence", &true)?;
+        }
+        fields.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RequestVisitor;
+        impl<'de> serde::de::Visitor<'de> for RequestVisitor {
+            type Value = RequestPayload;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(
+                    "request with an optional independently reproducible evidence contract",
+                )
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut op = None;
+                let mut args = None;
+                let mut deadline = None;
+                let mut contract = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "op" if op.is_none() => op = Some(map.next_value()?),
+                        "args" if args.is_none() => {
+                            args = Some(map.next_value::<serde_bytes::ByteBuf>()?.into_vec());
+                        }
+                        "deadline" if deadline.is_none() => deadline = Some(map.next_value()?),
+                        "independently_reproducible_evidence" if contract.is_none() => {
+                            let required: bool = map.next_value()?;
+                            if !required {
+                                return Err(serde::de::Error::custom(
+                                    "empty evidence contract extension",
+                                ));
+                            }
+                            contract = Some(required);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::custom(
+                                "unknown or duplicate request field",
+                            ));
+                        }
+                    }
+                }
+                Ok(RequestPayload {
+                    op: op.ok_or_else(|| serde::de::Error::missing_field("op"))?,
+                    args: args.ok_or_else(|| serde::de::Error::missing_field("args"))?,
+                    deadline: deadline
+                        .ok_or_else(|| serde::de::Error::missing_field("deadline"))?,
+                    independently_reproducible_evidence: contract.unwrap_or(false),
+                })
+            }
+        }
+        deserializer.deserialize_map(RequestVisitor)
+    }
 }
 
 /// How a request ended, as its result reports it.

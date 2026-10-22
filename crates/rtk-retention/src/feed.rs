@@ -22,6 +22,22 @@ impl Statement for BurnFeedHead {
     }
 }
 
+/// Broker-signed member projection of an authority entry (PRD §8.5–§8.6).
+/// Anchors blind the private journal hashes under the broker's MAC key, so small delivery
+/// sets cannot be guessed from a body digest. The independent journal is never rewritten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurnFeedRecord {
+    pub head: JournalHead,
+    pub prev_hash: rtk_proto::EntryHash,
+    pub notice: Option<rtk_proto::BurnNotice>,
+    pub proof: Option<(Signed<rtk_proto::Tombstone>, rtk_proto::SignedAnnotation)>,
+}
+impl Statement for BurnFeedRecord {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.burn-feed-record/2", KeyClass::Broker)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GatedAction {
     Quote { reply: Seq },
@@ -87,6 +103,11 @@ impl BurnFeed {
     pub fn journal_head(&self) -> JournalHead {
         self.head
     }
+    /// Last confirmed coverage, retained as a rollback floor when a driver changes the
+    /// member projection's private hash namespace (PRD §8.5).
+    pub fn confirmed_head(&self) -> Option<&BurnFeedHead> {
+        self.confirmed.as_ref()
+    }
     /// Resume an atomic snapshot loaded from the endpoint's trusted store. The driver decodes
     /// it using storage limits: a complete history is not limited to one network frame.
     /// Catch-up still requires a newly verified complete signed head.
@@ -103,41 +124,125 @@ impl BurnFeed {
 
     /// Feed every authority entry, in order, including non-burn entries. Publication belongs
     /// after the independent journal's durable acknowledgment; this pure function does no I/O.
+    /// Proof-less legacy entries advance as notices without deletion effects (PRD §8.5–§8.6).
     pub fn apply(
         &mut self,
         entry: &JournalEntry,
         tombstone: Option<&VerifiedTombstone>,
         force_mls_update: bool,
     ) -> Result<Option<BurnEffects>, Error> {
+        self.apply_with_decoder(entry, tombstone, force_mls_update, |bytes| {
+            Ok(rtk_codec::from_slice_with_limits(
+                bytes,
+                crate::DECODE_LIMITS,
+            )?)
+        })
+    }
+
+    /// Infrastructure domains decode their journal envelope through its owning crate.
+    /// The decoder sees the exact chained body, and must validate its domain bindings.
+    pub fn apply_with_decoder(
+        &mut self,
+        entry: &JournalEntry,
+        tombstone: Option<&VerifiedTombstone>,
+        force_mls_update: bool,
+        decode: impl FnOnce(&[u8]) -> Result<AuthorityEvent, Error>,
+    ) -> Result<Option<BurnEffects>, Error> {
         let next = rtk_proto::verify_chain(&self.head, std::slice::from_ref(entry))
             .map_err(|_| Error::Contradicted("authority feed gap or fork"))?;
-        let event: AuthorityEvent =
-            rtk_codec::from_slice_with_limits(entry.body(), crate::DECODE_LIMITS)?;
+        let event = decode(entry.body())?;
         if event.scope() != self.head.scope {
             return Err(Error::Invalid("authority event belongs to another scope"));
         }
         let effects = if let AuthorityEvent::Burn(notice) = event {
-            let t = tombstone.ok_or(Error::Unverifiable("burn authorization missing"))?;
-            require(
-                notice.space == self.space && t.notice()? == notice,
-                "burn notice/tombstone mismatch",
-            )?;
-            let target = t.target()?;
+            let target = MessageRef {
+                space: notice.space,
+                seq: notice.seq,
+                header_digest: notice.header_digest,
+            };
             require(
                 !self.burned.contains_key(&target),
                 "duplicate global burn event",
             )?;
-            let effects = BurnEffects::for_tombstone(t, force_mls_update)?;
+            let effects = if let Some(t) = tombstone {
+                require(t.notice()? == notice, "burn notice/tombstone mismatch")?;
+                self.latest_burn =
+                    Some(self.latest_burn.map_or(t.record().statement.time, |old| {
+                        old.max(t.record().statement.time)
+                    }));
+                Some(BurnEffects::for_tombstone(t, force_mls_update)?)
+            } else {
+                None
+            };
             self.burned.insert(target, notice);
-            self.latest_burn = Some(self.latest_burn.map_or(t.record().statement.time, |old| {
-                old.max(t.record().statement.time)
-            }));
-            Some(effects)
+            effects
         } else {
             require(tombstone.is_none(), "tombstone without burn entry")?;
             None
         };
         self.head = next;
+        Ok(effects)
+    }
+
+    /// Apply an authenticated metadata projection. A legacy notice or a target never held
+    /// here may advance the cursor without an authorization token; it never deletes content.
+    pub fn apply_record(
+        &mut self,
+        signed: &Signed<BurnFeedRecord>,
+        key: &VerifyingKey,
+        tombstone: Option<&VerifiedTombstone>,
+        force_mls_update: bool,
+    ) -> Result<Option<BurnEffects>, Error> {
+        let record = signed.verify(key)?;
+        require(
+            record.head.scope == self.head.scope
+                && Some(record.head.position) == self.head.position.checked_add(1)
+                && record.prev_hash == self.head.hash
+                && record.head.generation >= self.head.generation,
+            "authority feed gap or fork",
+        )?;
+        let effects = match &record.notice {
+            Some(notice) => {
+                require(notice.space == self.space, "burn notice scope mismatch")?;
+                let target = MessageRef {
+                    space: notice.space,
+                    seq: notice.seq,
+                    header_digest: notice.header_digest,
+                };
+                require(
+                    !self.burned.contains_key(&target),
+                    "duplicate global burn event",
+                )?;
+                if let Some((proof, _)) = &record.proof {
+                    proof.verify(key)?;
+                    require(
+                        proof.statement.notice()? == *notice,
+                        "burn proof/notice mismatch",
+                    )?;
+                }
+                let effects = match tombstone {
+                    Some(t) => {
+                        require(t.notice()? == *notice, "burn notice/tombstone mismatch")?;
+                        self.latest_burn =
+                            Some(self.latest_burn.map_or(t.record().statement.time, |old| {
+                                old.max(t.record().statement.time)
+                            }));
+                        Some(BurnEffects::for_tombstone(t, force_mls_update)?)
+                    }
+                    None => None,
+                };
+                self.burned.insert(target, notice.clone());
+                effects
+            }
+            None => {
+                require(
+                    record.proof.is_none() && tombstone.is_none(),
+                    "proof without burn notice",
+                )?;
+                None
+            }
+        };
+        self.head = record.head;
         Ok(effects)
     }
 

@@ -129,6 +129,15 @@ pub(crate) fn record(
     };
     crate::outbound::record(tx, statement.space, statement.request_id, &payload.args)?;
     crate::request_lifecycle::submit(tx, &record)?;
+    if payload.independently_reproducible_evidence {
+        // Keep the established request-record schema readable across upgrades. The contract
+        // is authenticated by the sealed request, and persists independently of its content.
+        tx.put(
+            "request-evidence-contract",
+            &key(statement.space, statement.request_id),
+            &true,
+        )?;
+    }
     tx.put_with_secret(
         kind::REQUEST,
         &key(statement.space, statement.request_id),

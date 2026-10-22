@@ -17,6 +17,38 @@ pub enum Ceiling {
     Infinite,
 }
 
+/// Inner retention levels may raise the floor or shorten the ceiling (PRD §8.2–§8.3).
+pub fn tighten_retention(
+    outer: RetentionClass,
+    inner: RetentionClass,
+) -> Result<RetentionClass, Error> {
+    let ceiling = match (outer.ceiling(), inner.ceiling()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    RetentionClass::new(outer.floor().max(inner.floor()), ceiling)
+        .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
+}
+
+/// Resolve a sent object's signed class under the current envelope. A subsequent legal hold
+/// raises an old ceiling when necessary; deleted objects are never passed to this function.
+pub fn live_retention(
+    current: RetentionClass,
+    sent: RetentionClass,
+) -> Result<RetentionClass, Error> {
+    let floor = current.floor().max(sent.floor());
+    let ceiling = match (current.ceiling(), sent.ceiling()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let ceiling = if current.floor() > sent.floor() {
+        ceiling.map(|c| c.max(floor))
+    } else {
+        ceiling
+    };
+    RetentionClass::new(floor, ceiling).ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub retention: RetentionClass,

@@ -24,9 +24,15 @@ mod identity_authority;
 #[cfg(feature = "lan")]
 pub mod lan;
 #[cfg(unix)]
+pub mod monitoring;
+#[cfg(unix)]
 pub mod ops;
 pub mod platform;
 pub mod process;
+#[cfg(unix)]
+pub mod release;
+#[cfg(unix)]
+pub mod roles;
 pub mod sandbox;
 #[cfg(unix)]
 pub mod secret_confirmation;

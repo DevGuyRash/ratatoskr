@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod apns;
+pub mod counting;
 pub mod fcm;
 pub mod peers;
 
@@ -424,6 +425,7 @@ pub struct Start {
     pub listen: Option<SocketAddr>,
     /// The journals' last witnessed heads to check at start.
     pub witnessed: Option<rtk_broker::WitnessedHeads>,
+    pub witnessing: Option<rtk_broker::witnessing::JournalWitnessing>,
     /// The operator statement's inclusion in the release transparency log.
     pub inclusion: Option<rtk_broker::OperatorInclusion>,
 }
@@ -445,6 +447,7 @@ impl Default for Start {
             services: Vec::new(),
             listen: None,
             witnessed: None,
+            witnessing: None,
             inclusion: None,
         }
     }
@@ -464,6 +467,15 @@ pub struct Env {
 
 /// A broker running in this process, its store types erased.
 pub trait Running: Send + Sync {
+    fn checkpoint_journals(
+        &self,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<rtk_broker::WitnessedHeads, rtk_broker::BrokerError>>
+                + Send
+                + '_,
+        >,
+    >;
     fn authority(&self) -> rtk_broker::Authority;
     fn delivery_outcome(
         &self,
@@ -494,6 +506,18 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    fn checkpoint_journals(
+        &self,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<rtk_broker::WitnessedHeads, rtk_broker::BrokerError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(Broker::checkpoint_journals(self))
+    }
+
     fn authority(&self) -> rtk_broker::Authority {
         Broker::authority(self)
     }
@@ -723,7 +747,7 @@ impl Env {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run<P, J>(
+    pub(crate) async fn run<P, J>(
         &self,
         primary: P,
         authority: J,
@@ -785,6 +809,9 @@ impl Env {
         }
         if let Some(witnessed) = options.witnessed {
             broker = broker.witnessed_heads(witnessed);
+        }
+        if let Some(configuration) = options.witnessing {
+            broker = broker.journal_witnessing(configuration);
         }
         if let Some(inclusion) = options.inclusion {
             broker = broker.operator_inclusion(inclusion);

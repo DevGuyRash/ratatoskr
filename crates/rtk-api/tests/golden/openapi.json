@@ -11742,6 +11742,11 @@
           "idempotency_key": {
             "$ref": "#/components/schemas/RequestId"
           },
+          "independently_reproducible_evidence": {
+            "default": false,
+            "description": "Require evidence to remain independently reproducible through dispute closure (§8.4).",
+            "type": "boolean"
+          },
           "operation": {
             "type": "string"
           },
@@ -37232,7 +37237,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.submit/2"
+                          "const": "cli.json.request.submit/3"
                         }
                       }
                     }
@@ -37257,7 +37262,7 @@
         },
         "summary": "Submit a typed domain request with a required deadline.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.submit/2",
+        "x-rtk-json-capability": "cli.json.request.submit/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",

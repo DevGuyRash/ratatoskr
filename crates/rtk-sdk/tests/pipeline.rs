@@ -45,7 +45,20 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
 
     let space = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "bounded pipeline evidence".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1))),
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+            },
+        )
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
@@ -94,6 +107,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     let header_template = header.clone();
     let body = SealedBody::new(
         Payload::Request(RequestPayload {
+            independently_reproducible_evidence: false,
             op: "send".into(),
             args: Vec::new(),
             deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
@@ -149,6 +163,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     };
     let mut body = SealedBody::new(
         Payload::Request(RequestPayload {
+            independently_reproducible_evidence: false,
             op: common::CHARGE_E2.into(),
             args: Vec::new(),
             deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
@@ -267,6 +282,179 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         if variant == 1 {
             intermediate = reference;
         }
+    }
+    // PRD §8.4: neither a generic SDK send nor a signed hostile request can promise
+    // independently reproducible evidence under this one-hour space ceiling. In particular,
+    // claiming an infinite message class cannot escape the enclosing space policy.
+    let deadline = pki.now().saturating_add(DurationMs::from_mins(1));
+    let args = rtk_codec::to_vec(&std::collections::BTreeMap::from([(
+        "text",
+        "retained evidence",
+    )]))
+    .unwrap();
+    let own_capability = alice
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(5))
+        .await
+        .unwrap();
+    let send_class = common::operations().resolve("send").op_class;
+    let mut compose = Compose::new(
+        space,
+        info.main_thread,
+        Payload::Request(RequestPayload {
+            op: "send".into(),
+            args: args.clone(),
+            deadline,
+            independently_reproducible_evidence: true,
+        }),
+    );
+    compose.request = Some(rtk_sdk::RequestHeader {
+        request_id: RequestId::from_bytes([47; 16]),
+        parent: None,
+        op_class: send_class,
+        effect_class: Some(rtk_types::EffectClass::E1),
+        capability: Some(own_capability),
+        effect_key: None,
+    });
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&alice.endpoint.send(compose).await.unwrap_err()),
+        Outcome::BurnConflictsAcceptanceContract
+    );
+    let capability = alice
+        .endpoint
+        .issue_grant(
+            space,
+            raw.principal,
+            raw.signer.verifying_key().unwrap(),
+            BTreeSet::from([rtk_policy::Right::new("send").unwrap()]),
+            pki.now().saturating_add(DurationMs::from_mins(5)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    for (salt, retention) in [
+        (45, RetentionClass::default()),
+        (
+            46,
+            RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(1))).unwrap(),
+        ),
+    ] {
+        let request = RequestId::from_bytes([salt; 16]);
+        let header = PublicHeader {
+            kind: Kind::Request,
+            op_class: send_class,
+            request_id: request,
+            ancestry_digest: AncestryDigest::root(&space, &request),
+            effect_class: Some(rtk_types::EffectClass::E1),
+            capability_ref: Some(capability.clone()),
+            retention_class: retention,
+            idempotency_key: IdempotencyKey([salt; 16]),
+            ..header_template.clone()
+        };
+        let body = SealedBody::new(
+            Payload::Request(RequestPayload {
+                op: "send".into(),
+                args: args.clone(),
+                deadline,
+                independently_reproducible_evidence: true,
+            }),
+            raw.franking(),
+        );
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reference = accepted.annotation.statement.message_ref();
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.refusal(reference).await.unwrap().is_some()
+            })
+            .await;
+            assert_eq!(
+                member
+                    .endpoint
+                    .refusal(reference)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .outcome,
+                Outcome::BurnConflictsAcceptanceContract
+            );
+            assert!(
+                member
+                    .endpoint
+                    .request_snapshot(space, request)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                member
+                    .endpoint
+                    .inbox_entry(reference)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    // The public sender API refuses fabricated quotes. A hostile member can still seal one
+    // directly; the recipient must independently check it before issuing validation receipts.
+    let source_id = alice
+        .endpoint
+        .send_text(space, info.main_thread, "actual source words".into())
+        .await
+        .unwrap();
+    a.wait_accepted(source_id, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(source_id).await.unwrap();
+    let quote_request = RequestId::from_bytes([44; 16]);
+    let quote_header = PublicHeader {
+        request_id: quote_request,
+        ancestry_digest: AncestryDigest::root(&space, &quote_request),
+        idempotency_key: IdempotencyKey([44; 16]),
+        ..header_template.clone()
+    };
+    let mut quote_body = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: "forged quote".into(),
+            supersedes: None,
+        }),
+        raw.franking(),
+    );
+    quote_body.reply_to = Some(source);
+    let excerpt = rtk_proto::Excerpt::Text("fabricated source words".into());
+    quote_body.quote = Some(rtk_proto::Quote {
+        excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    });
+    let send = raw.seal(&pki, space, quote_header, &quote_body);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let quote_ref = accepted.annotation.statement.message_ref();
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.refusal(quote_ref).await.unwrap().is_some()
+        })
+        .await;
+        assert_eq!(
+            member
+                .endpoint
+                .refusal(quote_ref)
+                .await
+                .unwrap()
+                .unwrap()
+                .outcome,
+            Outcome::QuoteNotInTarget
+        );
+        assert!(
+            member
+                .endpoint
+                .inbox_entry(quote_ref)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     // A malicious member bypasses the sender's projection checks. The receiver must
     // bound even a validly signed manifest before writing its per-source indexes.

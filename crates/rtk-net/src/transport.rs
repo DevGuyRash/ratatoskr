@@ -151,6 +151,50 @@ pub struct Network {
     source_address: Option<IpAddr>,
 }
 impl Network {
+    /// Assemble installer/operator-pinned HTTPS readers (PRD §7.6, §7.8, §19).
+    /// Private addresses remain exact origin/IP grants, never a global network exception.
+    pub fn https(
+        endpoints: &[String],
+        ca: &[Vec<u8>],
+        internal: &[(String, Vec<IpAddr>)],
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> Result<Self> {
+        if ca.len() > 8
+            || internal.len() > 128
+            || internal.iter().any(|(_, addresses)| addresses.len() > 16)
+        {
+            return Err(Error::new(ErrorKind::InvalidRequest));
+        }
+        let mut policy = NetworkPolicy::default();
+        for endpoint in endpoints {
+            let destination = Destination::parse(endpoint)?;
+            if destination.protocol() != Protocol::Https {
+                return Err(Error::new(ErrorKind::OriginDenied));
+            }
+            policy
+                .allowed_ports
+                .insert((Protocol::Https, destination.port()));
+        }
+        for (origin, addresses) in internal {
+            policy
+                .internal_destinations
+                .push(crate::InternalDestination {
+                    origin: Origin::parse(origin)?,
+                    addresses: addresses.iter().copied().collect(),
+                });
+        }
+        let roots = if ca.is_empty() {
+            crate::tls::TrustRoots::Public
+        } else {
+            crate::tls::TrustRoots::Private(ca.iter().cloned().map(Into::into).collect())
+        };
+        Ok(Self::new(
+            policy,
+            Arc::new(crate::SystemDns::new()?),
+            ClientTls::new(roots, None, None, clock)?,
+        ))
+    }
+
     pub fn new(policy: NetworkPolicy, dns: Arc<dyn Dns>, tls: ClientTls) -> Self {
         Self {
             policy,
