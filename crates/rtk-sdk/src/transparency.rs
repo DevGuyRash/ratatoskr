@@ -469,8 +469,6 @@ impl Endpoint {
             ));
             marks.kt_witnesses = fresh.counted() as u64;
             crate::facts::put_marks(ctx.tx, &marks)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"observed-kt-checkpoint", &checkpoint)?;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             Ok(Ok(status))
         })
