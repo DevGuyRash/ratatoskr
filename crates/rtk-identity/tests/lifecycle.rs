@@ -750,6 +750,29 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
         "policy-denied"
     );
     assert_eq!(renewed, binding);
+    // So it is where the journal holds it at 300, however late it is verified.
+    assert_eq!(
+        renewed
+            .renew_passkey(
+                attestation.clone(),
+                &f.controllers,
+                &[],
+                &authorization,
+                &verifier,
+                at(950),
+                Some(JournalPoint {
+                    at: at(300),
+                    position: 2,
+                }),
+                at(950),
+                DurationMs::from_hours(1),
+            )
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
+    );
+    assert_eq!(renewed, binding);
     renewed
         .renew_passkey(
             attestation.clone(),

@@ -620,4 +620,38 @@ fn one_key_puts_a_binding_in_force_only_after_the_objection_window() {
         renew(&at_once, &[&working, &offline], 200, 200),
         Err(IdentityError::PolicyDenied)
     );
+    // Nor does one whose validity starts after where the journal holds it, at hour 120 for a
+    // renewal of hour 100, although it has started by hour 150, when it is verified.
+    let mut started_late = at_once.clone();
+    assert_eq!(
+        started_late.renew(
+            at(120 * HOUR),
+            at(300 * HOUR),
+            IdentityAttestation::sign_ed25519(
+                principal(),
+                key.clone(),
+                at(120 * HOUR),
+                at(300 * HOUR),
+                &working,
+                &external,
+                None,
+            )
+            .unwrap(),
+            &set,
+            &[],
+            &authorize(key.clone(), 120 * HOUR, 300 * HOUR, &[&working, &offline]),
+            None,
+            at(150 * HOUR),
+            Some(JournalPoint {
+                at: at(100 * HOUR),
+                position: 7,
+            }),
+            at(150 * HOUR),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        ),
+        Err(IdentityError::PolicyDenied)
+    );
+    assert_eq!(started_late, at_once);
 }
