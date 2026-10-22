@@ -17,6 +17,8 @@
 - **Features:** default features disabled; span-locations reports source lines in gate findings. Tooling only.
 The SDK's optional `gateway` feature exposes the existing API, IPC, links, custodian and HTTP-signature implementations to the separately built gateway, together with the contracts already used by the SDK. It adds no external dependency or version. Keeping these service dependencies optional preserves the SDK's default dependency surface; the gateway does not link the daemon.
 
+The SDK's optional `calls` feature links `rtk-calls` so the endpoint can keep sequenced call state and derive per-epoch SFrame keys from the MLS exporter inside its own transaction (§6.14, B4). It adds no external dependency or version beyond those `rtk-calls` already declares (`str0m`, `sframe`, `opus-pure`). The default SDK build, the gateway and `rtkd --no-default-features` do not link it.
+
 ### `bech32`
 
 - **Version · license:** 0.9 · MIT.

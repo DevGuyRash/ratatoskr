@@ -3196,6 +3196,14 @@ pub(crate) fn commit_accepted(
     let actual_group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.policy))?;
     crate::space_management::commit_applied(ctx, &mut record, me.device, &actual_group)?;
     store(ctx.tx, &record)?;
+    #[cfg(feature = "calls")]
+    if record.state != SpaceState::Removed {
+        let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+        let current: BTreeSet<DeviceId> = snapshot.members.iter().map(|m| m.device).collect();
+        let adds: Vec<DeviceId> = current.difference(&before).copied().collect();
+        let removes: Vec<DeviceId> = before.difference(&current).copied().collect();
+        crate::calls::commit_applied(ctx.tx, space, snapshot.epoch, &adds, &removes)?;
+    }
     if matches!(&**purpose, CommitPurpose::Add { .. }) {
         // The newcomer gets the space's current locator key, so locators made from now on
         // resolve for it too (§6.12).
@@ -3353,6 +3361,18 @@ pub(crate) fn record_commit(
         &mut record,
         summary.committer.device,
         &summary.policy,
+    )?;
+    #[cfg(feature = "calls")]
+    crate::calls::commit_applied(
+        ctx.tx,
+        space,
+        summary.to_epoch,
+        &summary
+            .adds
+            .iter()
+            .map(|a| a.certificate.device)
+            .collect::<Vec<_>>(),
+        &summary.removes.iter().map(|r| r.device).collect::<Vec<_>>(),
     )?;
     store(ctx.tx, &record)
 }

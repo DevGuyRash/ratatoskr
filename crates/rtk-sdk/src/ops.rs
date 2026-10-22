@@ -423,6 +423,12 @@ pub(crate) fn apply_sequenced(
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            #[cfg(feature = "calls")]
+            crate::calls::CONTROL if !history_only => {
+                if let Err(error) = crate::calls::receive(ctx, annotation, header, sender, bytes) {
+                    return denial_or_retry(error);
+                }
+            }
             crate::acceptance::CONTROL if !history_only => {
                 if let Err(error) = crate::acceptance::receive(
                     ctx,
@@ -1925,6 +1931,12 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            #[cfg(feature = "calls")]
+            if let crate::TypedDecision::CallRecording(decision) =
+                crate::ceremony::decision(&pending)?
+            {
+                return crate::calls::confirm_recording(ctx, pending, confirmation, decision);
+            }
             if let crate::TypedDecision::EgressExpansion {
                 space,
                 sequence,

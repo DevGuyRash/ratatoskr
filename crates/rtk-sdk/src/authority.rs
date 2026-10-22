@@ -242,11 +242,12 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, record: &mut SpaceRecord, body: &[u8]) ->
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     record.policy.generation = signed.statement.generation;
-    record
-        .policy
-        .authority
-        .insert(signed.statement.principal, signed);
-    crate::space::store(ctx.tx, record)
+    let principal = signed.statement.principal;
+    record.policy.authority.insert(principal, signed);
+    crate::space::store(ctx.tx, record)?;
+    #[cfg(feature = "calls")]
+    crate::calls::rights_changed(ctx, record, principal)?;
+    Ok(())
 }
 impl Endpoint {
     /// Read the effective authority inputs for a member. The projection is derived from the

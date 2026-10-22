@@ -228,6 +228,10 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
             ids.insert(def.capability_id());
         }
     }
+    #[cfg(feature = "calls")]
+    if let Some(def) = rtk_types::capabilities::lookup("call.sframe") {
+        ids.insert(def.capability_id());
+    }
     #[cfg(feature = "gateway")]
     if let Some(def) = rtk_types::capabilities::lookup("link.l3") {
         ids.insert(def.capability_id());

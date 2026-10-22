@@ -297,6 +297,9 @@ impl Call {
     pub fn owner(&self) -> DeviceId {
         self.owner
     }
+    pub fn roster(&self) -> &BTreeSet<DeviceId> {
+        &self.roster
+    }
     pub fn cap(&self) -> usize {
         self.cap
     }

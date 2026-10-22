@@ -6609,6 +6609,7 @@ dependencies = [
  "rcgen",
  "rtk-api",
  "rtk-broker",
+ "rtk-calls",
  "rtk-codec",
  "rtk-crypto",
  "rtk-custodian",

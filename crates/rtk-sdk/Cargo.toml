@@ -10,6 +10,7 @@ publish.workspace = true
 
 [features]
 default = ["openpgp"]
+calls = ["dep:rtk-calls"]
 acme = ["rtk-net/acme"]
 ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]
@@ -25,6 +26,7 @@ rtk-custodian = { workspace = true, optional = true }
 rtk-secrets = { workspace = true, optional = true }
 rtk-webhooks = { workspace = true, optional = true }
 rtk-types.workspace = true
+rtk-calls = { workspace = true, optional = true }
 rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
