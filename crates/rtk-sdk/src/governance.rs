@@ -928,6 +928,15 @@ pub(crate) fn apply_narrowing(
         .tx
         .get::<rtk_proto::Signed<ConsentManifest>>(NARROWING_PROJECTION, &key)?
     {
+        let facts = crate::facts::load(ctx.tx, sender)?
+            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+        if !facts.chain.iter().any(|entry| {
+            prior
+                .verify(&entry.certificate.statement.device_key)
+                .is_ok()
+        }) {
+            return Err(crate::store::corrupt("derivative narrowing"));
+        }
         if prior == projection {
             return Ok(());
         }
@@ -946,10 +955,22 @@ impl Endpoint {
     ) -> Result<Option<rtk_proto::Signed<ConsentManifest>>> {
         self.run(move |ctx| {
             crate::space::load(ctx.tx, space)?;
-            ctx.tx.get(
+            let projection: Option<rtk_proto::Signed<ConsentManifest>> = ctx.tx.get(
                 NARROWING_PROJECTION,
                 &rtk_codec::to_vec(&(space, principal))?,
-            )
+            )?;
+            if let Some(projection) = &projection {
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+                if !facts.chain.iter().any(|entry| {
+                    projection
+                        .verify(&entry.certificate.statement.device_key)
+                        .is_ok()
+                }) {
+                    return Err(crate::store::corrupt("derivative narrowing"));
+                }
+            }
+            Ok(projection)
         })
         .await
     }
@@ -964,6 +985,15 @@ pub(crate) fn derivative_narrowing_gate(
         NARROWING_PROJECTION,
         &rtk_codec::to_vec(&(record.space, author))?,
     )? {
+        let facts = crate::facts::load(ctx.tx, author)?
+            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+        if !facts.chain.iter().any(|entry| {
+            projection
+                .verify(&entry.certificate.statement.device_key)
+                .is_ok()
+        }) {
+            return Err(crate::store::corrupt("derivative narrowing"));
+        }
         let world = crate::consent::world(ctx, record, ctx.principal()?, Some(thread))?;
         // With no matching restriction this projection adds nothing to the derivative decision.
         let decision = rtk_policy::evaluate_private_consent(

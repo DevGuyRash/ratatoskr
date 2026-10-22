@@ -47,10 +47,12 @@ impl Endpoint {
                 return Err(Outcome::PolicyInputStale.into());
             }
             let key = crate::request::key(r.space, r.request);
-            if let Some(old) = ctx.tx.get::<Signed<BudgetReservation>>(RESERVED, &key)?
-                && old != reservation
-            {
-                return Err(Outcome::CasConflict.into());
+            if let Some(old) = ctx.tx.get::<Signed<BudgetReservation>>(RESERVED, &key)? {
+                old.verify(&ctx.inner.trust.broker)
+                    .map_err(|_| crate::store::corrupt("budget reservation"))?;
+                if old != reservation {
+                    return Err(Outcome::CasConflict.into());
+                }
             }
             ctx.tx.put(RESERVED, &key, &reservation)?;
             crate::receive::retry_waiting(ctx)
@@ -80,7 +82,9 @@ pub(crate) fn check(
             &crate::request::key(record.space, header.request_id),
         )?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let r = proof.verify(&ctx.inner.trust.broker)?;
+    let r = proof
+        .verify(&ctx.inner.trust.broker)
+        .map_err(|_| crate::store::corrupt("budget reservation"))?;
     if r.commitment != header.content_commitment
         || r.space != record.space
         || r.request != header.request_id

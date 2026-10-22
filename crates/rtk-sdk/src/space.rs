@@ -1497,6 +1497,7 @@ pub(crate) fn plan_space(
             crate::posture::floor(
                 ctx.tx,
                 ctx.now,
+                &ctx.inner.trust,
                 &policy.policy,
                 me,
                 ctx.inner.device,
@@ -1895,6 +1896,7 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
         crate::posture::floor(
             ctx.tx,
             ctx.now,
+            &ctx.inner.trust,
             &statement.policy.policy,
             statement.inviter,
             statement.inviter_device,
@@ -2300,6 +2302,7 @@ pub(crate) fn check_admission(
         crate::posture::floor(
             tx,
             now,
+            trust,
             &record.policy.policy,
             committer.principal,
             committer.device,

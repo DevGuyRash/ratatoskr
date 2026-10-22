@@ -126,6 +126,7 @@ impl Endpoint {
                         if info.devices.contains(&entry.certificate.statement.device) {
                             declaration = crate::posture::current(
                                 ctx.tx,
+                                &ctx.inner.trust,
                                 entry.certificate.statement.device,
                                 ctx.now,
                             )?
@@ -285,8 +286,9 @@ impl Endpoint {
                 .lock()
                 .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
             let rights = record.policy.rights_of(me);
-            let member = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?
-                .map(|posture| posture.declaration);
+            let member =
+                crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+                    .map(|posture| posture.declaration);
             if rules
                 .member
                 .as_ref()

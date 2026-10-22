@@ -539,12 +539,26 @@ impl BrokerClient {
                         if let Some(notice) = ctx.tx.get::<rtk_broker::wire::NoticeDeliver>(
                             "native-burn-notice",
                             &crate::store::seq_key(target.space, target.seq),
-                        )? && let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
-                            && burn.space == target.space
-                            && burn.seq == target.seq
-                            && (ack.deduplicated || burn.authorization_ref == authorization)
-                        {
-                            return Ok(Some(notice.annotation));
+                        )? {
+                            notice
+                                .annotation
+                                .verify(&ctx.inner.trust.broker)
+                                .map_err(|_| crate::store::corrupt("burn notice"))?;
+                            if notice
+                                .notice
+                                .digest()
+                                .map_err(|_| crate::store::corrupt("burn notice"))?
+                                != notice.annotation.statement.header_digest
+                            {
+                                return Err(crate::store::corrupt("burn notice"));
+                            }
+                            if let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
+                                && burn.space == target.space
+                                && burn.seq == target.seq
+                                && (ack.deduplicated || burn.authorization_ref == authorization)
+                            {
+                                return Ok(Some(notice.annotation));
+                            }
                         }
                         Ok(None)
                     })
@@ -580,6 +594,11 @@ impl BrokerClient {
                 let principal = identity.credential.statement.principal_id;
                 let previous: Option<Signed<Card>> =
                     ctx.tx.get(kind::SINGLETON, b"principal-card")?;
+                if let Some(previous) = &previous {
+                    previous
+                        .verify(&ctx.inner.keys.verifying_key())
+                        .map_err(|_| crate::store::corrupt("principal card"))?;
+                }
                 if let Some(previous) = &previous
                     && previous.statement.name == display_name
                 {

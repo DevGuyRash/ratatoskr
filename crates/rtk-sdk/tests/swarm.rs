@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
@@ -279,6 +281,37 @@ where
     })
     .await;
     assert!(bob.endpoint.refusal(reference).await.unwrap().is_none());
+    let key = [space.as_bytes().as_slice(), request.as_bytes()].concat();
+    let damaged = damage::DamagedBody::record_changed(
+        &bob,
+        "budget-reservation",
+        key.clone(),
+        damage::alter_signature::<BudgetReservation>,
+    );
+    let error = bob
+        .endpoint
+        .request_diagnostic_policy(space, request)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damaged.lift();
+    bob.endpoint
+        .request_diagnostic_policy(space, request)
+        .await
+        .unwrap();
+    let damaged = damage::DamagedBody::record_changed(
+        &bob,
+        "budget-reservation",
+        key,
+        damage::alter_signature::<BudgetReservation>,
+    );
+    let error = bob
+        .endpoint
+        .authorize_tool(reference, "summary".into(), args.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damaged.lift();
     bob.endpoint
         .authorize_tool(reference, "summary".into(), args)
         .await

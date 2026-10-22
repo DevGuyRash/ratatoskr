@@ -134,7 +134,7 @@ pub(crate) fn apply(
     let old: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
     if let Some(old) = &old {
         old.verify(
-            &crate::evidence::historical_key(ctx, old.statement.issuer)
+            &crate::receive::verdict(crate::evidence::historical_key(ctx, old.statement.issuer))?
                 .map_err(|_| crate::store::corrupt("admission key signer"))?,
         )
         .map_err(|_| crate::store::corrupt("admission key"))?;
@@ -188,7 +188,7 @@ fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     value
         .verify(
-            &crate::evidence::historical_key(ctx, value.statement.issuer)
+            &crate::receive::verdict(crate::evidence::historical_key(ctx, value.statement.issuer))?
                 .map_err(|_| crate::store::corrupt("admission key signer"))?,
         )
         .map_err(|_| crate::store::corrupt("admission key"))?;
@@ -255,8 +255,11 @@ impl Endpoint {
             let old: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
             if let Some(old) = &old {
                 old.verify(
-                    &crate::evidence::historical_key(ctx, old.statement.issuer)
-                        .map_err(|_| crate::store::corrupt("admission key signer"))?,
+                    &crate::receive::verdict(crate::evidence::historical_key(
+                        ctx,
+                        old.statement.issuer,
+                    ))?
+                    .map_err(|_| crate::store::corrupt("admission key signer"))?,
                 )
                 .map_err(|_| crate::store::corrupt("admission key"))?;
             }
@@ -281,7 +284,7 @@ impl Endpoint {
                     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
                 receiver
                     .verify(
-                        &crate::evidence::historical_key(ctx, *device)
+                        &crate::receive::verdict(crate::evidence::historical_key(ctx, *device))?
                             .map_err(|_| crate::store::corrupt("admission receiver signer"))?,
                     )
                     .map_err(|_| crate::store::corrupt("admission receiver"))?;

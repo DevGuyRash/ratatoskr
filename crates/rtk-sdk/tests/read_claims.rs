@@ -1,5 +1,7 @@
 //! §8.4: two devices share one durable principal-wide attempt, on both broker backends.
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT, direct_space, eventually, introduce, join};
 use rtk_proto::{HeaderBurnClass, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{BrokerClient, Compose};
@@ -73,7 +75,36 @@ where
         _ => panic!("exactly one principal-wide grant"),
     };
     assert!(loser.apply_read_claim(grant.clone()).await.is_err());
+    let owner = if winner.device() == bob.device {
+        &bob
+    } else {
+        &phone
+    };
+    let damage = damage::DamagedBody::record_changed(
+        owner,
+        "read-intent",
+        damage::DamagedBody::message_key(message),
+        damage::alter_signature::<rtk_proto::Receipt>,
+    );
+    let error = winner.apply_read_claim(grant.clone()).await.unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damage.lift();
     winner.apply_read_claim(grant.clone()).await.unwrap();
+    let damage = damage::DamagedBody::record_changed(
+        owner,
+        "read-grant",
+        damage::DamagedBody::message_key(message),
+        |bytes| {
+            let mut grant: rtk_sdk::ReadClaimGrant = rtk_codec::from_slice(bytes).unwrap();
+            let mut receipt = rtk_codec::to_vec(&grant.receipt).unwrap();
+            damage::alter_signature::<rtk_proto::Receipt>(&mut receipt);
+            grant.receipt = rtk_codec::from_slice(&receipt).unwrap();
+            *bytes = rtk_codec::to_vec(&grant).unwrap();
+        },
+    );
+    let error = winner.dispatch(message).await.unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damage.lift();
     winner.dispatch(message).await.unwrap();
     assert!(
         winner.apply_read_claim(grant).await.is_err(),

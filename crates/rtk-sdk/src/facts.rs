@@ -554,10 +554,24 @@ pub(crate) fn committer_admission(
     package: KeyPackageRef,
     generation: u64,
 ) -> Result<Option<Signed<CommitterAdmission>>> {
-    tx.get(
+    let admission: Option<Signed<CommitterAdmission>> = tx.get(
         kind::ADMISSION,
         &admission_key(space, candidate, committer, package, generation),
-    )
+    )?;
+    if let Some(admission) = &admission {
+        let facts = load(tx, admission.statement.committer_principal)?
+            .ok_or_else(|| crate::store::corrupt("committer admission signer"))?;
+        let key = facts
+            .entry(committer)
+            .ok_or_else(|| crate::store::corrupt("committer admission device"))?
+            .certificate
+            .statement
+            .device_key;
+        admission
+            .verify(&key)
+            .map_err(|_| crate::store::corrupt("committer admission"))?;
+    }
+    Ok(admission)
 }
 
 /// A head may advance or stay; a lower position is a rollback and the same position with

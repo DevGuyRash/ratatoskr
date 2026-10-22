@@ -191,10 +191,20 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
                 return Ok(Err(outcome));
             }
-            Ok(Ok(ctx
+            let manifest: Signed<ProjectionManifest> = ctx
                 .tx
                 .get(MANIFEST, &seq_key(message.space, message.seq))?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?))
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            manifest
+                .verify(
+                    &crate::receive::verdict(crate::evidence::historical_key(
+                        ctx,
+                        manifest.statement.projector,
+                    ))?
+                    .map_err(|_| crate::store::corrupt("projection manifest signer"))?,
+                )
+                .map_err(|_| crate::store::corrupt("projection manifest"))?;
+            Ok(Ok(manifest))
         })
         .await?
         .map_err(SdkError::Outcome)

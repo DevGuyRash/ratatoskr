@@ -126,6 +126,7 @@ impl Endpoint {
                 held.header.statement.sender_device,
                 held.header.statement.idempotency_key,
             )
+            .map(|signed| signed.map(|signed| signed.statement))
         })
         .await
     }
@@ -574,18 +575,18 @@ pub(crate) fn recorded_attribution(
     space: SpaceId,
     device: rtk_types::DeviceId,
     message: IdempotencyKey,
-) -> Result<Option<DelegateAttribution>> {
+) -> Result<Option<Signed<DelegateAttribution>>> {
     let key = attribution_key(space, device, message)?;
     let signed: Option<Signed<DelegateAttribution>> = ctx.tx.get(ATTRIBUTION, &key)?;
     if let Some(signed) = &signed {
         signed
             .verify(
-                &crate::evidence::historical_key(ctx, device)
+                &crate::receive::verdict(crate::evidence::historical_key(ctx, device))?
                     .map_err(|_| crate::store::corrupt("delegate attribution signer"))?,
             )
             .map_err(|_| crate::store::corrupt("delegate attribution"))?;
     }
-    Ok(signed.map(|s| s.statement))
+    Ok(signed)
 }
 pub(crate) fn receive(
     ctx: &Ctx<'_>,
@@ -602,7 +603,7 @@ pub(crate) fn receive(
         ctx.tx, ctx.now, sender, a.device,
     )?)?;
     let key = attribution_key(space, a.device, a.message)?;
-    if recorded_attribution(ctx, space, a.device, a.message)?.is_some_and(|old| old != *a) {
+    if recorded_attribution(ctx, space, a.device, a.message)?.is_some_and(|old| old != signed) {
         return Err(Outcome::PolicyDenied.into());
     }
     ctx.tx.put(ATTRIBUTION, &key, &signed)
@@ -707,6 +708,7 @@ pub(crate) fn recheck_queued(
     else {
         return Ok(());
     };
+    let a = a.statement;
     if ctx
         .tx
         .get::<bool>(REVOKED, a.principal.as_bytes())?

@@ -332,12 +332,22 @@ impl crate::Endpoint {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
-            Ok(ctx
-                .tx
+            ctx.tx
                 .scan_after::<GatewayDisclosure>(READS, space.as_bytes(), None, limit)?
                 .into_iter()
-                .map(|(_, v)| v)
-                .collect())
+                .map(|(_, v)| {
+                    v.intent
+                        .verify(
+                            &crate::receive::verdict(crate::evidence::historical_key(
+                                ctx,
+                                v.intent.statement.actor,
+                            ))?
+                            .map_err(|_| crate::store::corrupt("gateway disclosure signer"))?,
+                        )
+                        .map_err(|_| crate::store::corrupt("gateway disclosure"))?;
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .await
     }

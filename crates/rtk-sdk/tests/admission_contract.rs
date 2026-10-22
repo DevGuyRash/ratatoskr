@@ -1,5 +1,7 @@
 //! Device claims are authenticated context, never grants of admission authority (§4.3).
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 
 use common::{Member, WAIT, introduce, join};
 use rtk_crypto::{KeyClass, KeyStore, StatementClass};
@@ -180,6 +182,37 @@ async fn admission_claims_for_other_packages_and_generations_cannot_replace_the_
             .await
             .unwrap();
     }
+    let database = rusqlite::Connection::open(&bob.db).unwrap();
+    let mut rows = database
+        .prepare("SELECT key,value FROM sdk_records WHERE kind='admission'")
+        .unwrap();
+    let admission_key = rows
+        .query_map([], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .find_map(|(key, value)| {
+            let signed: Signed<CommitterAdmission> = rtk_codec::from_slice(&value).unwrap();
+            (signed.statement.candidate_principal == carol.principal
+                && signed.statement.key_package_ref == package
+                && signed.statement.policy_generation == generation)
+                .then_some(key)
+        })
+        .unwrap();
+    let damaged = damage::DamagedBody::record_changed(
+        &bob,
+        "admission",
+        admission_key,
+        damage::alter_signature::<CommitterAdmission>,
+    );
+    let error = bob
+        .endpoint
+        .process_delivery(commit.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damaged.lift();
     let reports = bob.endpoint.process_delivery(commit).await.unwrap();
     assert!(reports.iter().all(|r| r.denial.is_none()));
     let after = bob.endpoint.space_info(space).await.unwrap();

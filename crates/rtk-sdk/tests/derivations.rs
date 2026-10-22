@@ -423,6 +423,19 @@ where
     .await;
     let content = carol.endpoint.derived_content(copy).await.unwrap();
     assert_eq!(content.manifest.statement.selection, plan);
+    let damage = DamagedBody::record_changed(
+        &carol,
+        "projection-manifest",
+        DamagedBody::message_key(copy),
+        damage::alter_signature::<rtk_sdk::ProjectionManifest>,
+    );
+    let error = carol.endpoint.projection_manifest(copy).await.unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    assert_eq!(
+        carol.endpoint.projection_manifest(copy).await.unwrap(),
+        content.manifest
+    );
     assert_eq!(content.manifest.statement.attachments.len(), 64);
     assert_eq!(content.payloads.len(), 2);
     content

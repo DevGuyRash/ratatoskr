@@ -336,7 +336,7 @@ pub(crate) fn check_secret_constraints(
 ) -> Result<()> {
     let limits = constraints(ctx, record)?;
     if let Some(minimum) = limits.minimum_enforcement {
-        let posture = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?
+        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
             .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
         if posture.declaration.enforcement < minimum
             || posture.declaration.custodian == rtk_types::CustodianClass::Sc3

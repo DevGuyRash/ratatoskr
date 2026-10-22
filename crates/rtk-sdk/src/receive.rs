@@ -347,7 +347,8 @@ fn validate_steps(
         sender.device,
         header.idempotency_key,
     )
-    .map_err(at_step(4))?;
+    .map_err(at_step(4))?
+    .map(|signed| signed.statement);
     crate::delegate::check_received(
         ctx,
         record,
@@ -588,7 +589,8 @@ pub(crate) fn authority(
         record.space,
         sender.device,
         header.idempotency_key,
-    )?;
+    )?
+    .map(|signed| signed.statement);
     operation_authority(
         ctx,
         record,
@@ -627,6 +629,7 @@ pub(crate) fn operation_authority(
         crate::posture::floor(
             ctx.tx,
             ctx.now,
+            &ctx.inner.trust,
             &record.policy.policy,
             sender.principal,
             sender.device,
@@ -685,7 +688,7 @@ pub(crate) fn operation_authority(
         .authority
         .get(&sender.principal)
         .map_or(&defaults, |s| &s.statement.rules);
-    let declared = crate::posture::current(ctx.tx, sender.device, ctx.now)?
+    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
         .filter(|p| p.principal == sender.principal)
         .map(|p| p.declaration);
     if rules

@@ -678,7 +678,7 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
-    let posture = crate::posture::current(ctx.tx, device, ctx.now)?
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
         .filter(|p| p.principal == principal)
         .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
     if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {

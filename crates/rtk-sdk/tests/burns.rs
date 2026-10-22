@@ -5,6 +5,8 @@
 //! boundary that shows or acts on content.
 
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 
 #[tokio::test]
 async fn legacy_stored_thread_titles_survive_restart() {
@@ -304,6 +306,19 @@ where
         feeds.tombstones.push(tombstone);
         let feeds = rtk_proto::Signed::sign(feeds, &pki.broker).unwrap();
         bob.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+        let damage = damage::DamagedBody::record_changed(
+            &bob,
+            "burn-tombstone",
+            damage::DamagedBody::message_key(source),
+            damage::alter_signature::<rtk_proto::Tombstone>,
+        );
+        let error = bob.endpoint.message_tombstones(source).await.unwrap_err();
+        assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+        damage.lift();
+        assert_eq!(
+            bob.endpoint.message_tombstones(source).await.unwrap().len(),
+            1
+        );
         assert!(
             !bob.snapshot()
                 .windows(canary.len())

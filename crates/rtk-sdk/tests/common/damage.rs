@@ -7,6 +7,16 @@ use crate::common::Member;
 use rtk_types::MessageRef;
 use std::time::Duration;
 
+/// Change only the signature, keeping a decodable record and the honest statement intact.
+pub fn alter_signature<T: rtk_proto::Statement + serde::de::DeserializeOwned>(bytes: &mut Vec<u8>) {
+    let mut signed: rtk_proto::Signed<T> = rtk_codec::from_slice(bytes).unwrap();
+    let mut signature = signed.signature.to_bytes();
+    signature[0] ^= 1;
+    signed.signature = rtk_crypto::Signature::from_bytes(&signature);
+    *bytes = rtk_codec::to_vec(&signed).unwrap();
+    let _: rtk_proto::Signed<T> = rtk_codec::from_slice(bytes).unwrap();
+}
+
 /// The plaintext a member keeps, altered in his database until the handle puts it back: the sealed
 /// body of a message in the history or in the outbox, as a medium that returns it wrong.
 pub struct DamagedBody {
