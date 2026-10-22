@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 struct ApplyFailure {
     scope: Scope,
-    observed: tokio::sync::oneshot::Sender<()>,
+    outcome: Outcome,
+    remaining: usize,
+    observed: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -15,6 +17,7 @@ pub struct Counting<S> {
     inner: S,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
+    apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
 }
 
 impl<S> Counting<S> {
@@ -23,6 +26,7 @@ impl<S> Counting<S> {
             inner,
             reads: Arc::default(),
             apply_failure: Arc::default(),
+            apply_calls: Arc::default(),
         }
     }
 
@@ -31,10 +35,31 @@ impl<S> Counting<S> {
     }
 
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
+        self.fail_applies(scope, Outcome::JournalUnavailable, 1)
+    }
+
+    pub fn apply_calls(&self, scope: Scope) -> usize {
+        self.apply_calls
+            .lock()
+            .unwrap()
+            .get(&scope)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn fail_applies(
+        &self,
+        scope: Scope,
+        outcome: Outcome,
+        remaining: usize,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        assert!(remaining > 0);
         let (sent, observed) = tokio::sync::oneshot::channel();
         *self.apply_failure.lock().unwrap() = Some(ApplyFailure {
             scope,
-            observed: sent,
+            outcome,
+            remaining,
+            observed: Some(sent),
         });
         observed
     }
@@ -129,17 +154,25 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         lease: Option<SequencerLease>,
     ) -> StoreResult<Self::ApplyTxn> {
+        *self.apply_calls.lock().unwrap().entry(scope).or_default() += 1;
         let failed = {
             let mut failure = self.apply_failure.lock().unwrap();
-            if failure.as_ref().is_some_and(|target| target.scope == scope) {
-                failure.take()
+            if let Some(target) = failure.as_mut().filter(|target| target.scope == scope) {
+                let result = (target.outcome.clone(), target.observed.take());
+                target.remaining -= 1;
+                if target.remaining == 0 {
+                    *failure = None;
+                }
+                Some(result)
             } else {
                 None
             }
         };
-        if let Some(failed) = failed {
-            let _ = failed.observed.send(());
-            return Err(StoreError::Refused(Outcome::JournalUnavailable));
+        if let Some((outcome, observed)) = failed {
+            if let Some(observed) = observed {
+                let _ = observed.send(());
+            }
+            return Err(StoreError::Refused(outcome));
         }
         self.inner.begin_apply(kind, scope, lease).await
     }

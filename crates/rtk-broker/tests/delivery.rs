@@ -2525,6 +2525,87 @@ async fn recovery_with_an_overdue_retention_deadline_does_not_advance_authority(
 }
 
 #[tokio::test]
+async fn a_fenced_dormant_retention_load_is_left_to_the_successor() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"fenced deadline", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(600)),
+        }]);
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"fenced deadline"))
+            .await,
+    )
+    .unwrap();
+    owner.close().await;
+    let scope = rtk_proto::Scope::Space(space);
+    let before = env.journal_head(Db::Authority, scope).await;
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        for _ in 0..302 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while broker.running.tasks() > baseline {
+            assert!(std::time::Instant::now() < wall_deadline);
+            tokio::task::yield_now().await;
+        }
+        let calls = primary.apply_calls(scope);
+        let failed = primary.fail_applies(scope, Outcome::Fenced, 1);
+        clock.advance(DurationMs::from_secs(298));
+        tokio::time::advance(std::time::Duration::from_millis(298_001)).await;
+        failed.await.unwrap();
+        for _ in 0..10 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_millis(1001)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+        assert_eq!(
+            primary.apply_calls(scope),
+            calls + 1,
+            "a fenced maintenance load cannot contend for the successor's scope (PRD §18.3)"
+        );
+    })
+    .await;
+    assert_eq!(env.journal_head(Db::Authority, scope).await, before);
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=0",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap())
+            ],
+        )
+        .await,
+        1
+    );
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn retention_ticks_do_not_extend_an_unwatched_actors_idle_deadline() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let broker = env.start(Start::default()).await;
