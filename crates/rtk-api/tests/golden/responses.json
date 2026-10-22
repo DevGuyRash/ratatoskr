@@ -7685,7 +7685,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.notify.add/2"
+    "schema": "cli.json.notify.add/3"
   },
   "notify.list": {
     "operation": "notify.list",
@@ -7876,7 +7876,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/13"
+    "schema": "cli.json.preflight/14"
   },
   "progress.send": {
     "operation": "progress.send",

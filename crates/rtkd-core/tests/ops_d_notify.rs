@@ -26,6 +26,7 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         choice: DigestChoice::EveryMessage,
         cadence: DigestCadence::Immediate,
         credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
+        target: "owner@example.test".into(),
     };
     let refused = api.call::<ops::NotifyAdd>(&input).await;
     assert!(
@@ -223,6 +224,7 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
         choice: DigestChoice::EveryMessage,
         cadence: DigestCadence::Immediate,
         credential: None,
+        target: "owner@example.test".into(),
     };
     let add = api.call::<ops::NotifyAdd>(&input).await;
     assert!(matches!(

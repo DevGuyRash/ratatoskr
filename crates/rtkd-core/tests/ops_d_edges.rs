@@ -449,6 +449,7 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
                 choice: DigestChoice::EveryMessage,
                 cadence: DigestCadence::Immediate,
                 credential: None,
+                target: "owner@example.test".into(),
             })
             .await,
         Outcome::PolicyDenied,

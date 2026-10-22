@@ -664,7 +664,7 @@ catalogue! {
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 5, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    Preflight: "preflight", 13, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Preflight: "preflight", 14, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 2, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 2, RoleRequest => RoleView, Read, false, "Read a role and version.";
@@ -721,7 +721,7 @@ catalogue! {
     BridgeList: "bridge.list", 2, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients.";
     BridgeLink: "bridge.link", 2, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
     BridgeConfirm: "bridge.confirm", 3, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
-    NotifyAdd: "notify.add", 2, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
+    NotifyAdd: "notify.add", 3, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
     NotifyRemove: "notify.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a notification registration journal-first.";
     NotifyList: "notify.list", 2, PageRequest => Page<NotifyView>, Read, false, "List the caller's notification registrations.";
     GatewayStart: "gateway.start", 3, GatewayRequest => GatewayView, Registration, false, "Start the gateway with an explicit operator and infrastructure declaration.";

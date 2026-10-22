@@ -348,6 +348,11 @@ pub struct NotifyAddRequest {
     pub cadence: DigestCadence,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub credential: Option<SecretHandleId>,
+    /// Where the platform delivers the caller's notices: a mailbox address, a channel or user
+    /// ID, an issue number or a phone number, in the platform's own syntax. The caller's own
+    /// choice; never taken from a message.
+    #[schemars(length(min = 1, max = 256))]
+    pub target: String,
 }
 
 /// A recipient-chosen local alias; never another principal's display name.

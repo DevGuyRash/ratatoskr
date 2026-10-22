@@ -501,7 +501,8 @@
     "mentions": false,
     "platform": "email",
     "replies": false,
-    "sender_alias": false
+    "sender_alias": false,
+    "target": "owner@example.test"
   },
   "notify.list": {
     "cursor": null,

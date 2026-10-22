@@ -10875,6 +10875,12 @@
             },
             "sender_alias": {
               "type": "boolean"
+            },
+            "target": {
+              "description": "Where the platform delivers the caller's notices: a mailbox address, a channel or user\nID, an issue number or a phone number, in the platform's own syntax. The caller's own\nchoice; never taken from a message.",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
             }
           },
           "required": [
@@ -10884,7 +10890,8 @@
             "replies",
             "sender_alias",
             "choice",
-            "cadence"
+            "cadence",
+            "target"
           ],
           "type": "object"
         },
@@ -12360,7 +12367,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/13:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/14:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -19126,6 +19133,12 @@
             },
             "sender_alias": {
               "type": "boolean"
+            },
+            "target": {
+              "description": "Where the platform delivers the caller's notices: a mailbox address, a channel or user\nID, an issue number or a phone number, in the platform's own syntax. The caller's own\nchoice; never taken from a message.",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
             }
           },
           "required": [
@@ -19135,7 +19148,8 @@
             "replies",
             "sender_alias",
             "choice",
-            "cadence"
+            "cadence",
+            "target"
           ],
           "type": "object"
         },
@@ -19179,7 +19193,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.add/2:request",
+      "$id": "urn:ratatoskr:cli.json.notify.add/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.",
@@ -19217,6 +19231,12 @@
         },
         "sender_alias": {
           "type": "boolean"
+        },
+        "target": {
+          "description": "Where the platform delivers the caller's notices: a mailbox address, a channel or user\nID, an issue number or a phone number, in the platform's own syntax. The caller's own\nchoice; never taken from a message.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
         }
       },
       "required": [
@@ -19226,7 +19246,8 @@
         "replies",
         "sender_alias",
         "choice",
-        "cadence"
+        "cadence",
+        "target"
       ],
       "type": "object"
     },
