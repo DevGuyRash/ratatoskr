@@ -387,3 +387,272 @@ async fn a_stopping_actor_preserves_a_registered_retention_backoff() {
     .await;
     broker.stop().await;
 }
+
+async fn assert_no_startup_actor(
+    env: &Env,
+    broker: &TestBroker,
+    primary: &Counting<SqlitePrimaryStore>,
+    clock: &ManualClock,
+    head: rtk_proto::JournalHead,
+    calls: usize,
+) {
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        for _ in 0..5 {
+            advance(clock, &https, 1).await;
+        }
+        tokio::time::advance(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            https.request("GET", "/r", Vec::new(), &[]).await.status,
+            200
+        );
+        assert_eq!(
+            primary.apply_calls(head.scope),
+            calls,
+            "a future deadline must not load an actor, take a lease or open an apply transaction"
+        );
+        assert_eq!(
+            env.journal_head(Db::Authority, head.scope).await,
+            head,
+            "a future deadline must not publish an authority head"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restart_does_not_load_a_space_before_its_stored_deadline() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, primary, authority) = counting::start(&env, options()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    send_at(
+        &mut owner,
+        space,
+        clock.now().saturating_add(DurationMs::from_secs(900)),
+    )
+    .await;
+    owner.close().await;
+    broker.stop().await;
+    let head = env.journal_head(Db::Authority, Scope::Space(space)).await;
+    let broker = restart(&env, &primary, &authority, options())
+        .await
+        .unwrap();
+    let calls = primary.apply_calls(head.scope);
+    assert_no_startup_actor(&env, &broker, &primary, &clock, head, calls).await;
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn a_send_persists_its_deadline_without_a_policy_change_before_restart() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, primary, authority) = counting::start(&env, options()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let accepted = send_at(
+        &mut owner,
+        space,
+        clock.now().saturating_add(DurationMs::from_secs(900)),
+    )
+    .await;
+    owner.close().await;
+    broker.stop().await;
+    let broker = restart(&env, &primary, &authority, options())
+        .await
+        .unwrap();
+    rtk_testkit::with_paused_time(async {
+        advance(&clock, &Https::new(broker.addr, &env.ca), 17 * 60).await;
+        assert_erased(&env, space, accepted.annotation.statement.seq).await;
+    })
+    .await;
+    broker.stop().await;
+}
+
+async fn set_ceiling(owner: &mut Client, space: SpaceId, ceiling: u64) -> rtk_proto::Frame {
+    let mut policy = rtk_broker::SpacePolicy::new_private(owner.id.principal);
+    policy.generation = rtk_types::Generation(2);
+    let change = rtk_broker::retention_policy::Change {
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention: rtk_types::RetentionClass::new(
+            DurationMs::ZERO,
+            Some(DurationMs::from_secs(ceiling)),
+        )
+        .unwrap(),
+    };
+    owner
+        .call_frame(rtk_proto::Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: "retention.policy".into(),
+            corr: 902,
+            body: rtk_codec::to_vec(&rtk_proto::Signed::sign(change, &owner.id.key).unwrap())
+                .unwrap(),
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_ceiling_tightening_burns_a_live_message_at_one_hundred_seconds() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    ceiling_change(Some(900), false).await;
+}
+
+#[tokio::test]
+async fn a_ceiling_tightening_burns_a_dormant_message_at_four_hundred_seconds() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    ceiling_change(Some(900), true).await;
+}
+
+#[tokio::test]
+async fn a_ceiling_added_to_a_live_message_schedules_its_burn() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    ceiling_change(None, false).await;
+}
+
+#[tokio::test]
+async fn a_ceiling_added_to_a_dormant_message_schedules_its_burn() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    ceiling_change(None, true).await;
+}
+
+async fn ceiling_change(initial: Option<u64>, dormant: bool) {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let (broker, _, _) = counting::start(
+        &env,
+        Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"ceiling body", |h| {
+        h.retention_class =
+            rtk_types::RetentionClass::new(DurationMs::ZERO, initial.map(DurationMs::from_secs))
+                .unwrap();
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"ceiling body"))
+            .await,
+    )
+    .unwrap();
+    let ceiling = if dormant { 400 } else { 100 };
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(
+        &set_ceiling(&mut owner, space, ceiling).await,
+    )
+    .unwrap();
+    let deadline = clock.now().saturating_add(DurationMs::from_secs(ceiling));
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM registers WHERE space_id=$1 AND value=$2",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Bytes(rtk_codec::to_vec(&Some(deadline)).unwrap())
+            ],
+        )
+        .await,
+        1,
+        "a policy change must durably schedule its retained message at the new ceiling"
+    );
+    let https = Https::new(broker.addr, &env.ca);
+    if dormant {
+        owner.close().await;
+        rtk_testkit::with_paused_time(async {
+            advance(&clock, &https, 302).await;
+            let until = std::time::Instant::now() + WAIT;
+            while broker.running.tasks() > baseline {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the ceiling-changed actor did not stop"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(!erased(&env, space, accepted.annotation.statement.seq).await);
+            advance(&clock, &https, 102).await;
+            assert_erased(&env, space, accepted.annotation.statement.seq).await;
+        })
+        .await;
+    } else {
+        rtk_testkit::with_paused_time(async {
+            advance(&clock, &https, 104).await;
+            assert_erased(&env, space, accepted.annotation.statement.seq).await;
+        })
+        .await;
+        owner.close().await;
+    }
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn a_completed_scan_persists_the_later_deadline_before_restart() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, primary, authority) = counting::start(&env, options()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let early = send_at(
+        &mut owner,
+        space,
+        clock.now().saturating_add(DurationMs::from_secs(100)),
+    )
+    .await;
+    let later = send_at(
+        &mut owner,
+        space,
+        clock
+            .now()
+            .saturating_add(DurationMs::from_secs(10 * 86_400)),
+    )
+    .await;
+    rtk_testkit::with_paused_time(async {
+        advance(&clock, &Https::new(broker.addr, &env.ca), 104).await;
+        assert_erased(&env, space, early.annotation.statement.seq).await;
+        // A public actor command waits behind the entire scan, including its schedule write.
+        assert!(matches!(
+            broker
+                .running
+                .delivery_outcome(early.annotation.statement.message_ref(), id.device)
+                .await,
+            Some(
+                rtk_retention::copy::CopyState::Burned
+                    | rtk_retention::copy::CopyState::BurnedBeforeDelivery
+            )
+        ));
+    })
+    .await;
+    assert!(!erased(&env, space, later.annotation.statement.seq).await);
+    owner.close().await;
+    broker.stop().await;
+    let head = env.journal_head(Db::Authority, Scope::Space(space)).await;
+    let broker = restart(&env, &primary, &authority, options())
+        .await
+        .unwrap();
+    let calls = primary.apply_calls(head.scope);
+    assert_no_startup_actor(&env, &broker, &primary, &clock, head, calls).await;
+    broker.stop().await;
+}
