@@ -641,11 +641,7 @@ async fn poison_handling_is_fenced_does_not_block_other_work_and_burn_prevents_r
         .unwrap();
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
-    member
-        .endpoint
-        .handling_policy(rtk_delivery::RetryPolicy::webhook(4, 2).unwrap())
-        .await
-        .unwrap();
+    common::set_retry_policy(&member, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
     let request = submit(&member, &client, space, None).await;
     member
         .endpoint

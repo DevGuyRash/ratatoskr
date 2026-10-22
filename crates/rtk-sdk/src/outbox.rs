@@ -1323,10 +1323,6 @@ fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
 }
 
 impl Endpoint {
-    /// Deliberately retry an exhausted immutable send with every current send gate (§10.1).
-    pub async fn redrive_outbox(&self, id: OutboxId) -> Result<()> {
-        self.run_changed(move |ctx| redrive_entry(ctx, id)).await
-    }
     /// Resolve the caller's original surface idempotency key, including ordinary prose,
     /// before redriving the same immutable outbox entry (PRD §10.1, §25 C1).
     pub async fn redrive_submission(

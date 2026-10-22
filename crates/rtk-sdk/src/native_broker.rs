@@ -215,10 +215,6 @@ fn apply_notice_payload(
             }
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
-            if let rtk_broker::wire::Notice::Floor { floor, .. } = &notice.notice {
-                ctx.tx
-                    .put("native-broker-floor", annotation.space.as_bytes(), floor)?;
-            }
         }
         rtk_broker::wire::Notice::Burn(burn) => {
             // The burned message must precede its notice in the ordered log (§8.5).

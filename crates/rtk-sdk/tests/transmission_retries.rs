@@ -23,11 +23,7 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let mut member = Member::enroll(&pki, 8901, PrincipalKind::Human).await;
-    member
-        .endpoint
-        .handling_policy(policy(4, DurationMs::from_mins(1)))
-        .await
-        .unwrap();
+    common::set_retry_policy(&member, policy(4, DurationMs::from_mins(1)));
     let source = member
         .endpoint
         .create_space(
@@ -179,11 +175,7 @@ async fn elapsed_retry_horizon_does_not_admit_another_transmission() {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let mut member = Member::enroll(&pki, 8902, PrincipalKind::Human).await;
-    member
-        .endpoint
-        .handling_policy(policy(100, DurationMs::from_secs(1)))
-        .await
-        .unwrap();
+    common::set_retry_policy(&member, policy(100, DurationMs::from_secs(1)));
     let space = member
         .endpoint
         .create_space(
@@ -233,11 +225,7 @@ async fn explicit_overload_refusals_do_not_consume_the_ambiguous_attempt_cap() {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let member = Member::enroll(&pki, 8903, PrincipalKind::Human).await;
-    member
-        .endpoint
-        .handling_policy(policy(2, DurationMs::from_hours(1)))
-        .await
-        .unwrap();
+    common::set_retry_policy(&member, policy(2, DurationMs::from_hours(1)));
     let space = member
         .endpoint
         .create_space(
@@ -280,11 +268,7 @@ async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let member = Member::enroll(&pki, 8904, PrincipalKind::Human).await;
-    member
-        .endpoint
-        .handling_policy(policy(100, DurationMs::from_secs(1)))
-        .await
-        .unwrap();
+    common::set_retry_policy(&member, policy(100, DurationMs::from_secs(1)));
     let space = member
         .endpoint
         .create_space(
@@ -297,9 +281,21 @@ async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
     broker.overload_sends(100, true);
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    let submission = rtk_types::RequestId::from_bytes([94; 16]);
     let id = member
         .endpoint
-        .send_text(space, thread, "unanswered send".into())
+        .send_idempotent(
+            rtk_sdk::Compose::new(
+                space,
+                thread,
+                Payload::Text(rtk_proto::TextPayload {
+                    text: "unanswered send".into(),
+                    supersedes: None,
+                }),
+            ),
+            submission,
+            [94; 32],
+        )
         .await
         .unwrap();
     eventually(&member.endpoint, || async { broker.send_attempts() == 1 }).await;
@@ -314,7 +310,11 @@ async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
         .await
         .unwrap();
     broker.overload_sends(0, false);
-    member.endpoint.redrive_outbox(id).await.unwrap();
+    member
+        .endpoint
+        .redrive_submission(space, submission)
+        .await
+        .unwrap();
     client.flush();
     client.wait_accepted(id, WAIT).await.unwrap();
     client.wait_accepted(later, WAIT).await.unwrap();
@@ -329,11 +329,7 @@ async fn redrive_window_starts_at_exhaustion_and_cannot_be_renewed() {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let member = Member::enroll(&pki, 8905, PrincipalKind::Human).await;
-    member
-        .endpoint
-        .handling_policy(policy(100, DurationMs::from_days(1)))
-        .await
-        .unwrap();
+    common::set_retry_policy(&member, policy(100, DurationMs::from_days(1)));
     let space = member
         .endpoint
         .create_space(

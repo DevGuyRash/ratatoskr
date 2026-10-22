@@ -392,6 +392,17 @@ pub struct Member {
     pub seed: u64,
 }
 
+/// Seed a persisted retry policy for bounded recovery tests (PRD §10.1).
+pub fn set_retry_policy(member: &Member, retry: rtk_delivery::RetryPolicy) {
+    let db = rusqlite::Connection::open(&member.db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO sdk_records(kind,key,value) VALUES('singleton',?1,?2)",
+        rusqlite::params![b"handling-retry-policy", rtk_codec::to_vec(&retry).unwrap()],
+    )
+    .unwrap();
+}
+
 impl Member {
     /// Create a device and run the client side of enrollment: the device generates its key,
     /// proves possession for a single-use ticket, self-signs its first-device certificate, and

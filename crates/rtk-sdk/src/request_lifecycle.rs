@@ -17,14 +17,6 @@ const LIFECYCLE: &str = "request-lifecycle";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Change {
     Accept(Signed<AcceptanceStatement>),
-    Dispute {
-        request: RequestId,
-        reason: String,
-    },
-    Resolve {
-        request: RequestId,
-        reason: String,
-    },
     DisputeEvidence {
         request: RequestId,
         reason: String,
@@ -45,9 +37,7 @@ impl Change {
     fn request(&self) -> RequestId {
         match self {
             Self::Accept(a) => a.statement.request,
-            Self::Dispute { request, .. }
-            | Self::Resolve { request, .. }
-            | Self::DisputeEvidence { request, .. }
+            Self::DisputeEvidence { request, .. }
             | Self::DeadLetter { request, .. }
             | Self::Redrive { request, .. } => *request,
         }
@@ -189,11 +179,6 @@ fn apply(
             let key = crate::facts::device_key(ctx.tx, at, sender, device)?;
             lifecycle.accept(statement, &key, sender, &BTreeSet::from([sender]), at)?;
         }
-        Change::Dispute { reason, .. } | Change::Resolve { reason, .. }
-            if reason.trim().is_empty() || reason.len() > 4096 =>
-        {
-            return Err(Outcome::Malformed.into());
-        }
         Change::DeadLetter { reason, .. } => {
             lifecycle.apply(
                 LifecycleEvent::OperationalClose {
@@ -231,12 +216,6 @@ fn apply(
                 &(sender, reason, evidence, at),
             )?;
         }
-        Change::Dispute { .. } => {
-            lifecycle.apply(LifecycleEvent::Dispute { at }, Ok(()))?;
-        }
-        Change::Resolve { .. } => {
-            lifecycle.apply(LifecycleEvent::ResolveDispute { at }, Ok(()))?;
-        }
     }
     store(ctx, space, &lifecycle)
 }
@@ -260,7 +239,7 @@ pub(crate) fn receive(
 }
 
 impl Endpoint {
-    /// Accept only a completed request, with signed evidence, as requester or space authority (§6.5).
+    /// Accept only a completed request, with signed evidence, as requester or named authority (§6.5).
     pub async fn accept_request(
         &self,
         space: SpaceId,
@@ -359,11 +338,6 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             &BTreeSet::from([principal]),
             preview_at,
         )?,
-        Change::Dispute { reason, .. } | Change::Resolve { reason, .. }
-            if reason.trim().is_empty() || reason.len() > 4096 =>
-        {
-            return Err(Outcome::Malformed.into());
-        }
         Change::DeadLetter { reason, .. } => {
             lifecycle.apply(
                 LifecycleEvent::OperationalClose {
@@ -391,12 +365,6 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
                 },
                 Ok(()),
             )?;
-        }
-        Change::Dispute { .. } => {
-            lifecycle.apply(LifecycleEvent::Dispute { at: preview_at }, Ok(()))?;
-        }
-        Change::Resolve { .. } => {
-            lifecycle.apply(LifecycleEvent::ResolveDispute { at: preview_at }, Ok(()))?;
         }
     }
     outbox::queue(

@@ -390,15 +390,6 @@ pub(crate) fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
 }
 
 impl Endpoint {
-    /// Configure the deployment's bounded handling attempts and poison threshold (§10.1).
-    /// Send retransmissions use the same backoff, horizon and attempt cap; poison applies only after acceptance.
-    pub async fn handling_policy(&self, retry: RetryPolicy) -> Result<()> {
-        self.run_changed(move |ctx| {
-            DeliveryQueue::new(retry, 1)?;
-            ctx.tx.put(kind::SINGLETON, POLICY, &retry)
-        })
-        .await
-    }
     /// Claim the local handling slot only after every current delivery guard succeeds.
     pub async fn begin_handling(&self, space: SpaceId, request: RequestId) -> Result<()> {
         self.run_changed(move |ctx| {
