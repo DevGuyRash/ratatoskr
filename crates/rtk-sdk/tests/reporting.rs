@@ -7,7 +7,7 @@ use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, Payload, PrincipalKind};
 use rtk_sdk::{
     AuthorityRules, BrokerClient, EffectOutcome, EffectRunner, EncryptedReport, REPORT_OPERATION,
-    ReportPlan, ReportingPolicy, RequestSpec, SpaceKind,
+    ReportPlan, ReportingPolicy, RequestSpec, SdkError, SpaceKind,
 };
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
@@ -226,6 +226,10 @@ async fn reporting<P, J>(
                 })
             }),
         ),
+        (
+            "an effect key that is gone",
+            Box::new(|| DamagedBody::effect_key_missing(&alice, space, request)),
+        ),
     ];
     let unsent = damages.len();
     for (what, damage) in damages {
@@ -239,6 +243,21 @@ async fn reporting<P, J>(
             Outcome::TargetUnavailable,
             "{what}: {error:?}"
         );
+    }
+    // The copies Alice keeps of the arguments and of the effect key are the ones her request
+    // message carries: a copy that differs was damaged, which is no more a refusal of the report
+    // than a copy that is gone. It is met before the attempt, which is not made at all.
+    for (what, damage) in [
+        (
+            "the arguments of the request",
+            DamagedBody::request_args_changed as fn(_, _, _) -> _,
+        ),
+        ("the effect key", DamagedBody::effect_key_changed),
+    ] {
+        let damage = damage(&alice, space, request);
+        let error = runner.run(&a, space, request, &system).await.unwrap_err();
+        assert!(matches!(error, SdkError::Store(_)), "{what}: {error:?}");
+        damage.lift();
     }
     let EffectOutcome::Done { response, .. } =
         runner.run(&a, space, request, &system).await.unwrap()

@@ -54,6 +54,55 @@ impl DamagedBody {
             Some(damaged)
         })
     }
+    /// The key of the external effect of a request, which the database no longer holds.
+    pub fn effect_key_missing(
+        member: &Member,
+        space: rtk_types::SpaceId,
+        request: rtk_types::RequestId,
+    ) -> Self {
+        Self::of(
+            member,
+            "effect-key",
+            Self::request_key(space, request),
+            |_| None,
+        )
+    }
+    /// The key of the external effect of a request, with a bit of it changed.
+    pub fn effect_key_changed(
+        member: &Member,
+        space: rtk_types::SpaceId,
+        request: rtk_types::RequestId,
+    ) -> Self {
+        Self::of(
+            member,
+            "effect-key",
+            Self::request_key(space, request),
+            Self::flipped,
+        )
+    }
+    /// The arguments a member keeps of a request, with a bit of them changed.
+    pub fn request_args_changed(
+        member: &Member,
+        space: rtk_types::SpaceId,
+        request: rtk_types::RequestId,
+    ) -> Self {
+        Self::of(
+            member,
+            "request",
+            Self::request_key(space, request),
+            Self::flipped,
+        )
+    }
+    fn request_key(space: rtk_types::SpaceId, request: rtk_types::RequestId) -> Vec<u8> {
+        let mut key = space.as_bytes().to_vec();
+        key.extend_from_slice(request.as_bytes());
+        key
+    }
+    fn flipped(kept: &[u8]) -> Option<Vec<u8>> {
+        let mut damaged = kept.to_vec();
+        damaged[0] ^= 1;
+        Some(damaged)
+    }
     /// Keeps the body, and puts `damage(kept)` in its place; none leaves the column empty.
     pub fn of(
         member: &Member,

@@ -80,13 +80,60 @@ pub(crate) fn require(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result
     load(tx, space, request)?.ok_or(SdkError::Outcome(Outcome::NotFound))
 }
 
-/// The request's arguments, unless its message burned.
-pub(crate) fn args(
+/// Whether this endpoint recorded that the content of the request's message is gone: a burn
+/// removes the request's secret columns together with its message.
+fn content_gone(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    match load(tx, space, request)? {
+        Some(held) => crate::dispatch::content_gone(tx, held.message()),
+        None => Ok(false),
+    }
+}
+
+/// The sealed body of the message that carries the request, as this endpoint validated it. The
+/// arguments and the effect key are copied out of it when the request is recorded, and the
+/// copies are checked against it when they are read: a copy that differs was damaged in storage.
+fn carried(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<rtk_proto::SealedBody> {
+    let held = require(tx, space, request)?;
+    let message = crate::receive::held(tx, held.message())?;
+    crate::receive::held_body(tx, &message)
+}
+
+/// The request's arguments: `target-burned` where its message burned, and a fault of this
+/// endpoint's own storage where they are missing without a burn recorded
+/// ([`crate::store::kept`]) or differ from the ones its message carries.
+pub(crate) fn args(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<Zeroizing<Vec<u8>>> {
+    let args = crate::store::kept(
+        tx.get_secret(kind::REQUEST, &key(space, request))?,
+        "request arguments",
+        || content_gone(tx, space, request),
+    )?;
+    match carried(tx, space, request)?.payload {
+        rtk_proto::Payload::Request(payload) if payload.args == *args => Ok(args),
+        _ => Err(crate::store::corrupt("request arguments")),
+    }
+}
+
+/// The key of the request's external effect, stored with the request and deleted by the burn of
+/// its message: `target-burned` where that burn is recorded, and a fault of this endpoint's own
+/// storage where the key is missing, has not the length it was stored with, or differs from the
+/// one its message carries.
+pub(crate) fn effect_key(
     tx: &Tx<'_>,
     space: SpaceId,
     request: RequestId,
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    tx.get_secret(kind::REQUEST, &key(space, request))
+) -> Result<rtk_crypto::EffectKey> {
+    let bytes = crate::store::kept(
+        tx.get_secret(kind::EFFECT_KEY, &key(space, request))?,
+        "effect key",
+        || content_gone(tx, space, request),
+    )?;
+    let stored: [u8; 32] = crate::store::exact(&bytes, "effect key")?;
+    match carried(tx, space, request)?.effect_key {
+        Some(carried) if *carried.expose_secret() == stored => {
+            Ok(rtk_crypto::EffectKey::from_bytes(stored))
+        }
+        _ => Err(crate::store::corrupt("effect key")),
+    }
 }
 
 pub(crate) fn store(tx: &Tx<'_>, record: &RequestRecord) -> Result<()> {

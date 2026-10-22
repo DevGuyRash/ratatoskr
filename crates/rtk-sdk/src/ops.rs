@@ -1593,8 +1593,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
                 return Ok(Err(outcome));
             }
-            let args = crate::request::args(ctx.tx, space, request)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            let args = crate::request::args(ctx.tx, space, request)?;
             Ok(Ok(ApprovalRequest {
                 space,
                 thread: held.header.statement.thread,

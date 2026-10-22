@@ -315,9 +315,11 @@ pub(crate) fn committed(
     selected: &BTreeSet<ApprovalDigest>,
 ) -> Result<()> {
     for digest in selected {
-        if tx.get::<(SpaceId, RequestId)>(kind::APPROVAL_CONSUMED, &digest.0)?
-            != Some((space, request))
-        {
+        // The binding is this endpoint's own record, made at the commit point: one that is gone
+        // is a fault of its storage, and only one that names another request refuses.
+        let bound: (SpaceId, RequestId) =
+            tx.require(kind::APPROVAL_CONSUMED, &digest.0, "approval consumption")?;
+        if bound != (space, request) {
             return Err(Outcome::PolicyDenied.into());
         }
     }
