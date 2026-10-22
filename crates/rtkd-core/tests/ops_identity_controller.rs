@@ -4095,6 +4095,17 @@ async fn add_controller(a: &api::Api, daemon: &Clocked, external: &SigningKey, b
 /// Revoke `external`'s binding with both native keys' signatures, confirmed by `daemon`'s
 /// device.
 async fn revoke_binding(a: &api::Api, daemon: &Clocked, external: &SigningKey) {
+    revoke_compromised(a, daemon, external, None).await;
+}
+
+/// Revoke `external`'s binding as [`revoke_binding`] does, declaring its key compromised since
+/// `since`.
+async fn revoke_compromised(
+    a: &api::Api,
+    daemon: &Clocked,
+    external: &SigningKey,
+    since: Option<rtk_types::Timestamp>,
+) {
     let endpoint = daemon.runtime.endpoint();
     let revocation = endpoint
         .external_bindings()
@@ -4103,7 +4114,7 @@ async fn revoke_binding(a: &api::Api, daemon: &Clocked, external: &SigningKey) {
         .iter()
         .find(|binding| binding.key() == &external_material(external))
         .unwrap()
-        .revocation_statement(None)
+        .revocation_statement(since)
         .unwrap();
     let sign = |key: &SigningKey| {
         (
@@ -4366,6 +4377,140 @@ async fn a_renewal_a_later_binding_co_signs_keeps_the_binding_that_authorized_it
         Some((false, Some(two_days)))
     );
     assert_eq!(published(&daemon, &second).await, Some((false, Some(day))));
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §4.11, F1: a binding a key granted inside its declared compromise range counts for nothing,
+/// as the binding verifier decides. The native keys bind E, which joins the set; a second later
+/// the working key and E bind T, which joins the set and is published in KT; a second after that
+/// the native keys revoke E's binding, declaring E compromised since a millisecond after the
+/// start, before T's grant. T's grant is suspect: T is no longer held, the working key and T
+/// together open only a one-key window for a controller change rather than apply it at once, and
+/// KT stops publishing T. So it stays after the daemon reopens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (e, t) = (external_controller(331), external_controller(332));
+    let natives = [&daemon.working, &daemon.recovery];
+    let start = daemon.runtime.endpoint().now();
+    let day = start.saturating_add(DurationMs::from_days(1));
+    let second = async || {
+        daemon.clock.advance(DurationMs::from_secs(1));
+        daemon.endorse_feeds().await;
+    };
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(principal, &e, &daemon.working, &natives, &[], start, day),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &e, 1).await;
+    second().await;
+    let granted = daemon.runtime.endpoint().now();
+    let t_request = binding_request(
+        principal,
+        &t,
+        &daemon.working,
+        &[&daemon.working],
+        &[&e],
+        granted,
+        granted.saturating_add(DurationMs::from_days(1)),
+    );
+    in_force(confirm_binding(&a, &daemon, &t_request).await);
+    add_controller(&a, &daemon, &t, 2).await;
+    maintain_clocked(&daemon).await;
+    assert_eq!(
+        published(&daemon, &t).await.map(|(revoked, _)| revoked),
+        Some(false)
+    );
+    second().await;
+    revoke_compromised(
+        &a,
+        &daemon,
+        &e,
+        Some(start.saturating_add(DurationMs::from_millis(1))),
+    )
+    .await;
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+
+    let digest = t_request.statement.decode().unwrap().digest().unwrap();
+    let state = daemon.runtime.endpoint().identity_state().await.unwrap();
+    assert_eq!(
+        state
+            .statements
+            .iter()
+            .find(|record| record.digest == digest)
+            .map(|record| record.state.clone()),
+        Some(rtk_identity::StatementState::Suspect)
+    );
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&e), true, day)]
+    );
+    // The working key and T reduce both thresholds to one: only the working key counts.
+    let now = daemon.runtime.endpoint().now();
+    let change = rtk_proto::ControllerStatement {
+        principal,
+        body: ControllerStatementBody::ControllerChange {
+            base_version: 3,
+            change: ControllerSetChange::SetThresholds {
+                use_threshold: 1,
+                change_threshold: 1,
+            },
+            proposed_at: now,
+        },
+        signed_at: now,
+    };
+    let mut signed =
+        rtk_proto::SignedControllerStatement::sign_ed25519(change.clone(), &[&daemon.working])
+            .unwrap();
+    signed.signatures.push((
+        external_material(&t).id().unwrap(),
+        rtk_proto::ControllerSignature::Ed25519(
+            t.sign(rtk_proto::Statement::statement_class(&change), &change)
+                .unwrap(),
+        ),
+    ));
+    let written = daemon
+        .runtime
+        .endpoint()
+        .submit_controller_statement(&daemon.client, signed)
+        .await;
+    assert!(
+        matches!(written, Ok(rtk_sdk::ControllerWrite::Pending(_))),
+        "{written:?}"
+    );
+    assert_eq!(
+        daemon
+            .runtime
+            .endpoint()
+            .controller_set()
+            .await
+            .unwrap()
+            .version(),
+        3
+    );
+    maintain_clocked(&daemon).await;
+    assert_eq!(published(&daemon, &t).await, None);
+    assert_eq!(published(&daemon, &e).await, Some((true, Some(day))));
+    a.close().await;
+
+    let daemon = daemon.restart().await;
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&e), true, day)]
+    );
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert_eq!(published(&daemon, &t).await, None);
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }
