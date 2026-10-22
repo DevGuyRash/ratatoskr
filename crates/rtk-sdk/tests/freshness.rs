@@ -71,6 +71,16 @@ async fn complete_resync_waits_for_every_failed_burn_feed_to_synchronize() {
     );
     client.synchronize_burns().await.unwrap();
     alice.endpoint.complete_resync().await.unwrap();
+    broker.burn_sync_page(space, Err(Outcome::PolicyInputStale));
+    client.synchronize_burns().await.unwrap();
+    alice.endpoint.request_space_leave(space).await.unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Leaving
+    );
+    alice.endpoint.apply_feeds(pki.feeds(3)).await.unwrap();
+    alice.endpoint.complete_resync().await.unwrap();
+    assert!(!alice.endpoint.resync_pending().await.unwrap());
     client.close().await;
 }
 

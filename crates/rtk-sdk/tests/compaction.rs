@@ -792,6 +792,12 @@ async fn native_burn_head_forks_stop_only_the_affected_space_and_survive_restart
         alice.endpoint.space_info(good).await.unwrap().state,
         rtk_sdk::SpaceState::Active
     );
+    for space in [bad, good] {
+        broker.replay_evidence(&alice.endpoint, space).await;
+    }
+    alice.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    alice.endpoint.complete_resync().await.unwrap();
+    assert!(!alice.endpoint.resync_pending().await.unwrap());
     let bad_thread = alice.endpoint.space_info(bad).await.unwrap().main_thread;
     assert!(
         alice

@@ -324,9 +324,6 @@ impl Endpoint {
     pub async fn complete_resync(&self) -> Result<()> {
         self.run(|ctx| {
             let mut state = rejoin_state(ctx.tx)?;
-            if !ctx.tx.scan::<Outcome>("burn-sync-error", &[])?.is_empty() {
-                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-            }
             let marks = facts::marks(ctx.tx)?;
             let since = state
                 .detected_at
@@ -342,6 +339,11 @@ impl Endpoint {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             for space in space::all(ctx.tx)? {
+                if space.state == crate::SpaceState::Active
+                    && ctx.tx.exists("burn-sync-error", space.space.as_bytes())?
+                {
+                    return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+                }
                 if !crate::evidence::complete(ctx, space.space, since)? {
                     return Err(SdkError::Outcome(Outcome::OutcomeUnknown {
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),
