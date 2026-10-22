@@ -176,9 +176,10 @@ impl Endpoint {
                     {
                         intent
                             .verify(
-                                &crate::receive::verdict(crate::evidence::historical_key(
+                                &crate::receive::verdict(crate::evidence::historical_signer(
                                     ctx,
                                     intent.statement.actor,
+                                    &intent,
                                 ))?
                                 .map_err(|_| crate::store::corrupt("disclosure signer"))?,
                             )
@@ -203,9 +204,10 @@ impl Endpoint {
                         if let Some(outcome) = &outcome {
                             outcome
                                 .verify(
-                                    &crate::evidence::historical_key(
+                                    &crate::evidence::historical_signer(
                                         ctx,
                                         outcome.statement.executor,
+                                        outcome,
                                     )
                                     .map_err(|_| {
                                         crate::store::corrupt("disclosure outcome signer")
@@ -730,7 +732,7 @@ impl Endpoint {
             use rtk_types::HasOutcome;
             let principal=ctx.principal()?;
             let facts=crate::facts::load(ctx.tx,principal)?.ok_or(SdkError::from(Outcome::NotAdmitted))?;
-            match facts.kt_evidence(ctx.inner.device,&ctx.inner.trust.kt,ctx.now,rtk_types::defaults::KT_MAX_STALENESS) {
+            match facts.kt_evidence(ctx.inner.device,&ctx.inner.trust.kt,&ctx.inner.trust,ctx.now,rtk_types::defaults::KT_MAX_STALENESS) {
                 Ok(_)=>{},
                 Err(error) if matches!(error.outcome(),Outcome::PolicyInputStale|Outcome::NotAdmitted)=>return Ok(false),
                 Err(error)=>return Err(error),

@@ -254,9 +254,12 @@ pub(crate) fn records(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<Gatewa
         .into_iter()
         .map(|(_, v)| {
             let d = &v.statement.declaration;
-            let key =
-                crate::receive::verdict(crate::evidence::historical_key(ctx, d.statement.device))?
-                    .map_err(|_| crate::store::corrupt("gateway inventory signer"))?;
+            let key = crate::receive::verdict(crate::evidence::historical_signer(
+                ctx,
+                d.statement.device,
+                &v,
+            ))?
+            .map_err(|_| crate::store::corrupt("gateway inventory signer"))?;
             v.verify(&key)
                 .map_err(|_| crate::store::corrupt("gateway inventory"))?;
             d.verify(&key)

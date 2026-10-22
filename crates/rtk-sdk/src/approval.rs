@@ -108,7 +108,7 @@ impl crate::Endpoint {
                 }
                 ApprovalBook::default().revoke(
                     &approval.approval,
-                    &crate::evidence::historical_key(ctx, approval.device)?,
+                    &crate::evidence::historical_signer(ctx, approval.device, &approval.approval)?,
                     ctx.now,
                     rtk_types::DurationMs::ZERO,
                 )?;
@@ -178,9 +178,11 @@ pub(crate) fn record_revocation(
         .map(|(_, approval)| approval)
         .find(|approval| approval.message == value.message && approval.approval == value.approval)
         .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-    value
-        .approval
-        .verify(&crate::evidence::historical_key(ctx, approval.device)?)?;
+    value.approval.verify(&crate::evidence::historical_signer(
+        ctx,
+        approval.device,
+        &value.approval,
+    )?)?;
     let digest = value.approval.digest()?;
     if !consumed(ctx.tx, &digest)? {
         ctx.tx.put(kind::APPROVAL_REVOKED, &digest.0, &revocation)?;

@@ -255,9 +255,10 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             manifest
                 .verify(
-                    &crate::receive::verdict(crate::evidence::historical_key(
+                    &crate::receive::verdict(crate::evidence::historical_signer(
                         ctx,
                         manifest.statement.projector,
+                        &manifest,
                     ))?
                     .map_err(|_| crate::store::corrupt("projection manifest signer"))?,
                 )
@@ -296,9 +297,7 @@ pub(crate) fn requires_declassification(
         let held = crate::receive::message(ctx.tx, source.space, source.seq)?
             .filter(|held| held.reference() == *source)
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-        let bytes = crate::receive::message_body(ctx.tx, source.space, source.seq)?
-            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-        let body = SealedBody::from_plaintext(&bytes)?;
+        let body = crate::receive::held_body(ctx.tx, &held)?;
         let record = crate::space::load(ctx.tx, source.space)?;
         let info = crate::space::info(ctx, source.space)?;
         let plan = rtk_delivery::cross_post_decision(&rtk_delivery::DerivationInput {
@@ -995,12 +994,12 @@ impl Endpoint {
                 if !matches!(entry.state, crate::outbox::EntryState::Queued) {
                     return Err(Outcome::CasConflict.into());
                 }
-                let bytes = crate::outbox::body(ctx.tx, &entry)?.ok_or(Outcome::TargetBurned)?;
-                let body = SealedBody::from_plaintext(&bytes)?;
+                let bytes = crate::outbox::pending_body(ctx.tx, &entry)?;
+                let body = crate::store::stored_body(&bytes)?;
                 let Payload::External(value) = body.payload else {
                     return Err(Outcome::Malformed.into());
                 };
-                let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
+                let content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
                 let plan = content.manifest.statement.selection;
                 if plan.destination != destination || entry.space != destination {
                     return Err(Outcome::TargetMismatch.into());
@@ -1028,14 +1027,13 @@ impl Endpoint {
             if !matches!(entry.state, crate::outbox::EntryState::Queued) {
                 return Err(Outcome::CasConflict.into());
             }
-            let bytes = crate::outbox::body(ctx.tx, &entry)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            let mut body = SealedBody::from_plaintext(&bytes)?;
+            let bytes = crate::outbox::pending_body(ctx.tx, &entry)?;
+            let mut body = crate::store::stored_body(&bytes)?;
             send_check(ctx, &body.payload)?;
             let Payload::External(value) = &mut body.payload else {
                 return Err(Outcome::Malformed.into());
             };
-            let mut content: DerivedContent = rtk_codec::from_slice(&value.content)?;
+            let mut content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
             if content.manifest.statement.selection != plan {
                 return Err(Outcome::TargetMismatch.into());
             }

@@ -431,8 +431,8 @@ fn log_key(space: SpaceId, request: RequestId) -> Vec<u8> {
 fn read_log(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<AttemptLog>> {
     let log: Option<AttemptLog> = ctx.tx.get(kind::ATTEMPT, key)?;
     if let Some(record) = log.as_ref().and_then(|log| log.record.as_ref()) {
-        let key =
-            crate::evidence::historical_key(ctx, record.statement.executor).map_err(|error| {
+        let key = crate::evidence::historical_signer(ctx, record.statement.executor, record)
+            .map_err(|error| {
                 if crate::receive::item_error(&error) {
                     crate::store::corrupt("attempt signer")
                 } else {
@@ -452,9 +452,10 @@ fn read_log(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<AttemptLog>> {
         if let Some(outcome) = &log.outcome {
             outcome
                 .verify(
-                    &crate::receive::verdict(crate::evidence::historical_key(
+                    &crate::receive::verdict(crate::evidence::historical_signer(
                         ctx,
                         outcome.statement.executor,
+                        outcome,
                     ))?
                     .map_err(|_| crate::store::corrupt("outcome signer"))?,
                 )
@@ -463,9 +464,10 @@ fn read_log(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<AttemptLog>> {
         for record in &log.resolutions {
             record
                 .verify(
-                    &crate::receive::verdict(crate::evidence::historical_key(
+                    &crate::receive::verdict(crate::evidence::historical_signer(
                         ctx,
                         record.statement.reconciler,
+                        record,
                     ))?
                     .map_err(|_| crate::store::corrupt("reconciliation signer"))?,
                 )
@@ -909,17 +911,17 @@ impl EffectRunner {
 
     /// The signer binding of a device: this device, or a device whose key the recorded
     /// device-set chain of its principal certifies.
-    async fn binding(&self, device: DeviceId) -> Result<SignerBinding> {
-        if device == self.endpoint.device() {
-            return Ok(self.binding_of_self());
-        }
+    async fn binding<T: rtk_proto::Statement + Clone + Send + Sync + 'static>(
+        &self,
+        device: DeviceId,
+        record: &Signed<T>,
+    ) -> Result<SignerBinding> {
+        let record = record.clone();
         self.endpoint
             .run(move |ctx| {
                 Ok(SignerBinding {
                     device,
-                    // A retired executor's signature is still execution evidence. Current
-                    // claim and reconciliation authorization are checked independently.
-                    key: crate::evidence::historical_key(ctx, device)?,
+                    key: crate::evidence::historical_signer(ctx, device, &record)?,
                 })
             })
             .await
@@ -937,7 +939,7 @@ impl EffectRunner {
             if record.statement.resolution == Resolution::ConfirmedNotDone {
                 epochs.push(EpochResolution {
                     record: record.clone(),
-                    binding: self.binding(record.statement.reconciler).await?,
+                    binding: self.binding(record.statement.reconciler, record).await?,
                     decision: ReconcilerDecision::Authorized,
                 });
             }
@@ -998,9 +1000,10 @@ impl EffectRunner {
                         if let Some(outcome) = &outcome {
                             outcome
                                 .verify(
-                                    &crate::receive::verdict(crate::evidence::historical_key(
+                                    &crate::receive::verdict(crate::evidence::historical_signer(
                                         ctx,
                                         outcome.statement.executor,
+                                        outcome,
                                     ))?
                                     .map_err(|_| crate::store::corrupt("outcome signer"))?,
                                 )
@@ -1067,7 +1070,7 @@ impl EffectRunner {
                             "disclosure intent",
                         )?;
                         intent
-                            .verify(&crate::evidence::historical_key(ctx, executor)?)
+                            .verify(&crate::evidence::historical_signer(ctx, executor, &intent)?)
                             .map_err(|_| crate::store::corrupt("disclosure intent"))?;
                         Ok(Some(intent))
                     })
@@ -1161,7 +1164,7 @@ impl EffectRunner {
                 let evidence_complete =
                     !log.evidence_gap && !self.endpoint.resync_pending().await?;
                 let args = self.args(space, request).await?;
-                let signer = self.binding(record.statement.executor).await?;
+                let signer = self.binding(record.statement.executor, &record).await?;
                 let action = machine.recover(
                     record,
                     None,
@@ -1196,7 +1199,7 @@ impl EffectRunner {
                 let args = self.args(space, request).await?;
                 let mut action = RecoveryAction::Reconcile;
                 for record in &copies {
-                    let signer = self.binding(record.statement.executor).await?;
+                    let signer = self.binding(record.statement.executor, record).await?;
                     // Only the authenticated complete replay can establish completeness.
                     action = machine.recover(
                         record.clone(),
@@ -1245,9 +1248,10 @@ impl EffectRunner {
                 for (_, record) in &received {
                     record
                         .verify(
-                            &crate::receive::verdict(crate::evidence::historical_key(
+                            &crate::receive::verdict(crate::evidence::historical_signer(
                                 ctx,
                                 record.statement.reconciler,
+                                record,
                             ))?
                             .map_err(|_| crate::store::corrupt("reconciliation signer"))?,
                         )
@@ -1294,9 +1298,10 @@ impl EffectRunner {
                 let mut all = std::collections::BTreeMap::new();
                 for (key, copy) in copies {
                     copy.verify(
-                        &crate::receive::verdict(crate::evidence::historical_key(
+                        &crate::receive::verdict(crate::evidence::historical_signer(
                             ctx,
                             copy.statement.executor,
+                            &copy,
                         ))?
                         .map_err(|_| crate::store::corrupt("attempt copy signer"))?,
                     )
@@ -1361,9 +1366,10 @@ impl EffectRunner {
                 {
                     record
                         .verify(
-                            &crate::receive::verdict(crate::evidence::historical_key(
+                            &crate::receive::verdict(crate::evidence::historical_signer(
                                 ctx,
                                 record.statement.executor,
+                                &record,
                             ))?
                             .map_err(|_| crate::store::corrupt("attempt signer"))?,
                         )
@@ -1412,9 +1418,10 @@ impl EffectRunner {
                             return Err(crate::store::corrupt("outcome record"));
                         }
                         record
-                            .verify(&crate::evidence::historical_key(
+                            .verify(&crate::evidence::historical_signer(
                                 ctx,
                                 record.statement.executor,
+                                &record,
                             )?)
                             .map_err(|_| crate::store::corrupt("outcome record"))?;
                         records.insert(record.statement.attempt_id, record);
@@ -1491,9 +1498,10 @@ impl EffectRunner {
                     .map(|(_, record)| {
                         record
                             .verify(
-                                &crate::receive::verdict(crate::evidence::historical_key(
+                                &crate::receive::verdict(crate::evidence::historical_signer(
                                     ctx,
                                     record.statement.reconciler,
+                                    &record,
                                 ))?
                                 .map_err(|_| crate::store::corrupt("reconciliation signer"))?,
                             )
@@ -1545,7 +1553,9 @@ impl EffectRunner {
         {
             epochs.push(EpochResolution {
                 record: previous.clone(),
-                binding: self.binding(previous.statement.reconciler).await?,
+                binding: self
+                    .binding(previous.statement.reconciler, previous)
+                    .await?,
                 decision: ReconcilerDecision::Authorized,
             });
         }
@@ -2175,7 +2185,10 @@ impl<S: ExternalSystem> Run<'_, S> {
             .ok_or(SdkError::Invalid("unknown outcome without an attempt"))?;
         let args = self.runner.args(log.space, log.request).await?;
         let evidence_complete = !log.evidence_gap && !self.endpoint().resync_pending().await?;
-        let signer = self.runner.binding(record.statement.executor).await?;
+        let signer = self
+            .runner
+            .binding(record.statement.executor, &record)
+            .await?;
         let action = machine.recover(
             record,
             None,
@@ -2402,6 +2415,21 @@ fn same_disclosure(
         _ => false,
     }
 }
+/// Check a kept attempt before using it as an exposure or execution baseline (PRD §7.10, §10.3).
+fn verify_stored_attempt(ctx: &Ctx<'_>, record: &Signed<AttemptRecord>) -> Result<()> {
+    record
+        .verify(
+            &crate::receive::verdict(crate::evidence::historical_signer(
+                ctx,
+                record.statement.executor,
+                record,
+            ))?
+            .map_err(|_| crate::store::corrupt("attempt signer"))?,
+        )
+        .map_err(|_| crate::store::corrupt("attempt record"))?;
+    Ok(())
+}
+
 pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>) -> Result<()> {
     let tx = ctx.tx;
     let d = &signed.statement;
@@ -2411,8 +2439,12 @@ pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>
         .get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?
     {
         old.verify(
-            &crate::receive::verdict(crate::evidence::historical_key(ctx, old.statement.actor))?
-                .map_err(|_| crate::store::corrupt("disclosure signer"))?,
+            &crate::receive::verdict(crate::evidence::historical_signer(
+                ctx,
+                old.statement.actor,
+                &old,
+            ))?
+            .map_err(|_| crate::store::corrupt("disclosure signer"))?,
         )
         .map_err(|_| crate::store::corrupt("disclosure intent"))?;
         if old != *signed {
@@ -2426,13 +2458,22 @@ pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>
     )?;
     let attempt = match attempt {
         Some(attempt) => Some(attempt),
-        None => tx
-            .scan::<Signed<AttemptRecord>>(kind::ATTEMPT_COPY, &[])?
-            .into_iter()
-            .map(|(_, a)| a)
-            .find(|a| a.statement.attempt_id == d.attempt_id && a.statement.executor == d.actor),
+        None => {
+            let mut found = None;
+            for (_, attempt) in tx.scan::<Signed<AttemptRecord>>(kind::ATTEMPT_COPY, &[])? {
+                verify_stored_attempt(ctx, &attempt)?;
+                if attempt.statement.attempt_id == d.attempt_id
+                    && attempt.statement.executor == d.actor
+                {
+                    found = Some(attempt);
+                    break;
+                }
+            }
+            found
+        }
     };
     if let Some(attempt) = attempt {
+        verify_stored_attempt(ctx, &attempt)?;
         crate::label_state::record_event(
             ctx,
             d.space,
@@ -2475,9 +2516,10 @@ impl Endpoint {
             )? {
                 intent
                     .verify(
-                        &crate::receive::verdict(crate::evidence::historical_key(
+                        &crate::receive::verdict(crate::evidence::historical_signer(
                             ctx,
                             intent.statement.actor,
+                            &intent,
                         ))?
                         .map_err(|_| crate::store::corrupt("disclosure signer"))?,
                     )
@@ -2488,9 +2530,10 @@ impl Endpoint {
                 if let Some(outcome) = &outcome {
                     outcome
                         .verify(
-                            &crate::receive::verdict(crate::evidence::historical_key(
+                            &crate::receive::verdict(crate::evidence::historical_signer(
                                 ctx,
                                 outcome.statement.executor,
+                                outcome,
                             ))?
                             .map_err(|_| crate::store::corrupt("disclosure outcome signer"))?,
                         )
@@ -2538,12 +2581,13 @@ pub(crate) fn unresolved_attempts(
         (kind::ATTEMPT_COPY, effect.as_bytes().as_slice()),
     ] {
         for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(kind, prefix)? {
+            verify_stored_attempt(ctx, &record)?;
             if record.statement.request_id == request && record.statement.effect_id == effect {
                 attempts.insert(record.statement.attempt_id, record);
             }
         }
     }
-    let local: Option<AttemptLog> = ctx.tx.get(kind::ATTEMPT, &log_key(space, request))?;
+    let local = read_log(ctx, &log_key(space, request))?;
     if let Some(record) = local
         .as_ref()
         .filter(|log| log.record_acked)
@@ -2551,19 +2595,28 @@ pub(crate) fn unresolved_attempts(
     {
         attempts.insert(record.statement.attempt_id, record);
     }
-    let reconciled: BTreeSet<_> = ctx
+    let mut reconciled = BTreeSet::new();
+    for (_, record) in ctx
         .tx
         .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &log_key(space, request))?
-        .into_iter()
-        .map(|(_, record)| record.statement)
-        .filter(|record| {
-            matches!(
-                record.resolution,
-                Resolution::ConfirmedDone | Resolution::ConfirmedNotDone
+    {
+        record
+            .verify(
+                &crate::receive::verdict(crate::evidence::historical_signer(
+                    ctx,
+                    record.statement.reconciler,
+                    &record,
+                ))?
+                .map_err(|_| crate::store::corrupt("reconciliation signer"))?,
             )
-        })
-        .map(|record| record.attempt_id)
-        .collect();
+            .map_err(|_| crate::store::corrupt("reconciliation record"))?;
+        if matches!(
+            record.statement.resolution,
+            Resolution::ConfirmedDone | Resolution::ConfirmedNotDone
+        ) {
+            reconciled.insert(record.statement.attempt_id);
+        }
+    }
     let mut unresolved = BTreeSet::new();
     for (attempt, _) in attempts {
         if reconciled.contains(&attempt) {
@@ -2579,6 +2632,18 @@ pub(crate) fn unresolved_attempts(
             crate::evidence::OUTCOME,
             &crate::evidence::outcome_key(space, attempt),
         )?;
+        if let Some(outcome) = &outcome {
+            outcome
+                .verify(
+                    &crate::receive::verdict(crate::evidence::historical_signer(
+                        ctx,
+                        outcome.statement.executor,
+                        outcome,
+                    ))?
+                    .map_err(|_| crate::store::corrupt("outcome signer"))?,
+                )
+                .map_err(|_| crate::store::corrupt("outcome record"))?;
+        }
         if local.as_ref().is_some_and(|log| log.evidence_gap)
             || outcome.is_none_or(|outcome| outcome.statement.status == OutcomeStatus::Unknown)
         {

@@ -265,9 +265,9 @@ fn member_host_parties(
     {
         let device: [u8; 16] = key
             .get(16..)
-            .ok_or(SdkError::from(Outcome::Malformed))?
+            .ok_or_else(|| crate::store::corrupt("label record key"))?
             .try_into()
-            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+            .map_err(|_| crate::store::corrupt("label record key"))?;
         parties.insert(DeviceId::from_bytes(device), value);
     }
     parties.retain(|device, _| {
@@ -440,7 +440,7 @@ pub(crate) fn history(tx: &Tx<'_>, space: SpaceId) -> Result<LabelHistory> {
         )
         .optional()?;
     bytes
-        .map(|b| crate::store::decode(&b))
+        .map(|b| crate::store::stored("label history", &b))
         .transpose()
         .map(|h| h.unwrap_or_default())
 }
@@ -453,9 +453,9 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
         .map(|(key, value)| {
             let id: [u8; 16] = key
                 .get(16..)
-                .ok_or(SdkError::from(Outcome::Malformed))?
+                .ok_or_else(|| crate::store::corrupt("label record key"))?
                 .try_into()
-                .map_err(|_| SdkError::from(Outcome::Malformed))?;
+                .map_err(|_| crate::store::corrupt("label record key"))?;
             Ok((DeviceId::from_bytes(id), value))
         })
         .collect::<Result<_>>()?;
@@ -515,7 +515,7 @@ pub(crate) fn accept_snapshot(
         if crate::facts::principal_of(ctx.tx, d.statement.device)? != Some(d.statement.member) {
             return Err(Outcome::PolicyDenied.into());
         }
-        let key = crate::evidence::historical_key(ctx, d.statement.device)?;
+        let key = crate::evidence::historical_signer(ctx, d.statement.device, d)?;
         d.verify(&key)?;
         if d.statement.space != space || *seq > record.cursor || d.statement.issued_at > ctx.now {
             return Err(Outcome::PolicyDenied.into());
@@ -573,7 +573,11 @@ pub(crate) fn accept_snapshot(
     for (device, provenance) in &snapshot.admissions {
         for signed in provenance.reattestations() {
             let attestation = &signed.statement;
-            signed.verify(&crate::evidence::historical_key(ctx, attestation.inviter)?)?;
+            signed.verify(&crate::evidence::historical_signer(
+                ctx,
+                attestation.inviter,
+                signed,
+            )?)?;
             if attestation.space != space
                 || attestation.device != *device
                 || !attestation.out_of_band_verified
@@ -685,7 +689,10 @@ fn events(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<EvidenceEvent>> {
     let values = statement
         .query_map(params![space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    values.iter().map(|b| crate::store::decode(b)).collect()
+    values
+        .iter()
+        .map(|b| crate::store::stored("exposure event", b))
+        .collect()
 }
 pub(crate) fn ledger(
     tx: &Tx<'_>,
@@ -707,10 +714,12 @@ pub(crate) fn record_event(ctx: &Ctx<'_>, space: SpaceId, event: &EvidenceEvent)
             if a.disclosure()
                 .is_some_and(|d| book.entry(d.statement.ledger_id).is_some()) =>
         {
-            let intent = a.disclosure().ok_or(SdkError::from(Outcome::Malformed))?;
+            let intent = a
+                .disclosure()
+                .ok_or_else(|| crate::store::corrupt("label record key"))?;
             let old = book
                 .entry(intent.statement.ledger_id)
-                .ok_or(SdkError::from(Outcome::Malformed))?;
+                .ok_or_else(|| crate::store::corrupt("label record key"))?;
             return if old.intent() == &intent.statement && old.attempt() == &a.record().statement {
                 Ok(())
             } else {

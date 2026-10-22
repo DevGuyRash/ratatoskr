@@ -338,9 +338,10 @@ impl crate::Endpoint {
                 .map(|(_, v)| {
                     v.intent
                         .verify(
-                            &crate::receive::verdict(crate::evidence::historical_key(
+                            &crate::receive::verdict(crate::evidence::historical_signer(
                                 ctx,
                                 v.intent.statement.actor,
+                                &v.intent,
                             ))?
                             .map_err(|_| crate::store::corrupt("gateway disclosure signer"))?,
                         )

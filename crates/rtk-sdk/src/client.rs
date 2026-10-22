@@ -613,7 +613,11 @@ impl BrokerClient {
                     ctx.tx.get(kind::SINGLETON, b"principal-card")?;
                 if let Some(previous) = &previous {
                     previous
-                        .verify(&ctx.inner.keys().verifying_key())
+                        .verify(&crate::evidence::historical_signer(
+                            ctx,
+                            ctx.inner.device,
+                            previous,
+                        )?)
                         .map_err(|_| crate::store::corrupt("principal card"))?;
                 }
                 if let Some(previous) = &previous

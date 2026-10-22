@@ -581,7 +581,7 @@ pub(crate) fn recorded_attribution(
     if let Some(signed) = &signed {
         signed
             .verify(
-                &crate::receive::verdict(crate::evidence::historical_key(ctx, device))?
+                &crate::receive::verdict(crate::evidence::historical_signer(ctx, device, signed))?
                     .map_err(|_| crate::store::corrupt("delegate attribution signer"))?,
             )
             .map_err(|_| crate::store::corrupt("delegate attribution"))?;

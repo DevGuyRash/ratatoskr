@@ -618,6 +618,122 @@ async fn disclosure_listing_checks_the_stored_signature() {
     );
 }
 
+/// PRD §4.5/P8: rotation preserves old signatures and authenticates new ones through the
+/// previous key's continuity signature; neither a damaged signature nor an unrelated old key
+/// can authenticate a kept disclosure.
+#[tokio::test]
+async fn stored_disclosures_keep_both_sides_of_an_authenticated_device_rotation() {
+    let (pki, broker, member, space) = holder(8129).await;
+    let old = disclosure(&pki, &member, &broker, space).await;
+    let previous = member
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let mut rng = rtk_crypto::SeededRng::from_u64(8129);
+    let next = rtk_crypto::SigningKey::generate(&mut rng, KeyClass::Device);
+    let mut facts = member
+        .endpoint
+        .identity_facts(member.principal)
+        .await
+        .unwrap();
+    let rotated_at = pki.now();
+    facts.rotations.push(rtk_sdk::KeyRotationRecord {
+        after_certificates: facts.chain.len(),
+        rotation: rtk_identity::DeviceKeyRotation::sign(
+            member.device,
+            &previous,
+            next.verifying_key(),
+            rotated_at,
+        )
+        .unwrap(),
+    });
+    member.endpoint.record_principal(facts).await.unwrap();
+    let new = Signed::sign(
+        rtk_proto::DisclosureIntent {
+            ledger_id: rtk_proto::LedgerId::from_bytes([99; 16]),
+            attempt_id: rtk_types::AttemptId::from_bytes([99; 16]),
+            ..old.statement.clone()
+        },
+        &next,
+    )
+    .unwrap();
+    let key = [
+        space.as_bytes().as_slice(),
+        new.statement.ledger_id.as_bytes(),
+    ]
+    .concat();
+    rusqlite::Connection::open(&member.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO sdk_records(kind,key,value) VALUES ('disclosure-intent',?1,?2)",
+            rusqlite::params![key, rtk_codec::to_vec(&new).unwrap()],
+        )
+        .unwrap();
+    let listed = member.endpoint.disclosures(space, None, 10).await.unwrap();
+    assert!(listed.iter().any(|entry| entry.intent == old));
+    assert!(listed.iter().any(|entry| entry.intent == new));
+
+    let damage = DamagedBody::record_changed(
+        &member,
+        "disclosure-intent",
+        key,
+        altered::<rtk_proto::DisclosureIntent>,
+    );
+    storage(
+        member
+            .endpoint
+            .disclosures(space, None, 10)
+            .await
+            .unwrap_err(),
+    );
+    damage.lift();
+
+    let unrelated = rtk_crypto::SigningKey::generate(&mut rng, KeyClass::Device);
+    for unrelated_key in [false, true] {
+        let damage = DamagedBody::record_changed(
+            &member,
+            "peer",
+            member.principal.as_bytes().to_vec(),
+            |bytes| {
+                let mut facts: rtk_sdk::PrincipalFacts = rtk_codec::from_slice(bytes).unwrap();
+                if unrelated_key {
+                    facts.rotations[0].rotation = rtk_identity::DeviceKeyRotation::sign(
+                        member.device,
+                        &unrelated,
+                        next.verifying_key(),
+                        rotated_at,
+                    )
+                    .unwrap();
+                } else {
+                    let mut signature = facts.rotations[0].rotation.old_signature.to_bytes();
+                    signature[0] ^= 1;
+                    facts.rotations[0].rotation.old_signature =
+                        rtk_crypto::Signature::from_bytes(&signature);
+                }
+                *bytes = rtk_codec::to_vec(&facts).unwrap();
+            },
+        );
+        storage(
+            member
+                .endpoint
+                .disclosures(space, None, 10)
+                .await
+                .unwrap_err(),
+        );
+        damage.lift();
+    }
+    assert_eq!(
+        member
+            .endpoint
+            .disclosures(space, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 fn outcome(
     pki: &Pki,
     member: &Member,

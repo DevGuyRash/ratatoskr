@@ -156,6 +156,42 @@ pub(crate) fn historical_key(
         .statement
         .device_key)
 }
+
+/// A statement kept as evidence may use any key in its device's authenticated continuity
+/// chain (§4.5, §10.3). A later rotation neither invalidates the old evidence nor makes a new
+/// key's records corrupt. Only a verified old-key signature extends that chain.
+pub(crate) fn historical_signer<T: rtk_proto::Statement>(
+    ctx: &Ctx<'_>,
+    device: rtk_types::DeviceId,
+    signed: &Signed<T>,
+) -> Result<rtk_crypto::VerifyingKey> {
+    let initial = historical_key(ctx, device)?;
+    let mut key = initial;
+    if signed.verify(&key).is_ok() {
+        return Ok(key);
+    }
+    let principal = crate::facts::principal_of(ctx.tx, device)?
+        .ok_or_else(|| crate::store::missing("statement signer"))?;
+    let facts = crate::facts::load(ctx.tx, principal)?
+        .ok_or_else(|| crate::store::missing("statement signer facts"))?;
+    for record in facts
+        .rotations
+        .iter()
+        .filter(|record| record.rotation.device == device)
+    {
+        let rotation = &record.rotation;
+        if rotation.old_key != key || rotation.verify().is_err() {
+            return Err(crate::store::corrupt("device key continuity"));
+        }
+        key = rotation.new_key;
+        if signed.verify(&key).is_ok() {
+            return Ok(key);
+        }
+    }
+    // Let the caller classify an invalid signature as wire input or a damaged stored row.
+    Ok(initial)
+}
+
 impl Endpoint {
     /// Begin a complete replay. The returned challenge is bound into the service's final
     /// signed head; pages begin at genesis and contain at most 128 entries each.
@@ -307,7 +343,7 @@ fn apply_event(
     match event {
         EvidenceEvent::Attempt(event) => {
             let record = event.record();
-            record.verify(&historical_key(ctx, record.statement.executor)?)?;
+            record.verify(&historical_signer(ctx, record.statement.executor, record)?)?;
             // Historical signatures and the authenticated journal survive content gaps.
             // Derivation can be cross-checked only when this endpoint knows the request.
             if crate::request::load(ctx.tx, space, record.statement.request_id)?.is_some()
@@ -317,7 +353,7 @@ fn apply_event(
                 return Err(gap());
             }
             if let Some(intent) = event.disclosure() {
-                intent.verify(&historical_key(ctx, record.statement.executor)?)?;
+                intent.verify(&historical_signer(ctx, record.statement.executor, intent)?)?;
                 crate::effect::record_disclosure(ctx, intent)?;
             }
             crate::label_state::record_event(ctx, space, &EvidenceEvent::Attempt(event.clone()))?;
@@ -335,7 +371,11 @@ fn apply_event(
             )?;
         }
         EvidenceEvent::Outcome(outcome) => {
-            outcome.verify(&historical_key(ctx, outcome.statement.executor)?)?;
+            outcome.verify(&historical_signer(
+                ctx,
+                outcome.statement.executor,
+                &outcome,
+            )?)?;
             if crate::request::load(ctx.tx, space, outcome.statement.request_id)?.is_some()
                 && outcome.statement.effect_id
                     != crate::outbound::effect_id(ctx.tx, space, outcome.statement.request_id)?
@@ -350,7 +390,11 @@ fn apply_event(
             )?;
         }
         EvidenceEvent::Reconciliation(record) => {
-            record.verify(&historical_key(ctx, record.statement.reconciler)?)?;
+            record.verify(&historical_signer(
+                ctx,
+                record.statement.reconciler,
+                &record,
+            )?)?;
             // Reconciliation authority is current policy, unlike the historical fact that an
             // attempt happened. A retired reconciler cannot resolve an effect, but must not
             // prevent the authenticated journal from completing (§10.3–10.4, §19).
