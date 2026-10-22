@@ -215,6 +215,10 @@ async fn reporting<P, J>(
             Box::new(|| DamagedBody::missing(&alice, source)),
         ),
         (
+            "a source whose record is gone",
+            Box::new(|| DamagedBody::record_missing(&alice, source)),
+        ),
+        (
             "a source that does not open its commitment",
             Box::new(|| {
                 DamagedBody::new(&alice, source, |bytes| {

@@ -543,6 +543,16 @@ impl ExternalSystem for ExportSystem {
                 if let Some(id) = ctx.tx.get::<OutboxId>(EXPORTED, &permit.ext_key.0)? {
                     return Ok(id);
                 }
+                // The selection was checked against the records this endpoint holds when the
+                // system was made: a record that is gone now is a fault of its storage.
+                for source in &plan.sources {
+                    crate::receive::held(ctx.tx, *source)?;
+                }
+                ctx.tx.require::<crate::space::SpaceRecord>(
+                    crate::store::kind::SPACE,
+                    plan.destination.as_bytes(),
+                    "destination space record",
+                )?;
                 let (payloads, mut manifest) = prepare(ctx, &plan, !attachments.is_empty(), false)?;
                 if manifest.host_operated != host_operated {
                     return Err(Outcome::PolicyInputStale.into());

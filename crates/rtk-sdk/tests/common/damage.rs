@@ -14,6 +14,8 @@ pub struct DamagedBody {
     kind: &'static str,
     key: Vec<u8>,
     kept: Vec<u8>,
+    /// For a whole record taken out: its value and body, which `lift` puts back.
+    record: Option<(Vec<u8>, Option<Vec<u8>>)>,
 }
 impl DamagedBody {
     /// The body of a message in the history.
@@ -144,15 +146,55 @@ impl DamagedBody {
             kind,
             key,
             kept,
+            record: None,
+        }
+    }
+    /// The whole record of a message in the history, body and all, which the database no longer
+    /// holds.
+    pub fn record_missing(member: &Member, message: MessageRef) -> Self {
+        Self::taken_out(member, "message", Self::message_key(message))
+    }
+    /// The record of a space, which the database no longer holds.
+    pub fn space_record_missing(member: &Member, space: rtk_types::SpaceId) -> Self {
+        Self::taken_out(member, "space", space.as_bytes().to_vec())
+    }
+    fn taken_out(member: &Member, kind: &'static str, key: Vec<u8>) -> Self {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database.busy_timeout(Duration::from_secs(5)).unwrap();
+        let row: (Vec<u8>, Option<Vec<u8>>) = database
+            .query_row(
+                "SELECT value, secret FROM sdk_records WHERE kind=?1 AND key=?2",
+                rusqlite::params![kind, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let removed = database
+            .execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
+                rusqlite::params![kind, key],
+            )
+            .unwrap();
+        assert_eq!(removed, 1, "a record to take out");
+        Self {
+            database,
+            kind,
+            key,
+            kept: Vec::new(),
+            record: Some(row),
         }
     }
     pub fn lift(self) {
-        self.database
-            .execute(
+        match self.record {
+            Some((value, secret)) => self.database.execute(
+                "INSERT INTO sdk_records(kind, key, value, secret) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![self.kind, self.key, value, secret],
+            ),
+            None => self.database.execute(
                 "UPDATE sdk_records SET secret=?3 WHERE kind=?1 AND key=?2",
                 rusqlite::params![self.kind, self.key, self.kept],
-            )
-            .unwrap();
+            ),
+        }
+        .unwrap();
     }
 }
 

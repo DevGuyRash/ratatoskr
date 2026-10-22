@@ -660,6 +660,9 @@ impl ExternalSystem for ArchiveSystem {
                 let epoch = AeadKey::generate(ctx.rng);
                 let mut entries = Vec::new();
                 for source in &plan.sources {
+                    // The plan was checked against the sources this endpoint holds when the
+                    // system was made: a record that is gone now is a fault of its storage.
+                    crate::receive::held(ctx.tx, *source)?;
                     let (held, bytes) = source_bytes(ctx, &plan, *source)?;
                     let expires = held
                         .annotation

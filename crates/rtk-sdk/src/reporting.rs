@@ -327,6 +327,9 @@ impl ExternalSystem for ReportSystem {
                     Err(Outcome::PolicyDenied)
                 };
                 right.clone().map_err(SdkError::Outcome)?;
+                // The source was checked against the record this endpoint holds when the system
+                // was made: a record that is gone now is a fault of its storage.
+                crate::receive::held(ctx.tx, plan.source)?;
                 crate::dispatch::retention_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
                 let held = crate::receive::message(ctx.tx, plan.source.space, plan.source.seq)?
                     .filter(|m| m.reference() == plan.source && m.has_content())

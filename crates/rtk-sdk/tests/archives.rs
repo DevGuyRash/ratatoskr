@@ -218,6 +218,10 @@ where
                 Box::new(|| DamagedBody::missing(&bob, sources[0])),
             ),
             (
+                "a source whose record is gone",
+                Box::new(|| DamagedBody::record_missing(&bob, sources[0])),
+            ),
+            (
                 "a source that does not open its commitment",
                 Box::new(|| {
                     DamagedBody::new(&bob, sources[0], |bytes| {
