@@ -62,6 +62,7 @@ async fn request(
     tag: u8,
 ) -> RequestSubmitRequest {
     let input = RequestSubmitRequest {
+        independently_reproducible_evidence: false,
         space,
         thread,
         request: RequestId::from_bytes([tag; 16]),
@@ -294,6 +295,7 @@ async fn commit_reveal_and_floor_use_durable_machine_state() {
     );
     // A non-holder cannot send, even though its ordinary role still holds `send`.
     let mut input = RequestSubmitRequest {
+        independently_reproducible_evidence: false,
         space,
         thread,
         request: RequestId::from_bytes([212; 16]),
