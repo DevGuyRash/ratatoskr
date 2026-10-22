@@ -4850,71 +4850,6 @@ async fn bindings_stored_before_journal_points_were_kept_reopen_in_journal_order
     daemon.broker.shutdown().await;
 }
 
-/// PRD §4.11: complete local evidence that disproves a two-way attestation must also
-/// remove its KT attribute, including when the authorization itself has native signatures.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
-    let daemon = Clocked::start().await;
-    daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
-    let principal = daemon.runtime.principal();
-    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
-    let (e, target) = (external_controller(911), external_controller(912));
-    let start = daemon.runtime.endpoint().now();
-    let expiry = start.saturating_add(DurationMs::from_days(1));
-    let natives = [&daemon.working, &daemon.recovery];
-    in_force(
-        confirm_binding(
-            &a,
-            &daemon,
-            &binding_request(principal, &e, &daemon.working, &natives, &[], start, expiry),
-        )
-        .await,
-    );
-    add_controller(&a, &daemon, &e, 1).await;
-    daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
-    let at = daemon.runtime.endpoint().now();
-    in_force(
-        confirm_binding(
-            &a,
-            &daemon,
-            &binding_request(principal, &target, &e, &natives, &[], at, expiry),
-        )
-        .await,
-    );
-    maintain_clocked(&daemon).await;
-    assert_eq!(
-        published(&daemon, &target).await,
-        Some((false, Some(expiry)))
-    );
-    daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
-    revoke_compromised(
-        &a,
-        &daemon,
-        &e,
-        Some(start.saturating_add(DurationMs::from_millis(1))),
-    )
-    .await;
-    daemon.endorse_feeds().await;
-    maintain_clocked(&daemon).await;
-    assert!(
-        !bindings_of(&daemon)
-            .await
-            .iter()
-            .any(|(key, ..)| *key == external_material(&target))
-    );
-    assert_eq!(published(&daemon, &target).await, None);
-    a.close().await;
-    let daemon = daemon.restart().await;
-    daemon.endorse_feeds().await;
-    maintain_clocked(&daemon).await;
-    assert_eq!(published(&daemon, &target).await, None);
-    drop(daemon.runtime);
-    daemon.broker.shutdown().await;
-}
-
 /// PRD §4.11, §12.9 and F1: losing an upstream grant after 72 hours cannot invent
 /// windows for originally immediate dependent grants or renewals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5084,6 +5019,71 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     daemon.broker.shutdown().await;
 }
 
+/// PRD §4.11: complete local evidence that disproves a two-way attestation must also
+/// remove its KT attribute, including when the authorization itself has native signatures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (e, target) = (external_controller(911), external_controller(912));
+    let start = daemon.runtime.endpoint().now();
+    let expiry = start.saturating_add(DurationMs::from_days(1));
+    let natives = [&daemon.working, &daemon.recovery];
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(principal, &e, &daemon.working, &natives, &[], start, expiry),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &e, 1).await;
+    daemon.clock.advance(DurationMs::from_secs(1));
+    daemon.endorse_feeds().await;
+    let at = daemon.runtime.endpoint().now();
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(principal, &target, &e, &natives, &[], at, expiry),
+        )
+        .await,
+    );
+    maintain_clocked(&daemon).await;
+    assert_eq!(
+        published(&daemon, &target).await,
+        Some((false, Some(expiry)))
+    );
+    daemon.clock.advance(DurationMs::from_secs(1));
+    daemon.endorse_feeds().await;
+    revoke_compromised(
+        &a,
+        &daemon,
+        &e,
+        Some(start.saturating_add(DurationMs::from_millis(1))),
+    )
+    .await;
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert!(
+        !bindings_of(&daemon)
+            .await
+            .iter()
+            .any(|(key, ..)| *key == external_material(&target))
+    );
+    assert_eq!(published(&daemon, &target).await, None);
+    a.close().await;
+    let daemon = daemon.restart().await;
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert_eq!(published(&daemon, &target).await, None);
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
 /// PRD §4.11: a renewal's own controller-direction signature is suspect in its declared
 /// compromise range, even when two native controllers authorized the renewal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5141,6 +5141,83 @@ async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
         bindings_of(&daemon).await,
         vec![(external_material(&e), true, old)]
     );
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// PRD §4.7, §4.11: independently encoded legacy renewal records look up their
+/// authorization position, before an ordinary same-instant revocation, after reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_renewal_keeps_its_authority_before_same_instant_revocation() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (e, f) = (external_controller(931), external_controller(932));
+    let from = daemon.runtime.endpoint().now();
+    let old = from.saturating_add(DurationMs::from_days(1));
+    let next = from.saturating_add(DurationMs::from_days(2));
+    let natives = [&daemon.working, &daemon.recovery];
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(principal, &e, &daemon.working, &natives, &[], from, old),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &e, 1).await;
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &f,
+                &daemon.working,
+                &[&daemon.working],
+                &[&e],
+                from,
+                old,
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &f, 2).await;
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &e,
+                &daemon.working,
+                &[&daemon.working],
+                &[&f],
+                from,
+                next,
+            ),
+        )
+        .await,
+    );
+    revoke_binding(&a, &daemon, &f).await;
+    let expected = bindings_of(&daemon).await;
+    assert_eq!(
+        expected
+            .iter()
+            .find(|(key, ..)| *key == external_material(&e))
+            .unwrap()
+            .2,
+        next
+    );
+    a.close().await;
+    let daemon = daemon
+        .restart_with(|dir| assert_eq!(before_journal_points::store(dir), 2))
+        .await;
+    assert_eq!(bindings_of(&daemon).await, expected);
+    maintain_clocked(&daemon).await;
+    assert_eq!(published(&daemon, &e).await, Some((false, Some(next))));
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }
