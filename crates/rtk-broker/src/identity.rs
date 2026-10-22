@@ -459,7 +459,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    let reached = shared
+    let shown = shared
         .journals
         .primary
         .state(
@@ -471,7 +471,7 @@ where
         .map(|bytes| decode::<Vec<rtk_proto::BrokerId>>(&bytes))
         .transpose()?
         .is_some_and(|peers| peers.contains(&peer));
-    if !reached {
+    if !shown {
         if !consented(shared, principal, space, evidence).await? {
             return Err(BrokerError::not_found());
         }
