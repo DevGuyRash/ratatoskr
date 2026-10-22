@@ -946,15 +946,12 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
         .handle
 }
 
-/// A random 32-byte token on one line. The custodian estimates a token with a line break (a
-/// compound encoding) at zero entropy, which no `q_l` fits: one value in nine had one.
+/// The deterministic, single-line 32-byte fixture preserves the declared length and avoids
+/// accidental low-entropy patterns under the custodian's estimator (PRD §7.11).
 fn token_value() -> zeroize::Zeroizing<[u8; 32]> {
-    let mut value = zeroize::Zeroizing::new([0; 32]);
-    OsRng.fill_bytes(&mut *value);
-    for byte in value.iter_mut().filter(|byte| **byte == b'\n') {
-        *byte = b' ';
-    }
-    value
+    zeroize::Zeroizing::new(std::array::from_fn(|index| {
+        (index as u8).wrapping_mul(7).wrapping_add(128)
+    }))
 }
 
 fn import_metadata(up: &UpResult) -> SecretMetadataInput {
@@ -1003,11 +1000,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     else {
         panic!("up");
     };
-    // Token imports are single-line. Encode the deterministic, quota-supporting fixture
-    // in the declared token alphabet rather than allowing a forbidden newline.
-    let prefix = b"Aa0_";
-    let mut metadata = import_metadata(&up);
-    metadata.value_len = (prefix.len() + data_encoding::BASE64URL_NOPAD.encode_len(32)) as u64;
+    let metadata = import_metadata(&up);
     let Reply::Completed { result: plan } = daemon
         .client
         .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
@@ -1038,7 +1031,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
         .uri(format!("/v1/imports/{}", plan.request))
         .header("host", "localhost")
         .header("authorization", token.as_str())
-        .body(Full::new(bytes::Bytes::copy_from_slice(&value)))
+        .body(Full::new(bytes::Bytes::copy_from_slice(&*value)))
         .unwrap();
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
