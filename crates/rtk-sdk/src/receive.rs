@@ -1247,7 +1247,7 @@ pub(crate) fn accept_entry(
     {
         ctx.tx.delete(
             "identity-join-permission",
-            &crate::native_broker::permission_key(&consent)?,
+            &crate::native_broker::permission_key(consent)?,
         )?;
     }
     entry.state = EntryState::Accepted {

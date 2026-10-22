@@ -181,8 +181,7 @@ async fn an_offer_missing_the_requested_entitlement_gets_a_capability_refusal() 
         .endpoint
         .admit(*offer)
         .await
-        .err()
-        .expect("no permission")
+        .expect_err("no permission")
         .outcome();
     assert_eq!(outcome, rtk_types::Outcome::CapabilityAbsent);
 }

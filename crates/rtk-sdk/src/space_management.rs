@@ -903,7 +903,7 @@ impl Endpoint {
                         // space's sequencer gives the broker homing its principal (§4.6).
                         if let Some(permission) = ctx.tx.get(
                             "identity-join-permission",
-                            &crate::native_broker::permission_key(&consent)?,
+                            &crate::native_broker::permission_key(consent)?,
                         )? {
                             permissions.push(permission);
                         }
