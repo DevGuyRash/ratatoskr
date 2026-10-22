@@ -1,4 +1,4 @@
-//! Durable bounded polling, legacy watches and item isolation (PRD §4.11; spec 02 §3.6).
+//! Durable bounded polling pages and item isolation (PRD §4.11; spec 02 §3.6).
 mod support;
 use rtk_authority::*;
 use rtk_crypto::*;
@@ -13,9 +13,22 @@ async fn register<P: JournalApplier, J: JournalStore>(
     fixture: &mut Fixture,
     authority: &Authority<P, J, MemoryKeyStore>,
     principal: PrincipalId,
+) -> (ControllerKeyId, SigningKey) {
+    let external = SigningKey::generate(&mut fixture.rng, KeyClass::Controller);
+    (
+        bind(fixture, authority, principal, &external).await,
+        external,
+    )
+}
+
+/// Registers, or renews, the binding of `external`.
+async fn bind<P: JournalApplier, J: JournalStore>(
+    fixture: &mut Fixture,
+    authority: &Authority<P, J, MemoryKeyStore>,
+    principal: PrincipalId,
+    external: &SigningKey,
 ) -> ControllerKeyId {
     let controllers = &fixture.controllers[&principal];
-    let external = SigningKey::generate(&mut fixture.rng, KeyClass::Controller);
     let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let id = key.id().unwrap();
     let now = fixture.clock.now();
@@ -27,7 +40,7 @@ async fn register<P: JournalApplier, J: JournalStore>(
         now,
         expiry,
         &controllers[0],
-        &external,
+        external,
         None,
     )
     .unwrap();
@@ -90,15 +103,13 @@ async fn scheduler<P: JournalApplier, J: JournalStore>(primary: Arc<P>, journal:
     let authority = fixture.open(primary.clone(), journal.clone()).await;
     let (human, _) = fixture.enroll(&authority, 2, PrincipalKind::Human).await;
     let principal = human.credential.statement.principal_id;
-    let first = register(&mut fixture, &authority, principal).await;
-    let second = register(&mut fixture, &authority, principal).await;
-    assert_eq!(
-        authority.monitor_page(0, 1).await.unwrap().due,
-        vec![(principal, first)]
-    );
+    let (first, first_key) = register(&mut fixture, &authority, principal).await;
+    let (second, _) = register(&mut fixture, &authority, principal).await;
+    let page = authority.monitor_page(0, 1).await.unwrap();
+    assert_eq!((page.due, page.next_cursor), (vec![(principal, first)], 1));
     let page = authority.monitor_page(1, 1).await.unwrap();
-    assert_eq!(page.due, vec![(principal, second)]);
-    assert_eq!(page.next_cursor, 0);
+    assert_eq!((page.due, page.next_cursor), (vec![(principal, second)], 0));
+    // A stale cursor restarts at the first entry rather than looping on nothing.
     assert_eq!(
         authority.monitor_page(u64::MAX, 1).await.unwrap().due,
         vec![(principal, first)]
@@ -114,97 +125,25 @@ async fn scheduler<P: JournalApplier, J: JournalStore>(primary: Arc<P>, journal:
             Outcome::Malformed
         );
     }
-    authority
-        .record_monitor_poll(principal, first, Some(Outcome::PolicyInputStale))
-        .await
-        .unwrap();
-    let held = authority
-        .monitor_poll_status(principal, first)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(held.failures, 1);
+    // Renewing a registration keeps its single index position.
     assert_eq!(
-        held.retry_at,
-        fixture
-            .clock
-            .now()
-            .saturating_add(DurationMs::from_secs(60))
-    );
-    assert_eq!(
-        authority.monitor_page(0, 128).await.unwrap().due,
-        vec![(principal, second)]
-    );
-    drop(authority);
-    let authority = fixture.open(primary.clone(), journal.clone()).await;
-    assert_eq!(
-        authority
-            .monitor_poll_status(principal, first)
-            .await
-            .unwrap(),
-        Some(held)
-    );
-    assert_eq!(
-        authority.monitor_page(0, 128).await.unwrap().due,
-        vec![(principal, second)]
-    );
-    fixture.clock.advance(DurationMs::from_secs(60));
-    assert_eq!(
-        authority.monitor_page(0, 128).await.unwrap().due,
-        vec![(principal, first), (principal, second)]
-    );
-    authority
-        .record_monitor_poll(principal, first, Some(Outcome::Malformed))
-        .await
-        .unwrap();
-    let held = authority
-        .monitor_poll_status(principal, first)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(held.failures, 2);
-    assert_eq!(
-        held.retry_at,
-        fixture
-            .clock
-            .now()
-            .saturating_add(DurationMs::from_secs(120))
-    );
-    authority
-        .record_monitor_poll(principal, first, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        authority
-            .monitor_poll_status(principal, first)
-            .await
-            .unwrap(),
-        None
+        bind(&mut fixture, &authority, principal, &first_key).await,
+        first
     );
     assert_eq!(authority.monitor_page(0, 128).await.unwrap().due.len(), 2);
-    // No per-poll traffic row survives a successful retry.
-    let storage = DedupKey(
-        tagged_digest(
-            "ratatoskr.authority.monitor-poll-status",
-            &(principal, first),
-        )
-        .unwrap(),
-    );
-    assert!(
-        primary
-            .state(
-                JournalKind::Authority,
-                Scope::Org(fixture.config.statement.org),
-                storage
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
+    drop(authority);
+    // The index is journaled state: a reopened authority enumerates the same watches.
+    let authority = fixture.open(primary, journal).await;
+    let page = authority.monitor_page(0, 128).await.unwrap();
+    assert_eq!(page.due, vec![(principal, first), (principal, second)]);
+    // Past its expiry a binding is no longer polled.
+    fixture.clock.advance(DurationMs::from_days(2));
+    let page = authority.monitor_page(0, 128).await.unwrap();
+    assert!(page.due.is_empty() && page.skipped == 0);
 }
 
 #[tokio::test]
-async fn scheduler_pages_and_retry_health_survive_sqlite_restart() {
+async fn scheduler_pages_survive_sqlite_restart() {
     scheduler(
         Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
         Arc::new(SqliteJournalStore::in_memory().unwrap()),
@@ -213,7 +152,7 @@ async fn scheduler_pages_and_retry_health_survive_sqlite_restart() {
 }
 
 #[tokio::test]
-async fn scheduler_pages_and_retry_health_survive_postgres_restart() {
+async fn scheduler_pages_survive_postgres_restart() {
     let mut pg = rtk_testkit::PgCluster::start().await.unwrap();
     let database = pg.create_database().await;
     let tls = support::pg_tls::TlsPools::configure(&mut pg).await;
@@ -234,48 +173,18 @@ async fn scheduler_pages_and_retry_health_survive_postgres_restart() {
 }
 
 #[tokio::test]
-async fn legacy_watches_are_backfilled_and_a_corrupt_item_is_held_without_stopping_the_page() {
+async fn a_damaged_item_is_skipped_without_stopping_the_page() {
     let mut fixture = Fixture::new();
     let primary = Arc::new(SqlitePrimaryStore::in_memory().unwrap());
     let journal = Arc::new(SqliteJournalStore::in_memory().unwrap());
     let authority = fixture.open(primary.clone(), journal.clone()).await;
     let (human, _) = fixture.enroll(&authority, 2, PrincipalKind::Human).await;
     let principal = human.credential.statement.principal_id;
-    let first = register(&mut fixture, &authority, principal).await;
-    let second = register(&mut fixture, &authority, principal).await;
+    let (first, _) = register(&mut fixture, &authority, principal).await;
+    register(&mut fixture, &authority, principal).await;
+    let (third, _) = register(&mut fixture, &authority, principal).await;
     let scope = Scope::Org(fixture.config.statement.org);
-    // Represent an old primary: original Watch bytes and journal entries remain intact;
-    // the additive scheduler index did not exist at that ancestor.
-    let mut tx = primary
-        .begin_apply(JournalKind::Authority, scope, None)
-        .await
-        .unwrap();
-    for key in [
-        tagged_digest("ratatoskr.authority.monitor-index-count", &()).unwrap(),
-        tagged_digest("ratatoskr.authority.monitor-index-migrated", &()).unwrap(),
-        tagged_digest("ratatoskr.authority.monitor-index-migration-cursor", &()).unwrap(),
-        tagged_digest(
-            "ratatoskr.authority.monitor-index-position",
-            &(principal, first),
-        )
-        .unwrap(),
-        tagged_digest(
-            "ratatoskr.authority.monitor-index-position",
-            &(principal, second),
-        )
-        .unwrap(),
-        tagged_digest("ratatoskr.authority.monitor-index", &0u64).unwrap(),
-        tagged_digest("ratatoskr.authority.monitor-index", &1u64).unwrap(),
-    ] {
-        tx.delete(DedupKey(key)).await.unwrap();
-    }
-    tx.commit().await.unwrap();
-    drop(authority);
-    let authority = fixture.open(primary.clone(), journal).await;
-    assert_eq!(
-        authority.monitor_page(0, 128).await.unwrap().due,
-        vec![(principal, first), (principal, second)]
-    );
+    // Damage the first watch record and the second index entry in the primary store.
     let mut tx = primary
         .begin_apply(JournalKind::Authority, scope, None)
         .await
@@ -286,30 +195,14 @@ async fn legacy_watches_are_backfilled_and_a_corrupt_item_is_held_without_stoppi
     )
     .await
     .unwrap();
+    tx.put(
+        DedupKey(tagged_digest("ratatoskr.authority.monitor-index", &1u64).unwrap()),
+        vec![255],
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(
-        authority.monitor_page(0, 128).await.unwrap().due,
-        vec![(principal, second)]
-    );
-    let held = authority
-        .monitor_poll_status(principal, first)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(held.held, Outcome::Malformed);
-    assert_eq!(held.failures, 1);
-    assert_eq!(
-        authority.monitor_page(0, 128).await.unwrap().due,
-        vec![(principal, second)]
-    );
-    assert_eq!(
-        authority
-            .monitor_poll_status(principal, first)
-            .await
-            .unwrap()
-            .unwrap()
-            .failures,
-        1,
-        "backoff also isolates malformed stored items"
-    );
+    let page = authority.monitor_page(0, 128).await.unwrap();
+    assert_eq!(page.due, vec![(principal, third)]);
+    assert_eq!(page.skipped, 2);
 }
