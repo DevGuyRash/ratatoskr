@@ -461,6 +461,14 @@ where
                 }
             });
         }
+        // Recover dormant wakes before admitting members or peers. A late startup seed
+        // must not overwrite the deadline already owned by a live actor (PRD §8.1).
+        if let Err(error) = crate::space::start_retention(&shared).await {
+            shared.cancel.cancel();
+            shared.tracker.close();
+            shared.tracker.wait().await;
+            return Err(error);
+        }
         let server = Arc::new(Server {
             shared: shared.clone(),
             sessions: sessions.clone(),
@@ -480,12 +488,6 @@ where
             }
             None => None,
         };
-        if let Err(error) = crate::space::start_retention(&shared).await {
-            shared.cancel.cancel();
-            shared.tracker.close();
-            shared.tracker.wait().await;
-            return Err(error);
-        }
         tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
         Ok(Broker {
             shared,

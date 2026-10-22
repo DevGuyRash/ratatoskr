@@ -1,5 +1,4 @@
-//! Durable broker retention schedules, startup isolation and deadline recovery (PRD §8.1,
-//! §8.3–§8.5, §19; spec 08 §2.3–§2.8). Real TLS and stores, with controlled time and faults.
+//! Durable broker retention schedules, startup isolation and deadline recovery (PRD §8.1, §8.3–§8.5, §19; spec 08 §2.3–§2.8). Real TLS and stores, with controlled time and faults.
 
 mod common;
 
@@ -71,7 +70,7 @@ async fn erased(env: &Env, space: SpaceId, seq: Seq) -> bool {
 }
 
 async fn assert_erased(env: &Env, space: SpaceId, seq: Seq) {
-    let until = std::time::Instant::now() + WAIT;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !erased(env, space, seq).await {
         assert!(
             std::time::Instant::now() < until,
@@ -79,6 +78,116 @@ async fn assert_erased(env: &Env, space: SpaceId, seq: Seq) {
         );
         tokio::task::yield_now().await;
     }
+}
+
+#[tokio::test]
+async fn a_startup_seed_cannot_delay_a_live_actors_earlier_burn() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    startup_overlap(true).await;
+}
+
+#[tokio::test]
+async fn a_stopping_actor_keeps_its_earlier_deadline_after_a_startup_overlap() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    startup_overlap(false).await;
+}
+
+async fn startup_overlap(live: bool) {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, primary, authority) = counting::start(&env, options()).await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    send_at(
+        &mut owner,
+        space,
+        clock
+            .now()
+            .saturating_add(DurationMs::from_secs(10 * 86_400)),
+    )
+    .await;
+    owner.close().await;
+    broker.stop().await;
+    let addr = {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        socket.local_addr().unwrap()
+    };
+    let (seen, release) = primary.hold_next_register_read(space);
+    let starting = restart(
+        &env,
+        &primary,
+        &authority,
+        Start {
+            listen: Some(addr),
+            ..options()
+        },
+    );
+    let reconnect = async {
+        seen.await.unwrap();
+        let connect_and_send = async {
+            let mut owner = Client::connect(addr, &env.ca, &id).await;
+            // Cursor reads load the existing actor before the stalled seed is released.
+            owner
+                .call(&rtk_proto::CursorRead {
+                    space,
+                    after: Seq(0),
+                    max: 1,
+                })
+                .await;
+            resume(&mut owner, space, 0).await;
+            let accepted = send_at(
+                &mut owner,
+                space,
+                clock.now().saturating_add(DurationMs::from_secs(600)),
+            )
+            .await;
+            (owner, accepted)
+        };
+        // A correctly ordered startup has bound its listener but is not serving yet.
+        // Release the seed after a timeout in that case and connect once start can finish.
+        tokio::pin!(connect_and_send);
+        let connected =
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut connect_and_send).await;
+        release.send(()).unwrap();
+        match connected {
+            Ok(client) => client,
+            Err(_) => connect_and_send.await,
+        }
+    };
+    let (broker, (owner, accepted)) = tokio::join!(starting, reconnect);
+    let broker = broker.unwrap();
+    let https = Https::new(addr, &env.ca);
+    if live {
+        rtk_testkit::with_paused_time(async {
+            advance(&clock, &https, 604).await;
+            assert_erased(&env, space, accepted.annotation.statement.seq).await;
+        })
+        .await;
+        owner.close().await;
+    } else {
+        owner.close().await;
+        rtk_testkit::with_paused_time(async {
+            advance(&clock, &https, 302).await;
+            let until = std::time::Instant::now() + WAIT;
+            while broker.running.tasks() > baseline {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the unwatched actor did not stop"
+                );
+                tokio::task::yield_now().await;
+            }
+            advance(&clock, &https, 302).await;
+            assert_erased(&env, space, accepted.annotation.statement.seq).await;
+        })
+        .await;
+    }
+    broker.stop().await;
 }
 
 #[tokio::test]
@@ -221,5 +330,60 @@ async fn a_failed_retention_scope_listing_fails_start_and_releases_the_listener(
             .status,
         200
     );
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn a_stopping_actor_preserves_a_registered_retention_backoff() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    send_at(
+        &mut owner,
+        space,
+        clock.now().saturating_add(DurationMs::from_secs(10)),
+    )
+    .await;
+    resume(&mut owner, space, 0).await;
+    let scope = Scope::Space(space);
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        let failed = primary.fail_applies(scope, Outcome::JournalUnavailable, 100);
+        advance(&clock, &https, 10).await;
+        failed.await.unwrap();
+        owner.close().await;
+        for _ in 0..299 {
+            advance(&clock, &https, 1).await;
+        }
+        let calls = primary.apply_calls(scope);
+        advance(&clock, &https, 2).await;
+        let until = std::time::Instant::now() + WAIT;
+        while broker.running.tasks() > baseline {
+            assert!(
+                std::time::Instant::now() < until,
+                "the failing actor did not stop"
+            );
+            tokio::task::yield_now().await;
+        }
+        advance(&clock, &https, 1).await;
+        assert_eq!(
+            primary.apply_calls(scope),
+            calls,
+            "stopping must retain the retry due at +313s instead of waking at the old burn deadline"
+        );
+    })
+    .await;
     broker.stop().await;
 }

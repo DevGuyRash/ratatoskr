@@ -12,6 +12,12 @@ struct ApplyFailure {
     observed: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+struct RegisterStall {
+    space: SpaceId,
+    observed: tokio::sync::oneshot::Sender<()>,
+    released: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
@@ -19,6 +25,7 @@ pub struct Counting<S> {
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
+    register_stall: Arc<Mutex<Option<RegisterStall>>>,
 }
 
 impl<S> Counting<S> {
@@ -29,6 +36,7 @@ impl<S> Counting<S> {
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
             scopes_before_failure: Arc::default(),
+            register_stall: Arc::default(),
         }
     }
 
@@ -38,6 +46,23 @@ impl<S> Counting<S> {
 
     pub fn fail_scopes_after(&self, successes: usize) {
         *self.scopes_before_failure.lock().unwrap() = Some(successes);
+    }
+
+    pub fn hold_next_register_read(
+        &self,
+        space: SpaceId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (observed, seen) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.register_stall.lock().unwrap() = Some(RegisterStall {
+            space,
+            observed,
+            released,
+        });
+        (seen, release)
     }
 
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
@@ -134,12 +159,21 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.read_space_from(space, from, max)
     }
 
-    fn read_register(
-        &self,
-        space: SpaceId,
-        key: DedupKey,
-    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
-        self.inner.read_register(space, key)
+    async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        let stall = {
+            let mut stall = self.register_stall.lock().unwrap();
+            if stall.as_ref().is_some_and(|stall| stall.space == space) {
+                stall.take()
+            } else {
+                None
+            }
+        };
+        let value = self.inner.read_register(space, key).await;
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        value
     }
 
     fn sequenced(

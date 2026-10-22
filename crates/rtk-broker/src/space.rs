@@ -747,11 +747,22 @@ where
         } else if self.exists()
             && let Some(at) = self.retention_next
         {
+            let retry = self
+                .shared
+                .retention_retry_delay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&self.space);
             self.shared
                 .retention_deadlines
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(self.space)
+                .and_modify(|old| {
+                    if !retry {
+                        *old = (*old).min(at);
+                    }
+                })
                 .or_insert(at);
             self.shared.retention_changed.notify_one();
         }
