@@ -612,27 +612,29 @@ async fn pending_e1_blocks_stale_writes(env: Env) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
+    // Poll each large fault scenario through a pointer so the serial driver does not
+    // add their inline state to the same ordinary test-thread stack.
     for backend in [Backend::Sqlite, Backend::Postgres] {
-        unapplied_burn(Env::new(backend).await.unwrap()).await;
-        cancelled_send(Env::new(backend).await.unwrap()).await;
-        unavailable_poll(Env::new(backend).await.unwrap()).await;
+        Box::pin(unapplied_burn(Env::new(backend).await.unwrap())).await;
+        Box::pin(cancelled_send(Env::new(backend).await.unwrap())).await;
+        Box::pin(unavailable_poll(Env::new(backend).await.unwrap())).await;
         if let Some(env) = Env::new(backend).await {
-            pending_e1_blocks_stale_writes(env).await;
+            Box::pin(pending_e1_blocks_stale_writes(env)).await;
         }
         if let Some(env) = Env::new(backend).await {
-            revoked_session_after_interrupted_close(env).await;
+            Box::pin(revoked_session_after_interrupted_close(env)).await;
         }
         if let Some(env) = Env::new(backend).await {
-            cancelled_authority(env).await;
+            Box::pin(cancelled_authority(env)).await;
         }
         if let Some(env) = Env::new(backend).await {
-            scenario(env).await;
+            Box::pin(scenario(env)).await;
         }
         if let Some(env) = Env::new(backend).await {
-            revocation_through_a_failed_apply(env).await;
+            Box::pin(revocation_through_a_failed_apply(env)).await;
         }
         if let Some(env) = Env::new(backend).await {
-            foreign_revocation_through_an_unavailable_journal(env).await;
+            Box::pin(foreign_revocation_through_an_unavailable_journal(env)).await;
         }
     }
 }
