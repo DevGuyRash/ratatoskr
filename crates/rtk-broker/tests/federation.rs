@@ -1321,36 +1321,6 @@ fn through(alice: &Identity, space: SpaceId, org: Option<OrgId>) -> IdentityLogR
     }
 }
 
-/// An existing admitted leaf explicitly upgrades; an unrelated or forged permission grants
-/// no access. This takes the same public path maintenance uses for legacy memberships.
-async fn upgrade_journal(
-    client: &mut Client,
-    identity: &Identity,
-    space: SpaceId,
-    sequencer: BrokerId,
-) -> Signed<rtk_broker::identity_admission::AdmissionReceipt> {
-    let permission = Signed::sign(
-        rtk_broker::identity_admission::JournalPermission {
-            principal: identity.principal,
-            org: identity.credential.statement.org,
-            device: identity.device,
-            space,
-            sequencer,
-            expires: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
-            consent: None,
-        },
-        &identity.key,
-    )
-    .unwrap();
-    let ack: rtk_broker::wire::IdentityMembershipAccepted = open_or_refusal(
-        &client
-            .call(&rtk_broker::wire::IdentityMembership { permission })
-            .await,
-    )
-    .unwrap();
-    ack.receipt
-}
-
 fn permitted_commit(
     owner: &Identity,
     invitee: &Identity,

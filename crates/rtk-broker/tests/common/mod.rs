@@ -2216,6 +2216,36 @@ pub async fn add_members(
     accepted.annotation.statement.seq.0
 }
 
+/// An existing admitted leaf explicitly upgrades; an unrelated or forged permission grants
+/// no access. This takes the same public path maintenance uses for legacy memberships.
+pub async fn upgrade_journal(
+    client: &mut Client,
+    identity: &Identity,
+    space: SpaceId,
+    sequencer: rtk_proto::BrokerId,
+) -> Signed<rtk_broker::identity_admission::AdmissionReceipt> {
+    let permission = Signed::sign(
+        rtk_broker::identity_admission::JournalPermission {
+            principal: identity.principal,
+            org: identity.credential.statement.org,
+            device: identity.device,
+            space,
+            sequencer,
+            expires: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+            consent: None,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let ack: rtk_broker::wire::IdentityMembershipAccepted = open_or_refusal(
+        &client
+            .call(&rtk_broker::wire::IdentityMembership { permission })
+            .await,
+    )
+    .unwrap();
+    ack.receipt
+}
+
 /// Send a text message at `epoch`; its acceptance.
 pub async fn send_text(
     client: &mut Client,

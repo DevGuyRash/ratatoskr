@@ -140,6 +140,20 @@ async fn identity_journal(env: Env) {
     .unwrap();
     assert!(rest.entries.is_empty());
     assert_eq!(rest.through, log.through);
+    // The home authenticates both device keys before either leaf upgrades its journal
+    // entitlement; endpoint-only KT evidence alone does not disclose the journal.
+    let publication = env.org.sign_kt(KtPublication {
+        org: env.org.id,
+        entry: kt_entry_of(
+            alice.principal,
+            &alice.credential,
+            &[&alice.certificate, &phone.id.certificate],
+        ),
+        previous: None,
+        journal: log.through,
+        issued_at: now(),
+    });
+    open_or_refusal::<KtPublished>(&laptop.call(&KtPublish { publication }).await).unwrap();
     // Nobody else reads it, but a member of a space Alice belongs to, through that space: her
     // identity events are broadcast to every space she belongs to (§4.6, §12.9), and she may
     // have no device left to broadcast them.
@@ -159,6 +173,12 @@ async fn identity_journal(env: Env) {
     let eve = env.org.identity();
     let mut eve = Client::connect(broker.addr, &env.ca, &eve).await;
     let (eves, _) = space_with(&mut eve, &mut [&mut laptop]).await;
+    assert_eq!(
+        refused(&mallory.call(&through(Some(shared))).await),
+        Outcome::NotFound,
+        "legacy wire metadata in a new admission grants no journal access by default"
+    );
+    upgrade_journal(&mut laptop, &alice, shared, broker.id).await;
     let read: IdentityLog = open_or_refusal(&mallory.call(&through(Some(shared))).await).unwrap();
     assert_eq!(read, log);
     // Not through a space without her, nor one the reader is not a member of.
@@ -176,6 +196,8 @@ async fn identity_journal(env: Env) {
     let reader_id = env.org.identity();
     let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
     let (removal, _) = space_with(&mut eve, &mut [&mut phone, &mut reader]).await;
+    let phone_id = phone.id.clone();
+    upgrade_journal(&mut phone, &phone_id, removal, broker.id).await;
     let read: IdentityLog = open_or_refusal(&reader.call(&through(Some(removal))).await).unwrap();
     assert_eq!(read, log);
     open_or_refusal::<SendAccepted>(
