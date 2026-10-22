@@ -2238,6 +2238,49 @@ async fn a_tier_l_socket_control_frame_is_checked_with_the_next_event() {
     a_tier_l_receive_checks_every_frame("discord", vec![ready("2347"), message()]).await;
 }
 
+/// Runs a gateway's side of a socket test beside the uses, under a hang guard.
+async fn within_a_hang_guard(
+    server: impl std::future::Future<Output = ()>,
+    uses: impl std::future::Future<Output = ()>,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        tokio::join!(server, uses);
+    })
+    .await
+    .expect("the socket uses finish");
+}
+
+/// R9-1, an opening that fails: the control frames a socket read while it opened are checked
+/// with the use that took the failure. A Discord gateway sends a ping carrying the value, then
+/// a frame that is not its hello, and the opening fails; the use still returns the handle as a
+/// whole and records the echo, and ends the lineage's comparisons.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_ping_before_a_failed_hello_is_checked() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let gateway = Gateway::start("discord").await;
+    let done_reading = tokio::sync::Notify::new();
+    let server = async {
+        let mut ws = gateway.accept(false).await;
+        ws.send(Message::Ping(Gateway::VALUE.as_bytes().to_vec().into()))
+            .await
+            .unwrap();
+        ws.send(ws_text(json!({"op": 9, "d": false})))
+            .await
+            .unwrap();
+        done_reading.notified().await;
+        let _ = ws.close(None).await;
+    };
+    let uses = async {
+        let answer = gateway.use_socket(&Gateway::receive()).await;
+        gateway
+            .assert_checked(answer, "a ping before a failed hello", 0)
+            .await;
+        done_reading.notify_one();
+    };
+    within_a_hang_guard(server, uses).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn github_attachments_use_the_creator_pinned_file_origin() {
     let env = Env::new();

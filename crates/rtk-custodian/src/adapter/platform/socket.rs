@@ -37,6 +37,20 @@ fn hold(held: Option<&Held>, frame: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Keep everything `held` holds, as it arrived, with the use that takes it (§7.11 Tier L).
+fn keep_held(held: Option<&Held>, received: &crate::usepath::Received) {
+    if let Some(held) = held {
+        let taken = std::mem::take(
+            &mut *held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for frame in &taken.frames {
+            received.keep(frame);
+        }
+    }
+}
+
 pub(super) struct Session {
     events: tokio::sync::mpsc::Receiver<Queued>,
     acknowledgments: tokio::sync::mpsc::Sender<String>,
@@ -54,16 +68,7 @@ impl Session {
     }
     /// Keep everything the session holds, as it arrived, with this use (§7.11 Tier L).
     fn keep_held(&self, received: &crate::usepath::Received) {
-        if let Some(held) = &self.held {
-            let taken = std::mem::take(
-                &mut *held
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            for frame in &taken.frames {
-                received.keep(frame);
-            }
-        }
+        keep_held(self.held.as_ref(), received);
     }
 }
 impl Drop for Session {
@@ -108,6 +113,60 @@ async fn receive(socket: &mut WebSocket, held: Option<&Held>) -> Result<(Vec<u8>
         return Ok((frame, parsed));
     }
     Err(fixed_error())
+}
+/// Discord's opening: read the gateway's hello, identify (or resume) with the token and start
+/// the heartbeat it asks for.
+async fn open_discord(
+    socket: &mut WebSocket,
+    value: &SecretValue,
+    resume: Option<&Cursor>,
+    received: &crate::usepath::Received,
+    held: Option<&Held>,
+) -> Result<tokio::time::Interval> {
+    let (frame, hello) = receive(socket, held).await?;
+    received.keep(&frame);
+    let hello = hello?;
+    if hello.get("op").and_then(Value::as_u64) != Some(10) {
+        return Err(fixed_error());
+    }
+    let ms = hello
+        .pointer("/d/heartbeat_interval")
+        .and_then(Value::as_u64)
+        .filter(|ms| (100..=120_000).contains(ms))
+        .ok_or_else(fixed_error)?;
+    let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
+    // Serialize the borrowed token straight into a zeroizing frame; do not first
+    // clone it into a serde_json::Value or a second ordinary String.
+    // JSON can expand each token byte to six bytes. Reserve the complete bounded
+    // frame so reallocations cannot free a token-bearing intermediate allocation.
+    let capacity = token
+        .len()
+        .checked_mul(6)
+        .and_then(|n| n.checked_add(2048))
+        .ok_or_else(outside)?;
+    let mut identify = Zeroizing::new(Vec::with_capacity(capacity));
+    identify.extend_from_slice(if resume.is_some() {
+        b"{\"op\":6,\"d\":{\"token\":"
+    } else {
+        b"{\"op\":2,\"d\":{\"token\":"
+    });
+    serde_json::to_writer(&mut *identify, token).map_err(|_| fixed_error())?;
+    if let Some(cursor) = resume {
+        identify.extend_from_slice(b",\"session_id\":");
+        serde_json::to_writer(&mut *identify, &cursor.session).map_err(|_| fixed_error())?;
+        identify.extend_from_slice(format!(",\"seq\":{}}}}}", cursor.sequence).as_bytes());
+    } else {
+        identify.extend_from_slice(b",\"intents\":37377,\"properties\":{\"os\":\"linux\",\"browser\":\"ratatoskr\",\"device\":\"ratatoskr\"}}}");
+    }
+    let text = std::str::from_utf8(&identify).map_err(|_| fixed_error())?;
+    // tungstenite owns a non-zeroizing frame copy (documented adapter limitation).
+    socket
+        .send(WebSocketMessage::Text(text.into()), SendProgress::default())
+        .await?;
+    drop(identify);
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(ms));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Ok(interval)
 }
 const NO_EVENT: &[u8] = br#"{"event":null,"acknowledge":null,"cursor":null}"#;
 impl Custodian {
@@ -268,51 +327,15 @@ impl Custodian {
         let held = received.keeps().then(Held::default);
         let mut heartbeat = None;
         if plan.platform == "discord" {
-            let (frame, hello) = receive(&mut socket, held.as_ref()).await?;
-            received.keep(&frame);
-            let hello = hello?;
-            if hello.get("op").and_then(Value::as_u64) != Some(10) {
-                return Err(fixed_error());
+            match open_discord(&mut socket, value, resume, received, held.as_ref()).await {
+                Ok(interval) => heartbeat = Some(interval),
+                Err(error) => {
+                    // What the gateway sent before the opening failed goes with the failure
+                    // (§7.11 Tier L).
+                    keep_held(held.as_ref(), received);
+                    return Err(error);
+                }
             }
-            let ms = hello
-                .pointer("/d/heartbeat_interval")
-                .and_then(Value::as_u64)
-                .filter(|ms| (100..=120_000).contains(ms))
-                .ok_or_else(fixed_error)?;
-            let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
-            // Serialize the borrowed token straight into a zeroizing frame; do not first
-            // clone it into a serde_json::Value or a second ordinary String.
-            // JSON can expand each token byte to six bytes. Reserve the complete bounded
-            // frame so reallocations cannot free a token-bearing intermediate allocation.
-            let capacity = token
-                .len()
-                .checked_mul(6)
-                .and_then(|n| n.checked_add(2048))
-                .ok_or_else(outside)?;
-            let mut identify = Zeroizing::new(Vec::with_capacity(capacity));
-            identify.extend_from_slice(if resume.is_some() {
-                b"{\"op\":6,\"d\":{\"token\":"
-            } else {
-                b"{\"op\":2,\"d\":{\"token\":"
-            });
-            serde_json::to_writer(&mut *identify, token).map_err(|_| fixed_error())?;
-            if let Some(cursor) = resume {
-                identify.extend_from_slice(b",\"session_id\":");
-                serde_json::to_writer(&mut *identify, &cursor.session)
-                    .map_err(|_| fixed_error())?;
-                identify.extend_from_slice(format!(",\"seq\":{}}}}}", cursor.sequence).as_bytes());
-            } else {
-                identify.extend_from_slice(b",\"intents\":37377,\"properties\":{\"os\":\"linux\",\"browser\":\"ratatoskr\",\"device\":\"ratatoskr\"}}}");
-            }
-            let text = std::str::from_utf8(&identify).map_err(|_| fixed_error())?;
-            // tungstenite owns a non-zeroizing frame copy (documented adapter limitation).
-            socket
-                .send(WebSocketMessage::Text(text.into()), SendProgress::default())
-                .await?;
-            drop(identify);
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(ms));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            heartbeat = Some(interval);
         }
         let resume_cursor = resume.cloned();
         let (events_tx, events) = tokio::sync::mpsc::channel(4);
