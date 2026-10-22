@@ -336,6 +336,97 @@ async fn epoch_rotation_removes_future_media_keys_through_the_public_endpoint() 
 }
 
 #[tokio::test]
+async fn confirming_the_ceremony_declares_ledgers_and_announces_the_recording() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::*;
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.command(&t.a, &t.ac, t.join_command(&t.a, message).await)
+        .await;
+    let id =
+        t.a.endpoint
+            .propose_call_recording(message, t.a.principal)
+            .await
+            .unwrap();
+    let rendered = t.a.endpoint.proposal(id).await.unwrap();
+    assert!(rendered.text.contains("unproven in this build"));
+    let key =
+        t.a.keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+    let confirm = |channel| {
+        Signed::sign(
+            CeremonyConfirmation {
+                proposal: id,
+                class: CeremonyClass::DestinationGrowth,
+                decision: CeremonyDecision::Confirm,
+                rendered: rendered.digest,
+                channel,
+                device: t.a.device,
+                confirmed_at: t.pki.now(),
+            },
+            &key,
+        )
+        .unwrap()
+    };
+    // The shell the agent runs in cannot complete it; nothing is declared or ledgered.
+    assert_eq!(
+        t.a.endpoint
+            .approve_with_ceremony(id, confirm(CeremonyChannel::SharedShell))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
+    assert!(
+        t.a.endpoint
+            .disclosures(t.space, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let announced =
+        t.a.endpoint
+            .approve_with_ceremony(id, confirm(CeremonyChannel::SeparateDevice))
+            .await
+            .unwrap();
+    t.ac.wait_accepted(announced, WAIT).await.unwrap();
+    // Every participant learns of it from the same sequenced control, with its ledger entry.
+    for member in [&t.a, &t.b] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .call_session(message)
+                .await
+                .unwrap()
+                .recordings
+                .contains_key(&t.a.device)
+        })
+        .await;
+        let entries = member
+            .endpoint
+            .disclosures(t.space, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].intent.statement.path,
+            DisclosurePath::CallRecording
+        );
+    }
+    // The proposal is consumed: the same confirmation cannot start a second recording.
+    assert!(
+        t.a.endpoint
+            .approve_with_ceremony(id, confirm(CeremonyChannel::SeparateDevice))
+            .await
+            .is_err()
+    );
+    t.close().await;
+}
+
+#[tokio::test]
 async fn raw_recording_requires_a_separated_confirmation_and_declared_ledgered_destination() {
     use rtk_crypto::KeyStore;
     use rtk_proto::*;
