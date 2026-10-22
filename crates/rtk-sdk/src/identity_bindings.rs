@@ -835,16 +835,16 @@ pub(crate) fn recorded_revocations(
     Ok(recorded)
 }
 
+/// The identity of one KT role attribute (PRD §4.11).
+type KeyRole = (ControllerKeyId, rtk_proto::BindingRole);
+
 /// The key and role of `principal` whose complete stored grant no longer verifies (§4.11), including
 /// its authorization dependencies and the controller direction of its two-way attestation.
 /// These are known-invalid evidence, unlike bindings another device has not delivered yet.
 pub(crate) fn publication(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
-) -> Result<(
-    Vec<ExternalRoleBinding>,
-    Vec<(ControllerKeyId, rtk_proto::BindingRole)>,
-)> {
+) -> Result<(Vec<ExternalRoleBinding>, Vec<KeyRole>)> {
     let (records, histories) = stored(ctx, principal)?;
     let bindings = rebuild(principal, &records, &histories, None, ctx.inner.webauthn());
     let mut installed = Vec::new();
