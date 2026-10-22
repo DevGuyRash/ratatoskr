@@ -694,3 +694,212 @@ async fn a_departed_members_host_assertions_do_not_classify_current_destinations
     a.close().await;
     b.close().await;
 }
+
+/// PRD §7.5/§3.5: an inviter cannot attribute its signed declaration to another member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_snapshot_declaration_is_refused_before_import_and_a_valid_welcome_can_retry() {
+    use rtk_crypto::KeyStore;
+    use rtk_labels::inventory::EgressDeclaration;
+    use rtk_proto::Signed;
+    use rtk_types::{DurationMs, Seq};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 11201, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 11202, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&bob, space).await,
+        other => panic!("unexpected invitation decision: {other:?}"),
+    };
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let mut forged = welcome.clone();
+    forged
+        .invitation
+        .statement
+        .label_snapshot
+        .declarations
+        .push((
+            Seq(0),
+            Signed::sign(
+                EgressDeclaration {
+                    space,
+                    member: bob.principal,
+                    device: alice.device,
+                    policy_generation: welcome.invitation.statement.policy.generation,
+                    issued_at: pki.now(),
+                    refresh_interval: DurationMs::from_days(1),
+                    destinations: vec![],
+                    persists_plaintext_to_disk: false,
+                    user_backup: false,
+                    backup_includes_custodian_keys: false,
+                    unmediated_paths: vec![],
+                    unknown_paths: vec![],
+                },
+                &key,
+            )
+            .unwrap(),
+        ));
+    forged.invitation = Signed::sign(forged.invitation.statement, &key).unwrap();
+    assert_eq!(
+        bob.endpoint
+            .accept_welcome(forged)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    let database = rusqlite::Connection::open(&bob.db).unwrap();
+    let rows: i64 = database
+        .query_row(
+            "SELECT COUNT(*) FROM sdk_records WHERE kind='egress-sequenced'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "no forged assertion survives the refused Welcome");
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    let id = alice
+        .endpoint
+        .send_text(space, info.main_thread, "after refused snapshot".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let visible = bob
+        .endpoint
+        .visible_message(alice.endpoint.sent_ref(id).await.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(visible.payload, rtk_proto::Payload::Text(ref text) if text.text == "after refused snapshot")
+    );
+    a.close().await;
+    b.close().await;
+}
+
+/// PRD §3.5/§7.5: invalid legacy assertions are isolated rather than stalling a space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_declarations_with_a_mismatched_or_unknown_member_do_not_stall_the_space() {
+    use rtk_crypto::KeyStore;
+    use rtk_labels::inventory::EgressDeclaration;
+    use rtk_proto::Signed;
+    use rtk_types::{DurationMs, PrincipalId, Seq};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 11203, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 11204, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let database = rusqlite::Connection::open(&alice.db).unwrap();
+    for (index, member) in [bob.principal, PrincipalId::from_bytes([0; 16])]
+        .into_iter()
+        .enumerate()
+    {
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        let signed = Signed::sign(
+            EgressDeclaration {
+                space,
+                member,
+                device: alice.device,
+                policy_generation: info.policy_generation,
+                issued_at: pki.now(),
+                refresh_interval: DurationMs::from_days(1),
+                destinations: vec![],
+                persists_plaintext_to_disk: false,
+                user_backup: false,
+                backup_includes_custodian_keys: false,
+                unmediated_paths: vec![],
+                unknown_paths: vec![],
+            },
+            &key,
+        )
+        .unwrap();
+        database
+            .execute(
+                "INSERT INTO sdk_records(kind,key,value) VALUES ('egress-sequenced',?1,?2)
+             ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value",
+                rusqlite::params![
+                    [space.as_bytes().as_slice(), alice.device.as_bytes()].concat(),
+                    rtk_codec::to_vec(&(Seq(0), signed)).unwrap()
+                ],
+            )
+            .unwrap();
+        assert!(
+            alice
+                .endpoint
+                .space_inventories(space)
+                .await
+                .unwrap()
+                .declarations
+                .is_empty()
+        );
+        alice
+            .endpoint
+            .record_member_embedded_sequencer(index == 0)
+            .await
+            .unwrap();
+        let id = alice
+            .endpoint
+            .send_text(
+                space,
+                info.main_thread,
+                format!("after invalid legacy assertion {index}"),
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let reference = alice.endpoint.sent_ref(id).await.unwrap();
+        assert_eq!(
+            alice.endpoint.space_info(space).await.unwrap().cursor,
+            reference.seq
+        );
+        assert_eq!(
+            alice
+                .endpoint
+                .history_entry(reference)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            rtk_sdk::HistoryStatus::Own
+        );
+    }
+    a.close().await;
+}

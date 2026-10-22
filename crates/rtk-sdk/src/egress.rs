@@ -35,14 +35,15 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         .scan::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", space.as_bytes())?
     {
         let d = &signed.statement;
-        let member =
-            crate::facts::load(ctx.tx, d.member)?.ok_or(SdkError::from(Outcome::NotAdmitted))?;
-        let key = member
-            .entry(d.device)
-            .ok_or(SdkError::from(Outcome::NotAdmitted))?
-            .certificate
-            .statement
-            .device_key;
+        // Older snapshots could store an assertion naming a member that does not own
+        // its signing device. Ignore that assertion without blocking the space's log.
+        let Some(member) = crate::facts::load(ctx.tx, d.member)? else {
+            continue;
+        };
+        let Some(device) = member.entry(d.device) else {
+            continue;
+        };
+        let key = device.certificate.statement.device_key;
         // Assurance is recomputed from authenticated org posture, never from a stored label.
         let org = member.credential.statement.org;
         let posture = crate::posture::current(ctx.tx, d.device, ctx.now)?;

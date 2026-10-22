@@ -506,6 +506,16 @@ pub(crate) fn accept_snapshot(
     {
         return Err(Outcome::Fenced.into());
     }
+    for (seq, d) in &snapshot.declarations {
+        if crate::facts::principal_of(ctx.tx, d.statement.device) != Some(d.statement.member) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let key = crate::evidence::historical_key(ctx, d.statement.device)?;
+        d.verify(&key)?;
+        if d.statement.space != space || *seq > record.cursor || d.statement.issued_at > ctx.now {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
     let old = history(ctx.tx, space)?;
     let imported = old
         .merge_declared_snapshot(&snapshot.history)
@@ -517,12 +527,6 @@ pub(crate) fn accept_snapshot(
             .put("label-current-history", space.as_bytes(), &imported)?;
     }
     for (seq, d) in &snapshot.declarations {
-        let record = space::load(ctx.tx, space)?;
-        let key = crate::evidence::historical_key(ctx, d.statement.device)?;
-        d.verify(&key)?;
-        if d.statement.space != space || *seq > record.cursor || d.statement.issued_at > ctx.now {
-            return Err(Outcome::PolicyDenied.into());
-        }
         ctx.tx.put(
             "egress-sequenced",
             &[space.as_bytes().as_slice(), d.statement.device.as_bytes()].concat(),
