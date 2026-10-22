@@ -342,6 +342,11 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     primary_reads.take_reads();
     authority_reads.take_reads();
     restarted.running.checkpoint_journals().await.unwrap();
+    assert_eq!(
+        leaves(),
+        before,
+        "a restart must preserve unchanged witnessed heads"
+    );
     let authority_reads = authority_reads.take_reads();
     assert!(
         authority_reads
