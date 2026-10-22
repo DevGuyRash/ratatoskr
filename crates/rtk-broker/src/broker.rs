@@ -396,6 +396,7 @@ where
             scope_locks: Default::default(),
             spaces: Default::default(),
             retention_deadlines: Default::default(),
+            retention_retry_delay: Default::default(),
             retention_changed: Default::default(),
             kt: Arc::new(kt),
             publisher,

@@ -158,12 +158,27 @@ where
     // A deposed sequencer leaves maintenance to its successor; transient load/store
     // failures retain a deadline instead of losing the only dormant-space wakeup.
     if outcome != Outcome::Fenced {
+        let delay = {
+            let mut retries = shared
+                .retention_retry_delay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let delay = retries.entry(space).or_insert(DurationMs::from_millis(500));
+            *delay = delay.saturating_add(*delay).min(DurationMs::from_secs(60));
+            *delay
+        };
         shared
             .retention_deadlines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(space, shared.now().saturating_add(DurationMs::from_secs(1)));
+            .insert(space, shared.now().saturating_add(delay));
         shared.retention_changed.notify_one();
+    } else {
+        shared
+            .retention_retry_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space);
     }
 }
 
@@ -383,6 +398,14 @@ where
             tx.commit().await?;
             self.retention_next = next_deadline;
         }
-        self.publish_notices().await
+        self.publish_notices().await?;
+        if full_scan {
+            shared
+                .retention_retry_delay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.space);
+        }
+        Ok(())
     }
 }

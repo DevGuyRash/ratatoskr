@@ -2606,6 +2606,84 @@ async fn a_fenced_dormant_retention_load_is_left_to_the_successor() {
 }
 
 #[tokio::test]
+async fn dormant_retention_load_failures_back_off_and_then_recover() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"retry deadline", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(600)),
+        }]);
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"retry deadline"))
+            .await,
+    )
+    .unwrap();
+    owner.close().await;
+    let scope = rtk_proto::Scope::Space(space);
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        for _ in 0..302 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while broker.running.tasks() > baseline {
+            assert!(std::time::Instant::now() < wall_deadline);
+            tokio::task::yield_now().await;
+        }
+        let calls = primary.apply_calls(scope);
+        let failed = primary.fail_applies(scope, Outcome::JournalUnavailable, 4);
+        clock.advance(DurationMs::from_secs(298));
+        tokio::time::advance(std::time::Duration::from_millis(298_001)).await;
+        failed.await.unwrap();
+        for (attempt, delay) in [1, 2, 4].into_iter().enumerate() {
+            clock.advance(DurationMs::from_secs(delay));
+            tokio::time::advance(std::time::Duration::from_millis(delay * 1000 + 1)).await;
+            let wall_deadline = std::time::Instant::now() + WAIT;
+            while primary.apply_calls(scope) < calls + attempt + 2 {
+                assert!(std::time::Instant::now() < wall_deadline, "the scheduled retry never ran");
+                tokio::task::yield_now().await;
+            }
+        }
+        for _ in 0..7 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_millis(1001)).await;
+            assert_eq!(https.request("GET", "/r", Vec::new(), &[]).await.status, 200);
+            assert_eq!(primary.apply_calls(scope), calls + 4, "four failed loads require an eight-second backoff");
+        }
+        clock.advance(DurationMs::from_secs(1));
+        tokio::time::advance(std::time::Duration::from_millis(1001)).await;
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while env.query_count(Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=1 AND length(ciphertext)=0",
+            &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap())],
+        ).await != 1 {
+            assert!(std::time::Instant::now() < wall_deadline, "maintenance did not recover after the backoff");
+            tokio::task::yield_now().await;
+        }
+    }).await;
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn retention_ticks_do_not_extend_an_unwatched_actors_idle_deadline() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let broker = env.start(Start::default()).await;

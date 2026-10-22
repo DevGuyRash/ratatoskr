@@ -320,7 +320,7 @@ where
     if actor.exists()
         && let Err(error) = actor.expire_content(None).await
     {
-        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "retention startup refused");
+        retention::retry(&shared, space, &error);
     }
     let period = std::time::Duration::from_secs(1);
     let mut retention = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -747,7 +747,8 @@ where
                 .retention_deadlines
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(self.space, at);
+                .entry(self.space)
+                .or_insert(at);
             self.shared.retention_changed.notify_one();
         }
         if let Some(_lease) = self.lease.take() {
@@ -890,6 +891,21 @@ where
         }
         match command {
             Command::RetentionTick { reply } => {
+                // A live actor's periodic tick obeys the same retry schedule as a dormant
+                // wake; otherwise a persistent store failure would still retry every second.
+                let deferred = self
+                    .shared
+                    .retention_deadlines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&self.space)
+                    .is_some_and(|at| *at > self.now());
+                if deferred {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                    return;
+                }
                 let result = self.expire_content(None).await;
                 let result = self.fenced(result).await;
                 if let Err(error) = &result {
