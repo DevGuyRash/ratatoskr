@@ -1178,6 +1178,109 @@ async fn a_resumed_rejection_records_the_echo_it_discards() {
     );
 }
 
+/// R10-1 (§7.11 fixed schema refusal and scrubbing; §17.5 typed outcomes): a resumed Tier H/M
+/// rejection delivers nothing, even when the cell was destroyed while the provider held its
+/// reply. The response and signed record remain `failed`, record an echo only when the reply
+/// held the value, and replay after reopening sends nothing and creates no second use record.
+#[tokio::test]
+async fn a_resumed_rejection_stays_failed_when_its_cell_is_destroyed_in_flight() {
+    for (key, cap) in [
+        ("Zk9vQ2mX7pLw4nRtY8cHj3Bd6FsA1eGu5oVi", 48),
+        ("Xc7Lp2Qm9Vr4Tn8Wb3Hj", 38),
+    ] {
+        for echo in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ca = rtk_testkit::TestCa::new();
+            let (fake, entered, release) = held_back(&ca, move || {
+                let mut body = json!({"outcome": "declined", "id": "o1"});
+                if echo {
+                    body["detail"] = json!(key);
+                }
+                Reply::Json(201, body)
+            })
+            .await;
+            std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+            std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+            let clock = Arc::new(rtk_env::ManualClock::new(START));
+            let open = || async {
+                let mut config = child_config(dir.path(), clock.clone());
+                config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+                Custodian::open(config).await.unwrap()
+            };
+            let creator = Creator::new(1);
+            let custodian = open().await;
+            let policy = policy(
+                &creator,
+                custodian.identity().custodian_key,
+                SecretKind::Token,
+                vec![create_order(fake.destination())],
+                Some(10),
+                START,
+            );
+            import(&custodian, &creator, &policy, key.as_bytes(), START).await;
+            assert_eq!(custodian.explain(policy.handle).await.unwrap().cap, cap);
+            let cell = Cell::register(&custodian, START).await;
+            drop(custodian);
+            let effect = journaled();
+            let place = |cell: &Cell| {
+                cell.call(
+                    &creator,
+                    &policy,
+                    "bound:acme-http:create_order",
+                    &order(1),
+                    effect,
+                    None,
+                    START,
+                )
+            };
+            crash_in_child(
+                dir.path(),
+                "crash_child",
+                &ChildCall::Use(Box::new(place(&cell))),
+                "custodian.use.after_admit",
+            )
+            .await;
+            assert!(fake.seen().is_empty());
+            let custodian = open().await;
+            let running = tokio::spawn({
+                let (custodian, call) = (custodian.clone(), place(&cell));
+                async move { custodian.use_secret(call).await }
+            });
+            tokio::time::timeout(Duration::from_secs(120), entered.notified())
+                .await
+                .expect("the retry reaches the provider before the cell is destroyed");
+            custodian.destroy_cell(cell.id).await.unwrap();
+            release.notify_one();
+            let answer = tokio::time::timeout(Duration::from_secs(120), running)
+                .await
+                .expect("the rejected retry finishes")
+                .unwrap();
+            assert_eq!(refusal(&answer), Outcome::Failed);
+            assert!(never_the_value(&answer, key.as_bytes()));
+            let signed = answer.ledger.as_ref().unwrap();
+            let entry = signed.verify(&custodian.identity().statement_key).unwrap();
+            assert_eq!(entry.outcome, Some(Outcome::Failed));
+            assert_eq!(entry.echo_detected, echo);
+            assert_eq!(entry.event, LedgerEvent::Use);
+            assert_eq!(fake.seen().len(), 1);
+            drop(custodian);
+
+            let custodian = open().await;
+            let fresh = Cell::register(&custodian, START).await;
+            assert_eq!(
+                refusal(&custodian.use_secret(place(&fresh)).await),
+                Outcome::Failed
+            );
+            assert_eq!(fake.seen().len(), 1, "replay repeats no external effect");
+            assert_eq!(
+                custodian.ledger(policy.handle, entry.seq).await.unwrap(),
+                vec![signed.clone()],
+                "replay preserves the signed failure without recording a second use"
+            );
+        }
+    }
+}
+
 /// The child process of the crash tests in this file.
 #[tokio::test]
 async fn crash_child() {

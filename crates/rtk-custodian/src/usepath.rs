@@ -1770,6 +1770,9 @@ impl Custodian {
             released_projection(scrubber, output, received, request.handle)
         };
         let release = match run.await {
+            // A rejected projection delivers nothing. Decide it below so its echo is still
+            // recorded without replacing the adapter's refusal with a cell-delivery failure.
+            Ok(release @ Release::Refused(..)) => Ok(release),
             Ok(release) => Ok(
                 match self
                     .deliver_into_cell(
