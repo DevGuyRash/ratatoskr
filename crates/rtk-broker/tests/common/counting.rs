@@ -26,6 +26,7 @@ pub struct Counting<S> {
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
+    register_failure: Arc<Mutex<Option<SpaceId>>>,
 }
 
 impl<S> Counting<S> {
@@ -37,6 +38,7 @@ impl<S> Counting<S> {
             apply_calls: Arc::default(),
             scopes_before_failure: Arc::default(),
             register_stall: Arc::default(),
+            register_failure: Arc::default(),
         }
     }
 
@@ -46,6 +48,10 @@ impl<S> Counting<S> {
 
     pub fn fail_scopes_after(&self, successes: usize) {
         *self.scopes_before_failure.lock().unwrap() = Some(successes);
+    }
+
+    pub fn fail_next_register_read(&self, space: SpaceId) {
+        *self.register_failure.lock().unwrap() = Some(space);
     }
 
     pub fn hold_next_register_read(
@@ -160,6 +166,13 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
     }
 
     async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        {
+            let mut failure = self.register_failure.lock().unwrap();
+            if *failure == Some(space) {
+                failure.take();
+                return Err(StoreError::Refused(Outcome::JournalUnavailable));
+            }
+        }
         let stall = {
             let mut stall = self.register_stall.lock().unwrap();
             if stall.as_ref().is_some_and(|stall| stall.space == space) {

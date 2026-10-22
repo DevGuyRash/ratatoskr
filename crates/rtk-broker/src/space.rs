@@ -765,23 +765,23 @@ where
         } else if self.exists()
             && let Some(at) = self.retention_next
         {
-            let retry = self
+            let retries = self
                 .shared
                 .retention_retry_delay
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&self.space);
+                .unwrap_or_else(|e| e.into_inner());
             self.shared
                 .retention_deadlines
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(self.space)
                 .and_modify(|old| {
-                    if !retry {
+                    if !retries.contains_key(&self.space) {
                         *old = (*old).min(at);
                     }
                 })
                 .or_insert(at);
+            drop(retries);
             self.shared.retention_changed.notify_one();
         }
         if let Some(_lease) = self.lease.take() {
@@ -1594,11 +1594,20 @@ where
         machine.commit(request, &decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        txn.commit().await?;
+        if let Err(error) = txn.commit().await {
+            // An ambiguous commit may already have persisted an earlier deadline. If
+            // recovery also fails, force a scan rather than retaining the stale cache.
+            self.retention_next = Some(now);
+            match retention::stored_deadline(&shared, self.space).await {
+                Ok(next) => self.retention_next = next,
+                Err(error) => retention::retry(&shared, self.space, &error),
+            }
+            return Err(error.into());
+        }
+        self.retention_next = retention_next;
         rtk_env::failpoint!("broker.after_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         self.state = next;
-        self.retention_next = retention_next;
         // The audit driver replays this durable header (or its burn proof) by stable
         // source identity. Its separate storage cannot turn an accepted send into a failure.
         self.backlog.push_back(StoredAcceptance {
@@ -2717,16 +2726,18 @@ where
         self.policy = policy;
         if let Some(retention) = retention {
             self.retention_policy = Some((self.policy.generation, retention));
-            let next = retention::stored_deadline(&shared, self.space).await?;
+            // The authority commit already changed the envelope. Even if deriving or
+            // persisting its schedule fails, the live actor must service the new policy.
+            self.retention_next = Some(now);
+            self.retention_next = retention::stored_deadline(&shared, self.space).await?;
             let mut tx = self.begin(lease).await?;
             tx.put(
                 StateTable::Registers,
                 crate::retention_policy::deadline_key(),
-                encode(&next)?,
+                encode(&self.retention_next)?,
             )
             .await?;
             tx.commit().await?;
-            self.retention_next = next;
         }
         self.state.policy_generation = self.policy.generation;
         shared.directory.set(

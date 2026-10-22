@@ -733,3 +733,139 @@ async fn a_writable_legacy_actor_load_persists_its_derived_deadline() {
     assert_no_startup_actor(&env, &broker, &primary, &clock, head, calls).await;
     broker.stop().await;
 }
+
+#[tokio::test]
+async fn an_ambiguous_send_commit_cannot_lose_an_earlier_durable_deadline() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    send_commit_recovery("sequenced.after_commit", false).await;
+}
+
+#[tokio::test]
+async fn a_reported_post_commit_error_cannot_lose_an_earlier_deadline() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    send_commit_recovery("broker.after_send_commit", false).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_commit_and_failed_deadline_read_preserve_recovery_and_outcome() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    send_commit_recovery("sequenced.after_commit", true).await;
+}
+
+async fn send_commit_recovery(boundary: &str, read_failure: bool) {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, primary, authority) = counting::start(&env, options()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    send_at(
+        &mut owner,
+        space,
+        clock
+            .now()
+            .saturating_add(DurationMs::from_secs(10 * 86_400)),
+    )
+    .await;
+    let header = altered_header(&id, space, &Spec::text(), b"ambiguous body", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(600)),
+        }]);
+    });
+    let short = message_with(header, space, 0, b"ambiguous body");
+    if read_failure {
+        primary.fail_next_register_read(space);
+    }
+    rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
+    let response = owner.call(&short).await;
+    rtk_env::failpoints::remove(boundary);
+    assert_eq!(refused(&response), Outcome::OutcomeUnknown { reason: None });
+    let accepted: SendAccepted = open_or_refusal(&owner.call(&short).await).unwrap();
+    assert!(accepted.deduplicated);
+    let later = send_at(
+        &mut owner,
+        space,
+        clock.now().saturating_add(DurationMs::from_secs(900)),
+    )
+    .await;
+    owner.close().await;
+    broker.stop().await;
+    let broker = restart(&env, &primary, &authority, options())
+        .await
+        .unwrap();
+    rtk_testkit::with_paused_time(async {
+        advance(&clock, &Https::new(broker.addr, &env.ca), 604).await;
+        assert_erased(&env, space, accepted.annotation.statement.seq).await;
+        assert!(!erased(&env, space, later.annotation.statement.seq).await);
+    })
+    .await;
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_policy_schedule_read_does_not_delay_a_live_burn() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    policy_schedule_failure(true).await;
+}
+
+#[tokio::test]
+async fn a_failed_policy_schedule_commit_does_not_delay_a_live_burn() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    policy_schedule_failure(false).await;
+}
+
+async fn policy_schedule_failure(read: bool) {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"policy failure body", |h| {
+        h.retention_class =
+            rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(900)))
+                .unwrap();
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"policy failure body"))
+            .await,
+    )
+    .unwrap();
+    if read {
+        primary.fail_next_register_read(space);
+    } else {
+        rtk_env::failpoints::set(
+            "sequenced.before_commit",
+            rtk_env::failpoints::Action::Error,
+        );
+    }
+    let response = set_ceiling(&mut owner, space, 100).await;
+    rtk_env::failpoints::remove("sequenced.before_commit");
+    assert_eq!(
+        refused(&response),
+        if read {
+            Outcome::JournalUnavailable
+        } else {
+            Outcome::Failed
+        }
+    );
+    rtk_testkit::with_paused_time(async {
+        advance(&clock, &Https::new(broker.addr, &env.ca), 104).await;
+        assert_erased(&env, space, accepted.annotation.statement.seq).await;
+    })
+    .await;
+    owner.close().await;
+    broker.stop().await;
+}
