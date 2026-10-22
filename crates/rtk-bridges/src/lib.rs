@@ -16,6 +16,7 @@ pub mod notice;
 pub mod outbound;
 pub mod platform;
 pub mod registration;
+pub mod sender;
 pub mod store;
 #[cfg(all(unix, feature = "custodian-http"))]
 pub mod transport;

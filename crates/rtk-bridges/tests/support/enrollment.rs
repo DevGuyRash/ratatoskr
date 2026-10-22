@@ -1,4 +1,5 @@
 // Enrollment uses the SDK public APIs with bridge operations installed from the outset.
+#![allow(dead_code)]
 use super::{Platform, operation_descriptors, sdk};
 use rtk_crypto::{MemoryKeyStore, SeededRng};
 use rtk_identity::{EnrollmentMode, EnrollmentTicket, TicketIssuer};
@@ -23,14 +24,21 @@ pub async fn enroll_bridge(pki: &Pki, seed: u64) -> Member {
     )
     .await
 }
-async fn enroll_custody(pki: &Pki, seed: u64, kind: PrincipalKind, custody: KeyCustody) -> Member {
+pub async fn enroll_custody(
+    pki: &Pki,
+    seed: u64,
+    kind: PrincipalKind,
+    custody: KeyCustody,
+) -> Member {
     let dir = tempfile::tempdir().unwrap();
     let keystore = Arc::new(MemoryKeyStore::new());
     let db = dir.path().join("endpoint.db");
     let store = EndpointStore::open(&db).unwrap();
     let mut config = pki.config(keystore.clone(), seed);
-    for descriptor in operation_descriptors(Platform::Slack).unwrap() {
-        config.operations.register(descriptor).unwrap();
+    for platform in Platform::ORDER {
+        for descriptor in operation_descriptors(platform).unwrap() {
+            config.operations.register(descriptor).unwrap();
+        }
     }
     let endpoint = Endpoint::create(store, config).await.unwrap();
     let now = pki.now();

@@ -1,0 +1,435 @@
+#![cfg(all(feature = "email", feature = "slack", feature = "github"))]
+//! The notify sender against a real in-process broker (PRD §17.6 notify, §25 E3, §7.10).
+#[path = "support/deployment.rs"]
+mod deployment;
+#[path = "support/enrollment.rs"]
+mod enrollment;
+#[path = "support/platform.rs"]
+mod platform;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
+use platform::{FakeTransport, HttpsFake};
+use rtk_bridges::{
+    Platform,
+    notice::{LocalAliases, OptIns},
+    outbound::operation_descriptors,
+    platform::{Milestone, Milestones, Stage},
+    registration::{
+        Cadence, Config, DigestChoice, Mode, NotifyJournal, Registration, RegistrationChecks,
+    },
+    sender::{Pass, Sender},
+    store::BridgeStore,
+};
+use rtk_proto::PrincipalKind;
+use rtk_sdk::BrokerClient;
+use rtk_types::{
+    DurationMs, Generation, KeyCustody, RegistrationId, SecretHandleId, SpaceId, Timestamp,
+};
+use rtk_webhooks::workers::{WorkerLimits, Workers};
+use std::sync::Arc;
+
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn milestones() -> Milestones {
+    let mut milestones = Milestones::default();
+    for stage in [Stage::NotifyEgress, Stage::IngestMirror] {
+        for platform in Platform::ORDER {
+            milestones
+                .record(Milestone {
+                    platform,
+                    stage,
+                    test_record: "test fixture: public-interface conformance".into(),
+                    at: Timestamp::from_millis(0),
+                })
+                .unwrap();
+        }
+    }
+    milestones
+}
+fn workers() -> Workers {
+    Workers::new(WorkerLimits {
+        total: 8,
+        per_sink: 1,
+        per_registrant: 2,
+        max_sinks: 8,
+        requests_per_minute: 100,
+        breaker_failures: 2,
+        breaker_cooldown: DurationMs::from_secs(10),
+    })
+    .unwrap()
+}
+
+struct Scenario {
+    world: deployment::Deployment,
+    bob: sdk::Member,
+    alice: sdk::Member,
+    b: Arc<BrokerClient>,
+    a: Arc<BrokerClient>,
+    space: SpaceId,
+    carrier: SpaceId,
+    registration: Registration,
+    journal_id: RegistrationId,
+    fake: HttpsFake,
+    transport_ca: rtk_testkit::TestCa,
+    aliases: LocalAliases,
+    _bridge_dir: tempfile::TempDir,
+}
+impl Scenario {
+    /// `registrant_is_creator` selects who created the space: the registrant (bob) or alice.
+    async fn new(mode: Mode, registrant_is_creator: bool) -> Self {
+        let world = deployment::Deployment::start().await;
+        let bob = world
+            .member(9101, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+            .await;
+        let alice = world
+            .member(9102, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+            .await;
+        sdk::introduce(&bob, &alice).await;
+        let b = world.client(&bob).await;
+        let a = world.client(&alice).await;
+        let (owner, owner_client, other) = if registrant_is_creator {
+            (&bob, &b, &alice)
+        } else {
+            (&alice, &a, &bob)
+        };
+        let space = owner
+            .endpoint
+            .create_space(
+                world.pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        world.publish(owner, owner_client, space).await;
+        a.flush();
+        b.flush();
+        world.join(owner, owner_client, other, space).await;
+        // The registrant's note-to-self space carries its notice requests and attempts.
+        let carrier = bob
+            .endpoint
+            .create_space(
+                world.pki.template(rtk_policy::SpaceTemplate::Solo),
+                rtk_sdk::SpaceKind::Solo,
+            )
+            .await
+            .unwrap();
+        world.publish(&bob, &b, carrier).await;
+        let transport_ca = rtk_testkit::TestCa::new();
+        let fake = HttpsFake::start(&transport_ca).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::new(
+            rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+            world.pki.pool.clone(),
+        );
+        let id = RegistrationId::from_bytes([11; 16]);
+        let now = world.pki.now();
+        let registration = Registration::create(
+            Config {
+                id,
+                generation: Generation(1),
+                space,
+                registrant: bob.principal,
+                device: bob.device,
+                platform: Platform::Slack,
+                mode,
+                credential: Some(SecretHandleId::from_bytes([8; 16])),
+                destination_name: "Team workspace".into(),
+                namespace: "team".into(),
+                target: "channel".into(),
+                placement: rtk_labels::inventory::Placement::EndpointLocal,
+                expires: now.saturating_add(DurationMs::from_hours(4)),
+            },
+            RegistrationChecks {
+                caller: bob.principal,
+                authority: Ok(()),
+                space_policy: Ok(()),
+                approval: Ok(()),
+                approved_text: None,
+                locked: false,
+                private_repository: false,
+            },
+            &milestones(),
+            store,
+            &NotifyJournal {
+                endpoint: &bob.endpoint,
+                client: &b,
+                space,
+                registration: id,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let mut aliases = LocalAliases::default();
+        aliases.set_space(space, "local alias".into()).unwrap();
+        Self {
+            world,
+            bob,
+            alice,
+            b,
+            a,
+            space,
+            carrier,
+            registration,
+            journal_id: id,
+            fake,
+            transport_ca,
+            aliases,
+            _bridge_dir: dir,
+        }
+    }
+    fn sender(&self, clock: Arc<dyn rtk_env::Clock>) -> Sender<FakeTransport> {
+        Sender::new(
+            self.bob.endpoint.clone(),
+            self.b.clone(),
+            self.carrier,
+            FakeTransport::new(
+                &self.transport_ca,
+                &self.fake,
+                &self.world.pki,
+                self.bob.endpoint.clone(),
+            ),
+            workers(),
+            clock,
+        )
+    }
+    /// A member other than the registrant posts, and the registrant holds it.
+    async fn peer_says(&self, text: &str) {
+        self.peer_sends(text, None).await;
+    }
+    async fn peer_sends(&self, text: &str, burn: Option<rtk_proto::HeaderBurnClass>) {
+        let (poster, client, holder) = (&self.alice, &self.a, &self.bob);
+        let thread = poster
+            .endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let mut compose = rtk_sdk::Compose::new(
+            self.space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.burn = burn;
+        let id = poster.endpoint.send(compose).await.unwrap();
+        let seq = client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        sdk::eventually(&holder.endpoint, || async {
+            holder
+                .endpoint
+                .history(self.space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.message.seq == seq)
+        })
+        .await;
+    }
+    fn notices(&self) -> Vec<serde_json::Value> {
+        self.fake
+            .bodies()
+            .iter()
+            .map(|body| {
+                let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+                serde_json::from_str(json["text"].as_str().unwrap()).unwrap()
+            })
+            .collect()
+    }
+}
+fn immediate() -> Mode {
+    Mode::Notify {
+        opt_ins: OptIns::default(),
+        cadence: Cadence::Immediate,
+        choice: DigestChoice::EveryMessage,
+    }
+}
+fn clock() -> Arc<dyn rtk_env::Clock> {
+    Arc::new(rtk_env::SystemClock)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_fixed_schema_notice_is_ledgered_before_it_is_sent_and_released_once_delivered() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(immediate(), true).await;
+    s.peer_says("peer-supplied text must stay sealed").await;
+    let sender = s.sender(clock());
+    let pass = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!(pass.observed, 1);
+    assert!(pass.delivered, "{pass:?}");
+    let notices = s.notices();
+    assert_eq!(notices.len(), 1);
+    let notice = notices[0].as_object().unwrap();
+    assert_eq!(
+        notice.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["count", "event", "locator", "space_alias"],
+        "the closed schema, and nothing else"
+    );
+    assert_eq!(notice["event"], "new-message");
+    assert_eq!(notice["count"], "1");
+    assert_eq!(notice["space_alias"], "local alias");
+    assert!(
+        !String::from_utf8_lossy(&s.fake.bodies()[0]).contains("peer-supplied"),
+        "no peer-supplied string reaches the platform"
+    );
+    assert!(s.fake.bodies()[0].len() <= 512 + 64);
+    // The activity is released: nothing new, nothing sent.
+    let again = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!(
+        again,
+        Pass {
+            observed: 0,
+            delivered: false,
+            deferred: None
+        }
+    );
+    assert_eq!(s.fake.count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_digest_waits_for_its_cadence_and_reports_only_a_bucketed_count() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            cadence: Cadence::Hourly,
+            choice: DigestChoice::Summary,
+        },
+        true,
+    )
+    .await;
+    for n in 0..6 {
+        s.peer_says(&format!("activity {n}")).await;
+    }
+    let manual = rtk_env::ManualClock::new(s.world.pki.now());
+    let sender = s.sender(Arc::new(manual.clone()));
+    let first = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!((first.observed, first.delivered), (6, false));
+    assert_eq!(s.fake.count(), 0, "timing is coarsened by the cadence");
+    manual.advance(DurationMs::from_hours(1));
+    let due = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(due.delivered, "{due:?}");
+    let notices = s.notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["event"], "digest");
+    assert_eq!(notices[0]["count"], "6–20");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_once_message_reports_only_new_message_even_when_mentions_are_opted_in() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns {
+                mention: true,
+                reply: true,
+                sender_alias: true,
+            },
+            cadence: Cadence::Immediate,
+            choice: DigestChoice::EveryMessage,
+        },
+        true,
+    )
+    .await;
+    s.peer_sends(
+        "burn me after one view",
+        Some(rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]),
+            hide_until_floor: false,
+        }),
+    )
+    .await;
+    let pass = s
+        .sender(clock())
+        .pass(&s.registration, &s.aliases)
+        .await
+        .unwrap();
+    assert!(pass.delivered, "{pass:?}");
+    let notices = s.notices();
+    assert_eq!(notices[0]["event"], "new-message");
+    assert!(notices[0].get("sender_alias").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registrant_who_did_not_create_the_space_is_notified_under_its_own_authority() {
+    let _serial = SERIAL.lock().await;
+    // Alice created the space; Bob only joined it, yet his endpoint authors and journals the
+    // notice in his own note-to-self space.
+    let s = Scenario::new(immediate(), false).await;
+    s.peer_says("posted in a space the registrant did not create")
+        .await;
+    let pass = s
+        .sender(clock())
+        .pass(&s.registration, &s.aliases)
+        .await
+        .unwrap();
+    assert!(pass.delivered, "{pass:?}");
+    assert_eq!(s.notices().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_is_an_authority_event_and_stops_queued_work() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(immediate(), true).await;
+    s.peer_says("before removal").await;
+    let sender = s.sender(clock());
+    assert!(
+        sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    s.peer_says("queued while the registration is live").await;
+    s.registration
+        .remove(&NotifyJournal {
+            endpoint: &s.bob.endpoint,
+            client: &s.b,
+            space: s.space,
+            registration: s.journal_id,
+        })
+        .await
+        .unwrap();
+    assert!(sender.pass(&s.registration, &s.aliases).await.is_err());
+    assert_eq!(
+        s.fake.count(),
+        1,
+        "nothing reaches the platform after removal"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_attempt_record_resumes_the_same_notice_without_a_duplicate() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(immediate(), true).await;
+    s.peer_says("crash window").await;
+    let sender = s.sender(clock());
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let interrupted = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    rtk_env::failpoints::remove("executor.pb2");
+    assert!(!interrupted.delivered);
+    assert_eq!(
+        s.fake.count(),
+        0,
+        "the ledger entry exists but nothing was sent"
+    );
+    // Retry is held back by the backoff; the next due pass resumes the interrupted notice.
+    let manual = rtk_env::ManualClock::new(s.world.pki.now());
+    let later = s.sender(Arc::new(manual.clone()));
+    manual.advance(DurationMs::from_hours(2));
+    let resumed = later.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(resumed.delivered, "{resumed:?}");
+    assert_eq!(s.fake.count(), 1);
+    assert_eq!(s.notices()[0]["event"], "new-message");
+    let requests = s
+        .bob
+        .endpoint
+        .history(s.carrier)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.kind == rtk_types::Kind::Request)
+        .count();
+    assert_eq!(requests, 1, "the interrupted request itself was resumed");
+}

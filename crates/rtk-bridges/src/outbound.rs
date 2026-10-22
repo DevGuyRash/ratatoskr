@@ -17,7 +17,7 @@ use rtk_sdk::{
 };
 use rtk_types::{
     DurationMs, E3Stance, EffectClass, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
-    Timestamp,
+    SpaceId, Timestamp,
 };
 use rtk_webhooks::workers::Workers;
 use serde::{Deserialize, Serialize};
@@ -161,6 +161,10 @@ pub struct Delivery {
     queued_at: Timestamp,
     content_allowed: bool,
     body: Body,
+    /// The space whose request and attempt journal carry this delivery when it is not the
+    /// message's own. Never part of the sealed plan: the executor chooses where it records.
+    #[serde(skip)]
+    carrier: Option<SpaceId>,
 }
 impl Delivery {
     /// Supply the URL results of separately journaled uploads to an operator-declared
@@ -204,6 +208,15 @@ impl Delivery {
         runner: &EffectRunner,
         request: RequestId,
     ) -> Result<Self> {
+        Self::restore_in(registration, runner, registration.config.space, request).await
+    }
+    /// As [`Self::restore`], for a delivery whose request lives in `carrier`.
+    pub async fn restore_in(
+        registration: &Registration,
+        runner: &EffectRunner,
+        carrier: SpaceId,
+        request: RequestId,
+    ) -> Result<Self> {
         #[derive(Serialize, Deserialize)]
         struct Stored {
             registration: rtk_types::RegistrationId,
@@ -214,28 +227,56 @@ impl Delivery {
             body: Body,
         }
         let args = runner
-            .outbound_arguments(registration.config.space, request)
+            .outbound_arguments(carrier, request)
             .await
             .map_err(mapped)?;
         let (event, payload) = rtk_sdk::OutboundEvent::decode_arguments(&args).map_err(mapped)?;
         let stored: Stored = rtk_codec::from_slice(&payload).map_err(malformed)?;
-        if stored.registration != registration.config.id
-            || stored.generation != registration.config.generation
-            || event.registration != stored.registration
-            || event.generation != stored.generation
-            || event.message != stored.message
-            || event.message.space != registration.config.space
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
-        Ok(Self {
+        let delivery = Self {
             registration: stored.registration,
             generation: stored.generation,
             message: stored.message,
             queued_at: stored.queued_at,
             content_allowed: stored.content_allowed,
             body: stored.body,
-        })
+            carrier: None,
+        }
+        .carried_in(carrier);
+        if stored.registration != registration.config.id
+            || stored.generation != registration.config.generation
+            || event.registration != stored.registration
+            || event.generation != stored.generation
+            || event.message != delivery.identity()
+            || stored.message.space != registration.config.space
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        Ok(delivery)
+    }
+    /// Record this delivery's request and attempts in `carrier`, a space the executing
+    /// endpoint administers, instead of the message's space. Authority, consent and burn
+    /// checks still name the message's space; only the journal location moves.
+    pub fn carried_in(mut self, carrier: SpaceId) -> Self {
+        self.carrier = (carrier != self.message.space).then_some(carrier);
+        self
+    }
+    /// Where the request, claim and attempt journal for this delivery live.
+    pub fn request_space(&self) -> SpaceId {
+        self.carrier.unwrap_or(self.message.space)
+    }
+    /// The message reference inside the SDK's outbound identity: the message itself, or a
+    /// digest-derived reference in the carrier space, which must contain the identity's space.
+    fn identity(&self) -> MessageRef {
+        match self.carrier {
+            None => self.message,
+            Some(carrier) => MessageRef {
+                space: carrier,
+                seq: rtk_types::Seq(0),
+                header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(
+                    &rtk_codec::to_vec(&("rtk-bridges.carried", self.message)).unwrap_or_default(),
+                )),
+            },
+        }
     }
     /// Native authenticated grammar, after the endpoint has filtered the disclosure.
     #[cfg(feature = "custodian-http")]
@@ -455,6 +496,7 @@ impl Delivery {
             queued_at,
             content_allowed: false,
             body,
+            carrier: None,
         }
     }
     pub async fn burn_delete(
@@ -481,14 +523,14 @@ impl Delivery {
     pub fn arguments(&self) -> Result<Vec<u8>> {
         rtk_sdk::OutboundEvent {
             registration: self.registration,
-            message: self.message,
+            message: self.identity(),
             generation: self.generation,
         }
         .arguments(&rtk_codec::to_vec(self).map_err(malformed)?)
         .map_err(mapped)
     }
     pub fn event_id(&self, request: RequestId) -> Result<rtk_types::EffectId> {
-        outbound::outbound_event_id(self.registration, self.message, request, self.generation)
+        outbound::outbound_event_id(self.registration, self.identity(), request, self.generation)
             .map_err(mapped)
     }
     fn authorize_horizon(
@@ -593,7 +635,7 @@ impl Delivery {
             target: format!("{}#{}", transport.origin(), registration.config.target),
         };
         runner
-            .run(client, self.message.space, request, &system)
+            .run(client, self.request_space(), request, &system)
             .await
             .map_err(mapped)
     }

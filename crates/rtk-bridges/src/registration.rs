@@ -417,3 +417,84 @@ impl rtk_broker::registration::DeclarationPublisher for EndpointPublisher<'_> {
         self.endpoint.sent_ref(id).await.map_err(convert)
     }
 }
+
+/// The authority-journal and inventory half of a notify registration (PRD §17.6, §19, §7.5).
+/// Declaring is journal-first: the broker records the registration for its owner, the
+/// declaration is sealed into the space, and only then does the plaintext inventory name the
+/// notify destination. Removal is an authority event the broker commits before this returns.
+pub struct NotifyJournal<'a> {
+    pub endpoint: &'a rtk_sdk::Endpoint,
+    pub client: &'a rtk_sdk::BrokerClient,
+    pub space: SpaceId,
+    pub registration: RegistrationId,
+}
+impl RegistrationJournal for NotifyJournal<'_> {
+    async fn declare(&self, declaration: &ControlPayload) -> rtk_webhooks::Result<()> {
+        use rtk_broker::registration::DeclarationPublisher;
+        use rtk_types::HasOutcome;
+        let convert = |error: rtk_sdk::SdkError| {
+            rtk_webhooks::Error::new(error.outcome(), "notify publication")
+        };
+        let wait = std::time::Duration::from_secs(30);
+        let _: rtk_broker::wire::AuthorityAck = self
+            .client
+            .request(
+                &rtk_broker::wire::NotifyDeclare {
+                    space: self.space,
+                    registration: self.registration,
+                },
+                wait,
+            )
+            .await
+            .map_err(convert)?;
+        EndpointPublisher {
+            endpoint: self.endpoint,
+            client: self.client,
+        }
+        .publish(self.space, declaration)
+        .await
+        .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "notify declaration"))?;
+        let ControlPayload::Domain { body, .. } = declaration else {
+            return Err(rtk_webhooks::Error::new(
+                Outcome::Malformed,
+                "notify declaration",
+            ));
+        };
+        let declaration: Declaration = rtk_codec::from_slice(body)
+            .map_err(|_| rtk_webhooks::Error::new(Outcome::Malformed, "notify declaration"))?;
+        let id = self
+            .endpoint
+            .publish_notify_destination(self.space, declaration.destination, false)
+            .await
+            .map_err(convert)?;
+        self.client.wait_accepted(id, wait).await.map_err(convert)?;
+        Ok(())
+    }
+    async fn remove(&self, event: &AuthorityEvent) -> rtk_webhooks::Result<()> {
+        use rtk_types::HasOutcome;
+        if event
+            != &(AuthorityEvent::RegistrationRemoved {
+                space: self.space,
+                registration: self.registration,
+                kind: RegistrationKind::Notify,
+            })
+        {
+            return Err(rtk_webhooks::Error::new(
+                Outcome::PolicyDenied,
+                "notify removal binding",
+            ));
+        }
+        let _: rtk_broker::wire::NotifyRemoved = self
+            .client
+            .request(
+                &rtk_broker::wire::NotifyRemove {
+                    space: self.space,
+                    registration: self.registration,
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "notify removal journal"))?;
+        Ok(())
+    }
+}
