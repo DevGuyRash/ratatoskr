@@ -266,11 +266,8 @@ impl Endpoint {
                 crate::space::ISSUER_INFO,
                 space.as_bytes(),
             )?;
-            let seed = zeroize::Zeroizing::<[u8; 32]>::new(
-                seed.as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Invalid("issuer seed"))?,
-            );
+            let seed =
+                zeroize::Zeroizing::<[u8; 32]>::new(crate::store::exact(&seed, "issuer seed")?);
             let issuer_key = rtk_policy::CapabilityIssuer::from_bytes(&seed);
             let mut claims = rtk_policy::CapabilityClaims::new(
                 format!("space:{}", space.to_bare_string()),
@@ -439,15 +436,11 @@ impl Endpoint {
                 .tx
                 .scan::<PendingChange>(kind::CONTROLLER_PENDING, &[])?
             {
-                let digest: [u8; 32] = key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Invalid("controller digest"))?;
-                pending.push(rtk_types::ProposalId::from_bytes(
-                    digest[..16]
-                        .try_into()
-                        .map_err(|_| SdkError::Invalid("controller proposal"))?,
-                ));
+                let digest: [u8; 32] = crate::store::exact(&key, "pending controller change key")?;
+                pending.push(rtk_types::ProposalId::from_bytes(crate::store::exact(
+                    &digest[..16],
+                    "pending controller change key",
+                )?));
             }
             pending.sort_unstable();
             Ok(pending)

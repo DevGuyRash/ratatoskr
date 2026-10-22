@@ -74,12 +74,12 @@ impl DelegatedEndpoint {
             .run(move |ctx| {
                 crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
                 let marks = crate::facts::marks(ctx.tx)?;
-                let active = crate::facts::device_key(
+                let active = crate::receive::verdict(crate::facts::device_key(
                     ctx.tx,
                     ctx.now,
                     declaration.creator,
                     declaration.device,
-                )
+                ))?
                 .is_ok();
                 Ok(rtk_links::machine::ActionFacts {
                     creator_authorized: active,
@@ -212,12 +212,12 @@ impl DelegatedEndpoint {
                     .creator_revocation_ids
                     .iter()
                     .any(|id| marks.revoked.contains(id))
-                    || crate::facts::device_key(
+                    || crate::receive::verdict(crate::facts::device_key(
                         ctx.tx,
                         ctx.now,
                         declaration.creator,
                         declaration.device,
-                    )
+                    ))?
                     .is_err()
                 {
                     return Err(Outcome::PolicyDenied.into());

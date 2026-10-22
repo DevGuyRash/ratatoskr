@@ -1182,8 +1182,12 @@ impl EffectRunner {
                 .await?;
         let mut verified = Vec::new();
         for copy in copies {
-            let Ok(signer) = self.binding(copy.statement.executor).await else {
-                continue;
+            // A copy of an executor this endpoint cannot place is ignored; a fault of its own
+            // storage in looking the executor up is not an unverifiable copy.
+            let signer = match self.binding(copy.statement.executor).await {
+                Ok(signer) => signer,
+                Err(error) if crate::receive::item_error(&error) => continue,
+                Err(error) => return Err(error),
             };
             if copy.verify(&signer.key).is_ok() {
                 verified.push(copy);
@@ -1244,23 +1248,26 @@ impl EffectRunner {
                     if record.statement.request_id == request
                         && record.statement.effect_id == effect
                     {
-                        record.verify(&crate::evidence::historical_key(
-                            ctx,
-                            record.statement.executor,
-                        )?)?;
+                        // The journal record verified when this endpoint stored it.
+                        record
+                            .verify(&crate::evidence::historical_key(
+                                ctx,
+                                record.statement.executor,
+                            )?)
+                            .map_err(|_| crate::store::corrupt("attempt record"))?;
                         records.push(record);
                     }
                 }
-                records.sort_by_key(|record| {
-                    ctx.tx
-                        .get::<Seq>(
-                            "attempt-position",
-                            &crate::evidence::outcome_key(space, record.statement.attempt_id),
-                        )
-                        .ok()
-                        .flatten()
-                });
-                Ok(records)
+                let mut positions = Vec::with_capacity(records.len());
+                for record in records {
+                    let position = ctx.tx.get::<Seq>(
+                        "attempt-position",
+                        &crate::evidence::outcome_key(space, record.statement.attempt_id),
+                    )?;
+                    positions.push((position, record));
+                }
+                positions.sort_by_key(|(position, _)| *position);
+                Ok(positions.into_iter().map(|(_, record)| record).collect())
             })
             .await
     }
@@ -1280,16 +1287,20 @@ impl EffectRunner {
                         crate::evidence::OUTCOME,
                         &crate::evidence::outcome_key(space, attempt.statement.attempt_id),
                     )? {
+                        // The outcome is this endpoint's own record, keyed by the attempt it ends
+                        // and verified when it was stored.
                         if record.statement.request_id != request
                             || record.statement.effect_id != attempt.statement.effect_id
                             || record.statement.executor != attempt.statement.executor
                         {
-                            return Err(Outcome::TargetMismatch.into());
+                            return Err(crate::store::corrupt("outcome record"));
                         }
-                        record.verify(&crate::evidence::historical_key(
-                            ctx,
-                            record.statement.executor,
-                        )?)?;
+                        record
+                            .verify(&crate::evidence::historical_key(
+                                ctx,
+                                record.statement.executor,
+                            )?)
+                            .map_err(|_| crate::store::corrupt("outcome record"))?;
                         records.insert(record.statement.attempt_id, record);
                     }
                 }

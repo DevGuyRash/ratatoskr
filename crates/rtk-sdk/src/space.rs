@@ -132,7 +132,7 @@ impl SpacePolicy {
     pub(crate) fn envelope(&self) -> Result<rtk_retention::policy::Envelope> {
         Ok(rtk_retention::policy::Envelope {
             retention: RetentionClass::new(self.retention_floor, self.retention_ceiling)
-                .ok_or(SdkError::Invalid("retention envelope"))?,
+                .ok_or_else(|| crate::store::corrupt("space retention envelope"))?,
             generation: self.generation,
         })
     }
@@ -1127,10 +1127,7 @@ impl Endpoint {
                 ISSUER_INFO,
                 space.as_bytes(),
             )?;
-            let seed: [u8; 32] = seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| SdkError::Invalid("issuer seed"))?;
+            let seed: [u8; 32] = crate::store::exact(&seed, "issuer seed")?;
             let issuer = CapabilityIssuer::from_bytes(&seed);
             let expires = ctx
                 .now

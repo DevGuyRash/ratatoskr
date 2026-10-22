@@ -784,7 +784,7 @@ fn sign_and_link(
     let position = record
         .chain_position
         .checked_add(1)
-        .ok_or(SdkError::Invalid("sender chain overflow"))?;
+        .ok_or_else(|| crate::store::corrupt("sender chain position"))?;
     record.chain_link = record.chain_link.next(position, &signed)?;
     record.chain_position = position;
     Ok(signed)

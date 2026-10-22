@@ -38,7 +38,7 @@ use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
     Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, Erasure,
-    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation,
+    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, SdkError,
     SessionStep, SpaceKind, SpaceState, StartupState,
 };
 use rtk_types::{
@@ -873,6 +873,114 @@ async fn a_failed_read_of_the_quoted_message_does_not_deny_the_reply() {
     damage.lift();
 
     // It comes again, and the reply is Bob's, undenied.
+    let reports = bob.endpoint.process_delivery(quoting).await.unwrap();
+    assert!(reports[0].denial.is_none());
+    assert_eq!(text_of(&bob, reply).await, "indeed");
+    a.close().await;
+}
+
+/// A record whose key is not of the shape the endpoint stored it under is a fault of its storage
+/// like a record that does not decode, and the call that meets it reports it as one. It is not the
+/// `malformed` that tells a caller its input was wrong, and a retry does not mend it: it is the
+/// same fault until the record is put back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_andon_key_of_a_shape_it_was_not_stored_in_is_a_fault_of_the_endpoint() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(149).await;
+    let before = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let pause = alice
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::PauseDispatch, true)
+        .await
+        .unwrap();
+    a.wait_accepted(pause, WAIT).await.unwrap();
+    let paused = items_after(&broker, space, before).await.remove(0);
+    bob.endpoint.process_delivery(paused).await.unwrap();
+
+    let database = rusqlite::Connection::open(&bob.db).unwrap();
+    database.busy_timeout(Duration::from_secs(5)).unwrap();
+    let key: Vec<u8> = database
+        .query_row(
+            "SELECT key FROM sdk_records WHERE kind = 'andon'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut longer = key.clone();
+    longer.push(0);
+    let rekey = |from: &[u8], to: &[u8]| {
+        database
+            .execute(
+                "UPDATE sdk_records SET key = ?2 WHERE kind = 'andon' AND key = ?1",
+                rusqlite::params![from, to],
+            )
+            .unwrap()
+    };
+    assert_eq!(rekey(&key, &longer), 1, "the andon row to re-key");
+    let error = bob.endpoint.andons(space).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    assert_ne!(error.outcome(), Outcome::Malformed);
+    rekey(&longer, &key);
+    assert_eq!(bob.endpoint.andons(space).await.unwrap().len(), 1);
+    a.close().await;
+}
+
+/// A quote is checked against the message it quotes. A target Bob holds and whose body his storage
+/// no longer returns cannot be checked against, and that is no reason to take the quote as valid:
+/// it is a fault of the endpoint, so the reply waits, nothing is denied, and it is applied, quote
+/// checked, when the body reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quoted_message_whose_body_is_missing_does_not_let_the_quote_pass_unchecked() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(147).await;
+    let before = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "the quick brown fox".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let original = alice.endpoint.sent_ref(id).await.unwrap();
+    let first = items_after(&broker, space, before).await.remove(0);
+    bob.endpoint.process_delivery(first).await.unwrap();
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+
+    let id = alice
+        .endpoint
+        .reply(
+            original,
+            thread,
+            "indeed".into(),
+            Some("quick brown".into()),
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let reply = alice.endpoint.sent_ref(id).await.unwrap();
+    let quoting = items_after(&broker, space, cursor).await.remove(0);
+    let damage = DamagedBody::missing(&bob, original);
+    let failed = bob.endpoint.process_delivery(quoting.clone()).await;
+    assert!(failed.is_err(), "the delivery reports the endpoint's fault");
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert_eq!(bob.endpoint.refusal(reply).await.unwrap(), None);
+    assert!(bob.endpoint.history_entry(reply).await.unwrap().is_none());
+    damage.lift();
+
     let reports = bob.endpoint.process_delivery(quoting).await.unwrap();
     assert!(reports[0].denial.is_none());
     assert_eq!(text_of(&bob, reply).await, "indeed");

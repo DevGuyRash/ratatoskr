@@ -101,9 +101,7 @@ impl Endpoint {
                             statement.statement.body
                         {
                             report.vetoes.push(rtk_types::ProposalId::from_bytes(
-                                change[..16]
-                                    .try_into()
-                                    .map_err(|_| SdkError::Invalid("controller proposal"))?,
+                                crate::store::exact(&change[..16], "controller veto")?,
                             ));
                         }
                     }

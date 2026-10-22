@@ -844,7 +844,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             if let Some(id) = record.pending_commit && native_commit(ctx.tx, id)? {
-                let entry = crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                let entry = crate::outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("pending commit entry"))?;
                 if matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Remove { device: target } if target == device)) { return Ok(id); }
             }
             let id = space::remove_device(ctx, space, device, false)?;
@@ -874,8 +874,9 @@ impl Endpoint {
         }
         let commit = self
             .run(move |ctx| {
-                let entry =
-                    crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                // The marker binds this endpoint's own commit entry, which is there.
+                let entry = crate::outbox::load(ctx.tx, id)?
+                    .ok_or_else(|| crate::store::missing("native commit entry"))?;
                 if let crate::outbox::EntryState::Accepted { seq, .. } = entry.state {
                     return Ok(Err(seq));
                 }
@@ -888,7 +889,7 @@ impl Endpoint {
                     return Err(Outcome::PolicyInputStale.into());
                 };
                 let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
-                    return Err(Outcome::PolicyDenied.into());
+                    return Err(crate::store::corrupt("native commit entry"));
                 };
                 let (adds, removes, welcome) = match *purpose {
                     space::CommitPurpose::Remove { device } => (vec![], vec![device], vec![]),

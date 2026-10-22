@@ -1105,11 +1105,12 @@ impl Endpoint {
             let Payload::Request(_) = validated.body().payload else {
                 return Ok(Err(Outcome::PolicyDenied));
             };
-            let held = receive::message(ctx.tx, executing.space, executing.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            // Every validated message is stored with its sender's certificate, as the message
+            // that was just revalidated from it was.
+            let held = receive::held(ctx.tx, executing)?;
             let sender = held
                 .sender_certificate
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                .ok_or_else(|| crate::store::undecodable("held message"))?;
             match receive::authority(
                 ctx,
                 &record,

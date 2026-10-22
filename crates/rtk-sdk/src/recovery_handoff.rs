@@ -97,8 +97,12 @@ impl Endpoint {
                 RECOVERY,
                 principal.as_bytes(),
             )?;
-            if rtk_identity::RecoveryCode::from_bytes(&bytes)?.verifying_key() != key {
-                return Err(Outcome::SignatureInvalid.into());
+            // The proposal and the sealed code are both this endpoint's own records: a code that
+            // does not yield the key the proposal was made for was damaged in storage.
+            let code = rtk_identity::RecoveryCode::from_bytes(&bytes)
+                .map_err(|_| crate::store::corrupt("recovery code"))?;
+            if code.verifying_key() != key {
+                return Err(crate::store::corrupt("recovery code"));
             }
             ctx.tx.delete("recovery-code", principal.as_bytes())?;
             Ok(bytes)

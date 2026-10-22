@@ -156,7 +156,7 @@ impl Ctx<'_> {
     pub fn local(&self) -> Result<LocalDevice> {
         self.tx
             .get(kind::SINGLETON, LOCAL)?
-            .ok_or(SdkError::Invalid("endpoint has no device record"))
+            .ok_or_else(|| crate::store::missing("device record"))
     }
 
     /// Advance and return the monotonic state generation (§4.6): written here, then the key
@@ -166,7 +166,7 @@ impl Ctx<'_> {
         local.generation = local
             .generation
             .checked_add(1)
-            .ok_or(SdkError::Invalid("generation overflow"))?;
+            .ok_or_else(|| crate::store::corrupt("state generation"))?;
         self.tx.put(kind::SINGLETON, LOCAL, &local)?;
         Ok(local.generation)
     }

@@ -21,7 +21,8 @@ pub(crate) async fn outbox_frame(
 ) -> Result<Frame> {
     endpoint
         .run(move |ctx| {
-            let entry = crate::outbox::load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+            let entry = crate::outbox::load(ctx.tx, id)?
+                .ok_or_else(|| crate::store::missing("outbox entry"))?;
             let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                 return Ok(Frame::wrap(corr, &message)?);
             };

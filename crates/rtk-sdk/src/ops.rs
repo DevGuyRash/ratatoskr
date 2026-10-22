@@ -1175,10 +1175,10 @@ impl Endpoint {
                 ctx.tx.scan(kind::SUBSCRIPTION_OFFER, space.as_bytes())?;
             let mut open = Vec::new();
             for (key, (offerer, _)) in offers {
-                let thread: [u8; 16] = key
-                    .get(16..32)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or(SdkError::Invalid("subscription offer key"))?;
+                let thread: [u8; 16] = crate::store::exact(
+                    key.get(16..32).unwrap_or_default(),
+                    "subscription offer key",
+                )?;
                 open.push((ThreadId::from_bytes(thread), offerer));
             }
             Ok(open)
@@ -1548,11 +1548,10 @@ impl Endpoint {
                     if name != register {
                         continue;
                     }
-                    let seq = Seq(u64::from_be_bytes(
-                        key.get(16..24)
-                            .and_then(|bytes| bytes.try_into().ok())
-                            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                    ));
+                    let seq = Seq(u64::from_be_bytes(crate::store::exact(
+                        key.get(16..24).unwrap_or_default(),
+                        "register index key",
+                    )?));
                     if let Some(held) = receive::message(ctx.tx, space, seq)? {
                         refs.push(held.reference());
                         if refs.len() == limit {
@@ -2270,10 +2269,7 @@ impl Endpoint {
                 }
                 record.fired_at = Some(ctx.now);
                 ctx.tx.put(kind::REMINDER, &key, &record)?;
-                let id: [u8; 16] = key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Invalid("reminder id"))?;
+                let id: [u8; 16] = crate::store::exact(&key, "reminder key")?;
                 due.push(Reminder {
                     id: ReminderId(id),
                     at: record.at,
@@ -2400,10 +2396,7 @@ pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Res
         return Ok(());
     };
     let record = space::load(ctx.tx, space)?;
-    let key: [u8; 32] = key
-        .as_slice()
-        .try_into()
-        .map_err(|_| SdkError::Invalid("locator key"))?;
+    let key: [u8; 32] = crate::store::exact(&key, "locator key")?;
     let body = Zeroizing::new(rtk_codec::to_vec(&(id, key))?);
     outbox::queue(
         ctx,
@@ -2460,10 +2453,7 @@ fn seal_locator(
 fn seal_locator_artifact(ctx: &mut Ctx<'_>, target: LocatorTarget) -> Result<Locator> {
     let (id, key) = current_locator_key(ctx.tx, target.space)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let key: [u8; 32] = key
-        .as_slice()
-        .try_into()
-        .map_err(|_| SdkError::Invalid("locator key"))?;
+    let key: [u8; 32] = crate::store::exact(&key, "locator key")?;
     let nonce = AeadNonce::random(&mut *ctx.rng);
     let sealed = AeadKey::from_bytes(Zeroizing::new(key)).seal(
         &nonce,

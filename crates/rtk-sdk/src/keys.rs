@@ -18,7 +18,6 @@ use rtk_crypto::{
     hpke_seal,
 };
 use rtk_mls::DeviceSigner;
-use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -65,10 +64,14 @@ pub(crate) fn open_local(
     info: &[u8],
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
+    // The key store and the sealed record are this endpoint's own: a wrap key it no longer has, or
+    // a record it no longer opens, is a fault of its storage, never a verdict on anything
+    // received.
     let wrap = keystore
         .agreement_key(WRAP_KEY)?
-        .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?;
-    Ok(hpke_open(&wrap, info, aad, &sealed.envelope)?)
+        .ok_or_else(|| crate::store::missing("wrap key"))?;
+    hpke_open(&wrap, info, aad, &sealed.envelope)
+        .map_err(|_| crate::store::corrupt("sealed local secret"))
 }
 
 /// The device's signing key and its MLS leaf signer: one Ed25519 key in two wrappers.
@@ -108,16 +111,13 @@ impl DeviceKeys {
     pub(crate) fn load(keystore: &dyn KeyStore, sealed: &SealedLocal) -> Result<Self> {
         let stored = keystore
             .signing_key(DEVICE_KEY)?
-            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            .ok_or_else(|| crate::store::missing("device key"))?;
         let public = stored.verifying_key();
         let seed = open_local(keystore, sealed, DEVICE_SEED_INFO, &public.to_bytes())?;
-        let seed: [u8; 32] = seed
-            .as_slice()
-            .try_into()
-            .map_err(|_| SdkError::Outcome(Outcome::DecryptFailed))?;
+        let seed: [u8; 32] = crate::store::exact(&seed, "device seed")?;
         let keys = Self::from_seed(&Zeroizing::new(seed))?;
         if keys.signing.verifying_key() != public {
-            return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+            return Err(crate::store::corrupt("device key"));
         }
         Ok(DeviceKeys {
             signing: stored,

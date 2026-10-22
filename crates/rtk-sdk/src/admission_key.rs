@@ -138,11 +138,13 @@ pub(crate) fn apply(
     }
     let mut secret = None;
     if let Some(envelope) = d.shares.get(&ctx.inner.device) {
+        // The share is sealed to the receiver key this device published, so the key store has it:
+        // one that does not is a fault of this endpoint, and the distribution waits for it.
         let receiver = ctx
             .inner
             .keystore
             .agreement_key(&key_name(space))?
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+            .ok_or_else(|| crate::store::missing("admission receiver key"))?;
         let seed = rtk_crypto::hpke_open(
             &receiver,
             b"ratatoskr.admission-key",
@@ -337,11 +339,7 @@ pub(crate) fn open_join_request_ctx(
         .tx
         .get_secret(KEY, request.key.space.as_bytes())?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let seed = Zeroizing::new(
-        seed.as_slice()
-            .try_into()
-            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-    );
+    let seed = Zeroizing::new(crate::store::exact(&seed, "admission key seed")?);
     let key = crate::keys::agreement_from_seed(&seed);
     let bytes = rtk_crypto::hpke_open(
         &key,

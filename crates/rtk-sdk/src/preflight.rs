@@ -78,16 +78,16 @@ impl Endpoint {
                 if input.contains_view_once || input.contains_secret {
                     continue;
                 }
-                let body = crate::receive::message_body(ctx.tx, space, reference.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let body = rtk_proto::SealedBody::from_plaintext(&body)?;
-                input.author_allows &= crate::derivation::author_consent(
+                let body = crate::receive::held_body(ctx.tx, &held)?;
+                // The author's consent is a verdict; a fault of this endpoint's own storage in
+                // reading it is not the author's refusal.
+                input.author_allows &= crate::receive::verdict(crate::derivation::author_consent(
                     ctx,
                     reference,
                     held.sender,
                     &body,
                     rtk_policy::DerivativeKind::Snapshot,
-                )
+                ))?
                 .is_ok();
             }
             Ok(input)

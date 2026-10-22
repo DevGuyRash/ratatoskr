@@ -146,9 +146,7 @@ pub(crate) fn startup(
     trust: &TrustAnchors,
     now: Timestamp,
 ) -> Result<StartupState> {
-    let mut local: LocalDevice = tx
-        .get(kind::SINGLETON, LOCAL)?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let mut local: LocalDevice = tx.require(kind::SINGLETON, LOCAL, "device record")?;
     let Some(identity) = tx.get::<Identity>(kind::SINGLETON, IDENTITY)? else {
         return Ok(StartupState::NotEnrolled);
     };
@@ -221,10 +219,7 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
         return Ok(());
     }
     discard_restored_state(ctx.tx)?;
-    let mut local: LocalDevice = ctx
-        .tx
-        .get(kind::SINGLETON, LOCAL)?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let mut local: LocalDevice = ctx.tx.require(kind::SINGLETON, LOCAL, "device record")?;
     local.generation = local
         .generation
         .max(ctx.inner.keystore.state_counter())

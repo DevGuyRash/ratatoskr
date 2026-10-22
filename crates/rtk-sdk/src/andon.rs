@@ -160,12 +160,10 @@ impl Endpoint {
                 let scope = match key.get(16..) {
                     Some([0]) => AndonScope::Space,
                     Some([1, principal @ ..]) => {
-                        let principal: [u8; 16] = principal
-                            .try_into()
-                            .map_err(|_| SdkError::Invalid("andon key"))?;
+                        let principal: [u8; 16] = crate::store::exact(principal, "andon key")?;
                         AndonScope::Principal(PrincipalId::from_bytes(principal))
                     }
-                    _ => return Err(SdkError::Invalid("andon key")),
+                    _ => return Err(crate::store::undecodable("andon key")),
                 };
                 andons.push((scope, andon));
             }

@@ -958,12 +958,15 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
 /// endpoint's storage or runtime (the transaction rolls back and the item comes again). An MLS
 /// state that cannot be read or written is the endpoint's, whatever the message was, and so is a
-/// stored record that does not decode ([`crate::store::undecodable`]); a decoding error of wire
-/// input is the item's.
+/// stored record that does not decode ([`crate::store::undecodable`]), one that is missing
+/// ([`crate::store::missing`]) or one that fails its integrity check
+/// ([`crate::store::corrupt`]), and a local invariant that fails ([`SdkError::Invalid`]); a
+/// decoding error of wire input is the item's.
 pub(crate) fn item_error(error: &SdkError) -> bool {
     !matches!(
         error,
         SdkError::Store(_)
+            | SdkError::Invalid(_)
             | SdkError::Mls(rtk_mls::Error::Storage(_))
             | SdkError::Pool(_)
             | SdkError::KeyStore(_)
@@ -1233,7 +1236,7 @@ fn own_delivery(
         let position = record
             .chain_position
             .checked_add(1)
-            .ok_or(SdkError::Invalid("sender chain overflow"))?;
+            .ok_or_else(|| crate::store::corrupt("sender chain position"))?;
         record.chain_link = record.chain_link.next(position, header)?;
         record.chain_position = position;
         space::store(ctx.tx, &record)?;
@@ -1934,6 +1937,9 @@ mod tests {
             SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt)),
             SdkError::Pool(rtk_crypto::PoolError::Saturated),
             SdkError::Failpoint("endpoint.apply_delivery".into()),
+            SdkError::Invalid("a local invariant"),
+            crate::store::missing("record"),
+            crate::store::corrupt("record"),
         ];
         for fault in faults {
             assert!(!item_error(&fault), "{fault}");

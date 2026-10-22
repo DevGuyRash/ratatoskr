@@ -659,7 +659,7 @@ pub(crate) fn compact_approval(proposal: &Proposal) -> Result<Proposal> {
     Ok(result)
 }
 pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Proposal> {
-    let mut typed: TypedDecision = rtk_codec::from_slice(&proposal.decision)?;
+    let mut typed: TypedDecision = crate::store::stored("ceremony decision", &proposal.decision)?;
     let TypedDecision::HumanApproval(value) = &mut typed else {
         return Err(Outcome::Malformed.into());
     };

@@ -74,10 +74,8 @@ pub(crate) fn heads(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<ChainHead>> {
     let all: Vec<(Vec<u8>, ChainState)> = tx.scan(kind::SENDER_CHAIN, space.as_bytes())?;
     let mut heads = Vec::new();
     for (key, state) in all {
-        let device: [u8; 16] = key
-            .get(16..32)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(SdkError::Invalid("sender chain key"))?;
+        let device: [u8; 16] =
+            crate::store::exact(key.get(16..32).unwrap_or_default(), "sender chain key")?;
         if state.position > 0 {
             heads.push(ChainHead {
                 sender: DeviceId::from_bytes(device),
@@ -101,7 +99,7 @@ pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Resu
     let position = state
         .position
         .checked_add(1)
-        .ok_or(SdkError::Invalid("sender chain overflow"))?;
+        .ok_or_else(|| crate::store::corrupt("sender chain position"))?;
     if statement.prev_link != state.link {
         tracing::warn!(target: "rtk_sdk", "sender chain gap or fork; space contradicted");
         ctx.tx.put(

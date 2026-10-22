@@ -280,8 +280,8 @@ impl Endpoint {
                 key,
                 ctx.principal()?.as_bytes(),
             )?;
-            let text =
-                std::str::from_utf8(&value).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+            let text = std::str::from_utf8(&value)
+                .map_err(|_| crate::store::undecodable("local API credential"))?;
             Ok(Some(zeroize::Zeroizing::new(text.to_owned())))
         })
         .await
