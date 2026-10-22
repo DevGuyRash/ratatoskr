@@ -2031,18 +2031,18 @@ async fn journal_access_after_consent_expiry(env: Env) {
     let b_org = Org::new(false);
     let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
     let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
+    // Peer checkpoints use their issuance time. Create both before freezing the broker
+    // clock so a second boundary during startup cannot make either note come from the future.
+    let a_peer = a_site.as_peer(&ca);
+    let b_peer = b_site.as_peer(&ca);
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let options = || Start {
         trust: Some(vec![env.org.anchor.clone(), b_org.anchor.clone()]),
         clock: Some(clock.clone()),
         ..Start::default()
     };
-    let a = a_site
-        .start(&env, vec![b_site.as_peer(&ca)], options())
-        .await;
-    let b = b_site
-        .start(&env, vec![a_site.as_peer(&ca)], options())
-        .await;
+    let a = a_site.start(&env, vec![b_peer], options()).await;
+    let b = b_site.start(&env, vec![a_peer], options()).await;
     wait_peered(&a, b_site.id()).await;
     wait_peered(&b, a_site.id()).await;
     let alice_id = env.org.identity();
