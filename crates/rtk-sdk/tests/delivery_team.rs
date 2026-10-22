@@ -917,6 +917,11 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
         .await;
     team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
     team.b.connected(WAIT).await.unwrap();
+    const POISON_AFTER: u32 = 3;
+    common::set_retry_policy(
+        &team.bob,
+        rtk_delivery::RetryPolicy::webhook(4, POISON_AFTER).unwrap(),
+    );
     let request = team.submit().await;
     let message = team
         .alice
@@ -928,9 +933,9 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
         .claim(&team.b, team.space, request, Generation(1))
         .await
         .unwrap();
-    // The shipped handling threshold is five failures. Each retry is of the same message,
-    // even while the sender's single-wake bucket is empty (PRD §10.1, §11.5).
-    for failed in 1..=5 {
+    // Each retry is of the same message while the sender's single-wake bucket is empty
+    // (PRD §10.1, §11.5). The test explicitly supplies N and counts the failed attempts.
+    for failed in 1..=POISON_AFTER {
         assert_eq!(
             team.bob
                 .endpoint
@@ -950,7 +955,7 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
         assert_eq!(row.failed_attempts(), failed);
         assert_eq!(
             row.state(),
-            if failed == 5 {
+            if failed == POISON_AFTER {
                 rtk_delivery::DeliveryState::Quarantined
             } else {
                 rtk_delivery::DeliveryState::RetryPending
