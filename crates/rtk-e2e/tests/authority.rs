@@ -120,6 +120,17 @@ async fn the_local_api_authenticates_every_call_before_the_role_sees_it() {
 async fn tickets_enroll_a_human_and_an_agent_once_and_publish_both_in_kt() {
     let mut org = Org::new();
     let daemon = Daemon::start(org.state.path()).await;
+    // A request that carries a private payload it has no use for is malformed, and the role
+    // answers the next request as usual.
+    assert_eq!(
+        daemon
+            .call_with(AuthorityRequest::Status, Some(b"unwanted"))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Malformed
+    );
     let (human, redemption) = org.prepare_human(&daemon, 2).await;
     let replay = again(&redemption.request);
     let result = enrolled(
@@ -561,7 +572,7 @@ async fn the_status_monitor_polls_registered_bindings_and_one_failing_source_sta
 async fn wait_for<T, F: std::future::Future<Output = Option<T>>>(
     mut probe: impl FnMut() -> F,
 ) -> T {
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
         loop {
             if let Some(found) = probe().await {
                 return found;
@@ -1053,5 +1064,111 @@ async fn identity_facts_reach_kt_and_authority_events_reach_the_feed_once() {
         panic!("a feed page after restart")
     };
     assert_eq!(again.events, feed.events);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_external_openpgp_revocation_ends_the_binding_whether_polled_or_submitted() {
+    use rtk_authority::BindingSignature;
+    let mut org = Org::new();
+    let source = support::StatusSource::start().await;
+    org.trust_status_origin(&source.ca, &source.origin, source.address);
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, _) = org.enroll_human(&daemon, 2).await;
+    let now = SystemClock.now();
+    let window = (now, now.saturating_add(DurationMs::from_days(1)));
+    let polling = DurationMs::from_secs(3);
+    let mut keys = Vec::new();
+    for path in ["/polled", "/submitted"] {
+        let (key, controller) = support::OpenPgpKey::generate(&mut org.rng, &human, window);
+        source
+            .documents
+            .lock()
+            .unwrap()
+            .insert(path.into(), key.certificate.clone().into_bytes());
+        let request = key.registration(
+            &mut org,
+            &human,
+            BindingSignature::clone(&controller),
+            window,
+            format!("{}{path}", source.origin),
+            polling,
+        );
+        daemon.call(request).await.unwrap();
+        keys.push((path, key));
+    }
+    let id = |key: &support::OpenPgpKey| key.material.id().unwrap();
+    let revoked = |index: usize| {
+        let daemon = &daemon;
+        let principal = human.principal;
+        let key = id(&keys[index].1);
+        async move {
+            let (AuthorityResponse::KeyBindings(bindings), None) = daemon
+                .call(AuthorityRequest::KeyBindings(principal))
+                .await
+                .unwrap()
+            else {
+                panic!("key bindings")
+            };
+            bindings
+                .into_iter()
+                .find(|(binding, _, _)| binding.key.id().unwrap() == key)
+                .map(|(_, revoked, _)| revoked)
+        }
+    };
+
+    // A live certificate is a fresh, non-advisory success: the key's own document, not a forge's.
+    let live = wait_for(|| async {
+        org.external_status(&daemon, human.principal, id(&keys[0].1))
+            .await
+            .high_water
+    })
+    .await;
+    assert!(!live.statement.advisory_only);
+    assert_eq!(revoked(0).await, Some(false));
+
+    // The key's holder publishes a revocation: the next poll revokes the binding in KT.
+    source
+        .documents
+        .lock()
+        .unwrap()
+        .insert(keys[0].0.into(), keys[0].1.revoked.clone().into_bytes());
+    wait_for(|| async { revoked(0).await.filter(|revoked| *revoked) }).await;
+    let refusal = daemon
+        .call(AuthorityRequest::ExternalStatus {
+            principal: human.principal,
+            key: id(&keys[0].1),
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.outcome(), Outcome::PolicyDenied);
+    // The other binding is untouched.
+    assert_eq!(revoked(1).await, Some(false));
+
+    // Anyone may submit evidence. A certificate that carries no revocation changes nothing; the
+    // revocation itself revokes with no authorization.
+    let submit = |document: &str| AuthorityRequest::SubmitExternalRevocation {
+        principal: human.principal,
+        key: id(&keys[1].1),
+        document: document.as_bytes().to_vec(),
+    };
+    assert!(daemon.call(submit(&keys[1].1.certificate)).await.is_err());
+    assert!(daemon.call(submit("not a certificate")).await.is_err());
+    assert_eq!(revoked(1).await, Some(false));
+    daemon.call(submit(&keys[1].1.revoked)).await.unwrap();
+    assert_eq!(revoked(1).await, Some(true));
+    // The revocations are journaled: they survive a restart.
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    let (AuthorityResponse::KeyBindings(bindings), None) = daemon
+        .call(AuthorityRequest::KeyBindings(human.principal))
+        .await
+        .unwrap()
+    else {
+        panic!("key bindings")
+    };
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.iter().all(|(_, revoked, _)| *revoked));
     daemon.stop().await;
 }

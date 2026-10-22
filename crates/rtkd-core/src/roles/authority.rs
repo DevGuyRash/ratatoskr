@@ -513,6 +513,23 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
         Request::ExternalStatus { principal, key } => {
             Response::ExternalStatus(Box::new(service.external_status(principal, key).await?))
         }
+        Request::SubmitExternalRevocation {
+            principal,
+            key,
+            document,
+        } => {
+            #[cfg(feature = "openpgp")]
+            service
+                .submit_external_revocation(principal, key, document)
+                .await?;
+            #[cfg(not(feature = "openpgp"))]
+            {
+                let _ = (principal, key, document);
+                return Err(rtk_authority::Error::Refused(Outcome::CapabilityAbsent));
+            }
+            #[cfg(feature = "openpgp")]
+            Response::Done
+        }
         Request::KeyBindings(principal) => {
             Response::KeyBindings(service.key_bindings(principal).await?)
         }

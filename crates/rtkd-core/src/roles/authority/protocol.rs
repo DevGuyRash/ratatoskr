@@ -85,6 +85,13 @@ pub enum AuthorityRequest {
         principal: PrincipalId,
         key: ControllerKeyId,
     },
+    /// Anyone may submit an OpenPGP revocation certificate for a bound key. A valid one revokes
+    /// the binding with no further authorization; any other document has no effect.
+    SubmitExternalRevocation {
+        principal: PrincipalId,
+        key: ControllerKeyId,
+        document: Vec<u8>,
+    },
     KeyBindings(PrincipalId),
     Opaque(OpaqueOperation),
 }
@@ -271,4 +278,48 @@ pub async fn call_local_authority(
         .and_then(|value| serde_json::from_value(value.get("outcome")?.clone()).ok())
         .ok_or_else(|| Error::malformed("authority API reply"))?;
     Err(AuthorityFailure::of(outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The frame parser faces any local caller that holds a valid token: it must refuse, never
+    //! panic, and accept only the canonical encoding.
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+        #[test]
+        fn arbitrary_bytes_are_refused_or_canonical(bytes in prop::collection::vec(any::<u8>(), 0..2048)) {
+            if let Ok((request, secret)) = unframe::<AuthorityRequest>(&bytes) {
+                let again = frame(&request, secret.as_deref().map(|secret| secret.as_slice())).unwrap();
+                prop_assert_eq!(again.as_slice(), bytes.as_slice());
+            }
+        }
+        #[test]
+        fn a_valid_frame_survives_only_whole(
+            secret in prop::option::of(prop::collection::vec(any::<u8>(), 0..64)),
+            cut in any::<usize>(),
+            extra in 1usize..8,
+        ) {
+            let bytes = frame(&AuthorityRequest::Status, secret.as_deref()).unwrap();
+            let (_, read) = unframe::<AuthorityRequest>(&bytes).unwrap();
+            prop_assert_eq!(read.as_deref().map(|s| s.to_vec()), secret);
+            prop_assert!(unframe::<AuthorityRequest>(&bytes[..cut % bytes.len()]).is_err());
+            let mut longer = bytes.to_vec();
+            longer.extend(std::iter::repeat_n(0, extra));
+            prop_assert!(unframe::<AuthorityRequest>(&longer).is_err());
+        }
+        #[test]
+        fn a_secret_longer_than_its_bound_is_never_framed_or_read(extra in 1usize..64) {
+            prop_assert!(frame(&AuthorityRequest::Status, Some(&vec![0; MAX_SECRET + extra])).is_err());
+            let mut hostile = vec![1];
+            hostile.extend_from_slice(&((MAX_SECRET + extra) as u32).to_be_bytes());
+            hostile.extend(std::iter::repeat_n(0, MAX_SECRET + extra));
+            prop_assert!(unframe::<AuthorityRequest>(&hostile).is_err());
+        }
+    }
 }

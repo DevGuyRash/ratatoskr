@@ -27,7 +27,8 @@ rtk-broker = { workspace = true, features = ["postgres"] }
 rtk-types.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
-rtk-crypto = { workspace = true, features = ["opaque"] }
+rtk-crypto = { workspace = true, features = ["opaque", "openpgp"] }
+pgp.workspace = true
 ed25519-dalek.workspace = true
 rtk-proto.workspace = true
 rtk-identity.workspace = true
