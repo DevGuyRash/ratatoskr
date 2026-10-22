@@ -391,6 +391,17 @@ impl Custodian {
                     }
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
+                            // A rotation is the creator's own (§7.11 "rotate"): the same creator,
+                            // signed under the root the held generation verified under. Anyone
+                            // else naming this handle replaces nothing.
+                            if policy.creator != old.bundle.policy.creator
+                                || facts.creator_root != old.creator_root
+                            {
+                                return Err(Error::new(
+                                    Outcome::PolicyDenied,
+                                    "a rotation must come from the handle's creator",
+                                ));
+                            }
                             let mut state = old.state.clone();
                             if let Err(e) = state.rotate_policy(&policy, now) {
                                 // A refused rotation still records the newer generation as held: the

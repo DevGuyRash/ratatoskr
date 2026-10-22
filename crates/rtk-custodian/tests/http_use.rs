@@ -2214,6 +2214,70 @@ async fn a_rotation_keeps_the_lineage_and_retires_the_old_generation() {
     );
 }
 
+/// SEC-7.11-ROTATE: a rotation is the creator's own. A newer generation of a held handle that is
+/// signed under another root than the held generation's replaces nothing: it is refused, and
+/// the held generation keeps working.
+#[tokio::test]
+async fn a_rotation_signed_under_another_root_replaces_nothing() {
+    let world = World::start(true).await;
+    let value = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let now = world.env.now();
+    let first = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![create_order(world.fake.destination())],
+        Some(5),
+        now,
+    );
+    import(&world.custodian, &world.creator, &first, &value, now).await;
+    // The same principal, but a policy issuer the held generation was never signed by.
+    let issuer = rtk_policy::CapabilityIssuer::from_bytes(&[0x5a; 32]);
+    let other = Creator {
+        principal: world.creator.principal,
+        root: issuer.root().unwrap(),
+        issuer,
+    };
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    let payload = import_payload(&world.custodian, &other, &second, &bearer(), now).await;
+    assert_eq!(
+        world
+            .custodian
+            .accept(payload, other.facts(IngestOrigin::Import))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    let cell = Cell::register(&world.custodian, now).await;
+    done(
+        &world
+            .custodian
+            .use_secret(cell.call(
+                &world.creator,
+                &first,
+                "bound:acme-http:create_order",
+                &order(1),
+                journaled(),
+                None,
+                now,
+            ))
+            .await,
+    );
+    assert_eq!(
+        world.fake.seen().pop().unwrap().authorization.unwrap(),
+        ["Bearer ", std::str::from_utf8(&value).unwrap()].concat(),
+        "the held generation's value is still the one used"
+    );
+}
+
 /// MED-10.6-SECRET, SEC-7.11-CREATE-GEN-EXCH: an exchange is an E3 effect. It is bound to the
 /// endpoint's journaled key before the issuer is called; killed after binding, the retry under
 /// that key is `outcome-unknown` and the code is never redeemed by the custodian again. A new

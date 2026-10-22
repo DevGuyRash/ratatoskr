@@ -71,6 +71,22 @@ pub enum GenerateSpec {
     MacKey,
 }
 
+impl GenerateSpec {
+    /// Whether this creates a value of `kind`: a signing key for a signing or SSH key, a token
+    /// for a token, password or opaque value, a MAC key for a MAC key.
+    pub fn creates(&self, kind: rtk_types::SecretKind) -> bool {
+        use rtk_types::SecretKind;
+        match self {
+            Self::Ed25519SigningKey => matches!(kind, SecretKind::SigningKey | SecretKind::SshKey),
+            Self::MacKey => kind == SecretKind::MacKey,
+            Self::Token { .. } => matches!(
+                kind,
+                SecretKind::Token | SecretKind::Password | SecretKind::Opaque
+            ),
+        }
+    }
+}
+
 /// What `exchange` asks an issuer for (§7.11 "exchange": the custodian performs the issuance
 /// itself through the network policy; the value is seen by the issuer and the custodian only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

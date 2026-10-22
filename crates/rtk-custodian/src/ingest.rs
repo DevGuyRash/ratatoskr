@@ -104,20 +104,7 @@ impl Custodian {
         if request.origin != IngestOrigin::Generate {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
-        let kind_matches = match spec {
-            GenerateSpec::Ed25519SigningKey => matches!(
-                request.kind,
-                rtk_types::SecretKind::SigningKey | rtk_types::SecretKind::SshKey
-            ),
-            GenerateSpec::MacKey => request.kind == rtk_types::SecretKind::MacKey,
-            GenerateSpec::Token { .. } => matches!(
-                request.kind,
-                rtk_types::SecretKind::Token
-                    | rtk_types::SecretKind::Password
-                    | rtk_types::SecretKind::Opaque
-            ),
-        };
-        if !kind_matches {
+        if !spec.creates(request.kind) {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
         let (value, entropy, public) = match spec {
