@@ -9,6 +9,50 @@ use rtk_labels::{
 use rtk_types::{DurationMs, Generation, Outcome, RequestId};
 use std::collections::BTreeSet;
 use support::{Daemon, completed};
+
+/// PRD §7.10/§25 C1: a failed retirement pass stays visible and retryable without
+/// taking down the endpoint or preventing its local API from becoming ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_maintenance_pass_keeps_the_daemon_ready_and_reports_retirement_overdue() {
+    let mut daemon =
+        Daemon::start_with_failpoints("endpoint.maintain_disclosure_details=error").await;
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let status = completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await);
+            assert!(status.running.contains(&DaemonRole::Endpoint));
+            assert!(status.running.contains(&DaemonRole::Custodian));
+            assert!(
+                daemon
+                    .process
+                    .as_mut()
+                    .unwrap()
+                    .child
+                    .try_wait()
+                    .unwrap()
+                    .is_none()
+            );
+            if status.retirement_overdue {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a failed pass must be reported by the ready daemon");
+    // A second request proves the process remains available after reporting the failure.
+    assert!(completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await).retirement_overdue);
+    assert!(
+        daemon
+            .process
+            .as_mut()
+            .unwrap()
+            .child
+            .try_wait()
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn destination(name: &str) -> Destination {
     let mut value = Destination {
         id: DestinationId([0; 16]),

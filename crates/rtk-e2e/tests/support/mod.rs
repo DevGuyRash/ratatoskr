@@ -133,28 +133,45 @@ pub struct Daemon {
     pub client: rtk_api::LocalClient,
     pub authorization: zeroize::Zeroizing<String>,
     executable: PathBuf,
+    failpoints: Option<String>,
 }
 impl Daemon {
     pub async fn start() -> Self {
         Self::resume(tempfile::tempdir().unwrap()).await
+    }
+    /// PRD §15.4: inject failures into the real daemon, including before readiness.
+    pub async fn start_with_failpoints(spec: &str) -> Self {
+        let executable = binary("rtkd", "rtkd").await;
+        Self::resume_with_failpoints(tempfile::tempdir().unwrap(), executable, Some(spec.into()))
+            .await
     }
     pub async fn resume(state: tempfile::TempDir) -> Self {
         let executable = binary("rtkd", "rtkd").await;
         Self::resume_binary(state, executable).await
     }
     pub async fn resume_binary(state: tempfile::TempDir, executable: PathBuf) -> Self {
-        let (process, client, authorization) = Self::launch(state.path(), &executable).await;
+        Self::resume_with_failpoints(state, executable, None).await
+    }
+    async fn resume_with_failpoints(
+        state: tempfile::TempDir,
+        executable: PathBuf,
+        failpoints: Option<String>,
+    ) -> Self {
+        let (process, client, authorization) =
+            Self::launch(state.path(), &executable, failpoints.as_deref()).await;
         Self {
             state,
             process: Some(process),
             client,
             authorization,
             executable,
+            failpoints,
         }
     }
     async fn launch(
         state: &Path,
         executable: &Path,
+        failpoints: Option<&str>,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -167,6 +184,9 @@ impl Daemon {
             .arg(state)
             .arg("--token-stdin")
             .env_clear();
+        if let Some(spec) = failpoints {
+            command.env("RTK_FAILPOINTS", spec);
+        }
         let mut process = Process::spawn(command, &state.join("captures"), "daemon");
         process
             .child
@@ -216,8 +236,12 @@ impl Daemon {
     }
     pub async fn restart(&mut self) {
         drop(self.process.take());
-        let (process, client, authorization) =
-            Self::launch(self.state.path(), &self.executable).await;
+        let (process, client, authorization) = Self::launch(
+            self.state.path(),
+            &self.executable,
+            self.failpoints.as_deref(),
+        )
+        .await;
         self.process = Some(process);
         self.client = client;
         self.authorization = authorization;

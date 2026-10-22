@@ -796,6 +796,7 @@ impl Endpoint {
 
 impl Inner {
     pub(crate) fn maintain_disclosure_details(&self) -> Result<()> {
+        rtk_env::failpoint!("endpoint.maintain_disclosure_details")?;
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
     }
