@@ -255,6 +255,61 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
 }
 
 #[test]
+fn member_burn_projection_refuses_a_generation_rollback_at_the_next_position() {
+    let f = Fixture::new([AtTime { at: time(10) }]);
+    let first = BurnFeedRecord {
+        head: JournalHead {
+            scope: Scope::Space(space()),
+            position: 1,
+            generation: Generation(2),
+            hash: EntryHash([61; 32]),
+        },
+        prev_hash: EntryHash::GENESIS,
+        notice: None,
+        proof: None,
+    };
+    let mut feed = BurnFeed::new(space());
+    feed.apply_record(
+        &Signed::sign(first.clone(), &f.broker).unwrap(),
+        &f.broker_public,
+        None,
+        false,
+    )
+    .unwrap();
+    let mut next = BurnFeedRecord {
+        head: JournalHead {
+            position: 2,
+            generation: Generation(1),
+            hash: EntryHash([62; 32]),
+            ..first.head
+        },
+        prev_hash: first.head.hash,
+        notice: None,
+        proof: None,
+    };
+    assert!(
+        feed.apply_record(
+            &Signed::sign(next.clone(), &f.broker).unwrap(),
+            &f.broker_public,
+            None,
+            false,
+        )
+        .is_err(),
+        "the next signed position must still respect the sequencer fence (PRD §19, C3)"
+    );
+    assert_eq!(feed.journal_head(), first.head);
+    next.head.generation = Generation(3);
+    feed.apply_record(
+        &Signed::sign(next.clone(), &f.broker).unwrap(),
+        &f.broker_public,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(feed.journal_head(), next.head);
+}
+
+#[test]
 fn member_burn_projection_authenticates_links_and_never_turns_a_notice_into_deletion_authority() {
     let f = Fixture::new([AtTime { at: time(10) }]);
     let tombstone = f.tombstone(
