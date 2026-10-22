@@ -28,6 +28,7 @@ pub(crate) async fn outbox_frame(
                 removes: Vec::new(),
                 welcome: Vec::new(),
                 rotation: None,
+                consents: Vec::new(),
             };
             match *purpose {
                 crate::space::CommitPurpose::Add {
@@ -52,6 +53,9 @@ pub(crate) async fn outbox_frame(
                         certificate.statement.device,
                     )?;
                     commit.adds.push(certificate);
+                    // The device's consent goes with it: the evidence of its admission the
+                    // space's sequencer gives the broker homing its principal (§4.6).
+                    commit.consents.push(*consent);
                     commit.welcome = welcome;
                 }
                 crate::space::CommitPurpose::Remove { device } => commit.removes.push(device),

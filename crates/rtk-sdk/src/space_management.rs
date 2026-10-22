@@ -871,6 +871,7 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 };
                 let mut rotation = None;
+                let mut consents = Vec::new();
                 let (adds, removes, welcome) = match *purpose {
                     space::CommitPurpose::Remove { device } => (vec![], vec![device], vec![]),
                     space::CommitPurpose::Update => (vec![], vec![], vec![]),
@@ -897,6 +898,9 @@ impl Endpoint {
                             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
                             .certificate
                             .clone();
+                        // The device's consent goes with it: the evidence of its admission the
+                        // space's sequencer gives the broker homing its principal (§4.6).
+                        consents.push((**consent).clone());
                         (vec![certificate], vec![], welcome.clone())
                     }
                 };
@@ -908,6 +912,7 @@ impl Endpoint {
                     removes,
                     welcome,
                     rotation,
+                    consents,
                 }))
             })
             .await?;
@@ -1178,6 +1183,7 @@ pub(crate) async fn self_remove_frame(
                     removes: vec![device],
                     welcome: vec![],
                     rotation: None,
+                    consents: vec![],
                 },
             )
             .map_err(SdkError::from)
