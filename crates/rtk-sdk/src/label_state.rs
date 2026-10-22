@@ -512,10 +512,16 @@ pub(crate) fn accept_snapshot(
         return Err(Outcome::Fenced.into());
     }
     for (seq, d) in &snapshot.declarations {
-        if crate::facts::principal_of(ctx.tx, d.statement.device)? != Some(d.statement.member) {
+        let facts = crate::facts::load(ctx.tx, d.statement.member)?
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        if facts
+            .entry(d.statement.device)
+            .map(|entry| entry.certificate.statement.principal)
+            != Some(d.statement.member)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
-        let key = crate::evidence::historical_signer(ctx, d.statement.device, d)?;
+        let key = crate::evidence::historical_signer_in(&facts, d.statement.device, d)?;
         d.verify(&key)?;
         if d.statement.space != space || *seq > record.cursor || d.statement.issued_at > ctx.now {
             return Err(Outcome::PolicyDenied.into());

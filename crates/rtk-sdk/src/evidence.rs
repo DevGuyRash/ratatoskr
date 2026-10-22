@@ -141,22 +141,6 @@ pub(crate) fn covers(
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| head.claims.get(&request) == Some(&claim) && head.at <= ctx.now))
 }
-pub(crate) fn historical_key(
-    ctx: &Ctx<'_>,
-    device: rtk_types::DeviceId,
-) -> Result<rtk_crypto::VerifyingKey> {
-    let principal = crate::facts::principal_of(ctx.tx, device)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let facts =
-        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    Ok(facts
-        .entry(device)
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .certificate
-        .statement
-        .device_key)
-}
-
 /// A statement kept as evidence may use any key in its device's authenticated continuity
 /// chain (§4.5, §10.3). A later rotation neither invalidates the old evidence nor makes a new
 /// key's records corrupt. Only a verified old-key signature extends that chain.
@@ -165,15 +149,30 @@ pub(crate) fn historical_signer<T: rtk_proto::Statement>(
     device: rtk_types::DeviceId,
     signed: &Signed<T>,
 ) -> Result<rtk_crypto::VerifyingKey> {
-    let initial = historical_key(ctx, device)?;
+    let principal = crate::facts::principal_of(ctx.tx, device)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    historical_signer_in(&facts, device, signed)
+}
+
+/// Verify through facts the caller already selected for the declared principal (§4.5, §7.5).
+/// A per-member inventory read must not rediscover that principal by scanning every peer.
+pub(crate) fn historical_signer_in<T: rtk_proto::Statement>(
+    facts: &crate::PrincipalFacts,
+    device: rtk_types::DeviceId,
+    signed: &Signed<T>,
+) -> Result<rtk_crypto::VerifyingKey> {
+    let initial = facts
+        .entry(device)
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+        .certificate
+        .statement
+        .device_key;
     let mut key = initial;
     if signed.verify(&key).is_ok() {
         return Ok(key);
     }
-    let principal = crate::facts::principal_of(ctx.tx, device)?
-        .ok_or_else(|| crate::store::missing("statement signer"))?;
-    let facts = crate::facts::load(ctx.tx, principal)?
-        .ok_or_else(|| crate::store::missing("statement signer facts"))?;
     for record in facts
         .rotations
         .iter()

@@ -254,8 +254,10 @@ pub(crate) fn records(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<Gatewa
         .into_iter()
         .map(|(_, v)| {
             let d = &v.statement.declaration;
-            let key = crate::receive::verdict(crate::evidence::historical_signer(
-                ctx,
+            let facts = crate::facts::load(ctx.tx, d.statement.member)?
+                .ok_or_else(|| crate::store::corrupt("gateway inventory principal"))?;
+            let key = crate::receive::verdict(crate::evidence::historical_signer_in(
+                &facts,
                 d.statement.device,
                 &v,
             ))?

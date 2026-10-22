@@ -1007,6 +1007,66 @@ async fn inventory_lookup_checks_the_stored_declaration_signature() {
     inventory_lookup(true).await;
 }
 
+/// PRD §7.5/P8: a retained declaration's named principal must own its signing device, even
+/// when both nested signatures still verify under that device's key.
+#[tokio::test]
+async fn inventory_lookup_checks_the_stored_principal_device_binding() {
+    let (pki, broker, member, space) = holder(8130).await;
+    let other = Member::enroll(&pki, 8131, PrincipalKind::Human).await;
+    member
+        .endpoint
+        .record_principal(other.facts.clone())
+        .await
+        .unwrap();
+    let id = member
+        .endpoint
+        .publish_gateway_inventory(space, Vec::new(), Default::default())
+        .await
+        .unwrap();
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    client.close().await;
+    let (key, _) = row(&member, "gateway-inventory");
+    let signer = member
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    for principal in [
+        other.principal,
+        rtk_types::PrincipalId::from_bytes([91; 16]),
+    ] {
+        let damage =
+            DamagedBody::record_changed(&member, "gateway-inventory", key.clone(), |bytes| {
+                let mut signed: Signed<rtk_sdk::GatewayInventory> =
+                    rtk_codec::from_slice(bytes).unwrap();
+                let mut declaration = signed.statement.declaration.statement;
+                declaration.member = principal;
+                signed.statement.declaration = Signed::sign(declaration, &signer).unwrap();
+                *bytes =
+                    rtk_codec::to_vec(&Signed::sign(signed.statement, &signer).unwrap()).unwrap();
+            });
+        storage(
+            member
+                .endpoint
+                .gateway_inventories(space)
+                .await
+                .unwrap_err(),
+        );
+        damage.lift();
+    }
+    assert_eq!(
+        member
+            .endpoint
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 async fn narrowing(
     pki: &Pki,
     member: &Member,
