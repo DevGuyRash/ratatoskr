@@ -89,7 +89,7 @@ where
 }
 
 /// Pre-schedule stores have no register: derive their deadline with reads only, until
-/// their next send or due scan persists it. All policy decisions remain in rtk-retention.
+/// a writable actor load persists it. All policy decisions remain in rtk-retention.
 pub(super) async fn stored_deadline<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,

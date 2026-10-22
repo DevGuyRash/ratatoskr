@@ -656,3 +656,80 @@ async fn a_completed_scan_persists_the_later_deadline_before_restart() {
     assert_no_startup_actor(&env, &broker, &primary, &clock, head, calls).await;
     broker.stop().await;
 }
+
+#[tokio::test]
+async fn a_writable_legacy_actor_load_persists_its_derived_deadline() {
+    let _exclusive = STORE_FAULTS.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, primary, authority) = counting::start(&env, options()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let at = clock.now().saturating_add(DurationMs::from_secs(900));
+    let accepted = send_at(&mut owner, space, at).await;
+    owner.close().await;
+    broker.stop().await;
+    let params = [
+        SqlParam::Bytes(space.as_bytes().to_vec()),
+        SqlParam::Bytes(rtk_codec::to_vec(&Some(at)).unwrap()),
+    ];
+    assert_eq!(
+        env.execute(
+            Db::Primary,
+            "DELETE FROM registers WHERE space_id=$1 AND value=$2",
+            &params
+        )
+        .await,
+        1
+    );
+    let broker = restart(&env, &primary, &authority, options())
+        .await
+        .unwrap();
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM registers WHERE space_id=$1 AND value=$2",
+            &params
+        )
+        .await,
+        0,
+        "startup derives legacy deadlines without taking a write fence"
+    );
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    assert!(
+        Item::from_frame(
+            &owner
+                .call(&rtk_proto::CursorRead {
+                    space,
+                    after: Seq(accepted.annotation.statement.seq.0 - 1),
+                    max: 1
+                })
+                .await
+        )
+        .is_some()
+    );
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM registers WHERE space_id=$1 AND value=$2",
+            &params
+        )
+        .await,
+        1,
+        "a successful writable load persists the legacy schedule once"
+    );
+    owner.close().await;
+    broker.stop().await;
+    let head = env.journal_head(Db::Authority, Scope::Space(space)).await;
+    let broker = restart(&env, &primary, &authority, options())
+        .await
+        .unwrap();
+    let calls = primary.apply_calls(head.scope);
+    assert_no_startup_actor(&env, &broker, &primary, &clock, head, calls).await;
+    broker.stop().await;
+}

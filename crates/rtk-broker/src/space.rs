@@ -656,11 +656,29 @@ where
         if actor.exists() && actor.shared.journals.mode() != crate::journal::ServingMode::FailClosed
         {
             // Repair: sequence any notice a crash left unsequenced, and count queues.
-            if let Err(error) = actor.writable().await {
-                tracing::warn!(%space, %error, "space loaded read-only");
-            } else {
-                let _ = actor.publish_notices().await;
-                let _ = actor.count_pending().await;
+            match actor.writable().await {
+                Err(error) => tracing::warn!(%space, %error, "space loaded read-only"),
+                Ok(lease) => {
+                    if actor
+                        .shared
+                        .journals
+                        .primary
+                        .read_register(space, crate::retention_policy::deadline_key())
+                        .await?
+                        .is_none()
+                    {
+                        let mut tx = actor.begin(lease).await?;
+                        tx.put(
+                            StateTable::Registers,
+                            crate::retention_policy::deadline_key(),
+                            encode(&actor.retention_next)?,
+                        )
+                        .await?;
+                        tx.commit().await?;
+                    }
+                    let _ = actor.publish_notices().await;
+                    let _ = actor.count_pending().await;
+                }
             }
         }
         if actor.policy.visibility == Discoverability::Listed {
