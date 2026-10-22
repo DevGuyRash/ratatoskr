@@ -353,16 +353,21 @@ pub(crate) fn inputs(
         .tx
         .get("label-operator-effects", space.as_bytes())?
         .unwrap_or_default();
-    if let Some(broker) = ctx
-        .tx
-        .get::<rtk_labels::labels::OperatorStatementEffects>("label-operator-effects", b"broker")?
-    {
-        operator.statements.extend(broker.statements);
-        operator.declares_release_signer |= broker.declares_release_signer;
-        operator.declares_enrollment_service |= broker.declares_enrollment_service;
+    for observed in [
+        ctx.tx
+            .get::<rtk_labels::labels::OperatorStatementEffects>(
+                "label-operator-effects",
+                b"broker",
+            )?
+            .unwrap_or_default(),
+        crate::transparency::operator_effects(ctx.tx)?,
+    ] {
+        operator.statements.extend(observed.statements);
+        operator.declares_release_signer |= observed.declares_release_signer;
+        operator.declares_enrollment_service |= observed.declares_enrollment_service;
         operator
             .declares_plaintext_services
-            .extend(broker.declares_plaintext_services);
+            .extend(observed.declares_plaintext_services);
         operator.declares_plaintext_services.sort();
         operator.declares_plaintext_services.dedup();
     }

@@ -36,7 +36,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let info = crate::space::info(ctx, space)?;
-            let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+            let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let (epoch, authenticator) = crate::endpoint::with_mls_read(ctx, |p, v| {
                 let group = rtk_mls::Group::from_space(space);
                 Ok((group.info(p, v)?.epoch, group.epoch_authenticator(p)?))
