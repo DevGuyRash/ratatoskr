@@ -70,6 +70,16 @@ impl Session {
     fn keep_held(&self, received: &crate::usepath::Received) {
         keep_held(self.held.as_ref(), received);
     }
+    /// End a session that fails its use: stop its driver, so that nothing more is held, and keep
+    /// with the use everything the session read and never handed over (§7.11 Tier L), the held
+    /// frames and the frames of the events and failure it queued.
+    async fn end(mut self, received: &crate::usepath::Received) {
+        self.shutdown().await;
+        self.keep_held(received);
+        while let Ok((frame, _)) = self.events.try_recv() {
+            received.keep(&frame);
+        }
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -235,10 +245,12 @@ impl Custodian {
                 let body = body.clone();
                 return Ok((super::Session::Socket(session), body));
             }
-            session
-                .acknowledgments
-                .try_send(id.clone())
-                .map_err(|_| fixed_error())?;
+            if session.acknowledgments.try_send(id.clone()).is_err() {
+                // The session ended before the acknowledgment: what it read since, and why it
+                // ended, go with the failure (§7.11 Tier L).
+                session.end(received).await;
+                return Err(fixed_error());
+            }
             session.pending = None;
         }
         let next =

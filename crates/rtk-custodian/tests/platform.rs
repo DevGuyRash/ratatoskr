@@ -2328,6 +2328,78 @@ async fn a_tier_l_socket_close_reason_ending_a_session_is_checked() {
     a_close_reason_is_checked("slack").await;
 }
 
+/// A Slack session hands over an event and then ends, so that the acknowledgment of the event
+/// cannot be enqueued. What the session read since and never handed over goes with that failure
+/// to the use's check: the value is in a ping it held (`ping`, whose pong shows the session read
+/// it), or in the frame that ended it. The use returns the handle as a whole.
+async fn an_acknowledgment_failure_is_checked(ping: bool) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let ending = if ping {
+        json!({"type": "disconnect"})
+    } else {
+        json!({"type": "disconnect", "reason": Gateway::VALUE})
+    };
+    let gateway = Gateway::start("slack").await;
+    let delivered = tokio::sync::Notify::new();
+    let ended = tokio::sync::Notify::new();
+    let server = async {
+        let mut ws = gateway.accept(false).await;
+        ws.send(ws_text(json!({"type": "hello"}))).await.unwrap();
+        ws.send(ws_text(
+            json!({"type": "events_api", "envelope_id": "env-1",
+                "payload": {"event_id": "event-1", "event": {"text": "public"}}}),
+        ))
+        .await
+        .unwrap();
+        delivered.notified().await;
+        if ping {
+            ws.send(Message::Ping(Gateway::VALUE.as_bytes().to_vec().into()))
+                .await
+                .unwrap();
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Pong(_))) => break,
+                    Some(Ok(_)) => {}
+                    other => panic!("the session answers the ping: {other:?}"),
+                }
+            }
+        }
+        // A message type the session does not know ends it, and it closes its socket.
+        ws.send(ws_text(ending)).await.unwrap();
+        while let Some(Ok(_)) = ws.next().await {}
+        ended.notify_one();
+    };
+    let uses = async {
+        let first = gateway.use_socket(&Gateway::receive()).await;
+        let (_, event) = Output::decode(&done(&first)).unwrap();
+        let event: serde_json::Value = serde_json::from_slice(&event).unwrap();
+        assert_eq!(event["acknowledge"], "env-1");
+        delivered.notify_one();
+        ended.notified().await;
+        let acknowledged = Request::Socket {
+            acknowledge: Some("env-1".into()),
+            resume: None,
+        };
+        let answer = gateway.use_socket(&acknowledged).await;
+        gateway.assert_checked(answer, "acknowledgment", 1).await;
+    };
+    within_a_hang_guard(server, uses).await;
+}
+
+/// R9-1, an acknowledgment that cannot be enqueued: a ping the ended session held is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_acknowledgment_failure_checks_the_pings_the_session_held() {
+    an_acknowledgment_failure_is_checked(true).await;
+}
+
+/// R9-1, an acknowledgment that cannot be enqueued: the frame that ended the session, queued
+/// with its failure, is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_acknowledgment_failure_checks_the_frame_that_ended_the_session() {
+    an_acknowledgment_failure_is_checked(false).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn github_attachments_use_the_creator_pinned_file_origin() {
     let env = Env::new();
