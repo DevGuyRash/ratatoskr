@@ -377,7 +377,7 @@ pub(crate) async fn refresh_authority(
 /// Revocations and burns journaled after the cursors are recorded; heads (and with them the
 /// freshness gate) advance only when the snapshot read every scope through its head.
 fn apply_feed_snapshot(
-    ctx: &crate::endpoint::Ctx<'_>,
+    ctx: &mut crate::endpoint::Ctx<'_>,
     query: &rtk_broker::endpoint_feeds::FeedQuery,
     snapshot: &rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot>,
 ) -> Result<FeedRound> {
@@ -441,9 +441,10 @@ fn apply_feed_snapshot(
     stored.extend(snapshot.cursors.iter().copied());
     stored.sort_by_key(|cursor| cursor.scope);
     ctx.tx.put(FEED_CURSORS, b"", &stored)?;
-    Ok(if snapshot.feeds.is_some() {
-        FeedRound::Complete
+    if snapshot.feeds.is_some() {
+        crate::receive::retry_waiting(ctx)?;
+        Ok(FeedRound::Complete)
     } else {
-        FeedRound::Partial
-    })
+        Ok(FeedRound::Partial)
+    }
 }

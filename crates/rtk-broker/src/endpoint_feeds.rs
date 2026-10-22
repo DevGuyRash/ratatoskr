@@ -21,8 +21,8 @@ use std::{
 pub const MAX_FEED_ENTRIES: usize = 4096;
 const PAGE: usize = 128;
 
-/// One authority-journal scope that an endpoint has applied through `position`, whose entry
-/// hash is `hash`. A scope without a cursor is read from its first entry.
+/// One authority-journal scope that an endpoint has applied through `position`, with an opaque
+/// broker-keyed entry anchor in `hash`. A scope without a cursor is read from its first entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedCursor {
     pub scope: Scope,
@@ -149,7 +149,11 @@ where
         position = position
             .checked_add(head.position)
             .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-        heads.push((scope, head.position, head.hash));
+        heads.push((
+            scope,
+            head.position,
+            shared.keys.member_journal_hash(scope, head.hash)?,
+        ));
         let mut through = match after.get(&scope) {
             Some(cursor) => {
                 // The endpoint applied entries this journal no longer has: the authority
@@ -171,7 +175,7 @@ where
                         .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?
                 };
                 // A different entry at an applied position is a forked authority history.
-                if hash != cursor.hash {
+                if shared.keys.member_journal_hash(scope, hash)? != cursor.hash {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 *cursor
@@ -200,14 +204,16 @@ where
                     break;
                 }
                 // The hash chain continues from the cursor; a gap is a journal failure.
-                if entry.position() != through.position + 1 || entry.prev_hash() != through.hash {
+                if entry.position() != through.position + 1
+                    || shared.keys.member_journal_hash(scope, entry.prev_hash())? != through.hash
+                {
                     return Err(BrokerError::refused(Outcome::JournalUnavailable));
                 }
                 budget -= 1;
                 through = FeedCursor {
                     scope,
                     position: entry.position(),
-                    hash: entry.hash(),
+                    hash: shared.keys.member_journal_hash(scope, entry.hash())?,
                 };
                 match crate::journal::authority_record(entry.body())?.0 {
                     AuthorityEvent::Revocation {
@@ -231,7 +237,7 @@ where
     let feeds = if complete {
         let head = FeedHead {
             position,
-            hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set", &heads)?,
+            hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
         let kt = shared.kt.head();
         Some(Signed::sign(

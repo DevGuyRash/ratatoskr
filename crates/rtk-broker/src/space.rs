@@ -2902,6 +2902,7 @@ where
                 policy,
             },
             Some((change.action, floor_state)),
+            None,
         )
         .await?;
         Ok(result)
@@ -2914,7 +2915,8 @@ where
         change: PolicyChange,
         retention: Option<rtk_types::RetentionClass>,
     ) -> BrokerResult<AuthorityAck> {
-        self.change_policy_authorized(caller, change, None).await
+        self.change_policy_authorized(caller, change, None, retention)
+            .await
     }
     async fn change_policy_authorized(
         &mut self,
@@ -2924,6 +2926,7 @@ where
             rtk_delivery::FloorAction,
             Option<rtk_delivery::FloorControl>,
         )>,
+        retention: Option<rtk_types::RetentionClass>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;

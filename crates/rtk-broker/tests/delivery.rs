@@ -1961,6 +1961,7 @@ async fn legacy_burn_page(env: Env) {
                         nonce: [70; 32],
                         device: owner_id.device,
                         spaces: vec![space],
+                        cursors: Vec::new(),
                     },
                     &owner_id.key,
                 )
@@ -1988,6 +1989,8 @@ async fn legacy_burn_page(env: Env) {
             .verify(&broker.key)
             .unwrap()
             .feeds
+            .as_ref()
+            .expect("the bounded journal fits one snapshot")
             .verify(&broker.key)
             .unwrap()
             .burn_head
@@ -2002,6 +2005,8 @@ async fn legacy_burn_page(env: Env) {
             .verify(&broker.key)
             .unwrap()
             .feeds
+            .as_ref()
+            .expect("the bounded journal fits one snapshot")
             .verify(&broker.key)
             .unwrap()
             .tombstones
@@ -2036,6 +2041,7 @@ async fn assert_head_only_snapshot(
         nonce: [82; 32],
         device: owner.id.device,
         spaces: vec![space],
+        cursors: Vec::new(),
     };
     let response = owner
         .call_frame(Frame {
@@ -2047,7 +2053,14 @@ async fn assert_head_only_snapshot(
         .await;
     let snapshot: Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
         rtk_codec::from_slice(&response.body).unwrap();
-    let feeds = snapshot.verify(key).unwrap().feeds.verify(key).unwrap();
+    let feeds = snapshot
+        .verify(key)
+        .unwrap()
+        .feeds
+        .as_ref()
+        .expect("the bounded journal fits one snapshot")
+        .verify(key)
+        .unwrap();
     assert!(
         feeds.tombstones.is_empty(),
         "authority snapshots carry heads; burn.sync pages carry tombstones"
