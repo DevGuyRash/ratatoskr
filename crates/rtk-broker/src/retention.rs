@@ -73,7 +73,7 @@ where
             if removed {
                 // The actor owns the scan; one large space cannot delay another's tick.
                 if let Err(error) = handle(&worker, space).submit(
-                    Command::RetentionTick { reply: None },
+                    Command::RetentionTick,
                     DurationMs::from_millis(worker.limits.retry_after_ms),
                 ) {
                     retry(&worker, space, &error);

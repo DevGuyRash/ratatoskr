@@ -2691,7 +2691,9 @@ async fn retention_retry(dormant: bool) {
             tokio::task::yield_now().await;
         }
         let calls = primary.apply_calls(scope);
-        let failed = primary.fail_applies(scope, Outcome::JournalUnavailable, 4);
+        // A live actor's first failed commit immediately attempts journal repair too.
+        // Four failed maintenance attempts therefore consume five failed transactions.
+        let failed = primary.fail_applies(scope, Outcome::JournalUnavailable, if dormant { 4 } else { 5 });
         let until_due = if dormant { 298 } else { 10 };
         clock.advance(DurationMs::from_secs(until_due));
         tokio::time::advance(std::time::Duration::from_millis(until_due * 1000 + 1)).await;
@@ -2700,7 +2702,7 @@ async fn retention_retry(dormant: bool) {
             clock.advance(DurationMs::from_secs(delay));
             tokio::time::advance(std::time::Duration::from_millis(delay * 1000 + 1)).await;
             let wall_deadline = std::time::Instant::now() + WAIT;
-            while primary.apply_calls(scope) < calls + attempt + 2 {
+            while primary.apply_calls(scope) < calls + attempt + if dormant { 2 } else { 3 } {
                 assert!(std::time::Instant::now() < wall_deadline, "the scheduled retry never ran");
                 tokio::task::yield_now().await;
             }
@@ -2709,7 +2711,7 @@ async fn retention_retry(dormant: bool) {
             clock.advance(DurationMs::from_secs(1));
             tokio::time::advance(std::time::Duration::from_millis(1001)).await;
             assert_eq!(https.request("GET", "/r", Vec::new(), &[]).await.status, 200);
-            assert_eq!(primary.apply_calls(scope), calls + 4, "four failed loads require an eight-second backoff");
+            assert_eq!(primary.apply_calls(scope), calls + if dormant { 4 } else { 5 }, "four failed maintenance attempts require an eight-second backoff");
         }
         clock.advance(DurationMs::from_secs(1));
         tokio::time::advance(std::time::Duration::from_millis(1001)).await;

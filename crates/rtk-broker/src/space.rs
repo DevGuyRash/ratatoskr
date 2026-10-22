@@ -65,9 +65,7 @@ pub(crate) use retention::start as start_retention;
 
 /// What a space actor is asked to do.
 pub(crate) enum Command {
-    RetentionTick {
-        reply: Option<oneshot::Sender<BrokerResult<()>>>,
-    },
+    RetentionTick,
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
@@ -300,7 +298,7 @@ where
             // The space could not be loaded: answer what is queued, then stop.
             rx.close();
             while let Some(command) = rx.recv().await {
-                if matches!(command, Command::RetentionTick { .. }) {
+                if matches!(command, Command::RetentionTick) {
                     retention::retry(&shared, space, &error);
                 }
                 refuse(command, error.clone());
@@ -332,12 +330,12 @@ where
             Some(command) => Some(command),
             None => tokio::select! {
                 command = rx.recv() => command,
-                _ = retention.tick(), if actor.exists() => Some(Command::RetentionTick { reply: None }),
+                _ = retention.tick(), if actor.exists() => Some(Command::RetentionTick),
                 () = tokio::time::sleep_until(last_request + idle), if actor.idle() => None,
             },
         };
         let Some(command) = command else { break };
-        if !matches!(command, Command::RetentionTick { .. }) {
+        if !matches!(command, Command::RetentionTick) {
             last_request = tokio::time::Instant::now();
         }
         // Group concurrent handoffs under one fence and one durable primary commit.
@@ -443,11 +441,7 @@ where
 
 fn refuse(command: Command, error: BrokerError) {
     match command {
-        Command::RetentionTick { reply } => {
-            if let Some(reply) = reply {
-                let _ = reply.send(Err(error));
-            }
-        }
+        Command::RetentionTick => {}
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
@@ -843,6 +837,19 @@ where
     }
 
     async fn handle(&mut self, mut command: Command) {
+        // Maintenance retries include pending journal repair. Check the schedule before
+        // touching either store, so a live actor cannot bypass backoff (PRD §8.1, §19).
+        if matches!(command, Command::RetentionTick)
+            && self
+                .shared
+                .retention_deadlines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&self.space)
+                .is_some_and(|at| *at > self.now())
+        {
+            return;
+        }
         let caller = match &mut command {
             Command::BudgetSettle { caller, .. }
             | Command::Create { caller, .. }
@@ -885,34 +892,19 @@ where
             let repaired = self.refresh().await;
             self.command_session = session;
             if let Err(error) = repaired {
+                if matches!(command, Command::RetentionTick) {
+                    retention::retry(&self.shared, self.space, &error);
+                }
                 refuse(command, error);
                 return;
             }
         }
         match command {
-            Command::RetentionTick { reply } => {
-                // A live actor's periodic tick obeys the same retry schedule as a dormant
-                // wake; otherwise a persistent store failure would still retry every second.
-                let deferred = self
-                    .shared
-                    .retention_deadlines
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&self.space)
-                    .is_some_and(|at| *at > self.now());
-                if deferred {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Ok(()));
-                    }
-                    return;
-                }
+            Command::RetentionTick => {
                 let result = self.expire_content(None).await;
                 let result = self.fenced(result).await;
                 if let Err(error) = &result {
                     retention::retry(&self.shared, self.space, error);
-                }
-                if let Some(reply) = reply {
-                    let _ = reply.send(result);
                 }
             }
             Command::SecretRevocation {
