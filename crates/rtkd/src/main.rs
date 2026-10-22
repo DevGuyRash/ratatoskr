@@ -117,7 +117,18 @@ enum Command {
         #[arg(long)]
         name: String,
     },
+    /// Managed authority role; bootstrap is received on the supervisor's private pipe.
     Authority,
+    /// Provision the authority's encrypted role keys and print only their public keys, for the
+    /// org to certify offline in its root-signed configuration.
+    #[cfg(unix)]
+    AuthorityKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The org's DNS namespace, which also names the authority's transparency log.
+        #[arg(long)]
+        namespace: String,
+    },
     Witness {
         /// Run a standalone supervised witness using state_dir/witness/configuration.rce.
         #[arg(long)]
@@ -164,6 +175,14 @@ fn entry() -> Result<()> {
     } = &cli.command
     {
         rtkd_core::process::prepare_managed_child(*parent)?;
+    }
+    #[cfg(unix)]
+    if matches!(cli.command, Command::Authority) {
+        let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Authority)?;
+        return runtime()?.block_on(rtkd_core::supervisor::run_child(
+            bootstrap,
+            rtkd_core::roles::authority,
+        ));
     }
     #[cfg(unix)]
     if matches!(cli.command, Command::Custodian) {
@@ -298,6 +317,17 @@ fn entry() -> Result<()> {
                 runtime()?.block_on(rtkd_core::release::refresh(&state_dir, &channel, &install))?;
             serde_json::to_writer(std::io::stdout().lock(), &accepted)
                 .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
+        }
+        #[cfg(unix)]
+        Command::AuthorityKey {
+            state_dir,
+            namespace,
+        } => {
+            let keys = runtime()?.block_on(rtkd_core::roles::authority_public_keys(
+                &state_dir, &namespace,
+            ))?;
+            serde_json::to_writer(std::io::stdout().lock(), &keys)
+                .map_err(|_| Error::refused(Outcome::Failed, "authority public keys output"))
         }
         #[cfg(unix)]
         Command::WitnessKey { state_dir, name } => {
@@ -512,6 +542,31 @@ impl rtkd_core::api::ApiExecutor for Control {
         )
         .await
     }
+    async fn authority_call(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        frame: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        // Revocation takes effect before an already authenticated request reaches the role.
+        if !self.context.tokens.is_active(caller.token) {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "local API token revoked",
+            ));
+        }
+        let (_, role) = self
+            .context
+            .peers
+            .iter()
+            .find(|(role, _)| *role == ProcessRole::Authority)
+            .ok_or_else(|| {
+                Error::refused(
+                    Outcome::TargetUnavailable,
+                    "authority role is not configured",
+                )
+            })?;
+        role.call(frame.to_vec()).await.map(zeroize::Zeroizing::new)
+    }
     async fn apply_authority_feeds(
         &self,
         caller: rtkd_core::api::ApiCaller,
@@ -556,8 +611,18 @@ async fn run(
     };
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
+    // The authority is supervised only where the operator provisioned its root-signed
+    // configuration; its absence is not an error, and a provisioned one that cannot start is.
+    let authority_configured = state_dir.join("authority/configuration.rce").try_exists()?;
+    let mut plan = SupervisorPlan::user(std::env::current_exe()?);
+    if authority_configured {
+        plan.children.push(rtkd_core::supervisor::ChildSpec {
+            role: ProcessRole::Authority,
+            required: true,
+        });
+    }
     let supervisor = Supervisor::start_in(
-        SupervisorPlan::user(std::env::current_exe()?),
+        plan,
         RestartPolicy {
             start_timeout: std::time::Duration::from_secs(30),
             ..Default::default()
@@ -606,16 +671,24 @@ async fn run(
             .await
             .map_err(service_error)?;
         let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
+        let mut peers = vec![(ProcessRole::Custodian, custodian)];
+        let mut running = vec![
+            rtk_api::dto::DaemonRole::Endpoint,
+            rtk_api::dto::DaemonRole::Custodian,
+        ];
+        if authority_configured {
+            let mut authority = supervisor.role(ProcessRole::Authority)?;
+            authority.wait_running().await?;
+            peers.push((ProcessRole::Authority, authority));
+            running.push(rtk_api::dto::DaemonRole::Authority);
+        }
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
             endpoint: Some(Arc::new(endpoint)),
             config: config_store,
             classes,
-            running: vec![
-                rtk_api::dto::DaemonRole::Endpoint,
-                rtk_api::dto::DaemonRole::Custodian,
-            ],
-            peers: vec![(ProcessRole::Custodian, custodian)],
+            running,
+            peers,
             custodian: Some(custodian_peer),
             state_dir: state_dir.clone(),
             embedded_broker: false,

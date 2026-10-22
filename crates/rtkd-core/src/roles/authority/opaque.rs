@@ -1,0 +1,231 @@
+//! OPAQUE exchanges and purpose-scoped web sessions (PRD §4.11, §4.8; spec 02 §3.9).
+//!
+//! OPAQUE serves two uses only: backup retrieval and a bridge or gateway web session. A password
+//! never authenticates to the broker and never reads an L3 link, with or without this feature.
+//! Exchange state belongs to the live role process: it expires in five minutes, is consumed by
+//! its finish call even when that fails, and does not survive a restart.
+use super::protocol::{AuthorityResponse, Secret};
+use rtk_authority::{Authority, OpaquePurpose, OpaqueRegistration, OpaqueRegistrationUpload};
+use rtk_crypto::KeyStore;
+use rtk_proto::Signed;
+use rtk_store::{JournalApplier, JournalStore};
+#[cfg(feature = "opaque")]
+use rtk_types::Timestamp;
+use rtk_types::{Outcome, PrincipalId};
+use serde::{Deserialize, Serialize};
+
+/// Names a login exchange the role is holding.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OpaqueLoginId([u8; 16]);
+
+/// Public protocol messages. Uploads, finalizations and session credentials travel as the
+/// frame's secret.
+#[derive(Serialize, Deserialize)]
+pub enum OpaqueOperation {
+    Register(Signed<OpaqueRegistration>),
+    /// The frame's secret is the OPAQUE record upload.
+    Upload {
+        authorization: Signed<OpaqueRegistrationUpload>,
+        encrypted_backup: Option<Vec<u8>>,
+    },
+    Login {
+        principal: PrincipalId,
+        purpose: OpaquePurpose,
+        request: Vec<u8>,
+    },
+    /// The frame's secret is the client's finalization.
+    Finish(OpaqueLoginId),
+    /// The frame's secret is the credential issued by a bridge or gateway `Finish`.
+    WebSession(OpaquePurpose),
+}
+
+#[cfg_attr(not(feature = "opaque"), allow(dead_code))]
+#[derive(Default)]
+pub(super) struct Sessions {
+    #[cfg(feature = "opaque")]
+    logins: std::collections::BTreeMap<OpaqueLoginId, Pending>,
+    #[cfg(feature = "opaque")]
+    web: std::collections::BTreeMap<[u8; 32], WebSession>,
+}
+
+#[cfg(feature = "opaque")]
+const MAX_LOGINS: usize = 32;
+#[cfg(feature = "opaque")]
+const MAX_WEB_SESSIONS: usize = 128;
+
+#[cfg(feature = "opaque")]
+struct Pending {
+    login: rtk_authority::OpaqueLogin,
+    expiry: Timestamp,
+}
+#[cfg(feature = "opaque")]
+struct WebSession {
+    principal: PrincipalId,
+    purpose: OpaquePurpose,
+    expiry: Timestamp,
+}
+
+impl Sessions {
+    #[cfg(feature = "opaque")]
+    fn prune(&mut self, now: Timestamp) {
+        self.logins.retain(|_, login| now < login.expiry);
+        self.web.retain(|_, session| now < session.expiry);
+    }
+
+    pub(super) async fn call<P: JournalApplier, J: JournalStore, K: KeyStore + 'static>(
+        &mut self,
+        authority: &Authority<P, J, K>,
+        operation: OpaqueOperation,
+        secret: Option<Secret>,
+        requester: rtk_authority::RequesterKey,
+    ) -> rtk_authority::Result<(AuthorityResponse, Option<Secret>)> {
+        use rtk_authority::{Error, require_opaque};
+        // A forbidden purpose is refused before any feature check or allocation.
+        match &operation {
+            OpaqueOperation::Register(request) => require_opaque(request.statement.purpose)?,
+            OpaqueOperation::Upload { authorization, .. } => {
+                require_opaque(authorization.statement.purpose)?
+            }
+            OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => {
+                require_opaque(*purpose)?
+            }
+            OpaqueOperation::Finish(_) => {}
+        }
+        #[cfg(not(feature = "opaque"))]
+        {
+            let _ = (authority, secret, requester);
+            Err(Error::Refused(Outcome::CapabilityAbsent))
+        }
+        #[cfg(feature = "opaque")]
+        {
+            use rand_core::RngCore;
+            use rtk_crypto::OsRng;
+            use rtk_env::Clock;
+            use rtk_types::DurationMs;
+            use zeroize::Zeroizing;
+            let now = rtk_env::SystemClock.now();
+            self.prune(now);
+            let expiry = now.saturating_add(DurationMs::from_mins(5));
+            let mut outgoing = None;
+            let response = match operation {
+                OpaqueOperation::Register(request) => {
+                    if secret.is_some() {
+                        return Err(Error::Refused(Outcome::Malformed));
+                    }
+                    AuthorityResponse::OpaqueMessage {
+                        login: None,
+                        response: authority.opaque_registration(request, &mut OsRng).await?,
+                        label: rtk_authority::OPAQUE_HOST_PATH.into(),
+                    }
+                }
+                OpaqueOperation::Upload {
+                    authorization,
+                    encrypted_backup,
+                } => {
+                    let upload = secret.ok_or(Error::Refused(Outcome::Malformed))?;
+                    let (principal, purpose) = (
+                        authorization.statement.principal,
+                        authorization.statement.purpose,
+                    );
+                    authority
+                        .store_opaque_record(authorization, upload, encrypted_backup)
+                        .await?;
+                    // A replaced record ends the sessions the old passphrase opened.
+                    self.web.retain(|_, session| {
+                        session.principal != principal || session.purpose != purpose
+                    });
+                    AuthorityResponse::Done
+                }
+                OpaqueOperation::Login {
+                    principal,
+                    purpose,
+                    request,
+                } => {
+                    if secret.is_some() {
+                        return Err(Error::Refused(Outcome::Malformed));
+                    }
+                    if self.logins.len() >= MAX_LOGINS {
+                        return Err(Error::Overloaded {
+                            retry_after: DurationMs::from_mins(1),
+                        });
+                    }
+                    let mut id = [0; 16];
+                    OsRng.fill_bytes(&mut id);
+                    let id = OpaqueLoginId(id);
+                    let (login, response) = authority
+                        .opaque_login(requester, principal, purpose, request, &mut OsRng)
+                        .await?;
+                    self.logins.insert(id, Pending { login, expiry });
+                    AuthorityResponse::OpaqueMessage {
+                        login: Some(id),
+                        response,
+                        label: rtk_authority::OPAQUE_HOST_PATH.into(),
+                    }
+                }
+                OpaqueOperation::Finish(id) => {
+                    // The state is consumed even when the finalization is wrong.
+                    let pending = self
+                        .logins
+                        .remove(&id)
+                        .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    let finalization = secret.ok_or(Error::Refused(Outcome::Malformed))?;
+                    let access = authority
+                        .finish_opaque_login(pending.login, finalization)
+                        .await?;
+                    if access.purpose != OpaquePurpose::BackupRetrieval {
+                        if self.web.len() >= MAX_WEB_SESSIONS {
+                            return Err(Error::Overloaded {
+                                retry_after: DurationMs::from_mins(1),
+                            });
+                        }
+                        // The credential is bound to this exchange through its session key.
+                        let mut credential = Zeroizing::new(vec![0; 32]);
+                        rtk_crypto::hkdf_sha256(
+                            b"ratatoskr.authority.opaque-web-session/1",
+                            access.session_key.as_ref(),
+                            &id.0,
+                            &mut credential,
+                        )?;
+                        self.web.insert(
+                            rtk_crypto::sha256(&credential),
+                            WebSession {
+                                principal: access.principal,
+                                purpose: access.purpose,
+                                expiry,
+                            },
+                        );
+                        outgoing = Some(credential);
+                    }
+                    AuthorityResponse::OpaqueAccess {
+                        principal: access.principal,
+                        purpose: access.purpose,
+                        encrypted_backup: access.encrypted_backup,
+                        expiry,
+                        label: access.label.into(),
+                    }
+                }
+                OpaqueOperation::WebSession(purpose) => {
+                    let credential = secret.ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    let session = self
+                        .web
+                        .get(&rtk_crypto::sha256(&credential))
+                        .filter(|session| session.purpose == purpose)
+                        .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    // A session ends with its principal.
+                    let record = authority.principal(session.principal).await?;
+                    if record.revoked || now >= record.enrollment.credential.statement.expiry {
+                        return Err(Error::Refused(Outcome::NotAdmitted));
+                    }
+                    AuthorityResponse::OpaqueAccess {
+                        principal: session.principal,
+                        purpose,
+                        encrypted_backup: None,
+                        expiry: session.expiry,
+                        label: rtk_authority::OPAQUE_HOST_PATH.into(),
+                    }
+                }
+            };
+            Ok((response, outgoing))
+        }
+    }
+}

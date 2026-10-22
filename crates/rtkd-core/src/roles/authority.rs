@@ -1,0 +1,521 @@
+//! The supervised identity authority (PRD §4.2, §4.11, §17.5; spec 02 §3.2, §3.6, §3.9).
+//!
+//! The role serves `rtk-authority` for tickets, device codes, org and first-human enrollment, the
+//! external-key status monitor and OPAQUE. Its root-pinned configuration is verified before any
+//! store is created. At every start it acquires the next journal generation for its org scope, as
+//! the broker's single-node coordinator does, so an earlier instance is fenced from writing. A
+//! restored or unproven journal leaves it serving authenticated reads only.
+use crate::{Error, Result, supervisor::RoleContext};
+use protocol::{AuthorityFailure, MAX_FRAME, Reply, Secret, frame, unframe};
+use rtk_authority::{Authority, EnrollmentBearer, RequesterKey, STORAGE_KEY};
+use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey, X25519Secret};
+use rtk_proto::{BrokerId, Signed};
+use rtk_store::{
+    JournalApplier, JournalHead, JournalStore, SequencerLease, SqliteJournalStore,
+    SqlitePrimaryStore,
+};
+use rtk_types::{HasOutcome, OrgId, Outcome};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use zeroize::Zeroizing;
+
+mod monitor;
+mod opaque;
+mod protocol;
+
+pub use monitor::{AuthorityMonitorNetwork, InternalSource};
+pub use opaque::{OpaqueLoginId, OpaqueOperation};
+pub use protocol::{
+    AuthorityFailure as AuthorityRefusal, AuthorityRequest, AuthorityResponse,
+    Secret as AuthoritySecret, call_local_authority,
+};
+
+const IDENTITY_KEY: &str = "rtk-authority.identity";
+const SEED_KEY: &str = "rtk-authority.kt-seed";
+
+/// The root-pinned `state_dir/authority/configuration.rce`. The org root signs the
+/// configuration offline; the role holds only its public key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityRoleConfiguration {
+    pub root: VerifyingKey,
+    pub organization: Signed<rtk_authority::OrgConfiguration>,
+    /// PostgreSQL primary and journal. Absent, the role keeps local SQLite files whose journal
+    /// never qualifies as independent, so a restore over it fails closed (§19).
+    pub postgres: Option<AuthorityPostgres>,
+    /// The primary was loaded from a backup. The role then serves only authenticated cursor
+    /// reads unless the journal proves complete up to `last_verified_journal_head`.
+    pub restored: bool,
+    /// The last head an independent witness or mirror authenticated, never one a request names.
+    pub last_verified_journal_head: Option<JournalHead>,
+}
+
+/// Public routing data. The password is the PostgreSQL client's own private credential, never
+/// part of this file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityPostgres {
+    pub primary: AuthorityDatabase,
+    pub journal: AuthorityDatabase,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityDatabase {
+    pub connection: String,
+    /// PEM certificate authority the server's certificate must chain to.
+    pub ca: PathBuf,
+}
+
+/// The public keys an operator certifies offline in the org's root-signed configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuthorityPublicKeys {
+    pub identity: VerifyingKey,
+    pub kt_vrf: rtk_kt::VrfPublicKey,
+    pub kt_log: rtk_kt::TransparencyPublicKey,
+}
+
+fn domain(error: impl HasOutcome) -> Error {
+    Error::refused(error.outcome(), "authority role")
+}
+
+/// Derive the KT seeds from the dedicated stored secret, so no raw seed is ever exported.
+type Seeds = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+fn seeds(keys: &FileKeyStore, namespace: &str) -> Result<Seeds> {
+    let key = keys
+        .agreement_key(SEED_KEY)
+        .map_err(domain)?
+        .ok_or_else(|| {
+            Error::refused(Outcome::TargetUnavailable, "authority keys unprovisioned")
+        })?;
+    let shared = key.diffie_hellman(&key.public_key()).map_err(domain)?;
+    let mut vrf = Zeroizing::new([0; 32]);
+    let mut log = Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.role.authority.kt-vrf/1",
+        shared.as_ref(),
+        namespace.as_bytes(),
+        vrf.as_mut(),
+    )
+    .map_err(domain)?;
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.role.authority.kt-log/1",
+        shared.as_ref(),
+        namespace.as_bytes(),
+        log.as_mut(),
+    )
+    .map_err(domain)?;
+    Ok((vrf, log))
+}
+
+/// Provision this service's encrypted key store and return only public material for the org to
+/// certify. The identity-authority signing key never leaves the store.
+pub async fn authority_public_keys(state: &Path, namespace: &str) -> Result<AuthorityPublicKeys> {
+    let directory = state.join("authority");
+    let namespace = namespace.to_owned();
+    crate::custody::pool()?
+        .submit(move || {
+            let keys = crate::custody::key_store(&directory)?;
+            if keys.signing_key(IDENTITY_KEY).map_err(domain)?.is_none() {
+                keys.put_signing_key(
+                    IDENTITY_KEY,
+                    &SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority),
+                )
+                .map_err(domain)?;
+            }
+            for name in [SEED_KEY, STORAGE_KEY] {
+                if keys.agreement_key(name).map_err(domain)?.is_none() {
+                    keys.put_agreement_key(name, &X25519Secret::generate(&mut OsRng))
+                        .map_err(domain)?;
+                }
+            }
+            let (vrf, log) = seeds(&keys, &namespace)?;
+            let identity = keys
+                .signing_key(IDENTITY_KEY)
+                .map_err(domain)?
+                .ok_or_else(|| Error::denied("authority identity key"))?
+                .verifying_key();
+            Ok(AuthorityPublicKeys {
+                identity,
+                kt_vrf: rtk_kt::VrfKey::from_secret(&vrf).public_key(),
+                kt_log: rtk_kt::TransparencySigningKey::from_seed(
+                    format!("rtk.{namespace}/kt/1"),
+                    rtk_kt::NoteRole::Log,
+                    &log,
+                )
+                .map_err(domain)?
+                .public_key(),
+            })
+        })
+        .map_err(domain)?
+        .await
+        .map_err(domain)?
+}
+
+fn read_configuration(directory: &Path) -> Result<AuthorityRoleConfiguration> {
+    let path = directory.join("configuration.rce");
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return Err(Error::malformed("authority role configuration file"));
+    }
+    rtk_codec::from_slice_with_limits(
+        &std::fs::read(path)?,
+        rtk_codec::Limits {
+            max_size: 1024 * 1024,
+            max_depth: 48,
+            max_seq_len: 65_536,
+        },
+    )
+    .map_err(domain)
+}
+
+/// Move the org scope's fence to the next generation, held by this authority.
+async fn acquire_lease<J: JournalStore>(
+    journal: &J,
+    org: OrgId,
+    holder: BrokerId,
+) -> Result<SequencerLease> {
+    let scope = rtk_store::Scope::Org(org);
+    let head = journal.head(scope).await.map_err(domain)?;
+    let generation = head
+        .generation
+        .next()
+        .ok_or_else(|| Error::refused(Outcome::Fenced, "authority journal generation"))?;
+    journal
+        .advance_generation(scope, generation, holder)
+        .await
+        .map_err(domain)?;
+    Ok(SequencerLease::new(generation, holder))
+}
+
+#[cfg(feature = "postgres")]
+fn pg_pool(database: &AuthorityDatabase) -> Result<deadpool_postgres::Pool> {
+    let config: tokio_postgres::Config = database
+        .connection
+        .parse()
+        .map_err(|_| Error::malformed("authority PostgreSQL connection"))?;
+    if config.get_password().is_some() {
+        return Err(Error::denied(
+            "authority PostgreSQL password in configuration",
+        ));
+    }
+    rtk_broker::pg::pool(&database.connection, &database.ca, 4).map_err(domain)
+}
+
+/// Run the configured service behind the supervisor's credential-authenticated channel.
+pub async fn authority(context: RoleContext) -> Result<()> {
+    let directory = context
+        .state_directory
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "authority state directory"))?
+        .join("authority");
+    let pool = crate::custody::pool()?;
+    let setup = directory.clone();
+    let configuration = pool
+        .submit(move || read_configuration(&setup))
+        .map_err(domain)?
+        .await
+        .map_err(domain)??;
+    // Nothing is created for a configuration the pinned root did not sign.
+    configuration
+        .organization
+        .verify(&configuration.root)
+        .map_err(domain)?;
+    match configuration.postgres.clone() {
+        None => {
+            let setup = directory.clone();
+            let (primary, journal) = pool
+                .submit(move || -> Result<_> {
+                    Ok((
+                        SqlitePrimaryStore::open(setup.join("primary.db")).map_err(domain)?,
+                        SqliteJournalStore::open(setup.join("journal.db")).map_err(domain)?,
+                    ))
+                })
+                .map_err(domain)?
+                .await
+                .map_err(domain)??;
+            serve(
+                context,
+                Arc::new(primary),
+                Arc::new(journal),
+                configuration,
+                &directory,
+                pool,
+            )
+            .await
+        }
+        #[cfg(feature = "postgres")]
+        Some(postgres) => {
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg_pool(&postgres.primary)?)
+                    .await
+                    .map_err(domain)?;
+            let journal = rtk_store_pg::PostgresJournalStore::from_pool(
+                pg_pool(&postgres.journal)?,
+                &primary,
+            )
+            .await
+            .map_err(domain)?;
+            serve(
+                context,
+                Arc::new(primary),
+                Arc::new(journal),
+                configuration,
+                &directory,
+                pool,
+            )
+            .await
+        }
+        #[cfg(not(feature = "postgres"))]
+        Some(_) => Err(Error::absent("authority PostgreSQL provider")),
+    }
+}
+
+async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
+    mut context: RoleContext,
+    primary: Arc<P>,
+    journal: Arc<J>,
+    configuration: AuthorityRoleConfiguration,
+    directory: &Path,
+    pool: Arc<rtk_crypto::ComputePool>,
+) -> Result<()> {
+    let namespace = configuration.organization.statement.namespace.clone();
+    let setup = directory.to_owned();
+    let (keys, seeds, network) = pool
+        .submit(move || -> Result<_> {
+            if !setup.join("keys.rce").is_file() {
+                return Err(Error::refused(
+                    Outcome::TargetUnavailable,
+                    "authority keys unprovisioned",
+                ));
+            }
+            let keys = crate::custody::key_store(&setup)?;
+            let seeds = seeds(&keys, &namespace)?;
+            Ok((keys, seeds, monitor::network(&setup)?))
+        })
+        .map_err(domain)?
+        .await
+        .map_err(domain)??;
+    let identity = keys
+        .signing_key(IDENTITY_KEY)
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "authority keys unprovisioned"))?
+        .verifying_key();
+    let org = configuration.organization.statement.org;
+    let lease = acquire_lease(
+        journal.as_ref(),
+        org,
+        BrokerId::from_bytes(rtk_crypto::sha256(&identity.to_bytes())),
+    )
+    .await?;
+    let service = Authority::open(
+        primary,
+        journal,
+        lease,
+        configuration.organization,
+        rtk_identity::OrgRoot::new(org, configuration.root),
+        keys,
+        IDENTITY_KEY.into(),
+        Arc::new(rtk_env::SystemClock),
+        pool,
+        seeds,
+        configuration.restored,
+        configuration.last_verified_journal_head,
+    )
+    .await
+    .map_err(domain)?;
+    let service = Arc::new(service);
+    // One authenticated supervisor account is one requester for rate limits: naming another
+    // account or reconnecting cannot multiply the allowance.
+    let requester =
+        RequesterKey::from_bytes(rtk_crypto::sha256(&context.supervisor_uid.to_le_bytes()));
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(monitor::drive(
+        service.clone(),
+        Arc::new(network),
+        context.cancellation.clone(),
+    ));
+    let mut sessions = opaque::Sessions::default();
+    context.ready()?;
+    let result = loop {
+        let received = context.channel.recv_secret(MAX_FRAME);
+        let request = tokio::select! {
+            biased;
+            () = context.cancellation.cancelled() => break Ok(()),
+            // The poller ends only with the role; a lost poller must not go unnoticed.
+            _ = tasks.join_next() => break Err(Error::refused(Outcome::Failed, "authority monitor task")),
+            bytes = received => match bytes {
+                Ok(bytes) => bytes,
+                Err(error) => break Err(error.into()),
+            },
+        };
+        let reply = tokio::select! {
+            biased;
+            () = context.cancellation.cancelled() => break Ok(()),
+            reply = answer(&service, &mut sessions, requester, request) => reply,
+        };
+        let sent = match frame(&reply.0, reply.1.as_deref().map(|secret| secret.as_slice())) {
+            Ok(bytes) => context.channel.send(&bytes).await.map_err(Error::from),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
+            break Err(error);
+        }
+    };
+    context.cancellation.cancel();
+    tasks.shutdown().await;
+    result
+}
+
+/// Decode, execute and answer one request. A malformed or refused request becomes a typed
+/// refusal on the wire; it never ends the role.
+async fn answer<P: JournalApplier, J: JournalStore>(
+    service: &Authority<P, J, FileKeyStore>,
+    sessions: &mut opaque::Sessions,
+    requester: RequesterKey,
+    request: Zeroizing<Vec<u8>>,
+) -> (Reply, Option<Secret>) {
+    let decoded = match unframe::<AuthorityRequest>(&request) {
+        Ok(decoded) => decoded,
+        Err(error) => return (Reply::Refused(AuthorityFailure::from(error)), None),
+    };
+    match dispatch(service, sessions, requester, decoded.0, decoded.1).await {
+        Ok((response, secret)) => (Reply::Completed(response), secret),
+        Err(error) => (Reply::Refused(AuthorityFailure::from(error)), None),
+    }
+}
+
+fn bearer(secret: Option<Secret>) -> rtk_authority::Result<EnrollmentBearer> {
+    EnrollmentBearer::from_bytes(&secret.ok_or(rtk_authority::Error::Refused(Outcome::Malformed))?)
+}
+
+async fn dispatch<P: JournalApplier, J: JournalStore>(
+    service: &Authority<P, J, FileKeyStore>,
+    sessions: &mut opaque::Sessions,
+    requester: RequesterKey,
+    request: AuthorityRequest,
+    secret: Option<Secret>,
+) -> rtk_authority::Result<(AuthorityResponse, Option<Secret>)> {
+    use AuthorityRequest as Request;
+    use AuthorityResponse as Response;
+    // Only these operations take or return a private payload; any other carrying one is malformed.
+    if secret.is_some()
+        && !matches!(
+            request,
+            Request::Enroll { .. }
+                | Request::EnrollHuman { .. }
+                | Request::ProveDeviceCode { .. }
+                | Request::Opaque(_)
+        )
+    {
+        return Err(rtk_authority::Error::Refused(Outcome::Malformed));
+    }
+    let new_bearer = || EnrollmentBearer::generate(&mut OsRng);
+    let response = match request {
+        Request::Status => Response::Status {
+            configuration: Box::new(service.signed_configuration()),
+            head: service.journal_head().await?,
+            fail_closed: service.is_fail_closed(),
+            independent: matches!(
+                service.journal_qualification(),
+                rtk_store::Qualification::Independent { .. }
+            ),
+        },
+        Request::ProvisionApprovalKey(command) => {
+            Response::ApprovalKey(service.provision_approval_key(command, &mut OsRng).await?)
+        }
+        Request::OrgManagedControllers(principal) => {
+            Response::Controllers(Box::new(service.org_managed_controllers(principal).await?))
+        }
+        Request::IssueTicket(command) => {
+            let bearer = new_bearer();
+            let issued = service.issue_ticket(command, &mut bearer.rng()).await?;
+            return Ok((
+                Response::Ticket(Box::new(issued.ticket)),
+                Some(Zeroizing::new(bearer.as_bytes().to_vec())),
+            ));
+        }
+        Request::IssueParentTicket(request) => {
+            let bearer = new_bearer();
+            let issued = service
+                .issue_parent_ticket(request, &mut bearer.rng())
+                .await?;
+            return Ok((
+                Response::Ticket(Box::new(issued.ticket)),
+                Some(Zeroizing::new(bearer.as_bytes().to_vec())),
+            ));
+        }
+        Request::Enroll {
+            ticket,
+            proof,
+            certificate,
+        } => Response::Enrolled(Box::new(
+            service
+                .enroll(ticket, bearer(secret)?.token()?, proof, certificate)
+                .await?,
+        )),
+        Request::EnrollHuman {
+            proof,
+            enrollment,
+            confirmation,
+        } => Response::Enrolled(Box::new(
+            service
+                .enroll_human(bearer(secret)?.token()?, proof, *enrollment, confirmation)
+                .await?,
+        )),
+        Request::BeginDeviceCode(principal) => {
+            let bearer = new_bearer();
+            let code = service
+                .begin_device_code(requester, principal, &mut bearer.rng())
+                .await?;
+            return Ok((
+                Response::DeviceCode {
+                    ticket: Box::new(code.ticket),
+                    user_code: code.user_code,
+                },
+                Some(Zeroizing::new(bearer.as_bytes().to_vec())),
+            ));
+        }
+        Request::ProveDeviceCode { ticket, proof } => {
+            service
+                .prove_device_code(ticket, bearer(secret)?.token()?, proof)
+                .await?;
+            Response::Done
+        }
+        Request::DeviceCodeProposal(selection) => {
+            Response::Proposal(Box::new(service.device_code_proposal(selection).await?))
+        }
+        Request::ApproveDeviceCode {
+            ticket,
+            confirmation,
+            certificate,
+        } => Response::Enrolled(Box::new(
+            service
+                .approve_device_code(ticket, confirmation, certificate)
+                .await?,
+        )),
+        Request::PollDeviceCode(poll) => {
+            Response::DeviceCodeResult(service.poll_device_code(poll).await?.map(Box::new))
+        }
+        Request::Revoke(command) => Response::Revoked(Box::new(service.revoke(command).await?)),
+        Request::Lookup(identifier) => {
+            Response::Lookup(Box::new(service.kt_lookup(identifier).await?))
+        }
+        Request::MonitorBinding { command, evidence } => {
+            service.register_monitor(command, *evidence).await?;
+            Response::Done
+        }
+        Request::ExternalStatus { principal, key } => {
+            Response::ExternalStatus(Box::new(service.external_status(principal, key).await?))
+        }
+        Request::KeyBindings(principal) => {
+            Response::KeyBindings(service.key_bindings(principal).await?)
+        }
+        Request::Opaque(operation) => {
+            return sessions.call(service, operation, secret, requester).await;
+        }
+    };
+    Ok((response, None))
+}
