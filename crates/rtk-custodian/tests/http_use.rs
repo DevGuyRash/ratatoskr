@@ -1102,6 +1102,82 @@ async fn a_resumed_tier_l_reply_is_checked_when_its_cell_is_destroyed_in_flight(
     assert_eq!(fake.seen().len(), 1);
 }
 
+/// A resumed use's rejection is checked for an echo toward a Tier H value too (§7.11 scrubbing:
+/// every match is recorded), as a bound use's is. Killed after admission, an order is sent when
+/// it is retried, and the destination answers it `declined` with the value in the reply: the
+/// adapter rejects the reply and releases nothing, and the retry's signed use record still
+/// holds the echo.
+#[tokio::test]
+async fn a_resumed_rejection_records_the_echo_it_discards() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    // High-entropy: estimated at Tier H.
+    let key = "Zk9vQ2mX7pLw4nRtY8cHj3Bd6FsA1eGu5oVi";
+    let fake = Fake::start(&ca, move |_| {
+        Reply::Json(
+            201,
+            json!({"outcome": "declined", "id": "o1", "detail": key}),
+        )
+    })
+    .await;
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(START));
+    let open = || async {
+        let mut config = child_config(dir.path(), clock.clone());
+        config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let creator = Creator::new(1);
+    let custodian = open().await;
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![create_order(fake.destination())],
+        Some(10),
+        START,
+    );
+    import(&custodian, &creator, &policy, key.as_bytes(), START).await;
+    assert_eq!(custodian.explain(policy.handle).await.unwrap().cap, 48);
+    let cell = Cell::register(&custodian, START).await;
+    drop(custodian);
+    let place = |effect| {
+        cell.call(
+            &creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            effect,
+            None,
+            START,
+        )
+    };
+    let effect = journaled();
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &ChildCall::Use(Box::new(place(effect))),
+        "custodian.use.after_admit",
+    )
+    .await;
+    assert!(fake.seen().is_empty());
+    let custodian = open().await;
+    let answer = custodian.use_secret(place(effect)).await;
+    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(refusal(&answer), Outcome::Failed);
+    assert!(answer.ledger.unwrap().statement.echo_detected);
+    assert!(
+        !custodian
+            .explain(policy.handle)
+            .await
+            .unwrap()
+            .advice
+            .is_empty(),
+        "the creator is told to rotate"
+    );
+}
+
 /// The child process of the crash tests in this file.
 #[tokio::test]
 async fn crash_child() {

@@ -463,6 +463,92 @@ async fn slack_definitive_provider_rejections_are_refused() {
     }
 }
 
+/// A reply a provider's rejection discards is still checked for an echo (§7.11 scrubbing: every
+/// match of the value is recorded as `secret-echo-detected`), toward a Tier H or M value too.
+/// A Slack post answered `{"ok": false}` is refused `failed`; the signed record of that refusal
+/// holds an echo exactly when the error body carried the value, and the creator is told to
+/// rotate at the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_h_or_m_rejection_records_the_echo_it_discards() {
+    // A Tier H token (the public cap is 48) and a Tier M one (cap 38).
+    for (value, cap) in [
+        ("Zk9vQ2mX7pLw4nRtY8cHj3Bd6FsA1eGu5oVi", 48),
+        ("Xc7Lp2Qm9Vr4Tn8Wb3Hj", 38),
+    ] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, move |seen| {
+            let mut body = json!({"ok": false, "error": "invalid_auth"});
+            if String::from_utf8_lossy(&seen.body).contains("echo") {
+                body["detail"] = json!(value);
+            }
+            Reply::Json(200, body)
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: "slack".into(),
+            account: "account".into(),
+            gateway: fake.origin.clone(),
+            gateway_pin: fake.pin,
+        };
+        let post = |text: &str| Request::Post {
+            target: "C1".into(),
+            text: text.into(),
+            files: vec![],
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            fake.destination(),
+            &post("hello"),
+            value.as_bytes(),
+        )
+        .await;
+        assert_eq!(custodian.explain(policy.handle).await.unwrap().cap, cap);
+        let use_once = |text: &str| {
+            custodian.use_secret(call(
+                &creator,
+                &cell,
+                &policy,
+                &profile,
+                &post(text),
+                effect(),
+                &env,
+            ))
+        };
+        let clean = use_once("hello").await;
+        assert_eq!(refusal(&clean), Outcome::Failed, "{value}");
+        assert!(!clean.ledger.unwrap().statement.echo_detected, "{value}");
+        assert!(
+            custodian
+                .explain(policy.handle)
+                .await
+                .unwrap()
+                .advice
+                .is_empty(),
+            "{value}: nothing echoed yet"
+        );
+        let echoed = use_once("echo").await;
+        assert_eq!(refusal(&echoed), Outcome::Failed, "{value}");
+        assert!(echoed.ledger.unwrap().statement.echo_detected, "{value}");
+        assert!(
+            !custodian
+                .explain(policy.handle)
+                .await
+                .unwrap()
+                .advice
+                .is_empty(),
+            "{value}: the creator is told to rotate"
+        );
+        assert_eq!(fake.seen().len(), 2, "{value}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody() {
     for smtp in [true, false] {

@@ -1338,7 +1338,12 @@ impl Custodian {
                     .await;
             }
             self.mark_calling(attempt.as_ref()).await?;
-            let received = Received::new(check);
+            let received = Received::for_release(
+                check,
+                &value,
+                record.bundle.policy.evidence.kind,
+                prepared.plan.as_ref(),
+            )?;
             let projection = self
                 .execute(
                     adapter.as_ref(),
@@ -1744,7 +1749,12 @@ impl Custodian {
                 .adapter
                 .as_ref()
                 .ok_or_else(|| Error::denied("adapter absent"))?;
-            let received = Received::new(check);
+            let received = Received::for_release(
+                check,
+                &value,
+                record.bundle.policy.evidence.kind,
+                prepared.plan.as_ref(),
+            )?;
             let output = self
                 .execute(
                     adapter.as_ref(),
@@ -1967,6 +1977,8 @@ pub(crate) enum Check {
 /// failure.
 pub(crate) struct Received {
     check: Check,
+    /// Toward a Tier H or M release: what every reply is looked at with as it arrives.
+    scanner: Option<Scrubber>,
     kept: std::sync::Mutex<Vec<Zeroizing<Vec<u8>>>>,
     echo: std::sync::atomic::AtomicBool,
 }
@@ -1976,9 +1988,27 @@ impl Received {
     pub(crate) fn new(check: Check) -> Self {
         Self {
             check,
+            scanner: None,
             kept: Default::default(),
             echo: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// What an adapter receives toward a use's release, checked as `check` says. Toward a Tier H
+    /// or M release every reply received is also looked at for the value as it arrives, so that
+    /// a reply the adapter rejects, and the failure that follows, still record an echo (§7.11
+    /// scrubbing: every match is recorded).
+    fn for_release(
+        check: Check,
+        value: &SecretValue,
+        kind: rtk_types::SecretKind,
+        plan: Option<&Plan>,
+    ) -> Result<Self> {
+        let mut received = Self::new(check);
+        if check == Check::Scrub {
+            received.scanner = Some(release_scrubber(value, kind, plan)?);
+        }
+        Ok(received)
     }
 
     /// Whether what is received is kept for a Tier L release's whole check.
@@ -1998,13 +2028,16 @@ impl Received {
         clean
     }
 
-    /// Keep `data`, as received, for a Tier L release's whole check; otherwise nothing.
+    /// Keep `data`, as received, for a Tier L release's whole check. Toward a Tier H or M
+    /// release, note whether it holds the value, and keep nothing.
     pub(crate) fn keep(&self, data: &[u8]) {
         if self.keeps() {
             self.kept
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Zeroizing::new(data.to_vec()));
+        } else if self.scanner.as_ref().is_some_and(|s| s.found(data)) {
+            self.echo.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -2015,6 +2048,11 @@ impl Received {
             self.keep(value.as_bytes());
         }
         self.keep(body);
+    }
+
+    /// Whether scrubbing or a scan found the value in what was received.
+    fn echo(&self) -> bool {
+        self.echo.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Everything kept.
@@ -2064,9 +2102,15 @@ fn released_projection(
     let handle = handle.to_string();
     match received.check {
         Check::Scrub => {
-            let output = received.scrub(&scrubber, &output?, handle.as_bytes());
-            let echo = received.echo.load(std::sync::atomic::Ordering::SeqCst);
-            return Ok(Release::Ready(output, echo));
+            return Ok(match output {
+                Ok(output) => {
+                    let output = received.scrub(&scrubber, &output, handle.as_bytes());
+                    Release::Ready(output, received.echo())
+                }
+                // A failure releases nothing, but what it came from may hold the value: that is
+                // recorded, and the use is still refused with the failure.
+                Err(error) => Release::Ready(Vec::new(), received.echo()).refused(error),
+            });
         }
         Check::Unchecked => return Ok(Release::Ready(output?, false)),
         Check::Whole => {}
