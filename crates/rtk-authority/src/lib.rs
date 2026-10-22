@@ -30,6 +30,8 @@ pub use monitor::{
 };
 #[cfg(feature = "openpgp")]
 pub use monitor::{ExternalRevocation, verify_external_revocation};
+mod binding;
+pub use binding::{BindingSignature, ExternalBindingEvidence};
 mod approval;
 pub use approval::*;
 mod opaque;
