@@ -2272,6 +2272,9 @@ where
             .zip(&commit.consents)
         {
             let value = permission.verify(&certificate.statement.device_key)?;
+            if value.sequencer != self.shared.broker_id() {
+                return Err(BrokerError::not_found());
+            }
             if value.space != self.space
                 || value.principal != certificate.statement.principal
                 || value.device != certificate.statement.device
@@ -2280,10 +2283,20 @@ where
                 return Err(BrokerError::refused(Outcome::NotAdmitted));
             }
             let org = value.org;
-            validations.push(
-                self.validate_identity_permission(org, certificate.clone(), permission.clone())
-                    .await?,
-            );
+            // Only a remote home needs this historical proof. A local journal read is
+            // authorized from this very roster; requiring an additional local KT cache
+            // entry would block admission even though endpoints hold verified KT evidence.
+            if self
+                .shared
+                .federation
+                .as_ref()
+                .is_some_and(|federation| federation.home_of(org).is_some())
+            {
+                validations.push(
+                    self.validate_identity_permission(org, certificate.clone(), permission.clone())
+                        .await?,
+                );
+            }
         }
         Ok(validations)
     }
