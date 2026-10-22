@@ -443,9 +443,18 @@ async fn legacy_admission_data_is_refused_without_stalling_following_items() {
         let accepted: rtk_proto::SendAccepted =
             broker.sequence_raw(raw.device, send).await.open().unwrap();
         let reference = accepted.annotation.statement.message_ref();
-        let delivery = broker
-            .log(space)
-            .await
+        let log = broker.log(space).await;
+        let applied = alice.endpoint.space_info(space).await.unwrap().cursor;
+        for delivery in log.iter().filter(|d| {
+            d.annotation.statement.seq > applied && d.annotation.statement.seq < reference.seq
+        }) {
+            alice
+                .endpoint
+                .process_delivery(delivery.clone())
+                .await
+                .unwrap();
+        }
+        let delivery = log
             .into_iter()
             .find(|d| d.annotation.statement.seq == reference.seq)
             .unwrap();
