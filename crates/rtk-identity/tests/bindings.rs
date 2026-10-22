@@ -475,7 +475,8 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
 /// threshold, with two keys at least, puts it in force where the journal holds its authorization;
 /// one key of the set puts it in force only after the set's objection window, which it must
 /// outlive, and has it count for nothing during the window. A renewal one key signs comes into
-/// force at its window's end too, so the binding must still be live then.
+/// force at its window's end too, so the binding must still be live then. A renewal is decided
+/// where the journal holds it, also when it is verified after the binding's old expiry.
 #[test]
 fn one_key_puts_a_binding_in_force_only_after_the_objection_window() {
     const HOUR: u64 = 3_600_000;
@@ -574,9 +575,9 @@ fn one_key_puts_a_binding_in_force_only_after_the_objection_window() {
         bind(&[&external], 200 * HOUR).unwrap_err(),
         IdentityError::PolicyDenied
     );
-    // A renewal one key signs: refused at hour 150, whose window would end after the binding's
-    // expiry at hour 200; accepted at hour 100, whose window ends at hour 172.
-    let renew = |binding: &ExternalRoleBinding, hour: u64| {
+    // A renewal `signers` sign where the journal holds it at hour `hour`, verified at hour
+    // `verified` against a KT head current then.
+    let renew = |binding: &ExternalRoleBinding, signers: &[&SigningKey], hour: u64, verified| {
         let mut renewed = binding.clone();
         renewed
             .renew(
@@ -585,20 +586,38 @@ fn one_key_puts_a_binding_in_force_only_after_the_objection_window() {
                 attest(300 * HOUR),
                 &set,
                 &[],
-                &authorize(key.clone(), 1, 300 * HOUR, &[&working]),
+                &authorize(key.clone(), 1, 300 * HOUR, signers),
                 None,
-                at(hour * HOUR),
+                at(verified * HOUR),
                 Some(JournalPoint {
                     at: at(hour * HOUR),
                     position: 7,
                 }),
-                at(hour * HOUR),
+                at(verified * HOUR),
                 DurationMs::from_hours(1),
                 None,
                 None,
             )
             .map(|()| renewed.expiry())
     };
-    assert_eq!(renew(&at_once, 150), Err(IdentityError::PolicyDenied));
-    assert_eq!(renew(&at_once, 100), Ok(at(300 * HOUR)));
+    // One key: refused at hour 150, whose window would end after the binding's expiry at hour
+    // 200; accepted at hour 100, whose window ends at hour 172.
+    assert_eq!(
+        renew(&at_once, &[&working], 150, 150),
+        Err(IdentityError::PolicyDenied)
+    );
+    assert_eq!(renew(&at_once, &[&working], 100, 100), Ok(at(300 * HOUR)));
+    // Where the journal holds a renewal decides it, not when an endpoint catches up (§4.11):
+    // verified at hour 250, after the binding's expiry, the one-key renewal of hour 100 and a
+    // two-key renewal of hour 190 still renew it; one the journal holds at its expiry does not,
+    // however soon it is verified.
+    assert_eq!(renew(&at_once, &[&working], 100, 250), Ok(at(300 * HOUR)));
+    assert_eq!(
+        renew(&at_once, &[&working, &offline], 190, 250),
+        Ok(at(300 * HOUR))
+    );
+    assert_eq!(
+        renew(&at_once, &[&working, &offline], 200, 200),
+        Err(IdentityError::PolicyDenied)
+    );
 }

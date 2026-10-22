@@ -1174,7 +1174,10 @@ impl ExternalRoleBinding {
     /// renewal one key signs comes into force only after the set's objection window, so the
     /// binding must still be live then (F1).
     ///
-    /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
+    /// `now` is the time it is verified at, which the KT head must be fresh for. Whether the
+    /// binding was still live to renew and whether the renewal's validity had begun are decided
+    /// where the journal holds the renewal (`authorized`, or `now` without it), so an endpoint
+    /// that catches up after the binding's old expiry decides as one that kept up (§4.11).
     #[allow(clippy::too_many_arguments)]
     pub fn renew_passkey(
         &mut self,
@@ -1188,9 +1191,10 @@ impl ExternalRoleBinding {
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
     ) -> Result<(), IdentityError> {
+        let decided = authorized.map_or(now, |point| point.at);
         if self.revoked.is_some()
-            || now >= self.expiry
-            || attestation.validity_start > now
+            || decided >= self.expiry
+            || attestation.validity_start > decided
             || attestation.validity_start >= self.expiry
             || attestation.validity_start < self.validity_start
             || attestation.expiry < self.expiry
@@ -1544,7 +1548,10 @@ impl ExternalRoleBinding {
     /// [`Self::new_verified_ed25519`]; a renewal one key signs comes into force only after the
     /// set's objection window, so the binding must still be live then (F1).
     ///
-    /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
+    /// `now` is the time it is verified at, which the KT head must be fresh for. Whether the
+    /// binding was still live to renew and whether the renewal's validity had begun are decided
+    /// at `authorized` (or `now` without it), so an endpoint that catches up after the binding's
+    /// old expiry decides as one that kept up (§4.11).
     #[allow(clippy::too_many_arguments)]
     pub fn renew(
         &mut self,
@@ -1573,10 +1580,10 @@ impl ExternalRoleBinding {
             return Err(IdentityError::PolicyDenied);
         }
         if validity_start >= self.expiry
-            || validity_start > now
+            || validity_start > at.at
             || validity_start < self.validity_start
             || expiry < self.expiry
-            || now >= self.expiry
+            || at.at >= self.expiry
             || self.revoked.is_some()
             || validity_start != attestation.validity_start
             || expiry != attestation.expiry

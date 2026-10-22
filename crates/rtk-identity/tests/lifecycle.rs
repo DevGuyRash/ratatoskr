@@ -752,7 +752,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
     assert_eq!(renewed, binding);
     renewed
         .renew_passkey(
-            attestation,
+            attestation.clone(),
             &f.controllers,
             &[],
             &authorization,
@@ -765,6 +765,26 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
         .unwrap();
     assert_eq!(renewed.binding_id(), binding.binding_id());
     assert_eq!(renewed.expiry(), at(1100));
+    // The journal holds the renewal at 900: verified at 1050, after the old expiry at 1000, it
+    // renews the binding as it did when verified at once (§4.11).
+    let mut caught_up = binding.clone();
+    caught_up
+        .renew_passkey(
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization,
+            &verifier,
+            at(1050),
+            Some(JournalPoint {
+                at: at(900),
+                position: 3,
+            }),
+            at(1050),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+    assert_eq!(caught_up.expiry(), at(1100));
 }
 
 #[test]
