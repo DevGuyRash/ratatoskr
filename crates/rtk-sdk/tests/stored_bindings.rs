@@ -13,7 +13,7 @@ use rtk_proto::{
     BindingRole, ControllerSet, ControllerSignature, ControllerStatement, ControllerStatementBody,
     KeyMaterial, PrincipalKind, RoleBinding, SignedControllerStatement, Statement,
 };
-use rtk_types::{PrincipalId, Timestamp};
+use rtk_types::{DurationMs, PrincipalId, Timestamp};
 use serde::Serialize;
 
 #[derive(Clone, Serialize)]
@@ -313,3 +313,152 @@ async fn a_rootless_three_binding_cycle_has_no_authority_in_any_record_order() {
     }
 }
 
+#[tokio::test]
+async fn transitive_compromise_reverts_immediate_grants_and_renewals_in_both_record_orders() {
+    let member = Member::enroll(&system_pki(), 9403, PrincipalKind::Human).await;
+    let (a, b, e, t, u, r) = (key(21), key(22), key(23), key(24), key(25), key(26));
+    let natives = [&a, &b];
+    let controllers = set(&natives, &[&e, &t]);
+    let mut e_record = record(
+        member.principal,
+        &e,
+        &controllers,
+        &natives,
+        &[],
+        &a,
+        point(1, 1),
+        200,
+    );
+    let t_record = record(
+        member.principal,
+        &t,
+        &controllers,
+        &[&a],
+        &[&e],
+        &a,
+        point(2, 2),
+        200,
+    );
+    let u_record = record(
+        member.principal,
+        &u,
+        &controllers,
+        &[&a],
+        &[&t],
+        &a,
+        point(3, 3),
+        200,
+    );
+    let mut r_record = record(
+        member.principal,
+        &r,
+        &controllers,
+        &natives,
+        &[],
+        &a,
+        point(1, 4),
+        100,
+    );
+    r_record.renewals.push(renewal(record(
+        member.principal,
+        &r,
+        &controllers,
+        &[&a],
+        &[&t],
+        &a,
+        point(3, 5),
+        200,
+    )));
+    for reversed in [false, true] {
+        let mut records = [&e_record, &t_record, &u_record, &r_record];
+        if reversed {
+            records.reverse();
+        }
+        assert_eq!(
+            read(&member, &records).await.len(),
+            4,
+            "pre-compromise control"
+        );
+    }
+    revoke(
+        &mut e_record,
+        Some(point(1, 1).at.saturating_add(DurationMs::from_mins(30))),
+        point(80, 6),
+    );
+    for reversed in [false, true] {
+        let mut records = [&e_record, &t_record, &u_record, &r_record];
+        if reversed {
+            records.reverse();
+        }
+        let held = read(&member, &records).await;
+        assert!(
+            !held.iter().any(|binding| binding.key() == &material(&u)),
+            "invented window retained a dependent grant"
+        );
+        assert_eq!(
+            held.iter()
+                .find(|binding| binding.key() == &material(&r))
+                .unwrap()
+                .expiry(),
+            point(100, 0).at,
+            "invented window retained a dependent renewal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_renewals_own_attester_obeys_its_later_compromise() {
+    let member = Member::enroll(&system_pki(), 9404, PrincipalKind::Human).await;
+    let (a, b, e) = (key(31), key(32), key(33));
+    let natives = [&a, &b];
+    let controllers = set(&natives, &[&e]);
+    let mut stored = record(
+        member.principal,
+        &e,
+        &controllers,
+        &natives,
+        &[],
+        &a,
+        point(1, 1),
+        100,
+    );
+    stored.renewals.push(renewal(record(
+        member.principal,
+        &e,
+        &controllers,
+        &natives,
+        &[],
+        &e,
+        point(2, 2),
+        200,
+    )));
+    let bytes = data_encoding::HEXLOWER.encode(&rtk_codec::to_vec(&stored.renewals[0]).unwrap());
+    if std::env::var_os("RTK_BLESS_GOLDEN").is_some() {
+        std::fs::write(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/golden/legacy-renewal.txt"
+            ),
+            &bytes,
+        )
+        .unwrap();
+    } else {
+        assert_eq!(bytes, include_str!("golden/legacy-renewal.txt"));
+    }
+
+    assert_eq!(
+        read(&member, &[&stored]).await[0].expiry(),
+        point(200, 0).at,
+        "uncompromised self-attester control"
+    );
+    revoke(
+        &mut stored,
+        Some(point(1, 1).at.saturating_add(DurationMs::from_mins(30))),
+        point(3, 3),
+    );
+    assert_eq!(
+        read(&member, &[&stored]).await[0].expiry(),
+        point(100, 0).at,
+        "suspect self-attestation cannot extend the binding"
+    );
+}

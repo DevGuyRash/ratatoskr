@@ -4914,3 +4914,233 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }
+
+/// PRD §4.11, §12.9 and F1: losing an upstream grant after 72 hours cannot invent
+/// windows for originally immediate dependent grants or renewals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (e, t, u, r) = (
+        external_controller(901),
+        external_controller(902),
+        external_controller(903),
+        external_controller(904),
+    );
+    let start = daemon.runtime.endpoint().now();
+    let day10 = start.saturating_add(DurationMs::from_days(10));
+    let day20 = start.saturating_add(DurationMs::from_days(20));
+    let natives = [&daemon.working, &daemon.recovery];
+    for key in [&e, &r] {
+        in_force(
+            confirm_binding(
+                &a,
+                &daemon,
+                &binding_request(principal, key, &daemon.working, &natives, &[], start, day10),
+            )
+            .await,
+        );
+    }
+    add_controller(&a, &daemon, &e, 1).await;
+    daemon.clock.advance(DurationMs::from_hours(1));
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    let at = daemon.runtime.endpoint().now();
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &t,
+                &daemon.working,
+                &[&daemon.working],
+                &[&e],
+                at,
+                day10,
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &t, 2).await;
+    daemon.clock.advance(DurationMs::from_hours(1));
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    let at = daemon.runtime.endpoint().now();
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &u,
+                &daemon.working,
+                &[&daemon.working],
+                &[&t],
+                at,
+                day10,
+            ),
+        )
+        .await,
+    );
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &r,
+                &daemon.working,
+                &[&daemon.working],
+                &[&t],
+                at,
+                day20,
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        bindings_of(&daemon)
+            .await
+            .iter()
+            .find(|(key, ..)| *key == external_material(&r))
+            .unwrap()
+            .2,
+        day20
+    );
+    daemon.clock.advance(DurationMs::from_days(4));
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    add_controller(&a, &daemon, &u, 3).await;
+    maintain_clocked(&daemon).await;
+    assert_eq!(published(&daemon, &u).await, Some((false, Some(day10))));
+    revoke_compromised(
+        &a,
+        &daemon,
+        &e,
+        Some(start.saturating_add(DurationMs::from_mins(30))),
+    )
+    .await;
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    let held = bindings_of(&daemon).await;
+    assert!(
+        !held.iter().any(|(key, ..)| *key == external_material(&u)),
+        "dependent grant remained: {held:?}"
+    );
+    assert_eq!(
+        held.iter()
+            .find(|(key, ..)| *key == external_material(&r))
+            .unwrap()
+            .2,
+        day10,
+        "dependent renewal must revert"
+    );
+    let endpoint = daemon.runtime.endpoint();
+    let now = endpoint.now();
+    let statement = rtk_proto::ControllerStatement {
+        principal,
+        signed_at: now,
+        body: ControllerStatementBody::ControllerChange {
+            base_version: endpoint.controller_set().await.unwrap().version(),
+            change: ControllerSetChange::SetThresholds {
+                use_threshold: 1,
+                change_threshold: 1,
+            },
+            proposed_at: now,
+        },
+    };
+    let mut signed =
+        rtk_proto::SignedControllerStatement::sign_ed25519(statement.clone(), &[&daemon.working])
+            .unwrap();
+    signed.signatures.push((
+        external_material(&u).id().unwrap(),
+        rtk_proto::ControllerSignature::Ed25519(
+            u.sign(
+                rtk_proto::Statement::statement_class(&statement),
+                &statement,
+            )
+            .unwrap(),
+        ),
+    ));
+    let write = endpoint
+        .submit_controller_statement(&daemon.client, signed)
+        .await;
+    assert!(
+        matches!(write, Ok(rtk_sdk::ControllerWrite::Pending(_)) | Err(_)),
+        "invalid dependent counted: {write:?}"
+    );
+    assert_eq!(published(&daemon, &u).await, None);
+    a.close().await;
+    let daemon = daemon.restart().await;
+    assert_eq!(bindings_of(&daemon).await, held);
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert_eq!(published(&daemon, &u).await, None);
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// PRD §4.11: a renewal's own controller-direction signature is suspect in its declared
+/// compromise range, even when two native controllers authorized the renewal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let e = external_controller(921);
+    let start = daemon.runtime.endpoint().now();
+    let old = start.saturating_add(DurationMs::from_days(1));
+    let next = start.saturating_add(DurationMs::from_days(2));
+    let natives = [&daemon.working, &daemon.recovery];
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(principal, &e, &daemon.working, &natives, &[], start, old),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &e, 1).await;
+    daemon.clock.advance(DurationMs::from_secs(1));
+    daemon.endorse_feeds().await;
+    let at = daemon.runtime.endpoint().now();
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(principal, &e, &e, &natives, &[], at, next),
+        )
+        .await,
+    );
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&e), false, next)]
+    );
+    daemon.clock.advance(DurationMs::from_secs(1));
+    daemon.endorse_feeds().await;
+    revoke_compromised(
+        &a,
+        &daemon,
+        &e,
+        Some(start.saturating_add(DurationMs::from_millis(1))),
+    )
+    .await;
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&e), true, old)]
+    );
+    a.close().await;
+    let daemon = daemon.restart().await;
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&e), true, old)]
+    );
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}

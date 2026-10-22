@@ -1092,6 +1092,13 @@ impl ExternalRoleBinding {
         self.compromised_since
     }
 
+    /// Apply an authenticated compromise learned later in the journal, without moving its
+    /// ordinary revocation earlier (§4.11). Historical renewal checks need this binding's
+    /// own controller-direction signature to be subject to the same suspect range as others.
+    pub fn note_compromise(&mut self, since: Timestamp) {
+        self.compromised_since = Some(self.compromised_since.map_or(since, |old| old.min(since)));
+    }
+
     /// Passkey enrollment has the same two directions and authorization as every other external
     /// role. Its external direction uses the adopted WebAuthn adapter. `authorized` is as for
     /// [`Self::new_verified_ed25519`].
@@ -1232,6 +1239,7 @@ impl ExternalRoleBinding {
         }
         renewed.initial_validity_start = self.initial_validity_start;
         renewed.granted = self.granted;
+        renewed.compromised_since = self.compromised_since;
         renewed.status_high_water = if renewed.status_sources == self.status_sources {
             self.status_high_water
         } else {
@@ -1535,10 +1543,9 @@ impl ExternalRoleBinding {
         compromised_since: Option<Timestamp>,
     ) {
         self.revoked = Some(self.revoked.map_or(at, |old| old.min(at)));
-        self.compromised_since = match (self.compromised_since, compromised_since) {
-            (Some(old), Some(new)) => Some(old.min(new)),
-            (old, new) => old.or(new),
-        };
+        if let Some(since) = compromised_since {
+            self.note_compromise(since);
+        }
     }
 
     /// Re-signs both directions before the current binding expires. The key, as this binding

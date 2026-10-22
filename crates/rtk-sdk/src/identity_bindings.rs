@@ -244,6 +244,10 @@ struct Renewal {
     /// [`BindingRecord`].
     #[serde(skip_serializing_if = "Option::is_none")]
     authorized: Option<rtk_identity::JournalPoint>,
+    /// The actual objection-window end, when the journal opened one. Absence preserves the
+    /// earlier encoding; old one-signature renewals identify that path unambiguously.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    granted: Option<rtk_identity::JournalPoint>,
 }
 
 impl<'de> Deserialize<'de> for Renewal {
@@ -261,6 +265,8 @@ impl<'de> Deserialize<'de> for Renewal {
             kt_head_at: Timestamp,
             #[serde(default)]
             authorized: compat::Newer<Option<rtk_identity::JournalPoint>>,
+            #[serde(default)]
+            granted: compat::Newer<Option<rtk_identity::JournalPoint>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(Renewal {
@@ -270,6 +276,7 @@ impl<'de> Deserialize<'de> for Renewal {
             at: fields.at,
             kt_head_at: fields.kt_head_at,
             authorized: fields.authorized.0,
+            granted: fields.granted.0,
         })
     }
 }
@@ -338,6 +345,16 @@ fn grant(
     earlier: &[ExternalRoleBinding],
     verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
 ) -> Result<ExternalRoleBinding> {
+    check_original_decision(
+        &record.authorization,
+        &record.set,
+        record.granted.is_some(),
+        at,
+        earlier,
+        record.installed_at,
+        record.kt_head_at,
+        verifier,
+    )?;
     let evidence = &record.evidence;
     let (binding, attestation) = binding_attestation(principal, &record.authorization, evidence)?;
     let staleness = rtk_types::defaults::KT_MAX_STALENESS;
@@ -403,6 +420,43 @@ fn grant(
         built = built.effective_from(granted);
     }
     Ok(built)
+}
+
+/// Rechecking a stored authorization can remove authority, but cannot open a window that
+/// its original decision never opened (§4.11, §12.9, F1). A single signature identifies the
+/// window path even in records written before its end was kept explicitly.
+#[allow(clippy::too_many_arguments)]
+fn check_original_decision(
+    statement: &SignedControllerStatement,
+    set: &ControllerSet,
+    window: bool,
+    at: rtk_identity::JournalPoint,
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    head: Timestamp,
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
+) -> Result<()> {
+    let signers: std::collections::BTreeSet<_> =
+        statement.signatures.iter().map(|(key, _)| key).collect();
+    if window || signers.len() == 1 {
+        return Ok(());
+    }
+    let count = rtk_identity::valid_controller_signature_count(
+        set,
+        statement,
+        bindings,
+        now,
+        at,
+        head,
+        rtk_types::defaults::KT_MAX_STALENESS,
+        verifier,
+    )?;
+    if count < usize::from(set.change_threshold())
+        || !rtk_identity::effective_without_window(set, &statement.statement.body, count)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }
 
 /// The key a stored record binds.
@@ -552,14 +606,22 @@ fn rebuild(
             (Step::Grant, None) => grant(principal, record, at, &others, verifier).map(Some),
             (Step::Renewal(n), Some(binding)) => {
                 let renewal = &record.renewals[n];
+                let mut candidate = binding.clone();
+                if let Ok(key) = candidate.key().id()
+                    && let Some((_, since)) = compromised.iter().find(|(held, _)| *held == key)
+                {
+                    candidate.note_compromise(*since);
+                }
                 let renewed =
                     if suspect_statement(&renewal.authorization, &renewal.set, at, &compromised) {
                         Err(SdkError::Outcome(Outcome::PolicyDenied))
                     } else {
-                        renew(binding, principal, renewal, at, &others, verifier)
+                        renew(&mut candidate, principal, renewal, at, &others, verifier)
                     };
                 if let Err(error) = renewed {
                     tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding's renewal does not verify; the binding stands as it was");
+                } else {
+                    *binding = candidate;
                 }
                 Ok(None)
             }
@@ -592,6 +654,17 @@ fn renew(
     earlier: &[ExternalRoleBinding],
     verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
 ) -> Result<()> {
+    let authorizing = [earlier, std::slice::from_ref(built)].concat();
+    check_original_decision(
+        &renewal.authorization,
+        &renewal.set,
+        renewal.granted.is_some(),
+        at,
+        &authorizing,
+        renewal.at,
+        renewal.kt_head_at,
+        verifier,
+    )?;
     let staleness = rtk_types::defaults::KT_MAX_STALENESS;
     let (next, attestation) =
         binding_attestation(principal, &renewal.authorization, &renewal.evidence)?;
@@ -970,6 +1043,7 @@ fn binding_record(
             at,
             kt_head_at,
             authorized,
+            granted: granted.filter(|granted| Some(*granted) != authorized),
         };
         let others: Vec<_> = (state.iter().enumerate())
             .filter(|(other, _)| *other != index)
@@ -1663,6 +1737,7 @@ mod tests {
             at: authorized.at,
             kt_head_at: authorized.at,
             authorized: Some(authorized),
+            granted: None,
         }
     }
 
