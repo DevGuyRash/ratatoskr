@@ -1,11 +1,14 @@
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT};
+use damage::{DamagedBody, DamagedCall};
 use rtk_crypto::{AeadKey, Passphrase, SeededRng, X25519Secret};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, HeaderBurnClass, Payload, PrincipalKind, SecretPayload, TextPayload};
 use rtk_sdk::{
     BACKUP_OPERATION, BackupEnvelope, BackupPlan, BrokerClient, Compose, EffectOutcome,
-    EffectRunner, ExternalSystem, RequestSpec, SpaceKind,
+    EffectRunner, ExternalSystem, RequestSpec, SdkError, SpaceKind,
 };
 use rtk_types::{BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
@@ -133,6 +136,21 @@ async fn backups<P, J>(
         .claim(&a, space, request, Generation(1))
         .await
         .unwrap();
+    // A held request that does not open is a fault of Alice's own storage, not a verdict on the
+    // request, wherever it is met: in the checks before the call, and in the adapter's own check
+    // of the permit during it. Neither fails the request for good; the run is held back, and
+    // the request runs once the medium reads.
+    let held = alice.endpoint.sent_ref(id).await.unwrap();
+    let damage = DamagedBody::undecodable(&alice, held);
+    let error = runner.run(&a, space, request, &system).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    let during = DamagedCall {
+        inner: &system.inner,
+        damage: Box::new(|| DamagedBody::undecodable(&alice, held)),
+    };
+    let error = runner.run(&a, space, request, &during).await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::TargetUnavailable, "{error:?}");
     let EffectOutcome::Done { response, .. } =
         runner.run(&a, space, request, &system).await.unwrap()
     else {

@@ -202,7 +202,7 @@ fn source_bytes(
     }
     let bytes = crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
         .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-    let body = SealedBody::from_plaintext(&bytes)?;
+    let body = crate::store::stored_body(&bytes)?;
     rtk_crypto::verify_opening(
         &h.content_commitment,
         &body.franking_key,

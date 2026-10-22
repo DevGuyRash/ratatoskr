@@ -1,5 +1,8 @@
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
+use damage::{DamagedBody, DamagedCall};
 use rtk_crypto::KeyStore;
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
@@ -13,7 +16,10 @@ use rtk_sdk::{
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
 
-async fn archives<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+/// With `unreadable_source`, the test ends when the archive's call meets a source that Bob's
+/// storage does not return. It does not go on to make the archive: the attempt that was not sent
+/// has spent the request's approvals, and another attempt would need new ones.
+async fn archives<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, unreadable_source: bool)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -183,6 +189,19 @@ where
         .await
         .unwrap();
     b.wait_accepted(id, WAIT).await.unwrap();
+    if unreadable_source {
+        // A source whose stored copy does not decode is a fault of Bob's own storage, not a
+        // refusal of the archive: the call is not sent, and the request is not failed for good.
+        let during = DamagedCall {
+            inner: &system,
+            damage: Box::new(|| DamagedBody::undecodable(&bob, sources[0])),
+        };
+        let error = runner.run(&b, space, request, &during).await.unwrap_err();
+        assert_eq!(error.outcome(), Outcome::TargetUnavailable, "{error:?}");
+        a.close().await;
+        b.close().await;
+        return;
+    }
     let EffectOutcome::Done { response, .. } =
         runner.run(&b, space, request, &system).await.unwrap()
     else {
@@ -310,7 +329,12 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archives_on_sqlite() {
     let pki = common::system_pki();
-    archives(&pki, &pki.sqlite_broker()).await;
+    archives(&pki, &pki.sqlite_broker(), false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_whose_source_does_not_read_is_not_failed_for_good() {
+    let pki = common::system_pki();
+    archives(&pki, &pki.sqlite_broker(), true).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archives_on_postgresql() {
@@ -318,7 +342,7 @@ async fn archives_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    archives(&pki, &broker).await;
+    archives(&pki, &broker, false).await;
 }
 
 struct ObservedArchive {

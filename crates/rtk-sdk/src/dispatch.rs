@@ -488,16 +488,6 @@ pub(crate) fn revalidated(
     receive::validate_opened(ctx, record, opened, &sender)
 }
 
-/// [`revalidated`] for the callers whose answer is an outcome: a fault of this endpoint's own
-/// storage is refused as `failed` at that boundary, and nothing is recorded about the message.
-pub(crate) fn revalidate(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    message: MessageRef,
-) -> std::result::Result<ValidatedMessage, Outcome> {
-    revalidated(ctx, record, message).unwrap_or_else(|error| Err(error.outcome()))
-}
-
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
 /// shows its content or acts on it: a global burn from the burn feed, the ceiling, and elapsed
 /// time triggers burn this endpoint's copy here and now (committed by the caller's

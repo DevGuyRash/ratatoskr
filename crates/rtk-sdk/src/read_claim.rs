@@ -75,7 +75,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let record = crate::space::load(ctx.tx, message.space)?;
-            crate::dispatch::revalidate(ctx, &record, message).map_err(SdkError::Outcome)?;
+            crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
             let receipt =
                 crate::receive::device_receipt(ctx, ReceiptKind::DispatchAttempted, message)?;
             ctx.tx

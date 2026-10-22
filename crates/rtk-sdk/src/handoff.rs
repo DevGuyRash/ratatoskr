@@ -263,7 +263,7 @@ fn secret(
 ) -> Result<(VerifiedSecret, bool)> {
     let record = crate::space::load(ctx.tx, message.space)?;
     let validated =
-        crate::dispatch::revalidate(ctx, &record, message).map_err(SdkError::Outcome)?;
+        crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
     let Payload::Secret(payload) = &validated.body().payload else {
         return Err(Outcome::PolicyDenied.into());
     };

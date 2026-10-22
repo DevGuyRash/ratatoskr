@@ -333,7 +333,7 @@ impl ExternalSystem for ReportSystem {
                 let bytes =
                     crate::receive::message_body(ctx.tx, plan.source.space, plan.source.seq)?
                         .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+                let body = crate::store::stored_body(&bytes)?;
                 rtk_crypto::verify_opening(
                     &held.header.statement.content_commitment,
                     &body.franking_key,

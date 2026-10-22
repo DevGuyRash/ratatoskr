@@ -502,7 +502,9 @@ pub(crate) fn verify_local_permit(
         return Err(Outcome::PolicyDenied.into());
     }
     crate::dispatch::retention_gate(ctx, request.message())?.map_err(SdkError::Outcome)?;
-    crate::dispatch::revalidate(ctx, &space, request.message()).map_err(SdkError::Outcome)?;
+    // A fault of this endpoint's own storage stays the error it is, for the adapter to tell from
+    // a verdict: only a verdict refuses the export.
+    crate::dispatch::revalidated(ctx, &space, request.message())?.map_err(SdkError::Outcome)?;
     Ok(())
 }
 
@@ -577,7 +579,7 @@ impl EffectRunner {
                 }
                 crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
                 let record = space::load(ctx.tx, space)?;
-                crate::dispatch::revalidate(ctx, &record, held.message())
+                crate::dispatch::revalidated(ctx, &record, held.message())?
                     .map_err(SdkError::Outcome)?;
                 crate::request::args(ctx.tx, space, request)?
                     .ok_or(SdkError::Outcome(Outcome::TargetBurned))
@@ -772,7 +774,8 @@ impl EffectRunner {
                 crate::recovery_evidence::require_ready(ctx)?;
                 let record = space::load(ctx.tx, message.space)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
-                let authority = crate::dispatch::revalidate(ctx, &record, message).map(|_| ());
+                // A fault of this endpoint's storage fails the check, not the request's authority.
+                let authority = crate::dispatch::revalidated(ctx, &record, message)?.map(|_| ());
                 // A warning, or an andon in force for this principal, holds every effect: none
                 // starts, and none continues (§20, §14.5).
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
