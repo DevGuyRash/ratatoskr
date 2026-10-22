@@ -490,6 +490,9 @@ pub(crate) enum CommitPurpose {
     /// A self-update that advances the epoch, so the keys of a burned message's epoch are
     /// erased (§8.1, §7.4).
     Update,
+    /// A self-update that installs this device's rotated key in its leaf: the rotation its
+    /// previous key signed and the certificate naming the new key (§4.5).
+    Rotate(Box<rtk_broker::wire::KeyRotation>),
 }
 
 /// The creator's signed statement of a space's policy (§6.1, §6.15): every member holds the
@@ -617,7 +620,10 @@ pub struct Invitation {
     pub broker_generation: Option<Generation>,
     /// A signed request when the approver holds admit rather than initiating an invitation.
     pub join_intent: Option<Signed<crate::JoinIntent>>,
+    /// The space's designated sequencer, bound into the invitee's journal permission.
+    pub sequencer: Option<rtk_proto::BrokerId>,
 }
+
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
 #[derive(Serialize, Deserialize)]
@@ -650,6 +656,7 @@ struct InvitationFieldsV2 {
     broker_generation: Option<Generation>,
 
     join_intent: Option<Signed<crate::JoinIntent>>,
+    sequencer: Option<rtk_proto::BrokerId>,
 }
 #[derive(Serialize)]
 struct InvitationRef<'a>(#[serde(with = "InvitationFieldsV2")] &'a Invitation);
@@ -721,7 +728,10 @@ pub struct JoinOffer {
     pub consent: Signed<JoinConsent>,
     /// The invitee device's certificate.
     pub certificate: Signed<DeviceCertificate>,
+    /// Journal permission for the exact sequencer named in the invitation.
+    pub permission: Option<Signed<rtk_broker::identity_admission::JournalPermission>>,
 }
+
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
 #[derive(Serialize, Deserialize)]
@@ -737,6 +747,7 @@ struct JoinOfferFieldsV2 {
     consent: Signed<JoinConsent>,
 
     certificate: Signed<DeviceCertificate>,
+    permission: Option<Signed<rtk_broker::identity_admission::JournalPermission>>,
 }
 #[derive(Serialize)]
 struct JoinOfferRef<'a>(#[serde(with = "JoinOfferFieldsV2")] &'a JoinOffer);
@@ -1841,7 +1852,7 @@ pub(crate) fn plan_space(
             creator_device: ctx.inner.device,
             digest: policy_digest(&policy)?,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     Ok(ProposedSpace {
         space,
@@ -1856,7 +1867,8 @@ pub(crate) fn plan_space(
 /// Create a planned space's MLS group and store its record: the space is live from here.
 pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<SpaceId> {
     let identity = ctx.identity()?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let cert = identity.certificate.statement.clone();
     let group_policy = planned.group.clone();
     let space = planned.space;
@@ -2083,6 +2095,8 @@ fn invite_with_intent(
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    // `invite` and `admit` are withheld while this principal's recovery window is open (§4.6).
+    crate::identity_journal::require_high_risk(ctx)?;
     if record
         .policy
         .recovery
@@ -2123,10 +2137,11 @@ fn invite_with_intent(
         note: None,
         policy_statement: record.policy_statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
+        sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
         broker_generation: broker_generation(ctx.tx, space)?,
         join_intent,
     };
-    Ok(Signed::sign(invitation, ctx.inner.keys.signing())?)
+    Ok(Signed::sign(invitation, ctx.inner.keys().signing())?)
 }
 
 /// Propose a direct space to `peer` (§6.11): plan it and sign the invitation, but create no
@@ -2152,6 +2167,7 @@ fn propose_direct(
         note,
         policy_statement: planned.statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
+        sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
         broker_generation: None,
         join_intent: None,
     };
@@ -2159,7 +2175,7 @@ fn propose_direct(
         .put(kind::DIRECT_PROPOSAL, planned.space.as_bytes(), &planned)?;
     Ok((
         planned.space,
-        Signed::sign(invitation, ctx.inner.keys.signing())?,
+        Signed::sign(invitation, ctx.inner.keys().signing())?,
     ))
 }
 
@@ -2406,7 +2422,8 @@ fn join_offer(
     accepted_in_ceremony: bool,
 ) -> Result<JoinDecision> {
     let identity = ctx.identity()?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let cert = identity.certificate.statement.clone();
     let key_package = with_mls(ctx, |p, v| {
         let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
@@ -2418,7 +2435,7 @@ fn join_offer(
         inviter_principal: invitation.statement.inviter,
         expiry: ctx.now.saturating_add(DurationMs::from_hours(1)),
     };
-    let consent = rtk_identity::sign_join_consent(consent, ctx.inner.keys.signing())?;
+    let consent = rtk_identity::sign_join_consent(consent, ctx.inner.keys().signing())?;
     let pending = PendingJoin {
         invitation: Some(invitation.clone()),
         consent: consent.clone(),
@@ -2437,13 +2454,43 @@ fn join_offer(
         &invitation.statement.policy,
         ctx.now,
     )?;
+    let permission = journal_permission(ctx, &invitation, &consent)?;
     Ok(JoinDecision::Offer(Box::new(JoinOffer {
         egress,
+        permission,
         invitation,
         key_package: key_package.0,
         consent,
         certificate: identity.certificate,
     })))
+}
+
+/// Reuse the pending consent to create the same audience-bound permission after an airlock.
+pub(crate) fn journal_permission(
+    ctx: &Ctx<'_>,
+    invitation: &Signed<Invitation>,
+    consent: &Signed<JoinConsent>,
+) -> Result<Option<Signed<rtk_broker::identity_admission::JournalPermission>>> {
+    let identity = ctx.identity()?;
+    invitation
+        .statement
+        .sequencer
+        .map(|sequencer| {
+            Signed::sign(
+                rtk_broker::identity_admission::JournalPermission {
+                    principal: identity.certificate.statement.principal,
+                    org: identity.credential.statement.org,
+                    device: ctx.inner.device,
+                    space: consent.statement.space,
+                    sequencer,
+                    expires: consent.statement.expiry,
+                    consent: Some(consent.clone()),
+                },
+                ctx.inner.keys().signing(),
+            )
+            .map_err(SdkError::from)
+        })
+        .transpose()
 }
 
 /// The airlock's entries burn when their window lapses (§12.9: unaccepted introductions burn
@@ -2620,6 +2667,22 @@ pub(crate) fn check_admission(
     if !record.policy.holds(committer.principal, right) {
         return Err(Outcome::PolicyDenied.into());
     }
+    // A committer whose principal is inside a recovery window, or whose recovered device was
+    // vetoed, holds no `invite` or `admit` until the window closes (§4.6).
+    if crate::identity_journal::withheld_from(
+        tx,
+        trust,
+        now,
+        committer.principal,
+        committer.device,
+    )? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    // An org whose root is compromised has its admissions treated as stale until it is
+    // re-pinned out of band (§18.6); so does a credential its live root no longer certifies.
+    for facts in [&candidate_facts, &committer_facts] {
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+    }
     if record.policy.kind == SpaceKind::Group {
         crate::posture::floor(
             tx,
@@ -2717,6 +2780,8 @@ fn admission_policy(record: &SpaceRecord, roster: &[DeviceCertificate]) -> Endpo
 pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
     // Admitting a device is never done on stale authority (§5.1).
     facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    // Nor while this principal's recovery window withholds `invite` and `admit` (§4.6).
+    crate::identity_journal::require_high_risk(ctx)?;
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.clone();
     let space = offer.invitation.statement.space;
@@ -2727,9 +2792,46 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
             .tx
             .get::<ProposedSpace>(kind::DIRECT_PROPOSAL, space.as_bytes())?
     {
-        offer.invitation.verify(&ctx.inner.keys.verifying_key())?;
+        offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
         ctx.tx.delete(kind::DIRECT_PROPOSAL, space.as_bytes())?;
         materialize(ctx, planned)?;
+    }
+    if offer.invitation.statement.sequencer.is_some() && offer.permission.is_none() {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
+    if let Some(permission) = &offer.permission {
+        permission.verify(&offer.certificate.statement.device_key)?;
+        if permission.statement.consent.as_ref() != Some(&offer.consent)
+            || Some(permission.statement.sequencer) != offer.invitation.statement.sequencer
+            || permission.statement.principal != offer.certificate.statement.principal
+            || permission.statement.device != offer.certificate.statement.device
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let pending = ctx
+            .tx
+            .scan_after::<Signed<rtk_broker::identity_admission::JournalPermission>>(
+                "identity-join-permission",
+                &[],
+                None,
+                128,
+            )?;
+        let mut live = 0;
+        for (key, held) in pending {
+            if held.statement.expires <= ctx.now {
+                ctx.tx.delete("identity-join-permission", &key)?;
+            } else {
+                live += 1;
+            }
+        }
+        if live >= 128 {
+            return Err(Outcome::Overloaded.into());
+        }
+        ctx.tx.put(
+            "identity-join-permission",
+            &crate::native_broker::permission_key(&offer.consent)?,
+            permission,
+        )?;
     }
     let mut record = load(ctx.tx, space)?;
     require_sendable(&record)?;
@@ -2741,7 +2843,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
     {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
-    offer.invitation.verify(&ctx.inner.keys.verifying_key())?;
+    offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
     let admission_right = if record.policy.holds(me.principal, "invite") {
         rtk_identity::AdmissionRight::Invite
     } else {
@@ -2800,7 +2902,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
                 key_package_ref: offer.consent.statement.key_package_ref,
                 policy_generation: record.policy.generation.0,
             },
-            ctx.inner.keys.signing(),
+            ctx.inner.keys().signing(),
         )?,
     };
     facts::record_committer_admission(ctx, admission.committer.clone())?;
@@ -2825,7 +2927,8 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
     outbox::prepare_membership(ctx, space, Some(admission_data))?;
     record = load(ctx.tx, space)?;
     let header = outbox::commit_header(ctx, &mut record)?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let tx = ctx.tx;
     let now = ctx.now;
     let inner = ctx.inner;
@@ -2915,7 +3018,8 @@ pub(crate) fn remove_device(
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let header = outbox::commit_header(ctx, &mut record)?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let commit = with_mls(ctx, |p, v| {
         Ok(Group::from_space(space).remove_member(p, signer, &header, device, v)?)
     })?;
@@ -2972,7 +3076,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     let (decision, _) = admission_consent(ctx, &statement)?;
     let consented = decision == rtk_proto::ConsentDecision::Allow
         || (decision == rtk_proto::ConsentDecision::Ask && pending.accepted_in_ceremony);
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let expected = statement.group.clone();
     let space = statement.space;
     let joined = with_mls(ctx, |p, v| {
@@ -3086,6 +3191,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         commit.delivered_at,
     )?;
     crate::label_state::advance(ctx, space)?;
+    // The broker sequenced the commit this Welcome follows, so the space is published there
+    // whichever device of this principal created it.
+    ctx.tx
+        .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())?;
     Ok(space)
 }
 
@@ -3106,9 +3215,12 @@ pub(crate) fn commit_accepted(
     let me = identity.certificate.statement.clone();
     let consents: Vec<Signed<JoinConsent>> = match &**purpose {
         CommitPurpose::Add { consent, .. } => vec![(**consent).clone()],
-        CommitPurpose::Remove { .. } | CommitPurpose::Update => Vec::new(),
+        CommitPurpose::Remove { .. } | CommitPurpose::Update | CommitPurpose::Rotate(_) => {
+            Vec::new()
+        }
     };
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let space = entry.space;
     let before = roster_devices(ctx, space)?;
     let held_growth = record.membership_generation > record.acknowledged_generation;
@@ -3209,6 +3321,7 @@ pub(crate) fn commit_accepted(
             }
         }
         CommitPurpose::Update => {}
+        CommitPurpose::Rotate(_) => crate::device_rotation::rotated(ctx.tx, space)?,
     }
     let actual_group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.policy))?;
     crate::space_management::commit_applied(ctx, &mut record, me.device, &actual_group)?;
@@ -3584,7 +3697,7 @@ pub(crate) fn create_reinitialized(
             creator_device: ctx.inner.device,
             digest: policy_digest(&plan.policy)?,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     materialize(ctx, plan)
 }

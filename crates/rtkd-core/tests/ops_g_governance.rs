@@ -320,11 +320,18 @@ async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
         })
         .await;
     }
-    let held = f.members[0].endpoint().andons(f.space).await.unwrap();
-    assert!(
-        held.iter()
+    // The committer applies its own andon when its message comes back, which can be after the
+    // other member applied it.
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .andons(f.space)
+            .await
+            .unwrap()
+            .iter()
             .any(|(_, v)| v.stop_execution && !v.pause_dispatch)
-    );
+    })
+    .await;
     reported(
         a.call::<ops::Andon>(&AndonRequest {
             scope: rtk_proto::AndonScope::Thread(
@@ -642,6 +649,51 @@ async fn controller_change_veto_revert_and_statement_types_are_guarded() {
     );
     a.close().await;
     b.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_list_tracks_the_journaled_controller_set_instead_of_the_enrollment_snapshot() {
+    use rtk_proto::{ControllerSetChange, ControllerStatementBody as Body};
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let principal = f.members[0].principal();
+    let keys = |response: Response<Page<KeyView>>| api::completed(response).items;
+    let request = PrincipalPageRequest {
+        principal,
+        cursor: None,
+        limit: 10,
+    };
+    let before = keys(a.call::<ops::KeyList>(&request).await);
+    let removed = before[0].key;
+    let new_key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(881),
+        rtk_crypto::KeyClass::Controller,
+    );
+    let new_material = rtk_proto::KeyMaterial::ExternalEd25519(new_key.verifying_key());
+    let new_id: ControllerKeyId = new_material.id().unwrap().into();
+    let change = controller(
+        &f,
+        Body::ControllerChange {
+            base_version: 1,
+            proposed_at: f.members[0].endpoint().now(),
+            change: ControllerSetChange::ReplaceKey {
+                old: removed.into(),
+                new: new_material,
+            },
+        },
+        true,
+    );
+    // Both keys meet the change threshold: the journaled change is in force at once.
+    reported(
+        a.call::<ops::ControllerChange>(&statement(&change)).await,
+        Outcome::DurablyQueued,
+    );
+    let after = keys(a.call::<ops::KeyList>(&request).await);
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().any(|key| key.key == new_id));
+    assert!(!after.iter().any(|key| key.key == removed));
+    a.close().await;
     f.close().await;
 }
 

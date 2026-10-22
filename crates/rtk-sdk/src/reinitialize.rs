@@ -98,7 +98,7 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         )?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     // The comparison baseline was signed by this endpoint when it made the checkpoint.
-    own.verify(&ctx.inner.keys.verifying_key())
+    own.verify(&ctx.inner.keys().verifying_key())
         .map_err(|_| crate::store::corrupt("own checkpoint"))?;
     if own.statement.epoch != plan.checkpoint.statement.epoch
         || own.statement.epoch_authenticator != plan.checkpoint.statement.epoch_authenticator
@@ -187,7 +187,7 @@ impl Endpoint {
                     device: ctx.inner.device,
                     expires: proposal.expiry,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?))
         })
         .await?

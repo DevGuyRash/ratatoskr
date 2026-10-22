@@ -54,6 +54,44 @@ impl KtLog {
         self.with(|log| Ok(log.append(identifier, entry, at)?))
     }
 
+    /// Publish `entry` as its principal's new state if the current entry's digest is
+    /// `previous` (`None`: no entry yet) and the current entry, if any, belongs to `org`. The
+    /// check and the append happen under the log's lock, so concurrent publications serialize
+    /// and an older publication cannot replace a newer state (§7.6). VRF work is CPU-bound:
+    /// callers run this on the compute pool.
+    pub fn publish(
+        &self,
+        org: rtk_types::OrgId,
+        previous: Option<[u8; 32]>,
+        entry: KtEntry,
+        at: Timestamp,
+    ) -> BrokerResult<(LogHead, [u8; 32])> {
+        self.with(|log| {
+            let current = match log.lookup(LookupIdentifier::Principal(entry.principal))? {
+                LookupResult::Found(found) => Some(found.entry),
+                LookupResult::NotFound => None,
+            };
+            let current_digest = current
+                .as_ref()
+                .map(crate::wire::kt_entry_digest)
+                .transpose()?;
+            if current_digest != previous {
+                return Err(BrokerError::refused(rtk_types::Outcome::CasConflict));
+            }
+            if current.is_some_and(|current| {
+                current
+                    .credentials
+                    .iter()
+                    .any(|credential| credential.org != org)
+            }) {
+                return Err(BrokerError::refused(rtk_types::Outcome::PolicyDenied));
+            }
+            let digest = crate::wire::kt_entry_digest(&entry)?;
+            log.append(LookupIdentifier::Principal(entry.principal), entry, at)?;
+            Ok((log.head(), digest))
+        })
+    }
+
     /// An exact-match lookup.
     pub fn lookup(&self, identifier: LookupIdentifier) -> BrokerResult<LookupResult> {
         self.with(|log| Ok(log.lookup(identifier)?))

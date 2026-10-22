@@ -122,7 +122,7 @@ impl Endpoint {
                     text,
                     at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             let mut compose = crate::Compose::new(
                 evidence.space,
@@ -168,7 +168,7 @@ impl Endpoint {
                 )?
                 .into_iter()
                 .filter(|(_, signal)| signal.observer == ctx.inner.device)
-                .map(|(_, signal)| Ok(Signed::sign(signal, ctx.inner.keys.signing())?))
+                .map(|(_, signal)| Ok(Signed::sign(signal, ctx.inner.keys().signing())?))
                 .collect()
         })
         .await
@@ -325,7 +325,7 @@ impl Endpoint {
                     text,
                     at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await

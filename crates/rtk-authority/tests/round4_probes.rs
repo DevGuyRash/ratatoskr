@@ -667,6 +667,7 @@ async fn probe_poll_holds_kt_guard_across_network_io() {
         &authorization,
         &external.verifying_key(),
         now,
+        None,
         now,
         DurationMs::from_hours(1),
         None,

@@ -739,8 +739,8 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         DurationMs::from_hours(72),
         &[],
         None,
-        None,
-        None,
+        &[],
+        &[],
         &device_set,
         &[],
         &[],
@@ -768,8 +768,8 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         DurationMs::from_hours(72),
         &[],
         None,
-        Some((&stranger_veto, Timestamp::from_millis(2))),
-        None,
+        &[(stranger_veto.clone(), Timestamp::from_millis(2).into())],
+        &[],
         &device_set,
         &[],
         &[],
@@ -788,8 +788,8 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         DurationMs::from_hours(72),
         &[],
         None,
-        None,
-        None,
+        &[],
+        &[],
         &device_set,
         &[match pending.clone() {
             ControllerEvaluation::Pending(pending) => pending,
@@ -806,9 +806,11 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         ControllerSetHistory {
             sequenced_at: Timestamp::from_millis(1),
             set: set.clone(),
+            point: Timestamp::from_millis(1).into(),
         },
         ControllerSetHistory {
             sequenced_at: Timestamp::from_millis(2),
+            point: Timestamp::from_millis(2).into(),
             set: match applied {
                 ControllerEvaluation::Applied(ref changed) => changed.clone(),
                 _ => unreachable!(),
@@ -906,8 +908,8 @@ fn pending_controller_keys_cannot_sign_high_risk_statements() {
             DurationMs::from_hours(72),
             &[],
             None,
-            None,
-            None,
+            &[],
+            &[],
             &device_set,
             &[pending],
             &[],
@@ -1016,12 +1018,12 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
         Timestamp::from_millis(1),
         DurationMs::from_hours(72),
         &[
-            (valid_veto.clone(), Timestamp::from_millis(3)),
-            (unsigned_competing, Timestamp::from_millis(3)),
+            (valid_veto.clone(), Timestamp::from_millis(3).into()),
+            (unsigned_competing, Timestamp::from_millis(3).into()),
         ],
         None,
-        None,
-        None,
+        &[],
+        &[],
         &device_set,
         &[PendingChange {
             principal,
@@ -1058,12 +1060,12 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
             Timestamp::from_millis(2),
             DurationMs::from_hours(72),
             &[
-                (valid_veto.clone(), Timestamp::from_millis(3)),
-                (competing_veto.clone(), Timestamp::from_millis(3)),
+                (valid_veto.clone(), Timestamp::from_millis(3).into()),
+                (competing_veto.clone(), Timestamp::from_millis(3).into()),
             ],
             None,
-            None,
-            None,
+            &[],
+            &[],
             &device_set,
             &[PendingChange {
                 principal,
@@ -1632,6 +1634,375 @@ fn ticket_pop_is_verified_and_single_use() {
     ));
 }
 
+/// A presentation of `ticket` by a native first device with its own key, two controller keys
+/// and, for a human, a recovery signer.
+fn presentation(
+    ticket: &EnrollmentTicket,
+    device: rtk_types::DeviceId,
+    key: &SigningKey,
+    rng: &mut SeededRng,
+    recovery: bool,
+) -> TicketPresentation {
+    let principal = ticket.principal.unwrap();
+    let mut controller =
+        || KeyMaterial::Ed25519(SigningKey::generate(rng, KeyClass::Controller).verifying_key());
+    let controllers = ControllerSet::new(1, vec![controller(), controller()], 1, 2).unwrap();
+    TicketPresentation {
+        certificate: Signed::sign(
+            DeviceCertificate {
+                issued_at: Timestamp::from_millis(101),
+                ..certificate(principal, device, key, Admitter::Device(device))
+            },
+            key,
+        )
+        .unwrap(),
+        controllers,
+        recovery: recovery.then(|| RecoverySignerBinding {
+            key: RecoveryCode::from_bytes(&[7; 16]).unwrap().verifying_key(),
+            bound_at: Timestamp::from_millis(101),
+            signature: Signature::from_bytes(&[0; 64]),
+        }),
+        proof: EnrollmentProof::sign_ticket(ticket.id, device, key).unwrap(),
+        ceremony: None,
+        authentication: None,
+    }
+}
+
+/// A stand-in for the adopted WebAuthn verifier: an assertion verifies when its signature is
+/// the digest of the challenge under the credential's key.
+struct TestWebAuthn;
+
+impl WebAuthnVerifier for TestWebAuthn {
+    fn verify(
+        &self,
+        _credential_id: &[u8],
+        cose_key: &[u8],
+        challenge: [u8; 32],
+        _authenticator_data: &[u8],
+        _client_data_json: &[u8],
+        signature: &[u8],
+    ) -> Result<(), IdentityError> {
+        (signature == rtk_crypto::sha256(&[challenge.as_slice(), cose_key].concat()))
+            .then_some(())
+            .ok_or(IdentityError::SignatureInvalid)
+    }
+}
+
+/// `presentation` completed with its first-device ceremony, confirmed over `rendering` by the
+/// device, and the human's authentication of the enrollment.
+fn with_ceremony(
+    mut presentation: TicketPresentation,
+    key: &SigningKey,
+    rendering: &str,
+) -> TicketPresentation {
+    let proposal = Proposal {
+        id: rtk_types::ProposalId::from_bytes([96; 16]),
+        class: CeremonyClass::FirstDeviceEnrollment,
+        principal: presentation.certificate.statement.principal,
+        decision: vec![1],
+        created_at: Timestamp::from_millis(100),
+        expiry: Timestamp::from_millis(10_000),
+    };
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: rendered_digest(&proposal, rendering).unwrap(),
+            channel: CeremonyChannel::SeparateDevice,
+            device: presentation.proof.device,
+            confirmed_at: Timestamp::from_millis(101),
+        },
+        key,
+    )
+    .unwrap();
+    let challenge = FirstDeviceAuthentication {
+        ticket: presentation.proof.ticket,
+        principal: presentation.certificate.statement.principal,
+        device: presentation.proof.device,
+        device_key: presentation.proof.device_key,
+        controllers: presentation.controllers.clone(),
+        recovery_key: presentation.recovery.as_ref().unwrap().key,
+        proposal: proposal.id,
+    }
+    .challenge()
+    .unwrap();
+    let cose_key = vec![7; 32];
+    presentation.authentication = Some(EnrollmentAuthentication {
+        assertion: rtk_proto::ControllerSignature::WebAuthn {
+            authenticator_data: vec![0; 37],
+            client_data_json: b"{}".to_vec(),
+            signature: rtk_crypto::sha256(&[challenge.as_slice(), &cose_key].concat()).to_vec(),
+        },
+        key: KeyMaterial::Passkey {
+            credential_id: vec![1],
+            cose_key,
+        },
+    });
+    presentation.ceremony = Some(FirstDeviceCeremony {
+        proposal,
+        confirmation,
+    });
+    presentation
+}
+
+/// Architecture §4.2: a presentation without a ceremony and an authentication keeps the
+/// encoding presentations had before them, so the claim sealed to its digest still redeems,
+/// and one with them reads back with them.
+#[test]
+fn a_presentation_without_a_ceremony_keeps_its_earlier_encoding() {
+    #[derive(serde::Serialize)]
+    struct Earlier<'a> {
+        certificate: &'a Signed<DeviceCertificate>,
+        controllers: &'a ControllerSet,
+        recovery: &'a Option<RecoverySignerBinding>,
+        proof: &'a EnrollmentProof,
+    }
+    #[derive(serde::Serialize)]
+    struct Emptied<'a> {
+        certificate: &'a Signed<DeviceCertificate>,
+        controllers: &'a ControllerSet,
+        recovery: &'a Option<RecoverySignerBinding>,
+        proof: &'a EnrollmentProof,
+        ceremony: Option<FirstDeviceCeremony>,
+        authentication: Option<EnrollmentAuthentication>,
+    }
+    let mut rng = SeededRng::from_u64(11);
+    let (principal, device, _) = ids(98);
+    let (mut ticket, token) = EnrollmentTicket::issue_default(
+        TicketIssuer::Principal(PrincipalId::from_bytes([94; 16])),
+        rtk_types::OrgId::from_bytes([94; 16]),
+        Some(principal),
+        EnrollmentMode::AgentTicket,
+        Timestamp::from_millis(100),
+        &mut rng,
+    )
+    .unwrap();
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let current = presentation(&ticket, device, &key, &mut rng, false);
+    let earlier = rtk_codec::to_vec(&Earlier {
+        certificate: &current.certificate,
+        controllers: &current.controllers,
+        recovery: &current.recovery,
+        proof: &current.proof,
+    })
+    .unwrap();
+    assert_eq!(rtk_codec::to_vec(&current).unwrap(), earlier);
+    let decoded: TicketPresentation = rtk_codec::from_slice(&earlier).unwrap();
+    assert_eq!(decoded, current);
+    assert_eq!(decoded.digest().unwrap(), current.digest().unwrap());
+    ticket
+        .redeem_presentation(&token, &decoded, None, None, Timestamp::from_millis(102))
+        .unwrap();
+
+    // A human's presentation carries its ceremony and authentication.
+    let human = with_ceremony(
+        presentation(&ticket, device, &key, &mut rng, true),
+        &key,
+        "Enroll the first device.",
+    );
+    let bytes = rtk_codec::to_vec(&human).unwrap();
+    assert_ne!(bytes.len(), earlier.len());
+    assert_eq!(
+        rtk_codec::from_slice::<TicketPresentation>(&bytes).unwrap(),
+        human
+    );
+    // The newer fields written empty are not the canonical encoding.
+    let emptied = rtk_codec::to_vec(&Emptied {
+        certificate: &current.certificate,
+        controllers: &current.controllers,
+        recovery: &current.recovery,
+        proof: &current.proof,
+        ceremony: None,
+        authentication: None,
+    })
+    .unwrap();
+    assert!(rtk_codec::from_slice::<TicketPresentation>(&emptied).is_err());
+}
+
+#[test]
+fn a_ticket_is_redeemed_only_by_a_native_first_device_of_its_principal() {
+    let mut rng = SeededRng::from_u64(9);
+    let (principal, device, _) = ids(95);
+    let issue = |mode, rng: &mut SeededRng| {
+        EnrollmentTicket::issue_default(
+            TicketIssuer::Principal(PrincipalId::from_bytes([94; 16])),
+            rtk_types::OrgId::from_bytes([94; 16]),
+            Some(principal),
+            mode,
+            Timestamp::from_millis(100),
+            rng,
+        )
+        .unwrap()
+    };
+    let at = Timestamp::from_millis(102);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let (mut ticket, token) = issue(EnrollmentMode::AgentTicket, &mut rng);
+    let good = presentation(&ticket, device, &key, &mut rng, false);
+
+    // Refused, and the ticket stays unspent: a certificate for another principal, one that
+    // another device admitted, a host-trusting device, and a device key among the controllers.
+    let mut other = good.clone();
+    other.certificate = Signed::sign(
+        DeviceCertificate {
+            principal: PrincipalId::from_bytes([96; 16]),
+            ..good.certificate.statement.clone()
+        },
+        &key,
+    )
+    .unwrap();
+    let mut admitted = good.clone();
+    admitted.certificate = Signed::sign(
+        DeviceCertificate {
+            admitted_by: Admitter::Device(rtk_types::DeviceId::from_bytes([97; 16])),
+            ..good.certificate.statement.clone()
+        },
+        &key,
+    )
+    .unwrap();
+    let mut browser = good.clone();
+    browser.certificate = Signed::sign(
+        DeviceCertificate {
+            client_class: ClientClass::HostTrusting,
+            ..good.certificate.statement.clone()
+        },
+        &key,
+    )
+    .unwrap();
+    for refused in [other, admitted, browser] {
+        assert_eq!(
+            ticket
+                .redeem_presentation(&token, &refused, None, None, at)
+                .unwrap_err(),
+            IdentityError::NotAdmitted
+        );
+    }
+    let mut controlling = good.clone();
+    controlling.controllers = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(key.verifying_key()),
+            good.controllers.keys()[0].clone(),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        ticket
+            .redeem_presentation(&token, &controlling, None, None, at)
+            .unwrap_err(),
+        IdentityError::PolicyDenied
+    );
+    assert!(!ticket.is_used());
+    let claim = ticket
+        .redeem_presentation(&token, &good, None, None, at)
+        .unwrap();
+    assert_eq!(
+        (claim.device, claim.device_key),
+        (device, key.verifying_key())
+    );
+    assert_eq!(
+        ticket
+            .redeem_presentation(&token, &good, None, None, at)
+            .unwrap_err(),
+        IdentityError::TicketNotUsable
+    );
+
+    // A human's first device brings the recovery signer, a set no one key changes, its
+    // enrollment ceremony and the human's authentication.
+    let (mut human, human_token) = issue(EnrollmentMode::HumanFirstDevice, &mut rng);
+    let rendering = "Enroll the first device.";
+    let without_recovery = presentation(&human, device, &key, &mut rng, false);
+    let mut one_key = presentation(&human, device, &key, &mut rng, true);
+    one_key.controllers =
+        ControllerSet::new(1, vec![one_key.controllers.keys()[0].clone()], 1, 1).unwrap();
+    let one_key = with_ceremony(one_key, &key, rendering);
+    let without_ceremony = presentation(&human, device, &key, &mut rng, true);
+    let mut without_authentication = with_ceremony(
+        presentation(&human, device, &key, &mut rng, true),
+        &key,
+        rendering,
+    );
+    without_authentication.authentication = None;
+    for refused in [
+        without_recovery,
+        one_key,
+        without_ceremony,
+        without_authentication,
+    ] {
+        assert_eq!(
+            human
+                .redeem_presentation(
+                    &human_token,
+                    &refused,
+                    Some(rendering),
+                    Some(&TestWebAuthn),
+                    at
+                )
+                .unwrap_err(),
+            IdentityError::PolicyDenied
+        );
+    }
+    let complete = with_ceremony(
+        presentation(&human, device, &key, &mut rng, true),
+        &key,
+        rendering,
+    );
+    let proposal = complete.ceremony.as_ref().unwrap().proposal.id;
+    // A confirmation of another rendering is not this ceremony.
+    assert_eq!(
+        human
+            .redeem_presentation(
+                &human_token,
+                &complete,
+                Some("Something else."),
+                Some(&TestWebAuthn),
+                at
+            )
+            .unwrap_err(),
+        IdentityError::CeremonyRequired { proposal }
+    );
+    // Without the adopted WebAuthn verifier, no human is enrolled.
+    assert_eq!(
+        human
+            .redeem_presentation(&human_token, &complete, Some(rendering), None, at)
+            .unwrap_err(),
+        IdentityError::WebAuthnUnavailable
+    );
+    assert_eq!(
+        IdentityError::WebAuthnUnavailable.outcome(),
+        rtk_types::Outcome::CapabilityAbsent
+    );
+    // An assertion over another enrollment is refused.
+    let mut forged = complete.clone();
+    forged.controllers = presentation(&human, device, &key, &mut rng, true).controllers;
+    assert_eq!(
+        human
+            .redeem_presentation(
+                &human_token,
+                &forged,
+                Some(rendering),
+                Some(&TestWebAuthn),
+                at
+            )
+            .unwrap_err(),
+        IdentityError::SignatureInvalid
+    );
+    assert!(!human.is_used());
+    assert!(
+        human
+            .redeem_presentation(
+                &human_token,
+                &complete,
+                Some(rendering),
+                Some(&TestWebAuthn),
+                at
+            )
+            .is_ok()
+    );
+}
+
 #[test]
 fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
     let mut rng = SeededRng::from_u64(8);
@@ -1820,8 +2191,8 @@ fn recovery_veto_survives_replay_after_the_window() {
         evaluate_recovery(
             event.clone(),
             Timestamp::from_millis(101),
-            Some((&veto, Timestamp::from_millis(101))),
-            None,
+            &[(veto.clone(), Timestamp::from_millis(101).into())],
+            &[],
             &device_set,
         )
         .unwrap(),
@@ -1839,8 +2210,8 @@ fn recovery_veto_survives_replay_after_the_window() {
                 event
                     .window_ends()
                     .saturating_add(DurationMs::from_millis(1)),
-                Some((&veto, veto_at)),
-                None,
+                &[(veto.clone(), veto_at.into())],
+                &[],
                 &device_set
             )
             .unwrap(),
@@ -1851,8 +2222,8 @@ fn recovery_veto_survives_replay_after_the_window() {
         evaluate_recovery(
             event,
             Timestamp::from_millis(100 + 24 * 3_600_000 + 1),
-            Some((&veto, Timestamp::from_millis(101))),
-            None,
+            &[(veto.clone(), Timestamp::from_millis(101).into())],
+            &[],
             &device_set,
         ),
         Ok(RecoveryDecision::Vetoed)
@@ -1896,6 +2267,8 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
     let principal = PrincipalId::from_bytes([130; 16]);
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let external = SigningKey::generate(&mut rng, KeyClass::Controller);
+    // With `controller`, the two keys of the set that put the binding in force at once (F1).
+    let cosigner = SigningKey::generate(&mut rng, KeyClass::Controller);
     let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let attestation = IdentityAttestation::sign_ed25519(
         principal,
@@ -1909,7 +2282,10 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
     .unwrap();
     let controller_set = ControllerSet::new(
         1,
-        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        vec![
+            KeyMaterial::Ed25519(controller.verifying_key()),
+            KeyMaterial::Ed25519(cosigner.verifying_key()),
+        ],
         1,
         1,
     )
@@ -1926,7 +2302,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
             }),
             signed_at: Timestamp::from_millis(1),
         },
-        &[&controller],
+        &[&controller, &cosigner],
     )
     .unwrap();
     let mut binding = ExternalRoleBinding::new_verified_ed25519(
@@ -1938,6 +2314,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         &authorization,
         &external.verifying_key(),
         Timestamp::from_millis(2),
+        None,
         Timestamp::from_millis(2),
         DurationMs::from_hours(1),
         None,

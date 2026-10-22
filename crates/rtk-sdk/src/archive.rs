@@ -149,6 +149,7 @@ fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
     if !space.policy.holds(ctx.principal()?, "declassify") {
         return Err(Outcome::PolicyDenied.into());
     }
+    crate::identity_journal::require_high_risk(ctx)?;
     if !plan
         .custodians
         .iter()
@@ -244,7 +245,7 @@ impl Endpoint {
                     retention,
                     expires,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await
@@ -301,7 +302,7 @@ impl Endpoint {
                 .iter()
                 .find(|c| c.statement.device == ctx.inner.device)
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            consent.verify(&ctx.inner.keys.verifying_key())?;
+            consent.verify(&ctx.inner.keys().verifying_key())?;
             if consent.statement.epoch != package.epoch
                 || consent.statement.archive != package.plan.archive
                 || consent.statement.space != package.plan.space
@@ -603,7 +604,7 @@ fn package(
             shares,
             entries,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?)
 }
 pub struct ArchiveSystem {

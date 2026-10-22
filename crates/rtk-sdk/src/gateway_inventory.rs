@@ -161,7 +161,7 @@ impl Endpoint {
                         })
                         .unwrap_or_default(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
@@ -172,7 +172,7 @@ impl Endpoint {
                         .map(|inventory| inventory.statement.host_parties)
                         .unwrap_or_default(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -220,14 +220,14 @@ impl Endpoint {
                     ],
                     unknown_paths: Vec::new(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             SequencedDeclaration::verify(
-                declaration.clone(), &ctx.inner.keys.verifying_key(), Seq(0), None,
+                declaration.clone(), &ctx.inner.keys().verifying_key(), Seq(0), None,
             ).map_err(|e| SdkError::from(e.outcome()))?;
             crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
-                GatewayInventory { declaration, host_parties, org_attestation: None }, ctx.inner.keys.signing(),
+                GatewayInventory { declaration, host_parties, org_attestation: None }, ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(ctx, Compose::new(
                 space,
@@ -319,7 +319,7 @@ pub(crate) fn apply(
             seq,
             Some((
                 attestation,
-                &ctx.inner.trust.root(org)?.key(),
+                &crate::trust::root(ctx, org)?.key(),
                 posture.declaration.enforcement,
                 attestation.statement.org_managed_policy,
                 &org,

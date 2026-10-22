@@ -183,7 +183,7 @@ pub(crate) fn device_receipt(
         Issuer::Device(ctx.inner.device),
         ctx.now,
     )?;
-    Ok(Signed::sign(receipt, ctx.inner.keys.signing())?)
+    Ok(Signed::sign(receipt, ctx.inner.keys().signing())?)
 }
 
 /// A step failed: record the denial row (with the step, for explain) and report it to the
@@ -1141,6 +1141,17 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
+            // A commit is signed with the key its sender's leaf holds before it, also when the
+            // commit installs a rotated key there (§4.5).
+            let before = (header.statement.op_class == OpClass::Membership)
+                .then(|| {
+                    crate::device_rotation::leaf_key(
+                        ctx,
+                        statement.space,
+                        header.statement.sender_device,
+                    )
+                })
+                .flatten();
             let history_only = freshness == Some(Outcome::BundleStale);
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             let report = match process_delivery(ctx, *deliver, history_only) {
@@ -1187,7 +1198,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             };
             queue_report(ctx, &report)?;
             reports.push(report);
-            follow_chain(ctx, &annotation, &header)?;
+            follow_chain(ctx, &annotation, &header, before)?;
         }
         Sequenced::Accepted { id, annotation } => {
             if let Some(entry) = outbox::load(ctx.tx, id)? {
@@ -1202,12 +1213,39 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     Ok(Step::Applied)
 }
 
+/// Whether `header` is signed by its sender `device` of `principal`: with the device's current
+/// key, or, for a device that rotated its key (§4.5), with the key its leaf held when it sent
+/// the header (`before`, for a commit, or the leaf's key at this endpoint's epoch).
+fn sender_signed(
+    ctx: &mut Ctx<'_>,
+    header: &SignedHeader,
+    principal: PrincipalId,
+    device: rtk_types::DeviceId,
+    before: Option<rtk_crypto::VerifyingKey>,
+) -> Result<bool> {
+    if verdict(facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        principal,
+        device,
+    ))?
+    .is_ok_and(|key| header.verify(&key).is_ok())
+    {
+        return Ok(true);
+    }
+    Ok(before
+        .or_else(|| crate::device_rotation::leaf_key(ctx, header.statement.space, device))
+        .is_some_and(|key| header.verify(&key).is_ok()))
+}
+
 /// Follow the sender chain of another device across an item whose header is authentic: signed
 /// by its sender's certified device key, whatever became of its content (§8.6).
 fn follow_chain(
     ctx: &mut Ctx<'_>,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
+    before: Option<rtk_crypto::VerifyingKey>,
 ) -> Result<()> {
     let sender = header.statement.sender_device;
     if sender == ctx.inner.device {
@@ -1221,17 +1259,7 @@ fn follow_chain(
     let Some(principal) = facts::principal_of(ctx.tx, sender)? else {
         return Ok(());
     };
-    let Ok(key) = verdict(facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        principal,
-        sender,
-    ))?
-    else {
-        return Ok(());
-    };
-    if header.verify(&key).is_err() {
+    if !sender_signed(ctx, header, principal, sender, before)? {
         // Not the sender's header: nothing of its chain is learned from it.
         return Ok(());
     }
@@ -1311,13 +1339,10 @@ fn header_only(
     let device = header.statement.sender_device;
     let sender =
         facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    header.verify(&facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, device)?;
+    if !sender_signed(ctx, header, sender, device, None)? {
+        return Err(Outcome::SignatureInvalid.into());
+    }
     let me = ctx.principal()?;
     let status = if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
         MessageStatus::Burned
@@ -1370,7 +1395,13 @@ fn own_delivery(
     annotation: &SignedAnnotation,
     header: &SignedHeader,
 ) -> Result<()> {
-    header.verify(&ctx.inner.keys.verifying_key())?;
+    // Signed with this device's key then, which a rotation may have replaced since (§4.5).
+    if !crate::device_rotation::own_keys(ctx)?
+        .iter()
+        .any(|key| header.verify(key).is_ok())
+    {
+        return Err(Outcome::SignatureInvalid.into());
+    }
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
     match outbox::load(ctx.tx, id)? {
         Some(entry) if record.state != SpaceState::Rejoining => {
@@ -1510,6 +1541,14 @@ pub(crate) fn accept_entry(
         }
     }
     crate::chain::append(ctx, statement.seq, &header)?;
+    if let EntryKind::Commit(purpose) = &entry.kind
+        && let space::CommitPurpose::Add { consent, .. } = &**purpose
+    {
+        ctx.tx.delete(
+            "identity-join-permission",
+            &crate::native_broker::permission_key(consent)?,
+        )?;
+    }
     entry.state = EntryState::Accepted {
         seq: statement.seq,
         annotation,

@@ -428,6 +428,11 @@ impl Endpoint {
                                     "prepared-join-egress",
                                     invitation.statement.space.as_bytes(),
                                 )?,
+                                permission: space::journal_permission(
+                                    ctx,
+                                    &invitation,
+                                    &pending.consent,
+                                )?,
                                 invitation: invitation.clone(),
                                 key_package: pending.key_package,
                                 consent: pending.consent,

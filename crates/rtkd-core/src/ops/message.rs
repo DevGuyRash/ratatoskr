@@ -881,6 +881,17 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
                 .map_err(|_| Error::malformed("reputation response"))?;
             (Some(response.statement.text), None)
         }
+        // A device-key rotation is shown as a low-key event (§4.5).
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == rtk_sdk::DEVICE_ROTATION_CONTROL =>
+        {
+            let text = rtk_codec::from_slice::<rtk_sdk::DeviceRotationNotice>(&body)
+                .ok()
+                .map(|notice| {
+                    rtk_identity::rotation_text(&notice.principal.to_string(), &notice.rotation)
+                });
+            (text, None)
+        }
         Payload::Secret(secret) => (
             None,
             Some(

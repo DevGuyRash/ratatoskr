@@ -180,7 +180,7 @@ fn export(
     if groups.is_empty() {
         bundles.push(
             Bundle::seal(
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
                 ctx.inner.device,
                 space,
                 stamp,
@@ -195,7 +195,7 @@ fn export(
         let number = u32::try_from(index + 1).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
         bundles.push(
             Bundle::seal(
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
                 ctx.inner.device,
                 space,
                 stamp,
@@ -214,7 +214,7 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome
     let unverified = UnverifiedBundle::decode(bytes)?;
     let exporter = unverified.exporter();
     let key = if exporter == ctx.inner.device {
-        ctx.inner.keys.verifying_key()
+        ctx.inner.keys().verifying_key()
     } else {
         let principal = facts::principal_of(ctx.tx, exporter)?
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -480,7 +480,7 @@ impl Endpoint {
                 return Err(Outcome::NotAdmitted.into());
             }
             Ok(Bundle::seal(
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
                 ctx.inner.device,
                 space,
                 stamp(ctx, space)?,

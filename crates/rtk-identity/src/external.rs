@@ -103,6 +103,50 @@ impl Statement for BindingRevocation {
     }
 }
 
+/// The attestation evidence a role binding is installed from (§4.11): the controller's and the
+/// external key's signatures over the two directions of the identity attestation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingEvidence {
+    /// The controller direction: "key K belongs to me".
+    pub controller_signature: crate::AttestationSignature,
+    /// The external key's direction: "I belong to principal P".
+    pub external_signature: crate::AttestationSignature,
+    /// The armored OpenPGP certificate of an OpenPGP key.
+    pub openpgp_certificate: Option<String>,
+    /// The external key's own expiry, when it declares one.
+    pub external_key_expiry: Option<Timestamp>,
+}
+
+/// How a binding revocation is authorized (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)]
+pub enum BindingRevocationProof {
+    /// Signed by the controller set at its change threshold.
+    Controllers {
+        /// The revocation.
+        statement: BindingRevocation,
+        /// The controller signatures.
+        signatures: Vec<(ControllerKeyId, ControllerSignature)>,
+    },
+    /// Signed by a device of the principal and its recovery signer.
+    DeviceAndRecovery {
+        /// The revocation.
+        statement: BindingRevocation,
+        /// The device's signature.
+        device_signature: Signature,
+        /// The recovery signer's signature.
+        recovery_signature: Signature,
+    },
+    /// A self-authenticating OpenPGP revocation signature over the bound key.
+    OpenPgp {
+        /// The bound key's certificate.
+        certificate: String,
+        /// The armored revocation signature.
+        revocation: String,
+    },
+}
+
 /// Identity authority's re-identification authorization, distinct from a controller signature.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReidentifiedBindingRevocation(pub BindingRevocation);
@@ -140,7 +184,7 @@ impl ExternalRoleBinding {
             return Err(IdentityError::PolicyDenied);
         }
         let compromised = verify_openpgp_revocation(self.key(), certificate, revocation, at)?;
-        self.record_revocation(at, compromised);
+        self.record_revocation(crate::JournalPoint::first_at(at), compromised);
         Ok(())
     }
     /// Constructs the exact payload that the revoking parties must sign.
@@ -172,8 +216,27 @@ impl ExternalRoleBinding {
         Ok(())
     }
 
-    /// Revocation needs the current controller set's change threshold. Signature IDs are
-    /// deduplicated; a duplicate key or signature can never manufacture a threshold.
+    /// Re-apply a revocation this principal's sequencer journaled at `at` after it was verified.
+    /// It can only end the binding and narrow what its key's statements count for, never extend
+    /// it, so a replay needs no signer that may since have left the device set. Statements the
+    /// journal holds before it, also in the same instant, keep their binding (§4.11); a
+    /// revocation known only by its time ([`crate::JournalPoint::first_at`]) holds for every
+    /// statement of that time.
+    pub fn record_journaled_revocation(
+        &mut self,
+        statement: &BindingRevocation,
+        at: crate::JournalPoint,
+    ) -> Result<(), IdentityError> {
+        self.check_revocation(statement, at.at, at.at)?;
+        self.record_revocation(at, statement.compromised_since);
+        Ok(())
+    }
+
+    /// Revocation needs the current controller set's change threshold, its signers' keys
+    /// holding their role at `at` (a journal point, or a time alone). Signature IDs are
+    /// deduplicated; a duplicate key or signature can never manufacture a threshold. The
+    /// revocation is recorded by its time: only the journal's replay records where it was
+    /// journaled ([`Self::record_journaled_revocation`]).
     #[allow(clippy::too_many_arguments)]
     pub fn revoke_by_controllers(
         &mut self,
@@ -181,13 +244,14 @@ impl ExternalRoleBinding {
         signatures: &[(ControllerKeyId, ControllerSignature)],
         set: &ControllerSet,
         bindings: &[ExternalRoleBinding],
-        at: Timestamp,
+        at: impl Into<crate::JournalPoint>,
         now: Timestamp,
         head: Timestamp,
         max_staleness: DurationMs,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<(), IdentityError> {
-        self.check_revocation(statement, at, now)?;
+        let at = at.into();
+        self.check_revocation(statement, at.at, now)?;
         let count = crate::controller::count_controller_proof(
             set,
             self.principal(),
@@ -204,35 +268,116 @@ impl ExternalRoleBinding {
         if count < usize::from(set.change_threshold()) {
             return Err(IdentityError::PolicyDenied);
         }
-        self.record_revocation(at, statement.compromised_since);
+        self.record_revocation(
+            crate::JournalPoint::first_at(at.at),
+            statement.compromised_since,
+        );
         Ok(())
     }
 
-    /// Both signatures cover the same binding and compromise range under separate key classes.
+    /// Both signatures cover the same binding and compromise range under separate key classes:
+    /// one by a device that was a member of `devices` at `at`, with the key it held there, the
+    /// other by the recovery signer in force there.
     pub fn revoke_by_device_and_recovery(
         &mut self,
         statement: &BindingRevocation,
         devices: &DeviceSet,
         device_signature: &Signature,
         recovery_signature: &Signature,
-        at: Timestamp,
+        at: crate::JournalPoint,
         now: Timestamp,
     ) -> Result<(), IdentityError> {
-        self.check_revocation(statement, at, now)?;
+        self.check_revocation(statement, at.at, now)?;
         if devices.principal() != self.principal() {
             return Err(IdentityError::PolicyDenied);
         }
-        if !devices.active_device_keys().any(|key| {
+        if !devices.active_device_keys_at(at).any(|key| {
             key.verify(DEVICE_BINDING_REVOCATION, statement, device_signature)
                 .is_ok()
-        }) || !devices.recovery_key().is_some_and(|key| {
+        }) || !devices.recovery_key_at(at).is_some_and(|key| {
             key.verify(RECOVERY_BINDING_REVOCATION, statement, recovery_signature)
                 .is_ok()
         }) {
             return Err(IdentityError::SignatureInvalid);
         }
-        self.record_revocation(at, statement.compromised_since);
+        self.record_revocation(
+            crate::JournalPoint::first_at(at.at),
+            statement.compromised_since,
+        );
         Ok(())
+    }
+
+    /// Whether `proof` authorizes `revocation` of this binding at its journal position `at`
+    /// (§4.11): signed by `set`, the controller set in force there, at its change
+    /// threshold; by a device of the principal together with its recovery signer, as `devices`
+    /// stood there; or a valid OpenPGP revocation of the bound key, whose evidence the declared
+    /// compromise time must match. A journal receipt alone grants no authority, and a revocation
+    /// may name no other binding, and no other compromise time, than its proof covers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorizes(
+        &self,
+        proof: &BindingRevocationProof,
+        revocation: &BindingRevocation,
+        set: &ControllerSet,
+        bindings: &[ExternalRoleBinding],
+        devices: &DeviceSet,
+        at: crate::JournalPoint,
+        now: Timestamp,
+        head: Timestamp,
+        max_staleness: DurationMs,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
+    ) -> Result<(), IdentityError> {
+        let mut binding = self.clone();
+        match proof {
+            BindingRevocationProof::Controllers {
+                statement,
+                signatures,
+            } => {
+                if statement != revocation {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                binding.revoke_by_controllers(
+                    statement,
+                    signatures,
+                    set,
+                    bindings,
+                    at,
+                    now,
+                    head,
+                    max_staleness,
+                    verifier,
+                )
+            }
+            BindingRevocationProof::DeviceAndRecovery {
+                statement,
+                device_signature,
+                recovery_signature,
+            } => {
+                if statement != revocation {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                binding.revoke_by_device_and_recovery(
+                    statement,
+                    devices,
+                    device_signature,
+                    recovery_signature,
+                    at,
+                    now,
+                )
+            }
+            BindingRevocationProof::OpenPgp {
+                certificate,
+                revocation: signature,
+            } => {
+                binding.check_revocation(revocation, at.at, now)?;
+                let compromised =
+                    verify_openpgp_revocation(self.key(), certificate, signature, at.at)?;
+                if revocation.compromised_since != compromised {
+                    return Err(IdentityError::PolicyDenied);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The authority service emits this only after its re-identification procedure. The
@@ -253,7 +398,10 @@ impl ExternalRoleBinding {
             .map_err(|_| IdentityError::SignatureInvalid)?
             .0;
         self.check_revocation(statement, at, now)?;
-        self.record_revocation(at, statement.compromised_since);
+        self.record_revocation(
+            crate::JournalPoint::first_at(at),
+            statement.compromised_since,
+        );
         Ok(())
     }
 

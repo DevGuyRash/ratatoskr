@@ -1,0 +1,300 @@
+//! The principal's KT entry as its identity authority publishes it (§4.1, §4.3, §4.11, §7.6,
+//! §12.9): the device set, the controller set the identity journal put in force and the live
+//! external-key role bindings are recorded in KT, so every endpoint that checks the principal
+//! against KT sees the same state.
+
+use rtk_identity::{IdentityState, StatementState};
+use rtk_kt::{ExternalKeyRoleBinding, KtAttribute, KtEntry};
+use rtk_proto::{BindingRole, ControllerSet, ControllerStatementBody};
+use rtk_types::Outcome;
+
+use crate::{Endpoint, Result, SdkError};
+
+/// The KT spelling of the role named by the signed binding (§4.11).
+fn role_name(role: BindingRole) -> &'static str {
+    match role {
+        BindingRole::Controller => "controller",
+        BindingRole::RecoverySigner => "recovery-signer",
+    }
+}
+
+/// The KT attribute of an installed binding. A binding the log already carries keeps the
+/// position it was first published at; a newly installed one, and a newly seen revocation, take
+/// the position of the publication that records them. The `compromised-since` time travels in
+/// the journaled revocation, which endpoints evaluate.
+fn attribute(
+    binding: &rtk_identity::ExternalRoleBinding,
+    published: Option<&ExternalKeyRoleBinding>,
+    position: u64,
+) -> Result<ExternalKeyRoleBinding> {
+    Ok(ExternalKeyRoleBinding {
+        key_fingerprint: binding.key().id()?.as_bytes().to_vec(),
+        role: role_name(binding.role()).into(),
+        kt_position: published.map_or(position, |published| published.kt_position),
+        valid_from: binding.validity_start(),
+        expires_at: Some(binding.expiry()),
+        revoked_at: published
+            .and_then(|published| published.revoked_at)
+            .or(binding.revoked_at().map(|_| position)),
+        compromised_since: published.and_then(|published| published.compromised_since),
+    })
+}
+
+/// The principal's active device certificates in device order, each naming the key its
+/// journaled rotations moved it to (§4.5), so devices that learned of additions in different
+/// orders publish the same entry. A device the log lists that this
+/// endpoint has not learned of yet (another device linked it, a recovery admitted it) stays
+/// listed: only a removal this endpoint verified takes a device out.
+fn active_devices(
+    facts: &crate::PrincipalFacts,
+    current: Option<&KtEntry>,
+    now: rtk_types::Timestamp,
+) -> Result<Vec<rtk_proto::DeviceCertificate>> {
+    let set = facts.device_set(now)?;
+    let mut devices: Vec<_> = facts
+        .chain
+        .iter()
+        .filter_map(|entry| {
+            set.device(entry.certificate.statement.device)
+                .filter(|device| device.is_active())
+                .map(rtk_identity::Device::current_certificate)
+        })
+        .collect();
+    devices.extend(
+        current
+            .iter()
+            .flat_map(|entry| &entry.devices)
+            .filter(|listed| set.device(listed.device).is_none())
+            .cloned(),
+    );
+    devices.sort_by_key(|certificate| certificate.device);
+    devices.dedup_by_key(|certificate| certificate.device);
+    Ok(devices)
+}
+
+/// The controller set a KT entry publishes: `replayed`, the one this endpoint's replay of the
+/// principal's journal put in force. A later version the log already carries is kept (another
+/// publisher evaluated a change this endpoint cannot), so a publication does not take the set
+/// back to an earlier version, unless the replay `reverted` a controller change signed inside a
+/// compromised key's suspect range: the journaled compromise authenticates that rollback, and
+/// the set returns to its last version before the range (§4.11).
+fn later_set(
+    replayed: Option<ControllerSet>,
+    reverted: bool,
+    current: Option<&KtEntry>,
+) -> Option<ControllerSet> {
+    let published = current.and_then(|entry| entry.controller_set.clone());
+    match (replayed, published) {
+        (Some(replayed), Some(published))
+            if published.version() > replayed.version() && !reverted =>
+        {
+            Some(published)
+        }
+        (Some(replayed), _) => Some(replayed),
+        (None, published) => published,
+    }
+}
+
+/// The attributes of `principal`'s KT entry, given the entry the log holds (`current`) and the
+/// log's size: the role bindings installed here for it, keeping every other attribute the log
+/// carries.
+fn attributes(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+    current: Option<&KtEntry>,
+    size: u64,
+) -> Result<Vec<KtAttribute>> {
+    let published: Vec<ExternalKeyRoleBinding> = current
+        .iter()
+        .flat_map(|entry| &entry.attributes)
+        .filter_map(|attribute| match attribute {
+            KtAttribute::ExternalKeyRole(binding) => Some(binding.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut attributes: Vec<KtAttribute> = current
+        .iter()
+        .flat_map(|entry| &entry.attributes)
+        .filter(|attribute| !matches!(attribute, KtAttribute::ExternalKeyRole(_)))
+        .cloned()
+        .collect();
+    let (installed, voided_keys) = crate::identity_bindings::publication(ctx, principal)?;
+    let voided = voided_keys
+        .iter()
+        .map(|(key, role)| (key.as_bytes().to_vec(), *role))
+        .collect::<Vec<_>>();
+    let mut held = Vec::new();
+    for binding in &installed {
+        let fingerprint = binding.key().id()?.as_bytes().to_vec();
+        let previous = published.iter().find(|published| {
+            published.key_fingerprint == fingerprint && published.role == role_name(binding.role())
+        });
+        attributes.push(KtAttribute::ExternalKeyRole(attribute(
+            binding, previous, size,
+        )?));
+        held.push((fingerprint, binding.role()));
+    }
+    // A binding the log records that this endpoint does not hold yet (another device bound the
+    // key and its evidence has not reached this one) stays as recorded. One whose complete
+    // grant this endpoint holds and disproved is not published again (§4.11). Each role is
+    // separate: evidence about a controller grant does not disprove a recovery grant.
+    attributes.extend(
+        published
+            .into_iter()
+            .filter(|published| {
+                !held.iter().chain(&voided).any(|(key, role)| {
+                    *key == published.key_fingerprint && role_name(*role) == published.role
+                })
+            })
+            .map(KtAttribute::ExternalKeyRole),
+    );
+    Ok(attributes)
+}
+
+/// Whether the replay reverted a controller change as signed inside a suspect range (§4.11).
+fn reverted(state: &IdentityState) -> bool {
+    state.statements.iter().any(|record| {
+        record.state == StatementState::Suspect
+            && matches!(
+                record.statement.statement.body,
+                ControllerStatementBody::ControllerChange { .. }
+            )
+    })
+}
+
+impl Endpoint {
+    /// The principals of this endpoint's org whose credentials `authority` certified, other than
+    /// its own, whose facts this endpoint holds: those it enrolled or admitted a device for as
+    /// their identity authority, and those it learned of.
+    pub async fn certified_principals(
+        &self,
+        authority: rtk_crypto::VerifyingKey,
+    ) -> Result<Vec<rtk_types::PrincipalId>> {
+        self.run(move |ctx| {
+            let own = ctx.principal()?;
+            Ok(ctx
+                .tx
+                .scan::<crate::PrincipalFacts>(crate::store::kind::PEER, &[])?
+                .into_iter()
+                .map(|(_, facts)| facts)
+                .filter(|facts| facts.authority.key == authority && facts.principal() != own)
+                .map(|facts| facts.principal())
+                .collect())
+        })
+        .await
+    }
+
+    /// The KT entry that ends `principal`, re-issued as a new principal without continuity
+    /// (§4.6): the entry the log holds, with no device left that could authenticate as it.
+    /// `None` when the log already says this.
+    pub async fn closed_kt_entry(&self, current: KtEntry) -> Result<Option<KtEntry>> {
+        Ok((!current.devices.is_empty()).then(|| KtEntry {
+            devices: Vec::new(),
+            ..current
+        }))
+    }
+
+    /// The KT entry the identity authority of another principal of its org publishes for
+    /// `principal`, given the entry the log holds (`current`) and the log's size: from the
+    /// device set this endpoint recorded for it (an enrollment it redeemed, a recovery it
+    /// admitted, every change journaled since), the external-key role bindings the principal's
+    /// journal installed and revoked, and the controller set its replay of that journal with
+    /// those bindings puts in force (§4.11), keeping the handles and custodian keys the log
+    /// carries. `None` when the log already says exactly this.
+    pub async fn principal_kt_entry(
+        &self,
+        principal: rtk_types::PrincipalId,
+        current: Option<KtEntry>,
+        size: u64,
+    ) -> Result<Option<KtEntry>> {
+        self.run(move |ctx| {
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let facts = crate::identity_journal::journaled_rotations(ctx.tx, facts, false)?;
+            // An identity a re-issuance ended keeps no device that could authenticate as it.
+            let devices =
+                if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+                    Vec::new()
+                } else {
+                    active_devices(&facts, current.as_ref(), ctx.now)?
+                };
+            // The bindings its journal installed, renewed and revoked, applied before its
+            // controller statements are evaluated with them.
+            let state = crate::identity_journal::settle_peer(ctx, principal).ok();
+            let entry = KtEntry {
+                principal,
+                devices,
+                custodian_keys: current
+                    .as_ref()
+                    .map(|entry| entry.custodian_keys.clone())
+                    .unwrap_or_default(),
+                controller_set: match &facts.credential.statement.controller_set {
+                    Some(initial) => later_set(
+                        Some(
+                            state
+                                .as_ref()
+                                .and_then(|state| state.controller_set.clone())
+                                .unwrap_or_else(|| initial.clone()),
+                        ),
+                        state.as_ref().is_some_and(reverted),
+                        current.as_ref(),
+                    ),
+                    None => current
+                        .as_ref()
+                        .and_then(|entry| entry.controller_set.clone()),
+                },
+                credentials: vec![facts.credential.statement],
+                attributes: attributes(ctx, principal, current.as_ref(), size)?,
+            };
+            Ok((current.as_ref() != Some(&entry)).then_some(entry))
+        })
+        .await
+    }
+
+    /// The KT entry this principal's identity authority publishes now, given the entry the log
+    /// holds (`current`) and the log's size: the principal's active devices, its credential,
+    /// the controller set its identity journal put in force and its installed external-key role
+    /// bindings, keeping the handles and custodian keys the log carries. `None` when the log
+    /// already says exactly this.
+    pub async fn kt_entry(&self, current: Option<KtEntry>, size: u64) -> Result<Option<KtEntry>> {
+        self.run(move |ctx| {
+            let identity = ctx.identity()?;
+            let principal = identity.certificate.statement.principal;
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let facts = crate::identity_journal::journaled_rotations(ctx.tx, facts, true)?;
+            // An identity a re-issuance ended keeps no device that could authenticate as it.
+            let devices =
+                if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+                    Vec::new()
+                } else {
+                    active_devices(&facts, current.as_ref(), ctx.now)?
+                };
+            let controller_set = match identity.credential.statement.controller_set {
+                Some(_) => {
+                    let state = crate::identity_journal::settle(ctx)?;
+                    later_set(
+                        state.controller_set.clone(),
+                        reverted(&state),
+                        current.as_ref(),
+                    )
+                }
+                None => None,
+            };
+            let attributes = attributes(ctx, principal, current.as_ref(), size)?;
+            let entry = KtEntry {
+                principal,
+                devices,
+                custodian_keys: current
+                    .as_ref()
+                    .map(|entry| entry.custodian_keys.clone())
+                    .unwrap_or_default(),
+                credentials: vec![identity.credential.statement],
+                controller_set,
+                attributes,
+            };
+            Ok((current.as_ref() != Some(&entry)).then_some(entry))
+        })
+        .await
+    }
+}

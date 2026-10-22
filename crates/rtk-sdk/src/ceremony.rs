@@ -76,10 +76,44 @@ pub enum TypedDecision {
     Reinitialize(crate::ReinitializationDecision),
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
-    /// Local enrollment recovery handoff. Only the public recovery verifier is rendered.
-    RecoverySetup {
-        key: rtk_crypto::VerifyingKey,
-    },
+    /// Local enrollment recovery handoff. Only the public recovery verifier and, when the code
+    /// is released through an API, the key of the native client it is sealed to are rendered.
+    RecoverySetup(RecoverySetupDecision),
+    /// A human's first-device enrollment (§4.2, §20.1).
+    FirstDeviceEnrollment(Box<crate::identity_ticket::FirstDeviceDecision>),
+}
+
+/// What a recovery-setup proposal releases: the code of the recovery signer `key` and, when the
+/// code is released through an API, the native client `recipient` it is sealed to. A proposal
+/// naming no client keeps the shape proposed before clients were named, with the same encoding
+/// and so the same proposal ID; both shapes are read (`rtk_broker::wire::compat`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecoverySetupDecision {
+    /// The recovery signer's public key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// The native client the code is sealed to, when it is released through an API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<rtk_crypto::X25519Public>,
+}
+
+impl<'de> Deserialize<'de> for RecoverySetupDecision {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            key: rtk_crypto::VerifyingKey,
+            #[serde(default)]
+            recipient: compat::Newer<Option<rtk_crypto::X25519Public>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(RecoverySetupDecision {
+            key: fields.key,
+            recipient: fields.recipient.0,
+        })
+    }
 }
 
 impl TypedDecision {
@@ -88,7 +122,9 @@ impl TypedDecision {
             TypedDecision::OutgoingInvitation { .. } => CeremonyClass::AirlockAsk,
             TypedDecision::SpaceFork { .. } => CeremonyClass::HumanApproval,
             TypedDecision::Identity(decision) => decision.class(),
-            TypedDecision::RecoverySetup { .. } => CeremonyClass::FirstDeviceEnrollment,
+            TypedDecision::RecoverySetup(_) | TypedDecision::FirstDeviceEnrollment(_) => {
+                CeremonyClass::FirstDeviceEnrollment
+            }
             TypedDecision::MentionPull { .. } => CeremonyClass::ConsentLoosening,
             TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
             TypedDecision::EgressExpansion { .. } => CeremonyClass::DestinationGrowth,
@@ -218,6 +254,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A controller key as a ceremony shows it: its identifier.
+fn render_key(key: &rtk_proto::KeyMaterial) -> String {
+    key.id()
+        .map_or_else(|_| "unreadable".to_owned(), |id| hex(id.as_bytes()))
+}
+
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
@@ -251,8 +293,24 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
         }
         TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
-        TypedDecision::RecoverySetup { key } => {
-            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity. The code is a bearer secret; anyone holding it can recover the identity. It is never returned through the agent API.\n", proposal.principal, hex(&key.to_bytes())));
+        TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
+            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered. The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes())));
+            text.push_str(&match recipient {
+                Some(recipient) => format!("It is released once, only to the native client whose key is {}, sealed to that key, and never through an agent's API answer.\n", hex(&recipient.to_bytes())),
+                None => "It is released once, only to the native client on this device that confirms this, and never through an agent's API answer.\n".to_owned(),
+            });
+        }
+        TypedDecision::FirstDeviceEnrollment(decision) => {
+            text.push_str(&format!("Enroll device {} (key {}) as the first device of human principal {} with the invitation {}. Working controller {}; offline controller {}; recovery signer {}. These keys were generated on this device: the second controller key and the recovery signer are part of this enrollment. The recovery code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. Losing every device and the recovery code loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered. The recovery code is released once, only to the native client whose key is {}, sealed to that key.\n",
+                decision.device,
+                hex(&decision.device_key.to_bytes()),
+                proposal.principal,
+                hex(&decision.ticket.0),
+                decision.controllers.keys().first().map_or_else(String::new, render_key),
+                decision.controllers.keys().get(1).map_or_else(String::new, render_key),
+                hex(&decision.recovery_key.to_bytes()),
+                hex(&decision.recipient.to_bytes()),
+            ));
         }
         TypedDecision::MentionPull {
             space,
@@ -576,7 +634,7 @@ impl Endpoint {
                     device,
                     confirmed_at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await

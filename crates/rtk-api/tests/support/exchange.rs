@@ -146,6 +146,7 @@ pub fn exchange(
         Request::ControllerChange(args) => Box::pin(unary::<ops::ControllerChange>(client, args)),
         Request::ControllerVeto(args) => Box::pin(unary::<ops::ControllerVeto>(client, args)),
         Request::ControllerRevert(args) => Box::pin(unary::<ops::ControllerRevert>(client, args)),
+        Request::IdentityVeto(args) => Box::pin(unary::<ops::IdentityVeto>(client, args)),
         Request::LinkCreate(args) => Box::pin(unary::<ops::LinkCreate>(client, args)),
         Request::LinkGet(args) => Box::pin(unary::<ops::LinkGet>(client, args)),
         Request::LinkList(args) => Box::pin(unary::<ops::LinkList>(client, args)),

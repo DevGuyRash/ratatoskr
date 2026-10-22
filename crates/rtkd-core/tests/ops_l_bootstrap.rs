@@ -31,7 +31,7 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     );
     assert!(matches!(
         rtk_codec::from_slice::<rtk_sdk::TypedDecision>(&proposal.decision).unwrap(),
-        rtk_sdk::TypedDecision::RecoverySetup { .. }
+        rtk_sdk::TypedDecision::RecoverySetup(_)
     ));
     let again = daemon.up().await;
     assert_eq!(again.recovery_proposal, up.recovery_proposal);

@@ -48,6 +48,7 @@ use crate::wire::{decode, encode, state_key};
 /// need no supplement retain their original wire encoding; earlier entries remain readable.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
+    pub(crate) sequenced_at: Option<Timestamp>,
     pub(crate) legacy_encoding: bool,
     pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
@@ -68,9 +69,15 @@ impl Serialize for AuthorityData {
         use serde::ser::SerializeStruct;
         let legacy = self.legacy_encoding && self.burn_proof.is_none() && self.retention.is_none();
         let mut fields = match legacy {
-            true => serializer.serialize_struct("AuthorityDataV1", 3)?,
-            false => serializer
-                .serialize_struct("AuthorityDataV2", 4 + usize::from(self.retention.is_some()))?,
+            true => serializer.serialize_struct(
+                "AuthorityDataV1",
+                3 + usize::from(self.sequenced_at.is_some()),
+            )?,
+            false => serializer.serialize_struct(
+                "AuthorityDataV2",
+                4 + usize::from(self.retention.is_some())
+                    + usize::from(self.sequenced_at.is_some()),
+            )?,
         };
         fields.serialize_field("card", &self.card)?;
         fields.serialize_field("credential", &self.credential)?;
@@ -80,6 +87,9 @@ impl Serialize for AuthorityData {
         }
         if self.retention.is_some() {
             fields.serialize_field("retention", &self.retention)?;
+        }
+        if self.sequenced_at.is_some() {
+            fields.serialize_field("sequenced_at", &self.sequenced_at)?;
         }
         fields.end()
     }
@@ -104,8 +114,10 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut delivery = None;
                 let mut burn_proof = None;
                 let mut retention = None;
+                let mut sequenced_at = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
+                        "sequenced_at" => sequenced_at = map.next_value()?,
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
@@ -120,12 +132,20 @@ impl<'de> Deserialize<'de> for AuthorityData {
                         _ => {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
-                                &["card", "credential", "delivery", "burn_proof", "retention"],
+                                &[
+                                    "card",
+                                    "credential",
+                                    "delivery",
+                                    "burn_proof",
+                                    "retention",
+                                    "sequenced_at",
+                                ],
                             ));
                         }
                     }
                 }
                 Ok(AuthorityData {
+                    sequenced_at,
                     legacy_encoding: burn_proof.is_none(),
                     retention,
                     card: card.ok_or_else(|| serde::de::Error::missing_field("card"))?,
@@ -1443,4 +1463,101 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
             }
         }
     })
+}
+
+#[cfg(test)]
+mod compat {
+    //! Authority-journal data written before identity events existed replays byte for byte
+    //! (architecture §4.2, §19); the earlier shape is spelled out independently of the current
+    //! type.
+
+    use super::{AuthorityData, AuthorityRecord, authority_record};
+    use rtk_proto::{AuthorityEvent, ControllerStatement, ControllerStatementBody};
+    use rtk_types::{PrincipalId, Timestamp};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LegacyData {
+        card: Option<crate::authority::StoredCard>,
+        credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
+        delivery: Option<crate::delivery_outcome::DeliveryHistory>,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyRecord {
+        event: AuthorityEvent,
+        data: LegacyData,
+    }
+
+    fn event() -> AuthorityEvent {
+        AuthorityEvent::ControllerVeto(rtk_proto::SignedControllerStatement {
+            statement: ControllerStatement {
+                principal: PrincipalId::from_bytes([1; 16]),
+                body: ControllerStatementBody::Veto { change: [9; 32] },
+                signed_at: Timestamp::from_millis(1_790_000_000_000),
+            },
+            signatures: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn journal_data_written_before_identity_events_replays_byte_for_byte() {
+        // The earlier data with nothing set, as the code before identity events wrote it.
+        assert_eq!(
+            rtk_codec::to_vec(&LegacyData {
+                card: None,
+                credential: None,
+                delivery: None,
+            })
+            .unwrap(),
+            data_encoding::HEXLOWER
+                .decode(b"030463617264000864656c6976657279000a63726564656e7469616c00")
+                .unwrap()
+        );
+        let legacy = rtk_codec::to_vec(&LegacyRecord {
+            event: event(),
+            data: LegacyData {
+                card: None,
+                credential: None,
+                delivery: None,
+            },
+        })
+        .unwrap();
+        let (decoded, data) = authority_record(&legacy).unwrap();
+        assert_eq!(decoded, event());
+        assert_eq!(data.sequenced_at, None);
+        let record = AuthorityRecord {
+            event: decoded,
+            data,
+        };
+        assert_eq!(rtk_codec::to_vec(&record).unwrap(), legacy);
+        // An identity event's data carries the sequencer's time in the newer shape.
+        let at = Timestamp::from_millis(1_790_000_000_001);
+        let bytes = rtk_codec::to_vec(&AuthorityRecord {
+            event: event(),
+            data: AuthorityData {
+                sequenced_at: Some(at),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert_ne!(bytes, legacy);
+        assert_eq!(authority_record(&bytes).unwrap().1.sequenced_at, Some(at));
+        // The newer shape written with no time is not canonical.
+        #[derive(Serialize)]
+        struct Defaulted {
+            card: Option<crate::authority::StoredCard>,
+            credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
+            delivery: Option<crate::delivery_outcome::DeliveryHistory>,
+            sequenced_at: Option<Timestamp>,
+        }
+        let bytes = rtk_codec::to_vec(&Defaulted {
+            card: None,
+            credential: None,
+            delivery: None,
+            sequenced_at: None,
+        })
+        .unwrap();
+        assert!(rtk_codec::from_slice::<AuthorityData>(&bytes).is_err());
+    }
 }

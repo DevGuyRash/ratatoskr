@@ -90,13 +90,57 @@ pub(crate) mod kind {
     pub const REMINDER: &str = "reminder";
     pub const EQUIVOCATION: &str = "equivocation";
     pub const PROPOSAL: &str = "proposal";
-    /// Current controller set for the local principal, when it differs from the
-    /// credential's bootstrap set.
-    pub const CONTROLLER: &str = "controller";
-    /// Pending controller changes, keyed by their signed statement digest.
-    pub const CONTROLLER_PENDING: &str = "controller-pending";
-    /// Controller statements already applied at this endpoint.
-    pub const CONTROLLER_STATEMENT: &str = "controller-statement";
+    /// This principal's identity journal entries with their sequencer receipts, by
+    /// `principal ‖ position`.
+    pub const IDENTITY_JOURNAL: &str = "identity-journal";
+    /// Other principals' identity events received as broadcast notices or read from their
+    /// journals, by `principal ‖ position`.
+    pub const IDENTITY_NOTICE: &str = "identity-notice";
+    /// Statements whose local effect was applied, by digest, with the refusal if it failed.
+    pub const IDENTITY_EFFECT: &str = "identity-effect";
+    /// The spaces each of this principal's identity events reached from this device, by
+    /// `principal ‖ position ‖ space`.
+    pub const IDENTITY_DELIVERED: &str = "identity-delivered";
+    /// Changes this device made to its principal's device set, waiting to be journaled, in
+    /// order.
+    pub const DEVICE_SET_PENDING: &str = "device-set-pending";
+    /// How far this endpoint has read other principals' identity journals, as their org's
+    /// identity authority or as a member of their spaces, by principal.
+    pub const AUTHORITY_CURSOR: &str = "authority-cursor";
+    /// Live pinned org roots, by org.
+    pub const ORG_ROOT: &str = "org-root";
+    /// Installed external-key role bindings, by binding ID.
+    pub const BINDING: &str = "binding";
+    /// The installed external-key role bindings of other principals this endpoint is the org
+    /// identity authority of, by `principal ‖ binding ID`.
+    pub const PEER_BINDING: &str = "peer-binding";
+    /// Attestation evidence awaiting its `RoleBinding` statement, by statement digest.
+    pub const BINDING_EVIDENCE: &str = "binding-evidence";
+    /// Consent manifests replaced by controller statements, by replacement time.
+    pub const CONSENT_HISTORY: &str = "consent-history";
+    /// Suspect statements whose consent effect was reverted, by digest.
+    pub const SUSPECT_REVERTED: &str = "suspect-reverted";
+    /// Link invitations this device issued and has not completed, by invitation digest.
+    pub const LINK_INVITATION: &str = "link-invitation";
+    /// Link invitations this device answered with an offer, by invitation digest.
+    pub const LINK_ANSWERED: &str = "link-answered";
+    /// Completed link approvals, by the digest of the offer they answer.
+    pub const LINK_APPROVAL: &str = "link-approval";
+    /// Enrollment tickets this device issued, by ticket ID.
+    pub const ENROLLMENT_TICKET: &str = "enrollment-ticket";
+    /// Redeemed tickets: the digest of the claim that redeemed each and its approval.
+    pub const TICKET_REDEEMED: &str = "ticket-redeemed";
+    /// Enrollment tickets that re-issue a principal, by ticket ID: the principal and the
+    /// re-issuance its identity authority announced for it.
+    pub const REISSUE_TICKET: &str = "reissue-ticket";
+    /// Ticket presentations this device made and has not installed, by presentation digest.
+    pub const TICKET_PRESENTED: &str = "ticket-presented";
+    /// Certificates a recovery signer issued for this device, by principal, not yet installed.
+    pub const RECOVERY_REQUESTED: &str = "recovery-requested";
+    /// Recovery codes released to a native client, sealed to its key, by proposal.
+    pub const RECOVERY_HANDOFF: &str = "recovery-handoff";
+    /// Confirmed identity decisions whose sequencer steps have not completed, by proposal.
+    pub const IDENTITY_AUTHORIZED: &str = "identity-authorized";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
     /// Metadata for capabilities issued through the governance surface.
@@ -426,7 +470,8 @@ impl Tx<'_> {
         let relevant = matches!(
             kind,
             kind::PEER
-                | kind::CONTROLLER
+                | kind::IDENTITY_JOURNAL
+                | kind::IDENTITY_EFFECT
                 | "member-posture"
                 | "egress-sequenced"
                 | "egress-org-attestation"

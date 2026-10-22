@@ -257,3 +257,29 @@ pub fn check_welcome(bytes: &[u8]) -> Result<(), FramingError> {
         _ => Err(FramingError::WrongWireFormat),
     }
 }
+
+/// Public KeyPackage references of a Welcome (RFC 9420 §12.4.3.1, PRD §4.3). Checking
+/// consent against these recipients at admission prevents substitution of another package.
+pub fn welcome_references(bytes: &[u8]) -> Result<Vec<rtk_proto::KeyPackageRef>, FramingError> {
+    let mut reader = Reader { bytes };
+    if header(&mut reader)? != WireFormat::Welcome {
+        return Err(FramingError::WrongWireFormat);
+    }
+    reader.u16()?; // ciphersuite
+    let mut secrets = Reader {
+        bytes: reader.vector()?,
+    };
+    let mut references = Vec::new();
+    while !secrets.bytes.is_empty() {
+        let reference = secrets
+            .vector()?
+            .try_into()
+            .map_err(|_| FramingError::Malformed)?;
+        secrets.vector()?; // HPKE encapsulated key
+        secrets.vector()?; // encrypted group secrets
+        references.push(rtk_proto::KeyPackageRef(reference));
+    }
+    reader.vector()?; // encrypted GroupInfo
+    reader.finish()?;
+    Ok(references)
+}

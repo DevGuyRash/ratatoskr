@@ -114,6 +114,36 @@ impl Org {
     pub fn sign_enrollment(&self, certificate: DeviceCertificate) -> Signed<DeviceCertificate> {
         Signed::sign(certificate, &self.authority).unwrap()
     }
+    /// This org's identity authority's access to `principal`'s identity journal, issued at `at`.
+    pub fn authority_access(
+        &self,
+        principal: PrincipalId,
+        at: Timestamp,
+    ) -> rtk_broker::wire::AuthorityAccess {
+        rtk_broker::wire::AuthorityAccess {
+            access: Signed::sign(
+                rtk_broker::wire::IdentityAuthorityAccess {
+                    org: self.id,
+                    principal,
+                    issued_at: at,
+                },
+                &self.authority,
+            )
+            .unwrap(),
+            authority: self.anchor.authorities[0].clone(),
+        }
+    }
+    /// Sign a statement as this org's identity authority.
+    pub fn sign_as_authority<T: rtk_proto::Statement>(&self, statement: T) -> Signed<T> {
+        Signed::sign(statement, &self.authority).unwrap()
+    }
+    /// Sign a KT publication as this org's identity authority.
+    pub fn sign_kt(
+        &self,
+        publication: rtk_broker::wire::KtPublication,
+    ) -> Signed<rtk_broker::wire::KtPublication> {
+        Signed::sign(publication, &self.authority).unwrap()
+    }
     pub fn principal_status(
         &self,
         principal: PrincipalId,
@@ -2007,7 +2037,45 @@ pub fn altered_header(
     Signed::sign(statement, &id.key).unwrap()
 }
 
-/// A commit at `epoch` adding `adds` and removing `removes`.
+/// The join-consent `invitee`'s device signs for `space` before `inviter` adds it (§4.3).
+pub fn join_consent(
+    invitee: &Identity,
+    space: SpaceId,
+    inviter: PrincipalId,
+) -> Signed<rtk_proto::JoinConsent> {
+    Signed::sign(
+        rtk_proto::JoinConsent {
+            space,
+            key_package_ref: rtk_proto::KeyPackageRef([7; 32]),
+            inviter_principal: inviter,
+            expiry: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+        },
+        &invitee.key,
+    )
+    .unwrap()
+}
+
+/// A commit at `epoch` adding `adds`, each with the join-consent its device signed for the
+/// space, and removing `removes`.
+/// RFC 9420 Welcome public framing addressed to the supplied package references.
+pub fn welcome_for(references: &[rtk_proto::KeyPackageRef]) -> Vec<u8> {
+    let mut secrets = Vec::new();
+    for reference in references {
+        secrets.push(32);
+        secrets.extend_from_slice(&reference.0);
+        secrets.extend_from_slice(&[1, 0, 1, 0]);
+    }
+    let mut bytes = vec![0, 1, 0, 3, 0, 1];
+    if secrets.len() < 64 {
+        bytes.push(secrets.len() as u8);
+    } else {
+        bytes.extend_from_slice(&(0x4000u16 | secrets.len() as u16).to_be_bytes());
+    }
+    bytes.extend_from_slice(&secrets);
+    bytes.extend_from_slice(&[1, 0]);
+    bytes
+}
+
 pub fn commit(
     id: &Identity,
     space: SpaceId,
@@ -2024,6 +2092,10 @@ pub fn commit(
     };
     let header = header(id, space, &spec, b"commit");
     let mls = mls_private(space, epoch, 3, &header.aad().unwrap(), b"commit");
+    let consents: Vec<_> = adds
+        .iter()
+        .map(|invitee| join_consent(invitee, space, id.principal))
+        .collect();
     MembershipCommit {
         device_generation: 0,
         header,
@@ -2033,8 +2105,16 @@ pub fn commit(
         welcome: if adds.is_empty() {
             Vec::new()
         } else {
-            mls_welcome()
+            welcome_for(
+                &consents
+                    .iter()
+                    .map(|consent| consent.statement.key_package_ref)
+                    .collect::<Vec<_>>(),
+            )
         },
+        rotation: None,
+        permissions: Vec::new(),
+        consents,
     }
 }
 
@@ -2163,6 +2243,36 @@ pub async fn add_members(
     let reply = owner.call(&commit).await;
     let accepted = open_or_refusal::<SendAccepted>(&reply).unwrap();
     accepted.annotation.statement.seq.0
+}
+
+/// An existing admitted leaf explicitly upgrades; an unrelated or forged permission grants
+/// no access. This takes the same public path maintenance uses for legacy memberships.
+pub async fn upgrade_journal(
+    client: &mut Client,
+    identity: &Identity,
+    space: SpaceId,
+    sequencer: rtk_proto::BrokerId,
+) -> Signed<rtk_broker::identity_admission::AdmissionReceipt> {
+    let permission = Signed::sign(
+        rtk_broker::identity_admission::JournalPermission {
+            principal: identity.principal,
+            org: identity.credential.statement.org,
+            device: identity.device,
+            space,
+            sequencer,
+            expires: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+            consent: None,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let ack: rtk_broker::wire::IdentityMembershipAccepted = open_or_refusal(
+        &client
+            .call(&rtk_broker::wire::IdentityMembership { permission })
+            .await,
+    )
+    .unwrap();
+    ack.receipt
 }
 
 /// Send a text message at `epoch`; its acceptance.

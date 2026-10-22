@@ -131,6 +131,8 @@ impl Endpoint {
             let record = crate::space::load(ctx.tx, space)?;
             let authority_allowed = record.policy.holds(principal, &right);
             let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
+            let authority_allowed =
+                authority_allowed && crate::identity_journal::require_right(ctx, &right).is_ok();
             let marks = crate::facts::marks(ctx.tx)?;
             let (_, revocation_as_of) = marks
                 .revocation

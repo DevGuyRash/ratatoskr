@@ -985,6 +985,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciborium"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
+dependencies = [
+ "ciborium-io",
+ "ciborium-ll",
+ "serde",
+]
+
+[[package]]
+name = "ciborium-io"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
+
+[[package]]
+name = "ciborium-ll"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
+dependencies = [
+ "ciborium-io",
+ "half",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1441,6 +1468,12 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
+name = "crunchy"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto-bigint"
@@ -2645,6 +2678,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "half"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
+dependencies = [
+ "cfg-if",
+ "crunchy",
+ "zerocopy",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2873,7 +2917,7 @@ dependencies = [
  "log",
  "serde",
  "subtle",
- "tls_codec",
+ "tls_codec 0.5.0",
  "zeroize",
 ]
 
@@ -3677,7 +3721,7 @@ dependencies = [
  "libcrux-curve25519",
  "libcrux-p256",
  "rand 0.10.3",
- "tls_codec",
+ "tls_codec 0.5.0",
 ]
 
 [[package]]
@@ -3760,7 +3804,7 @@ dependencies = [
  "libcrux-sha3",
  "libcrux-traits",
  "rand 0.10.3",
- "tls_codec",
+ "tls_codec 0.5.0",
 ]
 
 [[package]]
@@ -4449,7 +4493,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "thiserror 2.0.21",
- "tls_codec",
+ "tls_codec 0.5.0",
  "zeroize",
 ]
 
@@ -4490,7 +4534,7 @@ dependencies = [
  "rand_core 0.6.4",
  "sha2 0.11.0",
  "thiserror 2.0.21",
- "tls_codec",
+ "tls_codec 0.5.0",
 ]
 
 [[package]]
@@ -4512,7 +4556,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac13edad8698eb1917cbc1dab99591fa1594d84320904fe3fc5121854f95831c"
 dependencies = [
  "serde",
- "tls_codec",
+ "tls_codec 0.5.0",
 ]
 
 [[package]]
@@ -4689,6 +4733,26 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "passkey-auth"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68b76d109aa51f99c94d2f361c10dc0c93980dd87aa1ad5212df83e7e1b80a29"
+dependencies = [
+ "base64 0.22.1",
+ "ciborium",
+ "const-oid 0.9.6",
+ "ed25519-dalek 2.2.0",
+ "p256 0.13.2",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "url",
+ "x509-cert",
 ]
 
 [[package]]
@@ -5789,7 +5853,9 @@ dependencies = [
  "proptest",
  "rand_core 0.6.4",
  "rtk-codec",
+ "rtk-crypto",
  "rtk-delivery",
+ "rtk-identity",
  "rtk-ipc",
  "rtk-labels",
  "rtk-policy",
@@ -5992,6 +6058,7 @@ dependencies = [
  "rtk-custodian",
  "rtk-env",
  "rtk-harness",
+ "rtk-identity",
  "rtk-ipc",
  "rtk-kt",
  "rtk-links",
@@ -6028,6 +6095,8 @@ version = "0.1.0"
 dependencies = [
  "argon2 0.5.3",
  "chacha20poly1305 0.10.1",
+ "ciborium",
+ "data-encoding",
  "ed25519-dalek 2.2.0",
  "hkdf 0.13.0",
  "hmac 0.13.0",
@@ -6035,10 +6104,12 @@ dependencies = [
  "hpke-rs-crypto",
  "hpke-rs-rust-crypto",
  "opaque-ke",
+ "passkey-auth",
  "pgp",
  "proptest",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "rcgen",
  "rsa",
  "rtk-codec",
  "rtk-env",
@@ -6049,6 +6120,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
  "x25519-dalek 2.0.1",
  "zeroize",
 ]
@@ -6357,6 +6429,7 @@ dependencies = [
  "rtk-proto",
  "rtk-types",
  "serde",
+ "serde_bytes",
  "thiserror 2.0.21",
  "unicode-security",
  "zeroize",
@@ -6887,6 +6960,7 @@ dependencies = [
  "proptest",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "rcgen",
  "rtk-api",
  "rtk-authority",
  "rtk-bridges",
@@ -6921,6 +6995,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "ssh-key 0.6.7",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8315,14 +8390,35 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive 0.4.2",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18cc98286004cea38f717e2b03d990fc774fbfd38a82720de40e5c94365067c8"
 dependencies = [
  "serde",
  "serde_bytes",
- "tls_codec_derive",
+ "tls_codec_derive 0.5.0",
  "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -9764,6 +9860,7 @@ dependencies = [
  "const-oid 0.9.6",
  "der 0.7.10",
  "spki 0.7.3",
+ "tls_codec 0.4.2",
 ]
 
 [[package]]

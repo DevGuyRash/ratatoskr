@@ -352,16 +352,18 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
             .device,
         device
     );
-    let enroll = proposal(
+    // A new device joins this principal only through an out-of-band link.
+    refuse(
         api.call::<ops::Enroll>(&EnrollRequest {
             new_device: true,
             principal: Some(principal),
             display_name: "new device".into(),
             org: None,
+            link: None,
         })
         .await,
+        Outcome::Malformed,
     );
-    assert_ne!(enroll, rotate);
     refuse(
         api.call::<ops::Recover>(&RecoverRequest {
             principal: PrincipalId::from_bytes([99; 16]),
@@ -389,14 +391,26 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
     assert_eq!(keys.items.len(), 1);
     assert_eq!(keys.next_cursor.as_deref(), Some("1"));
     let key = keys.items[0].key;
-    proposal(
-        api.call::<ops::KeyRevoke>(&KeyRequest { principal, key })
-            .await,
+    let proof = Rce::new(&rtk_identity::BindingRevocationProof::OpenPgp {
+        certificate: "certificate".into(),
+        revocation: "revocation".into(),
+    })
+    .unwrap();
+    // A native controller key holds no binding: it leaves the set by a controller change.
+    refuse(
+        api.call::<ops::KeyRevoke>(&KeyRequest {
+            principal,
+            key,
+            proof: proof.clone(),
+        })
+        .await,
+        Outcome::PolicyDenied,
     );
     refuse(
         api.call::<ops::KeyRevoke>(&KeyRequest {
             principal: PrincipalId::from_bytes([99; 16]),
             key,
+            proof,
         })
         .await,
         Outcome::PolicyDenied,
@@ -416,17 +430,26 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         },
         signatures: vec![],
     };
+    let evidence = Rce::new(&rtk_identity::BindingEvidence {
+        controller_signature: rtk_identity::AttestationSignature::Sshsig("controller".into()),
+        external_signature: rtk_identity::AttestationSignature::Sshsig("external".into()),
+        openpgp_certificate: None,
+        external_key_expiry: None,
+    })
+    .unwrap();
     proposal(
-        api.call::<ops::KeyBind>(&ControllerStatementRequest {
+        api.call::<ops::KeyBind>(&KeyBindRequest {
             statement: Rce::new(&statement).unwrap(),
+            evidence: evidence.clone(),
         })
         .await,
     );
     let mut foreign = statement;
     foreign.statement.principal = PrincipalId::from_bytes([99; 16]);
     refuse(
-        api.call::<ops::KeyBind>(&ControllerStatementRequest {
+        api.call::<ops::KeyBind>(&KeyBindRequest {
             statement: Rce::new(&foreign).unwrap(),
+            evidence,
         })
         .await,
         Outcome::PolicyDenied,
@@ -474,93 +497,6 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         .await,
         Outcome::TargetUnavailable,
     );
-    api.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn key_list_tracks_the_applied_controller_set_instead_of_the_enrollment_snapshot() {
-    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
-    let api = Api::start().await;
-    let principal = api.runtime.principal();
-    let before = complete(
-        api.call::<ops::KeyList>(&PrincipalPageRequest {
-            principal,
-            cursor: None,
-            limit: 10,
-        })
-        .await,
-    );
-    let removed = before.items[0].key;
-    let directory = api.directory.path().join("endpoint");
-    let machine = MachineId::detect().unwrap();
-    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
-    let signing_copy = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        directory.join("keys.rce"),
-        signing_copy.path().join("keys.rce"),
-    )
-    .unwrap();
-    std::fs::copy(
-        directory.join("keys.rce.params"),
-        signing_copy.path().join("keys.rce.params"),
-    )
-    .unwrap();
-    let keys = FileKeyStore::open(
-        &signing_copy.path().join("keys.rce"),
-        Unlock::MachineKey(&machine_key),
-        &machine,
-    )
-    .unwrap();
-    let working = keys
-        .signing_key("daemon-working-controller")
-        .unwrap()
-        .unwrap();
-    let recovery = keys
-        .signing_key("daemon-recovery-controller")
-        .unwrap()
-        .unwrap();
-    let new_key = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::SeededRng::from_u64(881),
-        rtk_crypto::KeyClass::Controller,
-    );
-    let new_material = rtk_proto::KeyMaterial::ExternalEd25519(new_key.verifying_key());
-    let new_id: ControllerKeyId = new_material.id().unwrap().into();
-    let now = api.runtime.endpoint().now();
-    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
-        rtk_proto::ControllerStatement {
-            principal,
-            signed_at: now,
-            body: rtk_proto::ControllerStatementBody::ControllerChange {
-                base_version: 1,
-                proposed_at: now,
-                change: rtk_proto::ControllerSetChange::ReplaceKey {
-                    old: removed.into(),
-                    new: new_material,
-                },
-            },
-        },
-        &[&working, &recovery],
-    )
-    .unwrap();
-    assert!(matches!(
-        api.runtime
-            .endpoint()
-            .apply_controller_statement(statement)
-            .await
-            .unwrap(),
-        rtk_sdk::ControllerWrite::Applied
-    ));
-    let after = complete(
-        api.call::<ops::KeyList>(&PrincipalPageRequest {
-            principal,
-            cursor: None,
-            limit: 10,
-        })
-        .await,
-    );
-    assert_eq!(after.items.len(), 2);
-    assert!(after.items.iter().any(|key| key.key == new_id));
-    assert!(!after.items.iter().any(|key| key.key == removed));
     api.close().await;
 }
 

@@ -41,7 +41,7 @@ pub(crate) fn take(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<ReadClai
     if let Some(grant) = &grant {
         grant
             .receipt
-            .verify(&ctx.inner.keys.verifying_key())
+            .verify(&ctx.inner.keys().verifying_key())
             .map_err(|_| crate::store::corrupt("read grant receipt"))?;
     }
     if grant.is_some() {
@@ -104,7 +104,7 @@ impl Endpoint {
             let intent: Option<Signed<Receipt>> = ctx.tx.get(INTENT, &key)?;
             if let Some(intent) = &intent {
                 intent
-                    .verify(&ctx.inner.keys.verifying_key())
+                    .verify(&ctx.inner.keys().verifying_key())
                     .map_err(|_| crate::store::corrupt("read intent"))?;
             }
             if grant.prior.principal() != ctx.principal()?

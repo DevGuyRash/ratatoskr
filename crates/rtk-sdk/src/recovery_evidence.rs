@@ -121,7 +121,7 @@ impl Endpoint {
     /// Signed state for the broker's monotonic register. Service assembly registers it with
     /// every accepted send and commit; it contains no secret material.
     pub async fn device_state(&self) -> Result<Signed<DeviceState>> {
-        self.run(|ctx| Ok(Signed::sign(local_state(ctx)?, ctx.inner.keys.signing())?))
+        self.run(|ctx| Ok(Signed::sign(local_state(ctx)?, ctx.inner.keys().signing())?))
             .await
     }
 

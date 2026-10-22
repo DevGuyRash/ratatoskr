@@ -256,7 +256,7 @@ impl Endpoint {
                     evidence,
                     at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?);
             queue(ctx, space, change)
         })
@@ -334,7 +334,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             crate::acceptance::check_evidence(ctx, &held, &a.statement.evidence, preview_at, true)?;
             lifecycle.accept(
                 a.clone(),
-                &ctx.inner.keys.signing().verifying_key(),
+                &ctx.inner.keys().signing().verifying_key(),
                 principal,
                 &BTreeSet::from([principal]),
                 preview_at,

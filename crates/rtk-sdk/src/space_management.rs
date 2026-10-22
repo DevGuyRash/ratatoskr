@@ -209,7 +209,7 @@ fn plan_named(
             creator_device: ctx.inner.device,
             digest: space::policy_digest(&planned.policy)?,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     Ok(planned)
 }
@@ -243,7 +243,7 @@ impl Endpoint {
             if invitation.statement.inviter != ctx.principal()? {
                 return Err(Outcome::PolicyDenied.into());
             }
-            invitation.verify(&ctx.inner.keys.verifying_key())?;
+            invitation.verify(&ctx.inner.keys().verifying_key())?;
             let proposal = crate::ceremony::proposal(
                 invitation.statement.invitee,
                 &crate::TypedDecision::OutgoingInvitation {
@@ -278,7 +278,7 @@ impl Endpoint {
             let destination_label =
                 space::earned_label(ctx, planned.space, &planned.policy, &[certificate], 0)?.label;
             let audience = BTreeSet::from([ctx.principal()?]);
-            let weaker = crate::derivation::requires_declassification(
+            let mut weaker = crate::derivation::requires_declassification(
                 ctx,
                 &sources,
                 &planned.policy,
@@ -292,8 +292,12 @@ impl Endpoint {
                 if !record.policy.holds(ctx.principal()?, "project") {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                if weaker && !record.policy.holds(ctx.principal()?, "declassify") {
-                    return Err(Outcome::PolicyDenied.into());
+                if destination_label > space::info(ctx, source.space)?.label {
+                    weaker = true;
+                    if !record.policy.holds(ctx.principal()?, "declassify") {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    crate::identity_journal::require_high_risk(ctx)?;
                 }
                 crate::dispatch::retention_gate(ctx, *source)?.map_err(SdkError::Outcome)?;
             }
@@ -505,7 +509,7 @@ impl Endpoint {
                     creator_device: ctx.inner.device,
                     digest: space::policy_digest(&next)?,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             let change = Change {
                 base,
@@ -528,7 +532,8 @@ impl Endpoint {
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
                 let header = crate::outbox::commit_header(ctx, &mut record)?;
-                let signer = ctx.inner.keys.mls();
+                let keys = ctx.inner.keys();
+                let signer = keys.mls();
                 let commit = with_mls(ctx, |p, v| {
                     Ok(Group::from_space(space).update_policy(p, signer, &header, &group, v)?)
                 })?;
@@ -944,9 +949,16 @@ impl Endpoint {
                 let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                     return Err(crate::store::corrupt("native commit entry"));
                 };
+                let mut rotation = None;
+                let mut consents = Vec::new();
+                let mut permissions = Vec::new();
                 let (adds, removes, welcome) = match *purpose {
                     space::CommitPurpose::Remove { device } => (vec![], vec![device], vec![]),
                     space::CommitPurpose::Update => (vec![], vec![], vec![]),
+                    space::CommitPurpose::Rotate(ref rotated) => {
+                        rotation = Some(rotated.clone());
+                        (vec![], vec![], vec![])
+                    }
                     space::CommitPurpose::Add {
                         ref consent,
                         ref welcome,
@@ -966,6 +978,15 @@ impl Endpoint {
                             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
                             .certificate
                             .clone();
+                        // The device's consent goes with it: the evidence of its admission the
+                        // space's sequencer gives the broker homing its principal (§4.6).
+                        if let Some(permission) = ctx.tx.get(
+                            "identity-join-permission",
+                            &crate::native_broker::permission_key(consent)?,
+                        )? {
+                            permissions.push(permission);
+                        }
+                        consents.push((**consent).clone());
                         (vec![certificate], vec![], welcome.clone())
                     }
                 };
@@ -976,6 +997,9 @@ impl Endpoint {
                     adds,
                     removes,
                     welcome,
+                    rotation,
+                    consents,
+                    permissions,
                 }))
             })
             .await?;
@@ -1250,6 +1274,9 @@ pub(crate) async fn self_remove_frame(
                     adds: vec![],
                     removes: vec![device],
                     welcome: vec![],
+                    rotation: None,
+                    consents: vec![],
+                    permissions: vec![],
                 },
             )
             .map_err(SdkError::from)

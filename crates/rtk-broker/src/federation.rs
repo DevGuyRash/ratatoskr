@@ -38,6 +38,14 @@
 //!   the broker holds for the orgs the peer does not speak for.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
+//! - **Identity journals.** A member reads the identity journal of a principal of its space at
+//!   the space's sequencer (§4.6). When a peer homes the principal, the sequencer asks that peer,
+//!   pinned for the principal's org, for the page over the link, with what admitted the
+//!   principal to the space: the home's historical device validation and the named
+//!   sequencer's signed completed admission. A captured consent or a receipt addressed to
+//!   another peer grants nothing. The proof keeps verifying after the device key leaves KT
+//!   and after home primary restoration. The sequencer checks the actual reader against its
+//!   current roster; the home signs the journal receipts and page progress.
 //!
 //! Every queue here is bounded: a link's lanes, the work a link runs at once (a request past it
 //! is answered `overloaded`), the pending-request table (requests time out), the located-space
@@ -306,6 +314,52 @@ pub enum PeerMessage {
         /// The response.
         #[serde(with = "serde_bytes")]
         response: Option<Vec<u8>>,
+    },
+    /// Legacy invitation evidence. Decoded for compatibility, uniformly refused: it is
+    /// neither completed-admission evidence nor bound to the asking sequencer.
+    JournalRead {
+        /// The query.
+        id: u64,
+        /// The principal.
+        principal: rtk_types::PrincipalId,
+        /// The last position the member holds.
+        after: u64,
+        /// The space the member reads it through.
+        space: SpaceId,
+        /// The member.
+        reader: rtk_types::PrincipalId,
+        /// What admitted the principal's devices to `space`, as the sender's roster holds it.
+        evidence: Vec<crate::wire::JoinEvidence>,
+    },
+    /// Historical device validation for an audience-bound permission, before admission.
+    ValidateAdmission {
+        id: u64,
+        certificate: Box<rtk_proto::Signed<rtk_proto::DeviceCertificate>>,
+        permission: Box<rtk_proto::Signed<crate::identity_admission::JournalPermission>>,
+    },
+    /// The home broker's historical validation or uniform refusal.
+    AdmissionValidated {
+        id: u64,
+        validation: Option<Box<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>>>,
+    },
+    /// A journal read authenticated by completed membership at the named sequencing point.
+    AdmittedJournalRead {
+        id: u64,
+        principal: rtk_types::PrincipalId,
+        after: u64,
+        space: SpaceId,
+        reader: rtk_types::PrincipalId,
+        admissions: Vec<rtk_proto::Signed<crate::identity_admission::AdmissionReceipt>>,
+    },
+    /// The answer to a journal read: the page with the receiver's receipts, or the outcome it
+    /// is refused with (nothing at all when the receiver does not home the principal).
+    Journal {
+        /// The query.
+        id: u64,
+        /// The page.
+        page: Option<Box<crate::wire::IdentityLog>>,
+        /// Why there is none: the outcome the read is refused with.
+        refused: Option<rtk_types::Outcome>,
     },
     /// A heartbeat.
     Ping,
@@ -604,6 +658,10 @@ impl Federation {
             .iter()
             .find(|(_, peer)| peer.handle_domains.contains(&domain))
             .map(|(id, _)| *id)
+    }
+
+    pub(crate) fn peer_key(&self, peer: BrokerId) -> Option<VerifyingKey> {
+        self.peers.get(&peer).map(|peer| peer.key)
     }
 
     /// Every pinned peer's signing key (for verifying their annotations).
@@ -969,6 +1027,84 @@ impl Federation {
             .get(&device)
             .and_then(|peers| peers.get(&peer))
             .copied()
+    }
+
+    /// The pinned peers' broker keys and the orgs each homes.
+    pub(crate) fn directory(&self) -> crate::wire::PeerDirectory {
+        crate::wire::PeerDirectory {
+            peers: self
+                .peers
+                .values()
+                .map(|peer| crate::wire::PeerKey {
+                    key: peer.key,
+                    orgs: peer.orgs.iter().copied().collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Ask `peer`, which homes `principal`, for a page of its identity journal after `after`,
+    /// for `reader`, a member of `space` this broker sequences, with what admitted the
+    /// principal's devices to the space (`evidence`): the page, the outcome `peer` refuses it
+    /// with, or `target-unavailable` when there is no answer or it does not home the principal.
+    pub(crate) async fn journal_read(
+        &self,
+        peer: BrokerId,
+        principal: rtk_types::PrincipalId,
+        after: u64,
+        space: SpaceId,
+        reader: rtk_types::PrincipalId,
+        admissions: Vec<rtk_proto::Signed<crate::identity_admission::AdmissionReceipt>>,
+    ) -> BrokerResult<crate::wire::IdentityLog> {
+        let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+        self.require_trust(peer).map_err(|_| unavailable())?;
+        match self
+            .ask(peer, |id| PeerMessage::AdmittedJournalRead {
+                id,
+                principal,
+                after,
+                space,
+                reader,
+                admissions,
+            })
+            .await
+        {
+            Some(PeerMessage::Journal {
+                page: Some(page), ..
+            }) => Ok(*page),
+            Some(PeerMessage::Journal {
+                refused: Some(outcome),
+                ..
+            }) => Err(BrokerError::refused(outcome)),
+            _ => Err(unavailable()),
+        }
+    }
+
+    pub(crate) async fn validate_admission(
+        &self,
+        org: OrgId,
+        certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+        permission: rtk_proto::Signed<crate::identity_admission::JournalPermission>,
+    ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
+        let peer = self.home_of(org).ok_or_else(BrokerError::not_found)?;
+        self.require_trust(peer)?;
+        match self
+            .ask(peer, |id| PeerMessage::ValidateAdmission {
+                id,
+                certificate: Box::new(certificate),
+                permission: Box::new(permission),
+            })
+            .await
+        {
+            Some(PeerMessage::AdmissionValidated {
+                validation: Some(validation),
+                ..
+            }) => {
+                validation.verify(&self.peers[&peer].key)?;
+                Ok(*validation)
+            }
+            _ => Err(BrokerError::not_found()),
+        }
     }
 
     /// Resolve a handle through the KT of the peer hosting its domain.
@@ -1851,7 +1987,9 @@ where
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
-        | PeerMessage::Found { id, .. } => federation.answer(peer, id, message),
+        | PeerMessage::Found { id, .. }
+        | PeerMessage::AdmissionValidated { id, .. }
+        | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
             // A query along a looping or over-long path is not answered or passed on.
             if path.last() != Some(&peer)
@@ -2087,6 +2225,60 @@ where
                 .send(ForeignEvent::Change(credential, event, route))
                 .await
                 .is_ok();
+        }
+        // Legacy consents are transferable invitations, never completed-admission proof.
+        PeerMessage::JournalRead { id, .. } => {
+            federation.notify(
+                peer,
+                PeerMessage::Journal {
+                    id,
+                    page: None,
+                    refused: Some(Outcome::NotFound),
+                },
+            );
+        }
+        PeerMessage::ValidateAdmission {
+            id,
+            certificate,
+            permission,
+        } => {
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                let validation =
+                    crate::identity_admission::validate(&shared, peer, *certificate, *permission)
+                        .await
+                        .ok()
+                        .map(Box::new);
+                federation.notify(peer, PeerMessage::AdmissionValidated { id, validation });
+                drop(permit);
+            });
+        }
+        PeerMessage::AdmittedJournalRead {
+            id,
+            principal,
+            after,
+            space,
+            reader,
+            admissions,
+        } => {
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
+                let (page, refused) = match crate::identity::homed_page(&shared, principal, after, space, peer, admissions).await {
+                    Ok(page) => (page.map(Box::new), None),
+                    Err(error) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
+                };
+                federation.notify(peer, PeerMessage::Journal { id, page, refused });
+                drop(permit);
+            });
         }
         PeerMessage::Lookup { id, identifier } => {
             if shared.journals.require_not_fail_closed().is_err() {

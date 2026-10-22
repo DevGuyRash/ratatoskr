@@ -292,7 +292,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
 }
 
 /// A restored device's request to be admitted again with a fresh leaf.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RejoinRequest {
     /// The space.
     pub space: SpaceId,
@@ -303,6 +303,37 @@ pub struct RejoinRequest {
     pub consent: Signed<JoinConsent>,
     /// The device certificate (reused: the key is neither revoked nor suspect).
     pub certificate: Signed<DeviceCertificate>,
+    /// Permission for this re-admission's designated sequencer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Signed<rtk_broker::identity_admission::JournalPermission>>,
+}
+
+impl<'de> Deserialize<'de> for RejoinRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            space: SpaceId,
+            #[serde(with = "serde_bytes")]
+            key_package: Vec<u8>,
+            consent: Signed<JoinConsent>,
+            certificate: Signed<DeviceCertificate>,
+            #[serde(default)]
+            permission:
+                compat::Newer<Option<Signed<rtk_broker::identity_admission::JournalPermission>>>,
+        }
+        let f: Fields = compat::fields(deserializer)?;
+        Ok(Self {
+            space: f.space,
+            key_package: f.key_package,
+            consent: f.consent,
+            certificate: f.certificate,
+            permission: f.permission.0,
+        })
+    }
 }
 
 impl Endpoint {
@@ -375,7 +406,8 @@ impl Endpoint {
             if record.state != SpaceState::Rejoining {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            let signer = ctx.inner.keys.mls();
+            let keys = ctx.inner.keys();
+            let signer = keys.mls();
             let cert = identity.certificate.statement.clone();
             let (key_package, reference) = with_mls(ctx, |p, v| {
                 let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
@@ -388,7 +420,7 @@ impl Endpoint {
                     inviter_principal: readmitter,
                     expiry: ctx.now.saturating_add(DurationMs::from_hours(1)),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             ctx.tx.put(
                 kind::JOIN,
@@ -400,7 +432,20 @@ impl Endpoint {
                     accepted_in_ceremony: false,
                 },
             )?;
+            let permission = Signed::sign(
+                rtk_broker::identity_admission::JournalPermission {
+                    principal: cert.principal,
+                    org: identity.credential.statement.org,
+                    device: cert.device,
+                    space,
+                    sequencer: rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker),
+                    expires: consent.statement.expiry,
+                    consent: Some(consent.clone()),
+                },
+                ctx.inner.keys().signing(),
+            )?;
             Ok(RejoinRequest {
+                permission: Some(permission),
                 space,
                 key_package,
                 consent,
@@ -434,6 +479,7 @@ impl Endpoint {
             .await?;
         self.admit(crate::space::JoinOffer {
             egress,
+            permission: request.permission,
             invitation,
             key_package: request.key_package,
             consent: request.consent,

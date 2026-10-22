@@ -118,6 +118,20 @@ impl Device {
         self.current_key
     }
 
+    /// The certificate as it stands after every authenticated continuity rotation (§4.5): the
+    /// admitted certificate until the device rotates its key; then the same certificate naming
+    /// the current key, admitted by the device itself, whose previous key signed the rotation.
+    pub fn current_certificate(&self) -> DeviceCertificate {
+        if self.current_key == self.certificate.device_key {
+            return self.certificate.clone();
+        }
+        DeviceCertificate {
+            device_key: self.current_key,
+            admitted_by: Admitter::Device(self.certificate.device),
+            ..self.certificate.clone()
+        }
+    }
+
     /// The endpoint's registered monotonic generation.
     pub fn generation(&self) -> Generation {
         self.generation
@@ -170,6 +184,45 @@ pub struct DeviceSet {
     org_enrollment_org: Option<OrgId>,
     org_enrollment_expiry: Option<Timestamp>,
     principal_kind: Option<PrincipalKind>,
+    /// The position of the principal's identity journal that holds each key rotation and
+    /// removal of the set, by entry position, once the set is read against that journal
+    /// ([`Self::sequenced_by`]). Such a change is then in force for what the journal holds after
+    /// it, and one the journal does not hold is in force at no point of it: journal order
+    /// decides, ties of time included, and the time its signer put in it is informational
+    /// (§4.11). `None` for a set read on its own, whose changes are in force from their signers'
+    /// times.
+    sequenced: Option<BTreeMap<u64, u64>>,
+}
+
+/// A point of a principal's history: when something was sequenced and its position in the
+/// principal's identity journal. Points are in journal order: by time, and within one instant by
+/// position (§4.11). A device set read against the journal decides by the position alone, a set
+/// read on its own by the time alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct JournalPoint {
+    /// When it was sequenced.
+    pub at: Timestamp,
+    /// Its position in the principal's identity journal.
+    pub position: u64,
+}
+
+impl JournalPoint {
+    /// The first point at `at`, before everything the journal sequenced then: where a binding
+    /// revocation known only by its time takes effect, so it holds for all of them.
+    pub fn first_at(at: Timestamp) -> Self {
+        Self { at, position: 0 }
+    }
+}
+
+impl From<Timestamp> for JournalPoint {
+    /// A time outside the journal, after everything the journal sequenced then: for a device set
+    /// read on its own, and for a statement checked by its time alone.
+    fn from(at: Timestamp) -> Self {
+        Self {
+            at,
+            position: u64::MAX,
+        }
+    }
 }
 
 impl DeviceSet {
@@ -201,6 +254,7 @@ impl DeviceSet {
             org_enrollment_org: None,
             org_enrollment_expiry: None,
             principal_kind: None,
+            sequenced: None,
         };
         if matches!(certificate.admitted_by, Admitter::OrgEnrollment(_)) {
             return Err(IdentityError::PolicyDenied);
@@ -244,6 +298,7 @@ impl DeviceSet {
             org_enrollment_org: Some(authority_key.org),
             org_enrollment_expiry: Some(authority_key.expiry),
             principal_kind: Some(principal_kind),
+            sequenced: None,
         };
         set.append_certificate(signed, certificate)?;
         Ok(set)
@@ -276,6 +331,70 @@ impl DeviceSet {
     /// The enrolled recovery-signer verification key, if one exists.
     pub fn recovery_key(&self) -> Option<VerifyingKey> {
         self.recovery_key
+    }
+
+    /// The signing keys of the devices that were members of the set at `at`: certified by then
+    /// and not yet removed, each with the key it held then. A decision about something signed at
+    /// `at` (a veto in an objection window) is made against these, so a later removal or key
+    /// rotation never takes back what a member signed while it was one.
+    pub fn active_device_keys_at(
+        &self,
+        at: JournalPoint,
+    ) -> impl Iterator<Item = VerifyingKey> + '_ {
+        self.devices.keys().filter_map(move |device| {
+            let removed = self.entries.iter().any(|entry| match &entry.kind {
+                DeviceSetEntryKind::Removal(removal) => {
+                    removal.statement.device == *device
+                        && self.in_force(entry, removal.statement.removed_at, at)
+                }
+                DeviceSetEntryKind::RecoveryRemoval(removal) => {
+                    removal.statement.device == *device
+                        && self.in_force(entry, removal.statement.removed_at, at)
+                }
+                _ => false,
+            });
+            if removed {
+                None
+            } else {
+                self.device_key_at(*device, at)
+            }
+        })
+    }
+
+    /// The recovery signer's key in force at `at`: the enrolled key, replaced by each rotation
+    /// once it is in force.
+    pub fn recovery_key_at(&self, at: JournalPoint) -> Option<VerifyingKey> {
+        let mut key = self.initial_recovery_key;
+        for entry in &self.entries {
+            if let DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } = &entry.kind
+                && self.in_force(entry, recovery.statement.rotated_at, at)
+            {
+                key = Some(recovery.statement.new_key);
+            }
+        }
+        key
+    }
+
+    /// This set read against its principal's identity journal: the key rotation or removal at
+    /// each entry position in `sequenced` is in force for what the journal holds after the
+    /// position it was journaled at, and every other one at no point of the journal (§4.11).
+    pub(crate) fn sequenced_by(&self, sequenced: BTreeMap<u64, u64>) -> Self {
+        Self {
+            sequenced: Some(sequenced),
+            ..self.clone()
+        }
+    }
+
+    /// Whether the change at `entry`, which its signer dated `signed_at`, is in force at `at`.
+    /// Read against the journal, a change is in force only for what the journal holds after it:
+    /// position decides, also between entries sequenced in the same instant.
+    fn in_force(&self, entry: &DeviceSetEntry, signed_at: Timestamp, at: JournalPoint) -> bool {
+        match &self.sequenced {
+            None => signed_at <= at.at,
+            Some(sequenced) => sequenced
+                .get(&entry.position)
+                .is_some_and(|journaled| *journaled < at.position),
+        }
     }
 
     /// Returns a device record when it is present in the authenticated chain.
@@ -593,16 +712,18 @@ impl DeviceSet {
         Ok(())
     }
 
-    pub(crate) fn device_key_at(&self, device: DeviceId, at: Timestamp) -> Option<VerifyingKey> {
+    /// The key `device` held at `at`: its certified key, replaced by each of its rotations once
+    /// the rotation is in force.
+    pub(crate) fn device_key_at(&self, device: DeviceId, at: JournalPoint) -> Option<VerifyingKey> {
         let device_record = self.devices.get(&device)?;
-        if at < device_record.certificate.issued_at {
+        if at.at < device_record.certificate.issued_at {
             return None;
         }
         let mut key = device_record.certificate.device_key;
         for entry in &self.entries {
             if let DeviceSetEntryKind::DeviceKeyRotation(rotation) = &entry.kind
                 && rotation.device == device
-                && rotation.rotated_at <= at
+                && self.in_force(entry, rotation.rotated_at, at)
             {
                 key = rotation.new_key;
             }

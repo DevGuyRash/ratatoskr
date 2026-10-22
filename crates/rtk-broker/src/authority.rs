@@ -24,7 +24,10 @@ use crate::wire::{
 
 /// This broker's lease on a non-space scope, acquiring it (and fencing the authority journal) on
 /// first use.
-async fn scope_lease<P, J>(shared: &Shared<P, J>, scope: Scope) -> BrokerResult<SequencerLease>
+pub(crate) async fn scope_lease<P, J>(
+    shared: &Shared<P, J>,
+    scope: Scope,
+) -> BrokerResult<SequencerLease>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,

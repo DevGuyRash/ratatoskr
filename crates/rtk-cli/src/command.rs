@@ -154,7 +154,7 @@ pub enum Command {
     Andon(JsonArgs),
     Burn(JsonArgs),
     Checkpoint(JsonArgs),
-    Enroll(JsonArgs),
+    Enroll(EnrollArgs),
     Device {
         #[command(subcommand)]
         command: DeviceCommand,
@@ -175,6 +175,28 @@ pub enum Command {
 
 #[derive(Args, Debug)]
 pub struct JsonArgs {
+    /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct EnrollArgs {
+    /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
+    /// the step of the out-of-band device link.
+    #[arg(long)]
+    pub new_device: bool,
+    /// Issue a single-use enrollment ticket for a new agent and print it to hand over out of
+    /// band (§4.2); `--args` may give its `lifetime` in milliseconds.
+    #[arg(long, conflicts_with_all = ["new_device", "ticket"])]
+    pub issue_ticket: bool,
+    /// With `--issue-ticket`: the ticket enrolls a human's first device.
+    #[arg(long, requires = "issue_ticket")]
+    pub human: bool,
+    /// Present a handed-over enrollment ticket (`@FILE` reads it) as this device's new
+    /// identity, and print the claim to carry back to the issuing device.
+    #[arg(long, conflicts_with = "new_device")]
+    pub ticket: Option<String>,
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -322,7 +344,7 @@ simple_group!(TemplateCommand { List => "list", Get => "get", Apply => "apply" }
 simple_group!(RoleCommand { List => "list", Get => "get", Create => "create", Edit => "edit", ReplaceAuthority => "replace-authority" });
 simple_group!(GrantCommand { Issue => "issue", Revoke => "revoke", List => "list" });
 simple_group!(ConsentCommand { List => "list", Narrow => "narrow", Loosen => "loosen", Replace => "replace", BridgeOptIn => "bridge-opt-in", Withdraw => "withdraw", Answer => "answer", DerivativeRelax => "derivative-relax" });
-simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert" });
+simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert", Object => "object" });
 simple_group!(StateCommand { Read => "read", Write => "write", History => "history", Watch => "watch" });
 simple_group!(WebhookCommand { Register => "register", Get => "get", List => "list", Remove => "remove", Challenge => "challenge", Verify => "verify", Rotate => "rotate", Redrive => "redrive" });
 simple_group!(BridgeCommand { Attach => "attach", Detach => "detach", List => "list", Link => "link", Confirm => "confirm" });
@@ -390,6 +412,38 @@ fn generated_request_id() -> RequestId {
     let mut bytes = [0_u8; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     RequestId::from_bytes(bytes)
+}
+
+/// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
+/// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
+fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
+    let bytes = json_arguments(args.args.as_deref())?;
+    if !args.new_device && !args.issue_ticket && args.ticket.is_none() {
+        return Ok(Invocation::new(OperationId::Enroll, bytes));
+    }
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
+    let object = value.as_object_mut().ok_or(SurfaceError::Malformed)?;
+    let mut pending = None;
+    if args.issue_ticket {
+        let (link, ticket) = crate::ticket::issue(args.human, object.remove("lifetime"));
+        object.insert("link".into(), link);
+        pending = Some(ticket);
+    } else if let Some(handoff) = &args.ticket {
+        let (link, ticket) =
+            crate::ticket::present(handoff).map_err(|_| SurfaceError::Malformed)?;
+        object.insert("link".into(), link);
+        pending = Some(ticket);
+    }
+    object.insert("new_device".into(), Value::Bool(args.new_device));
+    object
+        .entry("display_name")
+        .or_insert_with(|| Value::String(String::new()));
+    let mut invocation = Invocation::new(
+        OperationId::Enroll,
+        serde_json::to_vec(&value).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.ticket = pending;
+    Ok(invocation)
 }
 
 fn install_invocation(args: &InstallArgs) -> Result<Invocation, SurfaceError> {
@@ -1030,6 +1084,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             ControllerCommand::Change(a) => generic(OperationId::ControllerChange, &a),
             ControllerCommand::Veto(a) => generic(OperationId::ControllerVeto, &a),
             ControllerCommand::Revert(a) => generic(OperationId::ControllerRevert, &a),
+            ControllerCommand::Object(a) => generic(OperationId::IdentityVeto, &a),
         }
         .map(Some),
         Command::Link { command } => match command {
@@ -1142,7 +1197,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
-        Command::Enroll(args) => generic(OperationId::Enroll, &args).map(Some),
+        Command::Enroll(args) => enroll_invocation(&args).map(Some),
         Command::Device { command } => match command {
             DeviceCommand::List(a) => generic(OperationId::DeviceList, &a),
             DeviceCommand::Get(a) => generic(OperationId::DeviceGet, &a),
@@ -1231,6 +1286,7 @@ fn operation_hint(command: &Command) -> OperationId {
             ControllerCommand::Change(_) => OperationId::ControllerChange,
             ControllerCommand::Veto(_) => OperationId::ControllerVeto,
             ControllerCommand::Revert(_) => OperationId::ControllerRevert,
+            ControllerCommand::Object(_) => OperationId::IdentityVeto,
         },
         Command::Link { command } => match command {
             LinkCommand::Create(_) => OperationId::LinkCreate,
@@ -1845,6 +1901,41 @@ where
         }
     };
     let operation = invocation.operation;
+    let socket = cli
+        .socket
+        .clone()
+        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+    // §4.4: the workspace identity is checked before anything else runs. Only enrolling the
+    // workspace as a new device proceeds on a machine it is not bound to, and the workspace
+    // acts only through the daemon of the device it refers to.
+    let cwd = std::env::current_dir().ok();
+    if let Some(path) = cwd.as_deref().and_then(crate::workspace::find) {
+        let new_device = operation == OperationId::Enroll
+            && serde_json::from_slice::<Value>(&invocation.arguments)
+                .is_ok_and(|value| value["new_device"] == true);
+        let refused = if new_device {
+            None
+        } else {
+            match crate::workspace::load(&path) {
+                Err(outcome) => Some((outcome, crate::workspace::NEW_DEVICE_HINT)),
+                Ok(device) => {
+                    let explicit_socket =
+                        cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
+                    let daemon =
+                        daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket)
+                            .ok()
+                            .and_then(|state| crate::workspace::daemon_device(&state));
+                    (daemon != Some(device))
+                        .then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
+                }
+            }
+        };
+        if let Some((outcome, reason)) = refused {
+            let value = reported(operation, outcome, Some(reason));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    }
     if let Some(key) = invocation.generated_idempotency_key {
         eprintln!("idempotency-key={key}");
     }
@@ -1917,10 +2008,6 @@ where
             }
         };
     }
-    let socket = cli
-        .socket
-        .clone()
-        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
     let authorization = if cli.api_token_stdin {
         match auth_from_stdin() {
             Ok(value) => Some(value),
@@ -2122,6 +2209,24 @@ where
                     value = reported(operation, error.outcome(), Some("custodian ingestion"))
                 }
             }
+        }
+        if value["reply"]["status"] == "completed"
+            && let Some(pending) = invocation.ticket.take()
+            && let Err(outcome) = crate::ticket::finish(pending, &mut value)
+        {
+            value = reported(operation, outcome, Some("enrollment ticket"));
+        }
+        if operation == OperationId::Enroll
+            && value["reply"]["status"] == "completed"
+            && value["reply"]["result"]["credential"].is_string()
+            && let Some(cwd) = cwd.as_deref()
+            && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
+                value["reply"]["result"]["device"].clone(),
+            )
+            && let Err(outcome) = crate::workspace::bind(cwd, device)
+        {
+            // The device is enrolled; only the workspace's reference to it could not be kept.
+            value = reported(operation, outcome, Some("workspace identity"));
         }
         emit_line(render(&value, cli.json));
         let code = response_exit_code(&value);

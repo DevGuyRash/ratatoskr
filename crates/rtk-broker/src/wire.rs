@@ -29,8 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rtk_crypto::{BrokerFrankingKey, ContentCommitment, FrankingContext, SigningKey, broker_tag};
 use rtk_proto::{
     Audience, BrokerId, BurnNotice, BurnRequest, DeliveryAnnotation, DeviceCertificate, FrameBody,
-    Issuer, Receipt, ReceiptKind, ReceiptSubject, RevocationId, RevocationTarget, Signed,
-    SignedAnnotation, SignedHeader, caps, tagged_digest,
+    Issuer, JoinConsent, Receipt, ReceiptKind, ReceiptSubject, RevocationId, RevocationTarget,
+    Signed, SignedAnnotation, SignedHeader, caps, tagged_digest,
 };
 use rtk_types::{
     DeviceId, Generation, HeaderDigest, MessageRef, OrgId, Outcome, PrincipalId, Seq, SpaceId,
@@ -41,6 +41,54 @@ use serde::{Deserialize, Serialize};
 use crate::error::{BrokerError, BrokerResult};
 use crate::policy::SpacePolicy;
 
+/// Encodings that gained a field after records and frames without it were written
+/// (architecture §4.2, §19). The newer field is written only when it holds a value, so a record
+/// or frame without one keeps the shape written before the field existed (both shapes read back
+/// byte for byte, and earlier readers still read it); a signature over the earlier shape still
+/// verifies. RCE's strict struct decoder needs the exact field count, so these are read as a
+/// map of their fields, which keeps its canonical key order, unique keys and limits; a newer
+/// field written with its default value is not canonical and is refused.
+pub mod compat {
+    use serde::{Deserialize, Deserializer, de::Error as _};
+
+    /// `T`, the derived shape of a versioned encoding (its newer fields [`Newer`], defaulted),
+    /// read from its fields.
+    pub fn fields<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the fields of a versioned encoding")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(Fields(std::marker::PhantomData))
+    }
+
+    /// A newer field as read: absent (its default), or present with any other value.
+    #[derive(Default)]
+    pub struct Newer<T>(pub T);
+
+    impl<'de, T: Deserialize<'de> + Default + PartialEq> Deserialize<'de> for Newer<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = T::deserialize(deserializer)?;
+            if value == T::default() {
+                return Err(D::Error::custom("a newer field written with its default"));
+            }
+            Ok(Newer(value))
+        }
+    }
+
+    /// Whether a newer counter holds its default.
+    pub fn is_zero(value: &u64) -> bool {
+        *value == 0
+    }
+}
+
 /// The broker's operation names.
 pub mod ops {
     /// [`SpaceCreate`](super::SpaceCreate).
@@ -49,6 +97,8 @@ pub mod ops {
     pub const SPACE_CREATED: &str = "space.created";
     /// [`MembershipCommit`](super::MembershipCommit).
     pub const COMMIT: &str = "space.commit";
+    /// Upgrade an existing admitted leaf with audience-bound journal permission.
+    pub const IDENTITY_MEMBERSHIP: &str = "identity.membership";
     /// [`WelcomeDeliver`](super::WelcomeDeliver).
     pub const WELCOME: &str = "space.welcome";
     /// [`NoticeDeliver`](super::NoticeDeliver).
@@ -110,6 +160,26 @@ pub mod ops {
     pub const APPROVED_BUDGET_SETTLE: &str = "budget.settle-approved";
     pub const BUDGET_SETTLE: &str = "budget.settle";
     pub const BUDGET_SETTLED: &str = "budget.settled";
+    /// [`IdentitySubmit`](super::IdentitySubmit).
+    pub const IDENTITY_SUBMIT: &str = "authority.identity";
+    /// [`IdentityReceipt`](super::IdentityReceipt).
+    pub const IDENTITY_RECEIPT: &str = "authority.identity-receipt";
+    /// [`IdentityLogRead`](super::IdentityLogRead).
+    pub const IDENTITY_LOG: &str = "authority.identity-log";
+    /// [`IdentityLog`](super::IdentityLog).
+    pub const IDENTITY_LOG_RESULT: &str = "authority.identity-log-result";
+    /// [`PeerDirectoryRead`](super::PeerDirectoryRead).
+    pub const PEER_DIRECTORY: &str = "authority.peer-directory";
+    /// [`PeerDirectoryResult`](super::PeerDirectoryResult).
+    pub const PEER_DIRECTORY_RESULT: &str = "authority.peer-directory-result";
+    /// [`KtPublish`](super::KtPublish).
+    pub const KT_PUBLISH: &str = "authority.kt-publish";
+    /// [`KtPublished`](super::KtPublished).
+    pub const KT_PUBLISHED: &str = "authority.kt-published";
+    /// [`KtRead`](super::KtRead).
+    pub const KT_READ: &str = "authority.kt-read";
+    /// [`KtCurrent`](super::KtCurrent).
+    pub const KT_CURRENT: &str = "authority.kt-current";
 }
 
 /// The capability authority submissions travel under.
@@ -140,10 +210,9 @@ pub struct SpaceCreated {
 /// A sequenced MLS commit with its broker-visible roster delta (§6.11, §19): the broker orders
 /// commits (one per epoch), learns which devices joined and left, and routes the Welcome to the
 /// added devices. Admission itself is validated by every endpoint (§4.3), never by the broker.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MembershipCommit {
     /// The sending device's durable MLS state generation.
-    #[serde(default)]
     pub device_generation: u64,
     /// The sender-signed header (`op_class: membership`).
     pub header: SignedHeader,
@@ -157,6 +226,89 @@ pub struct MembershipCommit {
     /// The Welcome for the added devices (required exactly when devices are added).
     #[serde(with = "serde_bytes")]
     pub welcome: Vec<u8>,
+    /// The committer's rotation of its own key, when the commit installs the new key in its
+    /// leaf (§4.5). A commit without one keeps the shape written before rotations existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<Box<KeyRotation>>,
+    /// The join-consent each added device signed before any commit or Welcome (§4.3), in
+    /// `adds` order. At admission it must be live and name the actual inviter and one of the
+    /// Welcome's KeyPackages. Consent alone never confers journal access. A commit without
+    /// it keeps its earlier encoding and requires an explicit membership upgrade for access.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub consents: Vec<Signed<JoinConsent>>,
+    /// Audience-bound permission for each added device. Legacy commits grant no peer access.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<Signed<crate::identity_admission::JournalPermission>>,
+}
+
+impl<'de> Deserialize<'de> for MembershipCommit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            device_generation: u64,
+            header: SignedHeader,
+            #[serde(with = "serde_bytes")]
+            mls: Vec<u8>,
+            adds: Vec<Signed<DeviceCertificate>>,
+            removes: Vec<DeviceId>,
+            #[serde(with = "serde_bytes")]
+            welcome: Vec<u8>,
+            #[serde(default)]
+            rotation: compat::Newer<Option<Box<KeyRotation>>>,
+            #[serde(default)]
+            consents: compat::Newer<Vec<Signed<JoinConsent>>>,
+            #[serde(default)]
+            permissions: compat::Newer<Vec<Signed<crate::identity_admission::JournalPermission>>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(MembershipCommit {
+            device_generation: fields.device_generation,
+            header: fields.header,
+            mls: fields.mls,
+            adds: fields.adds,
+            removes: fields.removes,
+            welcome: fields.welcome,
+            rotation: fields.rotation.0,
+            consents: fields.consents.0,
+            permissions: fields.permissions.0,
+        })
+    }
+}
+
+/// A currently admitted device upgrades its own membership without changing the MLS leaf.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityMembership {
+    pub permission: Signed<crate::identity_admission::JournalPermission>,
+}
+
+/// The completed-membership proof retained by the sequencer after a verified upgrade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityMembershipAccepted {
+    pub receipt: Signed<crate::identity_admission::AdmissionReceipt>,
+}
+
+/// What admitted a device to a space, as the space's sequencer holds it: the device's
+/// certificate and the join-consent it signed for the space (§4.3). A sequencer gives it to the
+/// peer homing the device's principal with a member's read of that principal's identity journal
+/// (§4.6, §18.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinEvidence {
+    /// The device's certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The join-consent it signed for the space.
+    pub consent: Signed<JoinConsent>,
+}
+
+/// A device's rotation of its own key in a commit (§4.5): the rotation its previous key signed,
+/// and its certificate naming the new key, admitted by the device itself and signed by the new
+/// key. The space's roster takes the new key on once the commit is sequenced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRotation {
+    /// The rotation.
+    pub rotation: rtk_identity::DeviceKeyRotation,
+    /// The certificate naming the new key.
+    pub certificate: Signed<DeviceCertificate>,
 }
 
 /// An MLS Welcome delivered to an added device, with the commit's annotation and header.
@@ -586,6 +738,12 @@ macro_rules! frame_body {
 frame_body!(SpaceCreate, caps::SIGNATURE_BINDING, ops::SPACE_CREATE);
 frame_body!(SpaceCreated, caps::SIGNATURE_BINDING, ops::SPACE_CREATED);
 frame_body!(MembershipCommit, caps::SIGNATURE_BINDING, ops::COMMIT);
+frame_body!(IdentityMembership, AUTHORITY_CAP, ops::IDENTITY_MEMBERSHIP);
+frame_body!(
+    IdentityMembershipAccepted,
+    AUTHORITY_CAP,
+    "identity.membership-accepted"
+);
 frame_body!(WelcomeDeliver, caps::SIGNATURE_BINDING, ops::WELCOME);
 frame_body!(NoticeDeliver, caps::SIGNATURE_BINDING, ops::NOTICE);
 frame_body!(PolicyChange, caps::SIGNATURE_BINDING, ops::POLICY);
@@ -694,6 +852,20 @@ frame_body!(
     ops::APPROVAL_CONSUMPTION_STATUS
 );
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
+frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
+frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
+frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);
+frame_body!(IdentityLog, AUTHORITY_CAP, ops::IDENTITY_LOG_RESULT);
+frame_body!(PeerDirectoryRead, AUTHORITY_CAP, ops::PEER_DIRECTORY);
+frame_body!(
+    PeerDirectoryResult,
+    AUTHORITY_CAP,
+    ops::PEER_DIRECTORY_RESULT
+);
+frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
+frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
+frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
@@ -701,6 +873,370 @@ frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardUnlist, AUTHORITY_CAP, ops::CARD_UNLIST);
 frame_body!(CardAck, AUTHORITY_CAP, ops::CARD_ACK);
+
+/// A principal identity event submitted by one of the principal's own devices (§4.6, §12.9):
+/// a controller-set change or one-key high-risk statement
+/// ([`AuthorityEvent::ControllerSetChange`](rtk_proto::AuthorityEvent::ControllerSetChange)), a
+/// controller veto ([`ControllerVeto`](rtk_proto::AuthorityEvent::ControllerVeto)), or a device,
+/// recovery-signer or identity-authority veto or recovery announcement
+/// ([`IdentityRecord`](rtk_proto::AuthorityEvent::IdentityRecord)). It is committed
+/// journal-first under the principal's scope (§19); the broker evaluates no window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IdentitySubmit {
+    /// The event.
+    pub event: rtk_proto::AuthorityEvent,
+    /// The identity authority's access, when it journals one of its own records for a
+    /// principal of its org: a re-issuance, the re-establishment of a contested controller set,
+    /// the veto of a one-key set's change. A submission without one keeps the shape written
+    /// before authority access existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<AuthorityAccess>,
+}
+
+impl<'de> Deserialize<'de> for IdentitySubmit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            event: rtk_proto::AuthorityEvent,
+            #[serde(default)]
+            authority: compat::Newer<Option<AuthorityAccess>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(IdentitySubmit {
+            event: fields.event,
+            authority: fields.authority.0,
+        })
+    }
+}
+
+/// An identity authority's access to one principal's identity journal (§4.6, §12.9), signed by
+/// an identity-authority key the pinned root of the principal's org certifies, shortly before
+/// use. It is how the authority reads the journal of a principal that may have no device left,
+/// and journals its own records there; it opens nothing else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityAuthorityAccess {
+    /// The org.
+    pub org: OrgId,
+    /// The principal whose journal it opens.
+    pub principal: PrincipalId,
+    /// When the authority signed it.
+    pub issued_at: Timestamp,
+}
+
+impl rtk_proto::Statement for IdentityAuthorityAccess {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.identity-authority-access",
+            rtk_crypto::KeyClass::IdentityAuthority,
+        )
+    }
+}
+
+/// A signed [`IdentityAuthorityAccess`] with the certificate of the key that signed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityAccess {
+    /// The signed access.
+    pub access: Signed<IdentityAuthorityAccess>,
+    /// The signing key's certificate under the org root.
+    pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
+}
+
+/// Where and when the principal's sequencer journaled an identity event. The objection window
+/// of a statement starts at `sequenced_at`, never at a signer's timestamp (§4.11, §12.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySequenced {
+    /// The principal whose journal holds the event.
+    pub principal: PrincipalId,
+    /// The event's position in that journal.
+    pub position: u64,
+    /// The event's journal deduplication digest
+    /// ([`AuthorityEvent::dedup_key`](rtk_proto::AuthorityEvent::dedup_key)).
+    pub event: [u8; 32],
+    /// The sequencer's time for the position.
+    pub sequenced_at: Timestamp,
+}
+
+impl rtk_proto::Statement for IdentitySequenced {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.identity-sequenced",
+            rtk_crypto::KeyClass::Broker,
+        )
+    }
+}
+
+/// The broker-signed receipt of a journaled identity event; a retry of the same event returns
+/// the receipt of its first commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityReceipt {
+    /// The signed receipt.
+    pub receipt: Signed<IdentitySequenced>,
+}
+
+/// Read a principal's identity journal after a position: the caller's own principal's; with
+/// its identity authority's access, a principal of the authority's org; or, through a space the
+/// caller and the principal are both members of, a principal of that space, whose identity
+/// events are broadcast to every space it belongs to (§4.6, §12.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IdentityLogRead {
+    /// The principal; only its own devices, its org's identity authority and the members of its
+    /// spaces may read it.
+    pub principal: PrincipalId,
+    /// The last position the reader holds.
+    pub after: u64,
+    /// The identity authority's access, when another principal's journal is read. A read
+    /// without one keeps the shape written before authority access existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<AuthorityAccess>,
+    /// The space the caller shares with the principal, when a member reads another principal's
+    /// journal. A read without one keeps the shape written before member reads existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
+    /// The principal's org, with a member's read: where the space's sequencer does not home the
+    /// principal, it asks the peer that homes this org for the journal (§18.1). A read without
+    /// one keeps the shape written before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<OrgId>,
+}
+
+impl<'de> Deserialize<'de> for IdentityLogRead {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            principal: PrincipalId,
+            after: u64,
+            #[serde(default)]
+            authority: compat::Newer<Option<AuthorityAccess>>,
+            #[serde(default)]
+            space: compat::Newer<Option<SpaceId>>,
+            #[serde(default)]
+            org: compat::Newer<Option<OrgId>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(IdentityLogRead {
+            principal: fields.principal,
+            after: fields.after,
+            authority: fields.authority.0,
+            space: fields.space.0,
+            org: fields.org.0,
+        })
+    }
+}
+
+/// One journaled identity event with its receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityLogEntry {
+    /// The broker-signed receipt.
+    pub receipt: Signed<IdentitySequenced>,
+    /// The event.
+    pub event: rtk_proto::AuthorityEvent,
+}
+
+/// A page of the principal's identity journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IdentityLog {
+    /// The identity events in the page, in journal order.
+    pub entries: Vec<IdentityLogEntry>,
+    /// The last journal position the page covered; read on from here.
+    pub through: u64,
+    /// What the page covers, signed by the broker whose journal it is. A page written before
+    /// pages were signed has none (`compat`); a reader moves on through no such page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Signed<IdentityLogProgress>>,
+}
+
+impl<'de> Deserialize<'de> for IdentityLog {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            entries: Vec<IdentityLogEntry>,
+            through: u64,
+            #[serde(default)]
+            progress: compat::Newer<Option<Signed<IdentityLogProgress>>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(IdentityLog {
+            entries: fields.entries,
+            through: fields.through,
+            progress: fields.progress.0,
+        })
+    }
+}
+
+/// What one page of a principal's identity journal covers, signed by the broker whose journal
+/// it is (§4.6): the principal, the position the page reads after, the last position it covers
+/// and the receipts it holds. A reader moves its position on only through a page whose progress
+/// verifies with the key it expects for that principal's journal, so no broker that forwards a
+/// page can move a reader on, hold back an entry the page covers, or answer for a journal it
+/// does not hold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityLogProgress {
+    /// The principal whose journal it is.
+    pub principal: PrincipalId,
+    /// The position the page reads after.
+    pub after: u64,
+    /// The last position the page covers.
+    pub through: u64,
+    /// The digest of the page's receipts, in order ([`IdentityLogProgress::receipts`]).
+    pub receipts: [u8; 32],
+}
+
+impl rtk_proto::Statement for IdentityLogProgress {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.identity-log-progress",
+            rtk_crypto::KeyClass::Broker,
+        )
+    }
+}
+
+impl IdentityLogProgress {
+    /// The digest that binds a page's progress to its receipts, in order.
+    pub fn receipts(entries: &[IdentityLogEntry]) -> Result<[u8; 32], rtk_proto::ProtoError> {
+        let receipts: Vec<&IdentitySequenced> = entries
+            .iter()
+            .map(|entry| &entry.receipt.statement)
+            .collect();
+        rtk_proto::tagged_digest("ratatoskr.broker.identity-log-receipts", &receipts)
+    }
+}
+
+/// Read the brokers this broker federates with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDirectoryRead {}
+
+/// A broker this broker federates with: its broker key and the orgs whose principals it homes,
+/// as this broker pins them (§18.1). The principals of those orgs have their identity journals
+/// sequenced there, and their receipts signed with this key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerKey {
+    /// The peer's broker key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// The orgs it homes.
+    pub orgs: Vec<OrgId>,
+}
+
+/// The brokers a broker federates with, signed by it. Its endpoints, which pin its key, verify
+/// with these the identity-journal receipts of the principals its peers home (§4.6, §18.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDirectory {
+    /// The pinned peers.
+    pub peers: Vec<PeerKey>,
+}
+
+impl rtk_proto::Statement for PeerDirectory {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.peer-directory",
+            rtk_crypto::KeyClass::Broker,
+        )
+    }
+}
+
+/// The broker's signed peer directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDirectoryResult {
+    /// The directory, signed with the broker key.
+    pub directory: Signed<PeerDirectory>,
+}
+
+/// A principal's KT entry, published by its org's identity authority (§4.1, §7.6). It replaces
+/// exactly the entry whose digest it names, so an older publication can never roll a device or
+/// controller set back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KtPublication {
+    /// The principal's org.
+    pub org: OrgId,
+    /// The new entry.
+    pub entry: rtk_kt::KtEntry,
+    /// The digest ([`kt_entry_digest`]) of the entry it replaces; `None` for the first one.
+    pub previous: Option<[u8; 32]>,
+    /// The position of the principal's identity journal the entry reflects. It must be the
+    /// journal's head: an entry built before the latest device-set change, binding or controller
+    /// change was journaled would roll it back, so it is refused. A publication that reflects an
+    /// empty journal (`0`) keeps the shape signed before journal positions existed, which names
+    /// none and so reflects the empty journal only.
+    #[serde(skip_serializing_if = "compat::is_zero")]
+    pub journal: u64,
+    /// When the identity authority issued it.
+    pub issued_at: Timestamp,
+}
+
+impl<'de> Deserialize<'de> for KtPublication {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            org: OrgId,
+            entry: rtk_kt::KtEntry,
+            previous: Option<[u8; 32]>,
+            #[serde(default)]
+            journal: compat::Newer<u64>,
+            issued_at: Timestamp,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(KtPublication {
+            org: fields.org,
+            entry: fields.entry,
+            previous: fields.previous,
+            journal: fields.journal.0,
+            issued_at: fields.issued_at,
+        })
+    }
+}
+
+impl rtk_proto::Statement for KtPublication {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.kt-publication",
+            rtk_crypto::KeyClass::IdentityAuthority,
+        )
+    }
+}
+
+/// The digest a [`KtPublication`] names its predecessor by.
+pub fn kt_entry_digest(entry: &rtk_kt::KtEntry) -> BrokerResult<[u8; 32]> {
+    Ok(tagged_digest("ratatoskr.broker.kt-entry", entry)?)
+}
+
+/// Submit an identity-authority-signed KT publication through any authenticated session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtPublish {
+    /// The signed publication.
+    pub publication: Signed<KtPublication>,
+}
+
+/// The KT head after a publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtPublished {
+    /// The log size.
+    pub size: u64,
+    /// The log root.
+    pub root: [u8; 32],
+    /// The digest of the published entry, which the next publication names.
+    pub entry: [u8; 32],
+}
+
+/// Read a principal's current KT entry by its exact ID, as a public KT lookup would (§7.6): the
+/// identity authority names it as the predecessor of its next publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtRead {
+    /// The principal.
+    pub principal: PrincipalId,
+}
+
+/// A principal's current KT entry, if the log holds one, and the log's size: the position the
+/// next publication takes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtCurrent {
+    /// The entry.
+    pub entry: Option<rtk_kt::KtEntry>,
+    /// The log's size.
+    pub size: u64,
+}
 
 /// A pinned org: its root and the identity-authority key certificates principals' credentials
 /// are verified with. Configured as RCE files.
@@ -985,9 +1521,20 @@ impl Signer<'_> {
     }
 }
 
+/// The journal entitlement of a newly admitted leaf (§4.6, §18.2). Keeping its receipt
+/// with the roster preserves the original admission across rotation and roster recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JournalAdmission {
+    /// Ordinary membership is known, but journal access still needs home authentication.
+    Pending,
+    /// Home-authenticated, completed admission at the named sequencer.
+    Admitted(Box<Signed<crate::identity_admission::AdmissionReceipt>>),
+}
+
 /// A member device's place in a space: its principal, its key, and the position it joined at
 /// (`0` for the space's creator, the adding commit's position for every other device).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RosterEntry {
     /// The principal.
     pub principal: PrincipalId,
@@ -995,12 +1542,62 @@ pub struct RosterEntry {
     pub certificate: Signed<DeviceCertificate>,
     /// The commit (or creation) position it joined at.
     pub joined_at: Seq,
+    /// The key the device rotated away from in its latest rotation here (§4.5). A session the
+    /// device still authenticates with that key (KT lists it until the rotation is published)
+    /// reads the space, and does nothing else in it, so it learns that its rotation landed. An
+    /// entry without one keeps the shape stored before rotations existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotated_from: Option<rtk_crypto::VerifyingKey>,
+    /// The join-consent the device signed for the space, when the commit that added it carried
+    /// one ([`MembershipCommit::consents`]). An entry without one keeps the shape stored before
+    /// consents were kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent: Option<Signed<JoinConsent>>,
+    /// `None` preserves earlier local membership authorization. New additions always
+    /// have a status, so omitting wire metadata never grants journal authority by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_admission: Option<JournalAdmission>,
+}
+
+impl<'de> Deserialize<'de> for RosterEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            principal: PrincipalId,
+            certificate: Signed<DeviceCertificate>,
+            joined_at: Seq,
+            #[serde(default)]
+            rotated_from: compat::Newer<Option<rtk_crypto::VerifyingKey>>,
+            #[serde(default)]
+            consent: compat::Newer<Option<Signed<JoinConsent>>>,
+            #[serde(default)]
+            journal_admission: compat::Newer<Option<JournalAdmission>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(RosterEntry {
+            principal: fields.principal,
+            certificate: fields.certificate,
+            joined_at: fields.joined_at,
+            rotated_from: fields.rotated_from.0,
+            consent: fields.consent.0,
+            journal_admission: fields.journal_admission.0,
+        })
+    }
 }
 
 impl RosterEntry {
     /// The device's key.
     pub fn key(&self) -> rtk_crypto::VerifyingKey {
         self.certificate.statement.device_key
+    }
+
+    /// What admitted the device, when its adding commit carried its join-consent.
+    pub fn evidence(&self) -> Option<JoinEvidence> {
+        Some(JoinEvidence {
+            certificate: self.certificate.clone(),
+            consent: self.consent.clone()?,
+        })
     }
 }
 

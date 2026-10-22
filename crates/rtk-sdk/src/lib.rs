@@ -98,6 +98,8 @@ mod consent;
 mod coordination;
 mod delegate;
 mod derivation;
+mod device_rotation;
+pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
 pub use diagnostics::MessageTrace;
 mod dispatch;
@@ -120,6 +122,13 @@ pub use gateway_inventory::GatewayInventory;
 mod gateway_read;
 mod handling;
 mod handoff;
+mod identity_bindings;
+mod identity_confirm;
+mod identity_journal;
+mod identity_kt;
+mod identity_link;
+mod identity_recovery;
+mod identity_ticket;
 mod introduction;
 mod join;
 mod join_flow;
@@ -146,6 +155,8 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
+pub use identity_ticket::{FirstDeviceDecision, TicketPresented};
+pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
 mod reinitialize;
 mod rejoin;
 mod reporting;
@@ -161,6 +172,7 @@ pub mod secret_gate;
 mod space;
 pub mod space_management;
 mod store;
+mod trust;
 mod verification;
 mod wss;
 
@@ -180,7 +192,8 @@ pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
-    GrowthDecision, HumanApprovalDecision, IntroductionDecision, RenderedProposal, TypedDecision,
+    GrowthDecision, HumanApprovalDecision, IntroductionDecision, RecoverySetupDecision,
+    RenderedProposal, TypedDecision,
 };
 pub use client::{
     BrokerClient, ClientStatus, Connector, MAX_APPLY_ATTEMPTS, SESSION_BATCH_OP, SessionBatch,
@@ -201,8 +214,8 @@ pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
 pub use evidence::EvidenceHead;
 pub use facts::{
-    AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
-    RecoveryBinding, RecoveryChange,
+    AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KeyRotationRecord, KtProof, KtTrust,
+    PrincipalFacts, RecoveryBinding, RecoveryChange,
 };
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
@@ -210,6 +223,9 @@ pub use governance::{ControllerWrite, RoleMutation, RoleRecord};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
+pub use identity_confirm::IdentityOutcome;
+pub use identity_journal::{IdentityNotice, proposal_id};
+pub use identity_link::{DeviceSetNotice, LinkProposal};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
@@ -231,7 +247,7 @@ pub use recovery_evidence::{
 pub use reinitialize::{
     RecoveryAgreement, RecoveryMembership, ReinitializationDecision, ReinitializationPlan,
 };
-pub use rejoin::{RejoinState, StartupState};
+pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
     EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
 };
@@ -239,8 +255,10 @@ pub use reputation::{
     REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
     SignalKind,
 };
+pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpaceState, Welcome,
 };
+pub use trust::OrgRootStatement;
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

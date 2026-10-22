@@ -55,8 +55,7 @@ pub(crate) fn current(
     if let Some(value) = &value {
         let facts = crate::facts::load(tx, value.statement.principal)?
             .ok_or_else(|| crate::store::corrupt("member posture signer"))?;
-        let root = trust
-            .root(facts.credential.statement.org)
+        let root = crate::trust::root_in(tx, trust, facts.credential.statement.org)
             .map_err(|_| crate::store::corrupt("member posture root"))?;
         value
             .verify(&root.key())
@@ -132,7 +131,7 @@ impl Endpoint {
             let value = &signed.statement;
             let facts = crate::facts::load(ctx.tx, value.principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            signed.verify(&ctx.inner.trust.root(facts.credential.statement.org)?.key())?;
+            signed.verify(&crate::trust::root(ctx, facts.credential.statement.org)?.key())?;
             crate::facts::device_key(
                 ctx.tx,
                 ctx.now,

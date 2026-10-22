@@ -103,7 +103,8 @@ type VerifiedEgressCache =
 pub(crate) struct Inner {
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
-    pub keys: DeviceKeys,
+    /// The device keys in use: replaced once a device-key rotation completes (§4.5).
+    keys: std::sync::RwLock<Arc<DeviceKeys>>,
     pub device: DeviceId,
     pub clock: Arc<dyn Clock>,
     rng: Mutex<Box<dyn Rng + Send>>,
@@ -124,6 +125,32 @@ pub(crate) struct Inner {
     pub evidence_locks: crate::evidence::ReplayLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
+    pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
+}
+
+impl Inner {
+    /// The adopted WebAuthn verifier, when the deployment supplied one: passkey assertions are
+    /// verified with it, and without it a passkey's statements and bindings are refused (§4.11).
+    pub(crate) fn webauthn(&self) -> Option<&dyn rtk_identity::WebAuthnVerifier> {
+        self.webauthn.get().map(|verifier| {
+            let verifier: &dyn rtk_identity::WebAuthnVerifier = verifier.as_ref();
+            verifier
+        })
+    }
+
+    /// The device keys in use now.
+    pub(crate) fn keys(&self) -> Arc<DeviceKeys> {
+        self.keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Take the keys of a completed device-key rotation into use (§4.5).
+    pub(crate) fn replace_keys(&self, keys: DeviceKeys) {
+        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(keys);
+    }
 }
 
 /// One endpoint. Cheap to clone; every clone shares the same database and keys.
@@ -438,7 +465,7 @@ impl Endpoint {
             inner: Arc::new(Inner {
                 db,
                 keystore: config.keystore,
-                keys,
+                keys: std::sync::RwLock::new(Arc::new(keys)),
                 device,
                 clock: config.clock,
                 rng: Mutex::new(config.rng),
@@ -455,8 +482,22 @@ impl Endpoint {
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                webauthn: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Supply the adopted WebAuthn verifier that checks passkey assertions (§4.11). Without
+    /// one, every decision that needs a passkey assertion verified is refused
+    /// `capability-absent`. A verifier is supplied once; a second is refused.
+    pub fn set_webauthn_verifier(
+        &self,
+        verifier: Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>,
+    ) -> Result<()> {
+        self.inner
+            .webauthn
+            .set(verifier)
+            .map_err(|_| SdkError::Outcome(Outcome::CasConflict))
     }
 
     /// Run `apply` in one endpoint transaction on the compute pool. Closure errors roll back;
@@ -505,7 +546,7 @@ impl Endpoint {
 
     /// This device's public key.
     pub fn device_key(&self) -> VerifyingKey {
-        self.inner.keys.verifying_key()
+        self.inner.keys().verifying_key()
     }
 
     /// The decision time now.
@@ -536,8 +577,8 @@ impl Endpoint {
             .unwrap_or_else(PoisonError::into_inner) = state;
     }
 
-    pub(crate) fn signing_key(&self) -> &SigningKey {
-        self.inner.keys.signing()
+    pub(crate) fn keys(&self) -> Arc<DeviceKeys> {
+        self.inner.keys()
     }
 
     /// The proof of possession an enrollment ticket asks for (§4.2): this device's locally
@@ -551,7 +592,7 @@ impl Endpoint {
             ticket,
             token,
             self.inner.device,
-            self.inner.keys.signing(),
+            self.inner.keys().signing(),
         )?)
     }
 
@@ -575,7 +616,7 @@ impl Endpoint {
             } else if ctx.principal()? != certificate.principal {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            Ok(Signed::sign(certificate, ctx.inner.keys.signing())?)
+            Ok(Signed::sign(certificate, ctx.inner.keys().signing())?)
         })
         .await
     }
@@ -594,11 +635,11 @@ impl Endpoint {
             if certificate.device != device || certificate.device_key != key {
                 return Err(SdkError::Outcome(Outcome::SignatureInvalid));
             }
-            let root = ctx.inner.trust.root(identity.credential.statement.org)?;
-            let credential = rtk_identity::verify_principal_credential(
+            let credential = crate::trust::verify_credential(
+                ctx.tx,
+                &ctx.inner.trust,
                 &identity.credential,
                 &identity.authority,
-                root,
                 ctx.now,
             )?;
             if credential.principal_id != certificate.principal {
@@ -616,6 +657,7 @@ impl Endpoint {
                 recovery_changes: Vec::new(),
                 kt: Vec::new(),
                 removals: Vec::new(),
+                rotations: Vec::new(),
             };
             match facts::load(ctx.tx, credential.principal_id)? {
                 Some(_) => {}

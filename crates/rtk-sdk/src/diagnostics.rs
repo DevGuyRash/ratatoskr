@@ -58,10 +58,10 @@ impl Endpoint {
                     if principal != me {
                         return Err(Outcome::NotFound.into());
                     }
-                    let set: rtk_proto::ControllerSet = ctx
-                        .tx
-                        .get(kind::CONTROLLER, b"current")?
-                        .or(ctx.identity()?.credential.statement.controller_set)
+                    let state = crate::identity_journal::settle(ctx)?;
+                    let set = state
+                        .controller_set
+                        .clone()
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let posture = crate::posture::current(
                         ctx.tx,
@@ -92,32 +92,31 @@ impl Endpoint {
                         .collect::<Vec<_>>();
                     let mut report = ControllerReport::new(principal, &set, &keys)
                         .map_err(|error| SdkError::Outcome(error.0))?;
-                    report.pending = ctx
-                        .tx
-                        .scan::<rtk_identity::PendingChange>(kind::CONTROLLER_PENDING, &[])?
-                        .into_iter()
-                        .map(|(_, change)| change)
+                    report.pending = state
+                        .pending()
+                        .filter_map(|record| match &record.state {
+                            rtk_identity::StatementState::Pending(change) => Some(change.clone()),
+                            _ => None,
+                        })
                         .collect();
-                    for (_, statement) in ctx.tx.scan::<rtk_proto::SignedControllerStatement>(
-                        kind::CONTROLLER_STATEMENT,
-                        &[],
-                    )? {
-                        if let rtk_proto::ControllerStatementBody::Veto { change } =
-                            statement.statement.body
-                        {
-                            report.vetoes.push(rtk_types::ProposalId::from_bytes(
-                                crate::store::exact(&change[..16], "controller veto")?,
-                            ));
-                        }
-                    }
+                    report.vetoes = state
+                        .statements
+                        .iter()
+                        .filter(|record| {
+                            matches!(
+                                record.state,
+                                rtk_identity::StatementState::Vetoed
+                                    | rtk_identity::StatementState::Deadlocked
+                            )
+                        })
+                        .map(|record| crate::identity_journal::proposal_id(&record.digest))
+                        .collect();
+                    report.suspect_actions =
+                        crate::identity_bindings::suspect_actions(ctx, &state, None)?;
                     Item::Controller(report)
                 }
                 Target::Key(id) => {
-                    let set: rtk_proto::ControllerSet = ctx
-                        .tx
-                        .get(kind::CONTROLLER, b"current")?
-                        .or(ctx.identity()?.credential.statement.controller_set)
-                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    let set = crate::identity_journal::current_controller_set(ctx)?;
                     if !set
                         .keys()
                         .iter()
@@ -688,13 +687,10 @@ impl Endpoint {
                 return Err(Outcome::NotFound.into());
             }
             let mut bindings = Vec::new();
-            for (_, record) in ctx.tx.scan::<rtk_proto::SignedControllerStatement>(
-                crate::store::kind::CONTROLLER_STATEMENT,
-                &[],
-            )? {
-                if record.statement.principal == ctx.principal()?
-                    && let rtk_proto::ControllerStatementBody::RoleBinding(binding) =
-                        record.statement.body
+            let state = crate::identity_journal::settle(ctx)?;
+            for record in state.statements {
+                if let rtk_proto::ControllerStatementBody::RoleBinding(binding) =
+                    record.statement.statement.body
                     && binding.key.id()? == key
                 {
                     bindings.push(binding);
@@ -704,24 +700,22 @@ impl Endpoint {
         })
         .await
     }
+    /// The controller-key vetoes in this principal's identity journal.
     pub async fn controller_veto_records(
         &self,
     ) -> Result<Vec<rtk_proto::SignedControllerStatement>> {
         self.run(|ctx| {
             Ok(ctx
                 .tx
-                .scan::<rtk_proto::SignedControllerStatement>(
-                    crate::store::kind::CONTROLLER_STATEMENT,
-                    &[],
+                .scan::<crate::identity_journal::IdentityNotice>(
+                    crate::store::kind::IDENTITY_JOURNAL,
+                    ctx.principal()?.as_bytes(),
                 )?
                 .into_iter()
-                .filter(|(_, record)| {
-                    matches!(
-                        record.statement.body,
-                        rtk_proto::ControllerStatementBody::Veto { .. }
-                    )
+                .filter_map(|(_, notice)| match notice.event {
+                    rtk_proto::AuthorityEvent::ControllerVeto(statement) => Some(statement),
+                    _ => None,
                 })
-                .map(|(_, record)| record)
                 .collect())
         })
         .await

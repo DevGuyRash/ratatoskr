@@ -136,7 +136,7 @@ impl Endpoint {
                 let key_package = with_mls(ctx, |provider, validation| {
                     let key_package = KeyPackage::generate(
                         provider,
-                        ctx.inner.keys.mls(),
+                        ctx.inner.keys().mls(),
                         &certificate,
                         rtk_types::DurationMs::from_days(1),
                         validation,
@@ -151,7 +151,7 @@ impl Endpoint {
                         device: ctx.inner.device,
                         expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
                     },
-                    ctx.inner.keys.signing(),
+                    ctx.inner.keys().signing(),
                 )?;
                 let sealed =
                     crate::admission_key::seal_join_request_ctx(ctx, key, key_package, note)?;
@@ -442,7 +442,7 @@ impl Endpoint {
                     handle: None,
                     issued_at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await

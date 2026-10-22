@@ -557,6 +557,28 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
+                if let Err(error) =
+                    crate::identity_journal::receive(ctx, record.space, sender, bytes)
+                {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
+                }
+            }
+            crate::identity_link::DEVICE_SET_CONTROL if !history_only && !own => {
+                if let Err(error) = crate::identity_link::receive(ctx, sender, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
+                }
+            }
+            crate::device_rotation::DEVICE_ROTATION_CONTROL if !history_only && !own => {
+                if let Err(error) = crate::device_rotation::receive(ctx, sender, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-key rotation");
+                }
+            }
+            crate::trust::ORG_ROOT_CONTROL if !history_only && !own => {
+                if let Err(error) = crate::trust::receive(ctx, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
+                }
+            }
             crate::governance::ROLE_CONTROL if !history_only => {
                 if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
                 {
@@ -1901,7 +1923,7 @@ impl Endpoint {
                     expiry.saturating_since(ctx.now),
                 )?));
             }
-            let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
+            let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             Ok(Ok(outbox::queue(
                 ctx,
                 Compose::new(request.space, request.thread, Payload::Approval(signed)),
@@ -2032,7 +2054,7 @@ impl Endpoint {
             )?;
             let space = approval.space_id;
             let thread = space::load(ctx.tx, space)?.main_thread;
-            let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
+            let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             let evidence = crate::approval::CeremonyEvidence {
                 approval: signed.digest()?,
                 signed_approval: signed.clone(),
@@ -2520,7 +2542,7 @@ impl Endpoint {
                     requester: ctx.inner.device,
                     requested_at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await
@@ -3083,6 +3105,11 @@ fn queue_request(
         spec.deadline,
         independently_reproducible_evidence,
     )?;
+    // Spending is a high-risk right, withheld during a recovery window (§4.6). No threshold is
+    // configured, so every claimed amount is above it.
+    if budget.is_some() {
+        crate::identity_journal::require_high_risk(ctx)?;
+    }
     let request_id = requested_id
         .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
         .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));

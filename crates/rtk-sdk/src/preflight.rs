@@ -307,7 +307,7 @@ impl Endpoint {
                     ctx.now,
                     &operation,
                     &format!("space:{}", space.to_bare_string()),
-                    ctx.inner.keys.signing().verifying_key().to_bytes(),
+                    ctx.inner.keys().signing().verifying_key().to_bytes(),
                     &marks.revoked.iter().cloned().collect::<Vec<_>>(),
                     marks
                         .revocation

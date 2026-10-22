@@ -130,6 +130,11 @@ pub(crate) enum Command {
         envelope: Envelope,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
     },
+    IdentityMembership {
+        caller: Caller,
+        permission: Signed<crate::identity_admission::JournalPermission>,
+        reply: oneshot::Sender<BrokerResult<crate::wire::IdentityMembershipAccepted>>,
+    },
     Subscribe {
         caller: Caller,
         subscriber: Subscriber,
@@ -458,6 +463,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
         Command::Session { command, .. } => refuse(*command, error),
+        Command::IdentityMembership { reply, .. } => drop(reply.send(Err(error))),
         Command::Create { reply, .. } => drop(reply.send(Err(error))),
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Feed { reply } => drop(reply.send(Err(error))),
@@ -922,6 +928,7 @@ where
             | Command::BudgetSettle { caller, .. }
             | Command::Create { caller, .. }
             | Command::Send { caller, .. }
+            | Command::IdentityMembership { caller, .. }
             | Command::Commit { caller, .. }
             | Command::Subscribe { caller, .. }
             | Command::Member { caller, .. }
@@ -1071,6 +1078,14 @@ where
             Command::Exists { reply } => {
                 let _ = reply.send(self.exists());
             }
+            Command::IdentityMembership {
+                caller,
+                permission,
+                reply,
+            } => {
+                let result = self.upgrade_identity_membership(caller, permission).await;
+                let _ = reply.send(result);
+            }
             Command::Commit {
                 caller,
                 commit,
@@ -1095,7 +1110,7 @@ where
                 }
             }
             Command::Member { caller, reply } => {
-                let _ = reply.send(self.member(&caller).map(|entry| Recipient {
+                let _ = reply.send(self.reader(&caller).map(|entry| Recipient {
                     device: caller.device,
                     principal: entry.principal,
                     joined_at: entry.joined_at,
@@ -1268,6 +1283,23 @@ where
             .members
             .get(&caller.device)
             .filter(|entry| entry.principal == caller.principal && entry.key() == caller.key)
+            .ok_or_else(BrokerError::not_found)
+    }
+
+    /// The caller's roster entry for reading the space: a member, or a device whose sequenced
+    /// rotation moved it off the key its session still authenticates (§4.5), which learns from
+    /// the space that its rotation landed. Nothing else is open to the previous key.
+    fn reader(&self, caller: &Caller) -> BrokerResult<&RosterEntry> {
+        if !self.exists() {
+            return Err(BrokerError::not_found());
+        }
+        self.roster
+            .members
+            .get(&caller.device)
+            .filter(|entry| {
+                entry.principal == caller.principal
+                    && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
+            })
             .ok_or_else(BrokerError::not_found)
     }
 
@@ -1456,6 +1488,9 @@ where
                     principal: caller.principal,
                     certificate: caller.certificate.clone(),
                     joined_at: Seq(0),
+                    rotated_from: None,
+                    consent: None,
+                    journal_admission: None,
                 },
             );
             state.roster_version = state.roster_version.saturating_add(1);
@@ -2416,6 +2451,137 @@ where
         }
     }
 
+    /// Validate permission through the principal's home before the admission is completed.
+    async fn validate_identity_permission(
+        &self,
+        org: rtk_types::OrgId,
+        certificate: Signed<rtk_proto::DeviceCertificate>,
+        permission: Signed<crate::identity_admission::JournalPermission>,
+    ) -> BrokerResult<Signed<crate::identity_admission::ValidatedAdmission>> {
+        if permission.statement.sequencer != self.shared.broker_id() {
+            return Err(BrokerError::not_found());
+        }
+        if let Some(federation) = &self.shared.federation
+            && federation.home_of(org).is_some()
+        {
+            let validated = federation
+                .validate_admission(org, certificate.clone(), permission.clone())
+                .await?;
+            if validated.statement.certificate != certificate
+                || validated.statement.permission != permission
+            {
+                return Err(BrokerError::not_found());
+            }
+            return Ok(validated);
+        }
+        crate::identity_admission::validate(
+            &self.shared,
+            self.shared.broker_id(),
+            certificate,
+            permission,
+        )
+        .await
+    }
+
+    async fn admission_validations(
+        &self,
+        commit: &MembershipCommit,
+    ) -> BrokerResult<Vec<Signed<crate::identity_admission::ValidatedAdmission>>> {
+        if commit.permissions.is_empty() {
+            return Ok(Vec::new());
+        }
+        if commit.permissions.len() != commit.adds.len()
+            || commit.consents.len() != commit.adds.len()
+        {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        let mut validations = Vec::new();
+        for ((certificate, permission), consent) in commit
+            .adds
+            .iter()
+            .zip(&commit.permissions)
+            .zip(&commit.consents)
+        {
+            let value = permission.verify(&certificate.statement.device_key)?;
+            if value.sequencer != self.shared.broker_id() {
+                return Err(BrokerError::not_found());
+            }
+            if value.space != self.space
+                || value.principal != certificate.statement.principal
+                || value.device != certificate.statement.device
+                || value.consent.as_ref() != Some(consent)
+            {
+                return Err(BrokerError::refused(Outcome::NotAdmitted));
+            }
+            let org = value.org;
+            // A remote home authenticates its device before admission. A local home with
+            // no KT entry may keep ordinary membership from endpoints' verified evidence,
+            // but grants no journal read: the new leaf requires proof and must upgrade.
+            if self
+                .shared
+                .federation
+                .as_ref()
+                .is_some_and(|federation| federation.home_of(org).is_some())
+                || self.shared.kt.entry(value.principal).is_some()
+            {
+                validations.push(
+                    self.validate_identity_permission(org, certificate.clone(), permission.clone())
+                        .await?,
+                );
+            }
+        }
+        Ok(validations)
+    }
+
+    async fn upgrade_identity_membership(
+        &mut self,
+        caller: Caller,
+        permission: Signed<crate::identity_admission::JournalPermission>,
+    ) -> BrokerResult<crate::wire::IdentityMembershipAccepted> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let mut tx = self.begin(lease).await?;
+        let mut state = self.sync(&mut tx).await?;
+        let entry = self.member(&caller)?;
+        let joined_at = entry.joined_at;
+        if permission.statement.space != self.space || permission.statement.consent.is_some() {
+            return Err(BrokerError::not_found());
+        }
+        let validation = self
+            .validate_identity_permission(caller.org, entry.certificate.clone(), permission)
+            .await?;
+        let now = self.now();
+        if validation.statement.permission.statement.expires <= now {
+            return Err(BrokerError::not_found());
+        }
+        let receipt = Signed::sign(
+            crate::identity_admission::AdmissionReceipt {
+                validation,
+                generation: lease.generation,
+                joined_at,
+                accepted_at: now,
+            },
+            self.shared.keys.signing(),
+        )?;
+        let mut roster = self.roster.clone();
+        let entry = roster
+            .members
+            .get_mut(&caller.device)
+            .ok_or_else(BrokerError::not_found)?;
+        entry.journal_admission = Some(crate::wire::JournalAdmission::Admitted(Box::new(
+            receipt.clone(),
+        )));
+        state.roster_version = state.roster_version.saturating_add(1);
+        tx.put(StateTable::Registers, roster_key(), encode(&roster)?)
+            .await?;
+        tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
+            .await?;
+        tx.commit().await?;
+        self.roster = roster;
+        self.state = state;
+        Ok(crate::wire::IdentityMembershipAccepted { receipt })
+    }
+
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
@@ -2497,6 +2663,31 @@ where
         } else if !commit.welcome.is_empty() {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
+        // A rotation commit installs the committer's new key in its own leaf, and nothing else:
+        // its previous key signed the rotation, and the certificate naming the new key is the
+        // committer's certificate with that key, admitted by the device itself and signed by
+        // the new key (§4.5).
+        if let Some(rotated) = &commit.rotation {
+            let entry = self.member(&caller)?;
+            let rotation = &rotated.rotation;
+            let expected = rtk_proto::DeviceCertificate {
+                device_key: rotation.new_key,
+                admitted_by: rtk_proto::Admitter::Device(caller.device),
+                ..entry.certificate.statement.clone()
+            };
+            if !commit.adds.is_empty()
+                || !commit.removes.is_empty()
+                || rotation.device != caller.device
+                || rotation.old_key != entry.key()
+                || rotated.certificate.statement != expected
+            {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            rotation
+                .verify()
+                .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
+            rotated.certificate.verify(&rotation.new_key)?;
+        }
         let mut removed = BTreeSet::new();
         for device in &commit.removes {
             let Some(entry) = self.roster.members.get(device) else {
@@ -2516,6 +2707,29 @@ where
             if !removed.insert(*device) || added.contains(device) {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
+        }
+        let validations = self.admission_validations(&commit).await?;
+        let now = self.now();
+        if !commit.consents.is_empty() {
+            let references = crate::mls::welcome_references(&commit.welcome)
+                .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+            for (certificate, consent) in commit.adds.iter().zip(&commit.consents) {
+                crate::identity_admission::check_join(
+                    &certificate.statement,
+                    consent,
+                    self.space,
+                    caller.principal,
+                    &references,
+                    now,
+                )?;
+            }
+        }
+        if commit
+            .permissions
+            .iter()
+            .any(|permission| permission.statement.expires <= now)
+        {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
         let request = SendRequest {
             sender_device: caller.device,
@@ -2538,6 +2752,8 @@ where
                 return Err(BrokerError::Overloaded { retry_after });
             }
         };
+        let rotated = commit.rotation.map(|rotated| rotated.certificate);
+        let mut consents = commit.consents.into_iter();
         let record = LogRecord::Commit(CommitRecord {
             header: commit.header,
             mls: commit.mls,
@@ -2555,6 +2771,7 @@ where
         }
         let mut roster = self.roster.clone();
         if let LogRecord::Commit(c) = &record {
+            // Each added device keeps its join-consent, given in the order of the adds.
             for cert in &c.adds {
                 roster.members.insert(
                     cert.statement.device,
@@ -2562,6 +2779,9 @@ where
                         principal: cert.statement.principal,
                         certificate: cert.clone(),
                         joined_at: acceptance.seq,
+                        rotated_from: None,
+                        consent: consents.next(),
+                        journal_admission: Some(crate::wire::JournalAdmission::Pending),
                     },
                 );
             }
@@ -2569,11 +2789,33 @@ where
                 roster.members.remove(device);
             }
         }
+        if let Some(certificate) = rotated
+            && let Some(entry) = roster.members.get_mut(&caller.device)
+        {
+            entry.rotated_from = Some(entry.key());
+            entry.certificate = certificate;
+        }
         roster.epoch = envelope.epoch.saturating_add(1);
         let mut next = state;
         next.next_seq = Seq(acceptance.seq.0 + 1);
         next.epoch = roster.epoch;
         next.roster_version = next.roster_version.saturating_add(1);
+        for validation in validations {
+            let device = validation.statement.certificate.statement.device;
+            let receipt = Signed::sign(
+                crate::identity_admission::AdmissionReceipt {
+                    validation,
+                    generation: lease.generation,
+                    joined_at: acceptance.seq,
+                    accepted_at: now,
+                },
+                shared.keys.signing(),
+            )?;
+            if let Some(entry) = roster.members.get_mut(&device) {
+                entry.journal_admission =
+                    Some(crate::wire::JournalAdmission::Admitted(Box::new(receipt)));
+            }
+        }
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
             .await?;
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
@@ -2606,7 +2848,7 @@ where
         caller: Caller,
         subscriber: Subscriber,
     ) -> BrokerResult<Subscribed> {
-        let entry = self.member(&caller)?;
+        let entry = self.reader(&caller)?;
         let recipient = Recipient {
             device: caller.device,
             principal: entry.principal,

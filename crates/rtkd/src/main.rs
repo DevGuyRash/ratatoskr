@@ -605,6 +605,11 @@ async fn run(
             .configure_operational_defaults(config.operational().clone())
             .await
             .map_err(service_error)?;
+        // As its org's identity authority, the daemon verifies a human's passkey assertions for
+        // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
+        if let Some(relying_party) = config.webauthn()? {
+            rtkd_core::identity::install_webauthn(endpoint.endpoint(), relying_party)?;
+        }
         let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
@@ -633,6 +638,13 @@ async fn run(
             .configure_operational_defaults(config.operational())
             .await?;
         context.resume_joins().await;
+        // Keep the principal's identity journal current and publish its state in KT.
+        let maintenance = context.endpoint.clone().map(|runtime| {
+            tokio::spawn(rtkd_core::identity::run_maintenance(
+                runtime,
+                context.lifecycle.shutdown.clone(),
+            ))
+        });
         let executor = Arc::new(Control {
             context: context.clone(),
         });
@@ -702,6 +714,10 @@ async fn run(
             })
             .await;
         context.close_joins().await;
+        context.lifecycle.shutdown.cancel();
+        if let Some(maintenance) = maintenance {
+            let _ = maintenance.await;
+        }
         context.gateway.shutdown().await;
         context.endpoint()?.stop_monitoring().await;
         api_result?;

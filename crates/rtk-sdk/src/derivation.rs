@@ -380,7 +380,7 @@ pub(crate) fn seed_fork(
                             .map(|ceiling| ctx.now.saturating_add(ceiling))
                     },
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::effect::record_disclosure(ctx, &intent)?;
             // This E1 projection queues local state atomically. Its actual signed attempt
@@ -406,7 +406,7 @@ pub(crate) fn seed_fork(
                         &effect,
                     )?),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::label_state::record_event(
                 ctx,
@@ -439,7 +439,7 @@ pub(crate) fn seed_fork(
         )?;
         let burn = manifest.burn.clone();
         let content = DerivedContent {
-            manifest: Signed::sign(manifest, ctx.inner.keys.signing())?,
+            manifest: Signed::sign(manifest, ctx.inner.keys().signing())?,
             payloads,
         };
         let mut compose = Compose::new(
@@ -597,6 +597,9 @@ fn prepare(
         {
             return Err(Outcome::PolicyDenied.into());
         }
+        if !new_fork || weaker {
+            crate::identity_journal::require_high_risk(ctx)?;
+        }
         let bytes = crate::receive::held_plaintext(ctx.tx, &held)?;
         total = total
             .checked_add(bytes.len())
@@ -741,7 +744,7 @@ impl ExternalSystem for ExportSystem {
                 let retained = manifest.retention;
                 let burn = manifest.burn.clone();
                 let content = DerivedContent {
-                    manifest: Signed::sign(manifest, ctx.inner.keys.signing())?,
+                    manifest: Signed::sign(manifest, ctx.inner.keys().signing())?,
                     payloads,
                 };
                 let mut compose = Compose::new(
@@ -1037,7 +1040,8 @@ impl Endpoint {
                 return Err(Outcome::TargetMismatch.into());
             }
             content.manifest.statement.attachments = attachments.iter().map(|a| a.info()).collect();
-            content.manifest = Signed::sign(content.manifest.statement, ctx.inner.keys.signing())?;
+            content.manifest =
+                Signed::sign(content.manifest.statement, ctx.inner.keys().signing())?;
             value.content = rtk_codec::to_vec(&content)?;
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
             let (_, bytes) = body.to_plaintext(&[])?;

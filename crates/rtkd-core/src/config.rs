@@ -110,6 +110,18 @@ struct RawConfig {
     loopback: LoopbackConfig,
     agent: Option<AgentConfig>,
     trust: TrustConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webauthn: Option<WebAuthnConfig>,
+}
+/// The WebAuthn relying party this daemon verifies passkey assertions for (§4.2, §4.11): a
+/// human's at enrollment, as its org's identity authority, and a passkey's bound to a
+/// controller role, as any device of its principal or its identity authority. The RP ID
+/// passkeys are registered under and the exact origin their ceremonies run on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebAuthnConfig {
+    rp_id: String,
+    origin: String,
 }
 // PRD §25 C1 / Appendix I: omission defaults belong to the human-readable config,
 // not persisted RCE records, whose complete field layouts are canonical.
@@ -269,12 +281,26 @@ impl DaemonConfig {
     pub fn release_signers(&self) -> &[rtk_crypto::VerifyingKey] {
         &self.0.trust.release_signers
     }
+    /// The WebAuthn relying party passkey assertions are verified for, when one is configured
+    /// (§4.2, §4.11): without one, this daemon enrolls no human, and a passkey's controller role
+    /// binding and statements are refused here as `capability-absent`.
+    pub fn webauthn(&self) -> Result<Option<rtk_crypto::WebAuthnRelyingParty>> {
+        self.0
+            .webauthn
+            .as_ref()
+            .map(|config| {
+                rtk_crypto::WebAuthnRelyingParty::new(&config.rp_id, &config.origin)
+                    .map_err(|_| Error::malformed("WebAuthn relying party"))
+            })
+            .transpose()
+    }
     pub fn validate(&self) -> Result<()> {
         self.0.loopback.validate()?;
         self.0
             .operational
             .validate()
             .map_err(|outcome| Error::refused(outcome, "operational settings"))?;
+        self.webauthn()?;
         if self.0.trust.release_signers.len() > 32
             || self
                 .0

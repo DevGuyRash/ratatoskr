@@ -25,6 +25,9 @@ use crate::error::{Result, SdkError};
 
 /// Key-store entry of the device signing key.
 pub const DEVICE_KEY: &str = "rtk-sdk.device";
+/// Key-store entry of the key a device-key rotation in progress replaces the device key with
+/// (§4.5), until the endpoint takes it into use.
+pub(crate) const NEXT_DEVICE_KEY: &str = "rtk-sdk.device.next";
 /// Key-store entry of the local wrap key that seals persisted local secrets.
 pub const WRAP_KEY: &str = "rtk-sdk.wrap";
 
@@ -95,30 +98,65 @@ impl DeviceKeys {
         rng: &mut dyn Rng,
         seed: &Zeroizing<[u8; 32]>,
     ) -> Result<SealedLocal> {
-        let sealed = seal_local(
+        let sealed = self.seal(keystore, rng, seed)?;
+        keystore.put_signing_key(DEVICE_KEY, &self.signing)?;
+        Ok(sealed)
+    }
+
+    /// Seal these keys' seed to the key store's wrap key, bound to their public key.
+    pub(crate) fn seal(
+        &self,
+        keystore: &dyn KeyStore,
+        rng: &mut dyn Rng,
+        seed: &Zeroizing<[u8; 32]>,
+    ) -> Result<SealedLocal> {
+        seal_local(
             keystore,
             rng,
             DEVICE_SEED_INFO,
             &self.signing.verifying_key().to_bytes(),
             seed.as_ref(),
-        )?;
-        keystore.put_signing_key(DEVICE_KEY, &self.signing)?;
-        Ok(sealed)
+        )
     }
 
-    /// Load the device key from `keystore` and rebuild its MLS signer from `sealed`. Fails closed
-    /// unless the unwrapped seed yields exactly the stored device key.
-    pub(crate) fn load(keystore: &dyn KeyStore, sealed: &SealedLocal) -> Result<Self> {
-        let stored = keystore
-            .signing_key(DEVICE_KEY)?
-            .ok_or_else(|| crate::store::missing("device key"))?;
-        let public = stored.verifying_key();
+    /// The keys whose seed `sealed` holds, which must be exactly `public`'s.
+    pub(crate) fn open(
+        keystore: &dyn KeyStore,
+        sealed: &SealedLocal,
+        public: VerifyingKey,
+    ) -> Result<Self> {
         let seed = open_local(keystore, sealed, DEVICE_SEED_INFO, &public.to_bytes())?;
         let seed: [u8; 32] = crate::store::exact(&seed, "device seed")?;
         let keys = Self::from_seed(&Zeroizing::new(seed))?;
         if keys.signing.verifying_key() != public {
             return Err(crate::store::corrupt("device key"));
         }
+        Ok(keys)
+    }
+
+    /// Load the device key from `keystore` and rebuild its MLS signer from `sealed`. Fails closed
+    /// unless the unwrapped seed yields exactly the stored device key. An endpoint stopped while
+    /// taking a rotated key into use (§4.5) holds the new key's seed with the new key still under
+    /// [`NEXT_DEVICE_KEY`]: that key becomes the device key.
+    pub(crate) fn load(keystore: &dyn KeyStore, sealed: &SealedLocal) -> Result<Self> {
+        let stored = keystore
+            .signing_key(DEVICE_KEY)?
+            .ok_or_else(|| crate::store::missing("device key"))?;
+        let keys = match Self::open(keystore, sealed, stored.verifying_key()) {
+            Ok(keys) => keys,
+            Err(error) => {
+                let Some(next) = keystore.signing_key(NEXT_DEVICE_KEY)? else {
+                    return Err(error);
+                };
+                let keys = Self::open(keystore, sealed, next.verifying_key())?;
+                keystore.put_signing_key(DEVICE_KEY, &next)?;
+                keystore.remove(NEXT_DEVICE_KEY)?;
+                return Ok(DeviceKeys {
+                    signing: next,
+                    mls: keys.mls,
+                });
+            }
+        };
         Ok(DeviceKeys {
             signing: stored,
             mls: keys.mls,

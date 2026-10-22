@@ -36,30 +36,33 @@ impl Released {
 }
 /// The key store in `path`, opened or created once whoever held it before has let go of it.
 pub async fn keys(path: &Path) -> Arc<FileKeyStore> {
-    let dir = path.join("endpoint");
-    rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
-    let machine = MachineId::detect().unwrap();
-    let key = MachineKey::load_or_create(&dir.join("machine.key")).unwrap();
     let mut held = Released::default();
     loop {
-        let opened = if dir.join("keys.rce").exists() {
-            FileKeyStore::open(&dir.join("keys.rce"), Unlock::MachineKey(&key), &machine)
-        } else {
-            FileKeyStore::create(
-                &dir.join("keys.rce"),
-                Unlock::MachineKey(&key),
-                Default::default(),
-                &machine,
-            )
-        };
-        match opened {
-            Ok(store) => break Arc::new(store),
+        match try_keys(path) {
+            Ok(store) => break store,
             Err(rtk_crypto::KeyStoreError::InUse) => {
-                held.retry("the endpoint keystore is still held").await;
+                held.retry("the endpoint keystore is still held").await
             }
             Err(error) => panic!("endpoint keystore: {error}"),
         }
     }
+}
+/// The daemon key store under `path`; `InUse` while a running daemon holds it.
+pub fn try_keys(path: &Path) -> Result<Arc<FileKeyStore>, rtk_crypto::KeyStoreError> {
+    let dir = path.join("endpoint");
+    rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
+    let machine = MachineId::detect().unwrap();
+    let key = MachineKey::load_or_create(&dir.join("machine.key")).unwrap();
+    Ok(Arc::new(if dir.join("keys.rce").exists() {
+        FileKeyStore::open(&dir.join("keys.rce"), Unlock::MachineKey(&key), &machine)?
+    } else {
+        FileKeyStore::create(
+            &dir.join("keys.rce"),
+            Unlock::MachineKey(&key),
+            Default::default(),
+            &machine,
+        )?
+    }))
 }
 /// The runtime in `dir`, opened once whoever held its key store before has let go of it. An
 /// assembly that fails (the key store being what it fails on) is tried again; the lock is never
@@ -100,10 +103,45 @@ pub struct Fixture {
     pub devices: Vec<SigningKey>,
     pub broker_signer: SigningKey,
     pub feeds: AuthorityFeeds,
+    /// The org keys every member's daemon holds: its root, identity authority and release signer.
+    pub shared_keys: Vec<(&'static str, SigningKey)>,
 }
+/// The system clock, held at one instant while paused: a broker reading it sequences
+/// everything journaled meanwhile in that one millisecond.
+#[derive(Clone, Default)]
+pub struct PausableClock(Arc<std::sync::Mutex<Option<rtk_types::Timestamp>>>);
+
+impl PausableClock {
+    /// Hold the clock at the present instant, which it returns.
+    pub fn pause(&self) -> rtk_types::Timestamp {
+        let now = SystemClock.now();
+        *self.0.lock().unwrap() = Some(now);
+        now
+    }
+
+    /// Let the clock follow the system clock again.
+    pub fn resume(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+impl Clock for PausableClock {
+    fn now(&self) -> rtk_types::Timestamp {
+        self.0.lock().unwrap().unwrap_or_else(|| SystemClock.now())
+    }
+}
+
 impl Fixture {
     pub async fn new() -> Self {
-        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        Self::with_members(3).await
+    }
+    /// The fixture with `count` member daemons (at least two), the first two in its space.
+    pub async fn with_members(count: usize) -> Self {
+        Self::with_broker_clock(count, Arc::new(SystemClock)).await
+    }
+    /// The fixture with `count` member daemons whose broker reads `clock`.
+    pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
+        let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
         drop(a);
@@ -227,6 +265,7 @@ impl Fixture {
                 recovery_binding: None,
                 recovery_changes: vec![],
                 removals: vec![],
+                rotations: Vec::new(),
                 kt: vec![rtk_sdk::KtProof {
                     checkpoint,
                     lookup: *lookup,
@@ -386,7 +425,7 @@ impl Fixture {
             &directory,
             &tls,
             None,
-            Arc::new(SystemClock),
+            clock,
             ([127, 0, 0, 1], 0).into(),
         )
         .await
@@ -464,6 +503,7 @@ impl Fixture {
             devices,
             broker_signer,
             feeds,
+            shared_keys,
         }
     }
     pub async fn publish_card(&self) {

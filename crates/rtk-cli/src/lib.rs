@@ -81,6 +81,8 @@ pub(crate) struct NativeOpen {
 }
 
 pub mod command;
+mod ticket;
+pub mod workspace;
 
 /// Errors at the surface transport boundary. A response received from the daemon is never
 /// converted into one of these values; only an absent, malformed or unauthenticated exchange is.
@@ -565,6 +567,7 @@ pub struct Invocation {
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
+    pub(crate) ticket: Option<ticket::Pending>,
 }
 
 impl Invocation {
@@ -576,6 +579,7 @@ impl Invocation {
             generated_idempotency_key: None,
             native_open: None,
             native_public_open: None,
+            ticket: None,
         }
     }
 }

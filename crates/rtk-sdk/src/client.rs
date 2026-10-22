@@ -212,6 +212,8 @@ enum Command {
         frame: Frame,
         reply: oneshot::Sender<Result<Frame>>,
     },
+    /// End the session and authenticate a new one: the device key changed (§4.5).
+    Reconnect,
     Close,
 }
 
@@ -277,7 +279,7 @@ impl BrokerClient {
         let body = self
             .endpoint
             .run(move |ctx| {
-                let signed = Signed::sign(request, ctx.inner.keys.signing())?;
+                let signed = Signed::sign(request, ctx.inner.keys().signing())?;
                 let bytes = rtk_codec::to_vec(&signed)?;
                 if bytes.len() > 1024 * 1024 {
                     return Err(Outcome::Malformed.into());
@@ -349,6 +351,12 @@ impl BrokerClient {
             native,
             tasks,
         }
+    }
+
+    /// End the current session and authenticate a new one with the endpoint's identity as it
+    /// stands now: after a device-key rotation the broker knows this device by its new key.
+    pub fn reconnect(&self) {
+        let _ = self.commands.try_send(Command::Reconnect);
     }
 
     /// A receiver of status changes.
@@ -605,7 +613,7 @@ impl BrokerClient {
                     ctx.tx.get(kind::SINGLETON, b"principal-card")?;
                 if let Some(previous) = &previous {
                     previous
-                        .verify(&ctx.inner.keys.verifying_key())
+                        .verify(&ctx.inner.keys().verifying_key())
                         .map_err(|_| crate::store::corrupt("principal card"))?;
                 }
                 if let Some(previous) = &previous
@@ -639,7 +647,7 @@ impl BrokerClient {
                     handle: None,
                     issued_at: ctx.now,
                 };
-                let signed = Signed::sign(card, ctx.inner.keys.signing())?;
+                let signed = Signed::sign(card, ctx.inner.keys().signing())?;
                 ctx.tx.put(kind::SINGLETON, b"principal-card", &signed)?;
                 Ok(signed)
             })
@@ -892,12 +900,17 @@ async fn drive<C: Connector>(
     let mut attempts = ApplyAttempts::default();
     let mut sends = SendAttempts::default();
     let mut steps = StepAttempts::default();
+    // Whether the broker just refused a session authenticated with a journaled rotation's new
+    // key: KT does not list it yet, so the next session uses the current key.
+    let mut rotated_refused = false;
     loop {
         if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
             status.send_replace(ClientStatus::Connecting);
         }
         let end = match connector.connect().await {
             Ok((transport, exporter)) => {
+                let rotated =
+                    !rotated_refused && endpoint.rotation_journaled().await.unwrap_or(false);
                 let end = run_session(
                     &endpoint,
                     transport,
@@ -911,12 +924,17 @@ async fn drive<C: Connector>(
                         attempts: &mut attempts,
                         sends: &mut sends,
                         steps: &mut steps,
+                        rotated,
                     },
                 )
                 .await;
+                rotated_refused = false;
                 match end {
                     Ok(end) => end,
-                    Err(error) => steps.ended(error),
+                    Err(error) => {
+                        rotated_refused = rotated && error.outcome() == Outcome::NotAdmitted;
+                        steps.ended(error)
+                    }
                 }
             }
             Err(error) => SessionEnd::Lost(Some(error.outcome())),
@@ -976,6 +994,7 @@ async fn drive<C: Connector>(
                     }
                     Some(Command::Control { reply, .. }) => { let _ = reply.send(Err(Outcome::TargetUnavailable.into())); }
                     Some(Command::Flush) => { sending = true; }
+                    Some(Command::Reconnect) => break,
                     Some(Command::Domain { reply, .. }) => {
                         let _ = reply.send(Err(SdkError::Outcome(Outcome::TargetUnavailable)));
                     }
@@ -1034,13 +1053,19 @@ async fn recv_within<T: FrameTransport>(transport: &mut T, deadline: Duration) -
     Ok(frame)
 }
 
-/// The proof-of-possession handshake (§4.9).
+/// The proof-of-possession handshake (§4.9), with the endpoint's installed identity and key,
+/// or with the ones a journaled device-key rotation takes into use (`rotated`, §4.5).
 async fn handshake<T: FrameTransport>(
     endpoint: &Endpoint,
     mut transport: T,
     exporter: Option<[u8; 32]>,
+    rotated: bool,
 ) -> Result<Session<T>> {
-    let identity = endpoint.identity().await?;
+    let (identity, keys) = if rotated {
+        endpoint.rotated_identity().await?
+    } else {
+        (endpoint.identity().await?, endpoint.keys())
+    };
     let (key, nonce) = endpoint
         .run(|ctx| {
             Ok((
@@ -1068,7 +1093,7 @@ async fn handshake<T: FrameTransport>(
         tls_exporter: exporter,
         expires: endpoint.now().saturating_add(SESSION_LIFETIME),
     };
-    let proof = Signed::sign(proof, endpoint.signing_key())?;
+    let proof = Signed::sign(proof, keys.signing())?;
     transport
         .send(Frame::wrap(
             0,
@@ -1126,6 +1151,9 @@ struct SessionMode<'a> {
     attempts: &'a mut ApplyAttempts,
     sends: &'a mut SendAttempts,
     steps: &'a mut StepAttempts,
+    /// Authenticate with a journaled rotation's new key and, once the broker accepts it, take
+    /// that key into use.
+    rotated: bool,
 }
 
 async fn run_session<T: FrameTransport>(
@@ -1143,13 +1171,20 @@ async fn run_session<T: FrameTransport>(
         attempts,
         sends,
         steps,
+        rotated,
     } = mode;
     let (initial_spaces, mut session) = steps
         .take(SessionStep::Start, async {
             let spaces: BTreeSet<SpaceId> = endpoint.spaces().await?.into_iter().collect();
-            Ok((spaces, handshake(endpoint, transport, exporter).await?))
+            Ok((
+                spaces,
+                handshake(endpoint, transport, exporter, rotated).await?,
+            ))
         })
         .await?;
+    if rotated {
+        endpoint.switch_device_key().await?;
+    }
     let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
     if !regressed {
         status.send_replace(ClientStatus::Connected {
@@ -1224,6 +1259,11 @@ async fn run_session<T: FrameTransport>(
                     let _ = session.send(vec![Frame::wrap(0, &SessionClose { reason: None })?]).await;
                     fail_evidence(&mut inflight);
                     return Ok(SessionEnd::Closed);
+                }
+                Some(Command::Reconnect) => {
+                    let _ = session.send(vec![Frame::wrap(0, &SessionClose { reason: None })?]).await;
+                    fail_evidence(&mut inflight);
+                    return Ok(SessionEnd::Lost(None));
                 }
                 Some(Command::Flush) => {
                     *sending = true;
@@ -1322,6 +1362,7 @@ async fn resume<T: FrameTransport>(
                     record.state,
                     SpaceState::Active | SpaceState::Contradicted | SpaceState::Leaving
                 ) || subscribed.contains(&record.space)
+                    || !crate::device_rotation::resumable(ctx, &record)?
                 {
                     continue;
                 }

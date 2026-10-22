@@ -391,7 +391,7 @@ pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
 }
 
 /// The first open outbox entry of `space`.
-fn first_open(tx: &Tx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
+pub(crate) fn first_open(tx: &Tx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
     if space::load(tx, space)?.pending_commit.is_some() {
         // Membership maintenance may pass drafts held by a growth confirmation. Prepared
         // entries still go in chain order; unsealed drafts join only the resulting epoch.
@@ -837,7 +837,7 @@ fn sign_and_link(
     record: &mut SpaceRecord,
     header: PublicHeader,
 ) -> Result<SignedHeader> {
-    let signed = Signed::sign(header, ctx.inner.keys.signing())?;
+    let signed = Signed::sign(header, ctx.inner.keys().signing())?;
     let position = record
         .chain_position
         .checked_add(1)
@@ -933,7 +933,7 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     Ok(())
 }
 
-fn prepare_entry(
+pub(crate) fn prepare_entry(
     ctx: &mut Ctx<'_>,
     record: &mut SpaceRecord,
     mut entry: OutboxEntry,
@@ -1037,7 +1037,8 @@ fn encrypt(
     padded: &[u8],
 ) -> Result<Vec<u8>> {
     let group = Group::from_space(space);
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     with_mls(ctx, |p, v| Ok(group.encrypt(p, signer, header, padded, v)?))
 }
 
@@ -1102,7 +1103,8 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let mut record = space::load(ctx.tx, space)?;
     record.erasure_pending = false;
     let header = commit_header(ctx, &mut record)?;
-    let signer = ctx.inner.keys.mls();
+    let keys = ctx.inner.keys();
+    let signer = keys.mls();
     let commit = with_mls(ctx, |p, v| {
         Ok(Group::from_space(space).self_update(p, signer, &header, v)?)
     })?;
@@ -1195,6 +1197,12 @@ pub(crate) fn sendable(
     }
     let mut out = Vec::new();
     for space in space::all(ctx.tx)? {
+        // A device-key rotation goes first; a space whose leaf already took the new key waits
+        // until the endpoint signs with it (§4.5).
+        crate::device_rotation::step(ctx, space.space)?;
+        if crate::device_rotation::holds(ctx.tx, space.space)? {
+            continue;
+        }
         working.space(space.space);
         working.entry(first_open(ctx.tx, space.space)?.map(|entry| entry.id));
         // A failed self-remove must not block unrelated spaces (§5). Roll back its MLS and
