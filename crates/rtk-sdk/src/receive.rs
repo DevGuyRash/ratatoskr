@@ -342,7 +342,7 @@ fn validate_steps(
         space::check_admission_data(ctx, record.space, sender.device, body).map_err(at_step(4))?;
     }
     let attribution = crate::delegate::recorded_attribution(
-        ctx.tx,
+        ctx,
         record.space,
         sender.device,
         header.idempotency_key,
@@ -584,7 +584,7 @@ pub(crate) fn authority(
         ..OperationRequest::new(op.to_owned(), args.to_vec())
     };
     let attribution = crate::delegate::recorded_attribution(
-        ctx.tx,
+        ctx,
         record.space,
         sender.device,
         header.idempotency_key,

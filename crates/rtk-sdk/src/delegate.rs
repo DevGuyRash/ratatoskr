@@ -12,7 +12,6 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
-use crate::store::Tx;
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.on-behalf-of";
@@ -122,7 +121,7 @@ impl Endpoint {
                 return Err(Outcome::NotFound.into());
             }
             recorded_attribution(
-                ctx.tx,
+                ctx,
                 message.space,
                 held.header.statement.sender_device,
                 held.header.statement.idempotency_key,
@@ -571,15 +570,22 @@ fn attribution_key(
 /// The attribution a gateway recorded for `message`, if any; an error is this endpoint's own
 /// storage failing, never a verdict about the message.
 pub(crate) fn recorded_attribution(
-    tx: &Tx<'_>,
+    ctx: &Ctx<'_>,
     space: SpaceId,
     device: rtk_types::DeviceId,
     message: IdempotencyKey,
 ) -> Result<Option<DelegateAttribution>> {
     let key = attribution_key(space, device, message)?;
-    Ok(tx
-        .get::<Signed<DelegateAttribution>>(ATTRIBUTION, &key)?
-        .map(|s| s.statement))
+    let signed: Option<Signed<DelegateAttribution>> = ctx.tx.get(ATTRIBUTION, &key)?;
+    if let Some(signed) = &signed {
+        signed
+            .verify(
+                &crate::evidence::historical_key(ctx, device)
+                    .map_err(|_| crate::store::corrupt("delegate attribution signer"))?,
+            )
+            .map_err(|_| crate::store::corrupt("delegate attribution"))?;
+    }
+    Ok(signed.map(|s| s.statement))
 }
 pub(crate) fn receive(
     ctx: &Ctx<'_>,
@@ -596,11 +602,7 @@ pub(crate) fn receive(
         ctx.tx, ctx.now, sender, a.device,
     )?)?;
     let key = attribution_key(space, a.device, a.message)?;
-    if ctx
-        .tx
-        .get::<Signed<DelegateAttribution>>(ATTRIBUTION, &key)?
-        .is_some_and(|old| old != signed)
-    {
+    if recorded_attribution(ctx, space, a.device, a.message)?.is_some_and(|old| old != *a) {
         return Err(Outcome::PolicyDenied.into());
     }
     ctx.tx.put(ATTRIBUTION, &key, &signed)
@@ -697,7 +699,7 @@ pub(crate) fn recheck_queued(
     entry: &crate::outbox::OutboxEntry,
 ) -> Result<()> {
     let Some(a) = recorded_attribution(
-        ctx.tx,
+        ctx,
         entry.space,
         ctx.inner.device,
         IdempotencyKey(entry.id.0),

@@ -104,16 +104,17 @@ pub(crate) fn apply(
         if r.space != space || r.principal != sender {
             return Err(Outcome::PolicyDenied.into());
         }
-        receiver.verify(&crate::facts::device_key(
-            ctx.tx, ctx.now, sender, r.device,
-        )?)?;
+        let signer = crate::facts::device_key(ctx.tx, ctx.now, sender, r.device)?;
+        receiver.verify(&signer)?;
         // A receiver key is stable for the device's membership. A replacement must use a
         // new device identity; no stale control can change where a future secret is sealed.
         let key = receiver_key(space, r.device);
-        if let Some(old) = ctx.tx.get::<Signed<AdmissionReceiver>>(RECEIVER, &key)?
-            && old != receiver
-        {
-            return Err(Outcome::PolicyDenied.into());
+        if let Some(old) = ctx.tx.get::<Signed<AdmissionReceiver>>(RECEIVER, &key)? {
+            old.verify(&signer)
+                .map_err(|_| crate::store::corrupt("admission receiver"))?;
+            if old != receiver {
+                return Err(Outcome::PolicyDenied.into());
+            }
         }
         return ctx.tx.put(RECEIVER, &key, &receiver);
     }
@@ -131,6 +132,13 @@ pub(crate) fn apply(
         return Err(Outcome::PolicyInputStale.into());
     }
     let old: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
+    if let Some(old) = &old {
+        old.verify(
+            &crate::evidence::historical_key(ctx, old.statement.issuer)
+                .map_err(|_| crate::store::corrupt("admission key signer"))?,
+        )
+        .map_err(|_| crate::store::corrupt("admission key"))?;
+    }
     if old.as_ref().is_some_and(|old| {
         old.statement.public.generation >= d.public.generation && old != &distribution
     }) {
@@ -178,6 +186,12 @@ fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
         .tx
         .get(KEY, space.as_bytes())?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    value
+        .verify(
+            &crate::evidence::historical_key(ctx, value.statement.issuer)
+                .map_err(|_| crate::store::corrupt("admission key signer"))?,
+        )
+        .map_err(|_| crate::store::corrupt("admission key"))?;
     if value.statement.holders != holder_digest(ctx, space)? {
         ctx.tx.clear_secret(KEY, space.as_bytes())?;
         return Err(Outcome::PolicyInputStale.into());
@@ -239,6 +253,13 @@ impl Endpoint {
                 return Err(Outcome::Overloaded.into());
             }
             let old: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
+            if let Some(old) = &old {
+                old.verify(
+                    &crate::evidence::historical_key(ctx, old.statement.issuer)
+                        .map_err(|_| crate::store::corrupt("admission key signer"))?,
+                )
+                .map_err(|_| crate::store::corrupt("admission key"))?;
+            }
             let generation = Generation(
                 old.map_or(0, |d| d.statement.public.generation.0)
                     .checked_add(1)
@@ -258,6 +279,12 @@ impl Endpoint {
                     .tx
                     .get(RECEIVER, &receiver_key(space, *device))?
                     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+                receiver
+                    .verify(
+                        &crate::evidence::historical_key(ctx, *device)
+                            .map_err(|_| crate::store::corrupt("admission receiver signer"))?,
+                    )
+                    .map_err(|_| crate::store::corrupt("admission receiver"))?;
                 shares.insert(
                     *device,
                     rtk_crypto::hpke_seal(
