@@ -397,6 +397,48 @@ impl Fixture {
         value: &[u8],
         adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (SecretHandleId, rtk_proto::Proposal) {
+        let (status, response) = self.submit(value, adjust).await;
+        self.pending(status, response).await
+    }
+    /// Import the canary under a policy that expires `margin` after the import starts. An
+    /// import that outlasts its own expiry is refused `policy-denied`, and that is all a slow
+    /// host changes: the margin then grows to twice the time that import took, until an import
+    /// beats it. The proposal that comes back is always a live one, whatever the host's speed,
+    /// and the caller waits on its expiry instead of racing it.
+    pub async fn import_expiring(
+        &self,
+        canary: &Canary,
+        margin: DurationMs,
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
+        let clock = &rtk_env::SystemClock;
+        // Building the CLI is not the import, and must not count against its expiry.
+        crate::support::binary("rtk-cli", "rtk").await;
+        let mut margin = margin;
+        loop {
+            let started = std::time::Instant::now();
+            let expiry = rtk_env::Clock::now(clock).saturating_add(margin);
+            let (status, response) = self
+                .submit(canary.value(), |metadata| {
+                    metadata["policy"]["expiry"] = serde_json::json!(expiry);
+                })
+                .await;
+            if response["reply"]["outcome"] != "policy-denied" {
+                return self.pending(status, response).await;
+            }
+            assert!(
+                rtk_env::Clock::now(clock) >= expiry,
+                "the import was refused before its expiry passed: {response}"
+            );
+            margin = DurationMs::from_millis(2 * started.elapsed().as_millis() as u64);
+        }
+    }
+    /// What `rtk secret put` answers for `value` under the fixture's policy, adjusted by
+    /// `adjust` before submission.
+    async fn submit(
+        &self,
+        value: &[u8],
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (std::process::ExitStatus, serde_json::Value) {
         let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rtk-api/tests/golden/requests.json"
         ))
@@ -420,13 +462,19 @@ impl Fixture {
         adjust(&mut metadata);
         let _: SecretMetadataInput = serde_json::from_value(metadata.clone())
             .expect("fixture uses the public secret metadata contract");
-        let (status, response) = self
-            .daemon
+        self.daemon
             .cli(
                 &["secret", "put", "--metadata", &metadata.to_string()],
                 Some(value),
             )
-            .await;
+            .await
+    }
+    /// The proposal an import left pending activation.
+    async fn pending(
+        &self,
+        status: std::process::ExitStatus,
+        response: serde_json::Value,
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
         assert!(!status.success(), "an upload is still pending activation");
         assert_eq!(
             response["reply"]["outcome"],

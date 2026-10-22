@@ -555,16 +555,14 @@ async fn expired_activation(backend: common::Backend) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(backend, &canary).await;
     let (_, proposal) = fixture
-        .import_with(&canary, |metadata| {
-            metadata["policy"]["expiry"] = serde_json::json!(
-                rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_secs(8))
-            );
-        })
+        .import_expiring(&canary, DurationMs::from_secs(8))
         .await;
     let grants = fixture.grants(&proposal);
     let digest = rtkd_core::ops::secret::render_activation(&proposal, &grants)
         .unwrap()
         .1;
+    // Confirmed when the proposal was made: valid in every respect until the daemon's own clock
+    // passes the proposal's expiry, however long this test took to get here.
     let confirmation = secret::Fixture::crafted(
         &proposal,
         &fixture.keys.confirming_device,
@@ -572,7 +570,7 @@ async fn expired_activation(backend: common::Backend) {
         digest,
         CeremonyChannel::SeparateDevice,
         CeremonyDecision::Confirm,
-        rtk_env::Clock::now(&rtk_env::SystemClock),
+        proposal.created_at,
         &grants,
     );
     let wait = proposal
