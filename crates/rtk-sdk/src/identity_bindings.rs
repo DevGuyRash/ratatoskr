@@ -762,24 +762,24 @@ pub(crate) fn recorded_revocations(
     Ok(recorded)
 }
 
-/// The keys of `principal` whose binding this endpoint holds the record of but whose grant is
-/// suspect: a key of its set signed it inside that key's declared compromise range, so it counts
-/// for nothing (§4.11).
-pub(crate) fn voided(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<ControllerKeyId>> {
+/// The keys of `principal` whose complete stored grant no longer verifies (§4.11), including
+/// its authorization dependencies and the controller direction of its two-way attestation.
+/// These are known-invalid evidence, unlike bindings another device has not delivered yet.
+pub(crate) fn publication(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+) -> Result<(Vec<ExternalRoleBinding>, Vec<ControllerKeyId>)> {
     let (records, histories) = stored(ctx, principal)?;
-    let compromised = compromised(&records);
+    let bindings = rebuild(principal, &records, &histories, None, ctx.inner.webauthn());
+    let mut installed = Vec::new();
     let mut voided = Vec::new();
-    for ((_, record), history) in records.iter().zip(&histories) {
-        if suspect_statement(
-            &record.authorization,
-            &record.set,
-            history.grant,
-            &compromised,
-        ) {
-            voided.push(key_of(record)?);
+    for ((_, record), binding) in records.iter().zip(bindings) {
+        match binding {
+            Some(binding) => installed.push(binding),
+            None => voided.push(key_of(record)?),
         }
     }
-    Ok(voided)
+    Ok((installed, voided))
 }
 
 /// Controller keys of `principal` whose binding declares a `compromised-since` time.

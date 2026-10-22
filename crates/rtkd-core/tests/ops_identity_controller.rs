@@ -4849,3 +4849,68 @@ async fn bindings_stored_before_journal_points_were_kept_reopen_in_journal_order
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }
+
+/// PRD §4.11: complete local evidence that disproves a two-way attestation must also
+/// remove its KT attribute, including when the authorization itself has native signatures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (e, target) = (external_controller(911), external_controller(912));
+    let start = daemon.runtime.endpoint().now();
+    let expiry = start.saturating_add(DurationMs::from_days(1));
+    let natives = [&daemon.working, &daemon.recovery];
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(principal, &e, &daemon.working, &natives, &[], start, expiry),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &e, 1).await;
+    daemon.clock.advance(DurationMs::from_secs(1));
+    daemon.endorse_feeds().await;
+    let at = daemon.runtime.endpoint().now();
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(principal, &target, &e, &natives, &[], at, expiry),
+        )
+        .await,
+    );
+    maintain_clocked(&daemon).await;
+    assert_eq!(
+        published(&daemon, &target).await,
+        Some((false, Some(expiry)))
+    );
+    daemon.clock.advance(DurationMs::from_secs(1));
+    daemon.endorse_feeds().await;
+    revoke_compromised(
+        &a,
+        &daemon,
+        &e,
+        Some(start.saturating_add(DurationMs::from_millis(1))),
+    )
+    .await;
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert!(
+        !bindings_of(&daemon)
+            .await
+            .iter()
+            .any(|(key, ..)| *key == external_material(&target))
+    );
+    assert_eq!(published(&daemon, &target).await, None);
+    a.close().await;
+    let daemon = daemon.restart().await;
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert_eq!(published(&daemon, &target).await, None);
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}

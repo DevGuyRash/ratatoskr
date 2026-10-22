@@ -114,8 +114,9 @@ fn attributes(
         .filter(|attribute| !matches!(attribute, KtAttribute::ExternalKeyRole(_)))
         .cloned()
         .collect();
-    let installed = crate::identity_bindings::live(ctx, principal)?;
-    let voided = (crate::identity_bindings::voided(ctx, principal)?.iter())
+    let (installed, voided_keys) = crate::identity_bindings::publication(ctx, principal)?;
+    let voided = voided_keys
+        .iter()
         .map(|key| key.as_bytes().to_vec())
         .collect::<Vec<_>>();
     let mut held = Vec::new();
@@ -130,8 +131,8 @@ fn attributes(
         held.push(fingerprint);
     }
     // A binding the log records that this endpoint does not hold yet (another device bound the
-    // key and its evidence has not reached this one) stays as recorded. One whose grant this
-    // endpoint holds and found suspect counts for nothing, and is not published again (§4.11).
+    // key and its evidence has not reached this one) stays as recorded. One whose complete
+    // grant this endpoint holds and disproved is not published again (§4.11).
     attributes.extend(
         published
             .into_iter()
