@@ -7876,7 +7876,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/12"
+    "schema": "cli.json.preflight/13"
   },
   "progress.send": {
     "operation": "progress.send",
