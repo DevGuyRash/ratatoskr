@@ -999,51 +999,50 @@ async fn flush<T: FrameTransport>(
     inflight: &mut Inflight,
     native: bool,
 ) -> Result<()> {
-    for id in endpoint
-        .run(|ctx| crate::transmission::take_redrives(ctx))
-        .await?
-    {
+    let ids = inflight.ids.clone();
+    let pending: Vec<_> = inflight.sends.values().copied().collect();
+    let subscribed = if native {
+        inflight.subscribed.clone()
+    } else {
+        BTreeSet::new()
+    };
+    // Consume redrive intent and admit its transmission under the same fence (§10.1).
+    // A redrive committed between these steps must not make a later pass forget the fresh
+    // correlation and discard the acknowledgment for the send this pass just admitted.
+    let (redrives, ready) = endpoint
+        .run(move |ctx| {
+            let redrives = crate::transmission::take_redrives(ctx)?;
+            let slots = SEND_WINDOW
+                .saturating_sub(pending.iter().filter(|id| !redrives.contains(id)).count());
+            if slots == 0 {
+                return Ok((redrives, Vec::new()));
+            }
+            let candidates = crate::outbox::sendable(ctx, SEND_WINDOW * 2)?
+                .into_iter()
+                .filter(|(id, message)| {
+                    (!native || subscribed.contains(&message.header.statement.space))
+                        && (!ids.contains(id) || redrives.contains(id))
+                })
+                .take(slots);
+            let mut ready = Vec::new();
+            for (id, message) in candidates {
+                if crate::transmission::admit(ctx, id)? {
+                    ready.push((id, message));
+                }
+            }
+            Ok((redrives, ready))
+        })
+        .await?;
+    for id in redrives {
         inflight.sends.retain(|_, pending| *pending != id);
         inflight.ids.remove(&id);
         inflight.retry.remove(&id);
     }
-    if inflight.sends.len() >= SEND_WINDOW {
-        return Ok(());
-    }
-    let ready: Vec<_> = endpoint
-        .outbox_batch(SEND_WINDOW * 2)
-        .await?
-        .into_iter()
-        .filter(|(id, message)| {
-            (!native
-                || inflight
-                    .subscribed
-                    .contains(&message.header.statement.space))
-                && !inflight.ids.contains(id)
-        })
-        .take(SEND_WINDOW - inflight.sends.len())
-        .collect();
     if ready.is_empty() {
         return Ok(());
     }
-    let candidates: Vec<_> = ready.iter().map(|(id, _)| *id).collect();
-    // One bounded transaction admits the whole transport batch before any bytes leave.
-    let admitted = endpoint
-        .run(move |ctx| {
-            let mut admitted = BTreeSet::new();
-            for id in candidates {
-                if crate::transmission::admit(ctx, id)? {
-                    admitted.insert(id);
-                }
-            }
-            Ok(admitted)
-        })
-        .await?;
     let mut frames = Vec::new();
     for (id, message) in ready {
-        if !admitted.contains(&id) {
-            continue;
-        }
         let corr = session.corr();
         frames.push(
             if let Some(frame) =
