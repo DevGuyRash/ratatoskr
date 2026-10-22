@@ -1378,23 +1378,61 @@ impl Endpoint {
     pub(crate) async fn prepare_sends(
         &self,
         limit: usize,
+        window: usize,
+        ids: std::collections::BTreeSet<OutboxId>,
+        pending: Vec<OutboxId>,
+        subscribed: Option<std::collections::BTreeSet<SpaceId>>,
     ) -> std::result::Result<
-        (Vec<(OutboxId, SendMessage)>, Option<PreparationFault>),
+        (
+            Vec<OutboxId>,
+            Vec<(OutboxId, SendMessage)>,
+            Option<PreparationFault>,
+        ),
         PreparationFault,
     > {
         let working = std::sync::Arc::new(Working::default());
         let at = working.clone();
-        self.run(move |ctx| at.finished(sendable(ctx, limit, &at)))
-            .await
-            .map(|ready| (ready, working.take_unqueued()))
-            .map_err(|error| {
-                let (space, entry) = working.get();
-                PreparationFault {
-                    space,
-                    entry,
-                    error,
+        self.run(move |ctx| {
+            let prepared = (|| {
+                // Redrive intent and admission share the fence: no later pass can discard
+                // the acknowledgment of a send this pass admitted (PRD §10.1).
+                let redrives = crate::transmission::take_redrives(ctx)?;
+                let slots = window
+                    .saturating_sub(pending.iter().filter(|id| !redrives.contains(id)).count());
+                if slots == 0 {
+                    return Ok((redrives, Vec::new()));
                 }
-            })
+                let candidates = sendable(ctx, limit, &at)?
+                    .into_iter()
+                    .filter(|(id, message)| {
+                        subscribed
+                            .as_ref()
+                            .is_none_or(|spaces| spaces.contains(&message.header.statement.space))
+                            && (!ids.contains(id) || redrives.contains(id))
+                    })
+                    .take(slots);
+                let mut ready = Vec::new();
+                for (id, message) in candidates {
+                    at.space(message.header.statement.space);
+                    at.entry(Some(id));
+                    if crate::transmission::admit(ctx, id)? {
+                        ready.push((id, message));
+                    }
+                }
+                Ok((redrives, ready))
+            })();
+            at.finished(prepared)
+        })
+        .await
+        .map(|(redrives, ready)| (redrives, ready, working.take_unqueued()))
+        .map_err(|error| {
+            let (space, entry) = working.get();
+            PreparationFault {
+                space,
+                entry,
+                error,
+            }
+        })
     }
 
     /// Queue a message. It is `durably-queued` when this returns; a connected

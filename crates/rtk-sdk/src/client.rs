@@ -1443,22 +1443,27 @@ async fn flush<T: FrameTransport>(
     native: bool,
     sends: &mut SendAttempts,
 ) -> Result<Option<SessionEnd>> {
-    if inflight.sends.len() >= SEND_WINDOW {
-        return Ok(None);
-    }
-    let (ready, unqueued) = match endpoint.prepare_sends(SEND_WINDOW * 2).await {
+    let (redrives, ready, unqueued) = match endpoint
+        .prepare_sends(
+            SEND_WINDOW * 2,
+            SEND_WINDOW,
+            inflight.ids.clone(),
+            inflight.sends.values().copied().collect(),
+            native.then(|| inflight.subscribed.clone()),
+        )
+        .await
+    {
         Ok(prepared) => prepared,
         Err(fault) => return sends.failed((fault.space, fault.entry), fault.error),
     };
+    for id in redrives {
+        inflight.sends.retain(|_, pending| *pending != id);
+        inflight.ids.remove(&id);
+        inflight.retry.remove(&id);
+    }
     let mut frames = Vec::new();
     for (id, message) in ready {
         let space = message.header.statement.space;
-        if native && !inflight.subscribed.contains(&space) {
-            continue;
-        }
-        if inflight.ids.contains(&id) || inflight.sends.len() >= SEND_WINDOW {
-            continue;
-        }
         let corr = session.corr();
         match send_frame(endpoint, id, message, corr, native).await {
             Ok(frame) => frames.push(frame),
