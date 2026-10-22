@@ -65,7 +65,8 @@ pub(crate) fn replay_idempotent(
     if previous.intent != intent {
         return Err(Outcome::CasConflict.into());
     }
-    let entry = load(ctx.tx, previous.outbox)?.ok_or(SdkError::Invalid("submission outbox"))?;
+    let entry = load(ctx.tx, previous.outbox)?
+        .ok_or_else(|| crate::store::missing("submitted outbox entry"))?;
     if let EntryState::Failed(outcome) = entry.state {
         return Err(outcome.into());
     }
@@ -291,6 +292,17 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
 
 pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<Vec<u8>>>> {
     tx.get_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))
+}
+
+/// The body of a queued or prepared message, which this endpoint keeps for sending until the
+/// broker accepts it. Storage that does not return it has failed: a fault of this endpoint,
+/// which the pass over the outbox reports for the client to count (§10.1: retries are bounded),
+/// and never a verdict on the message. Only a burn recorded for the entry, of the source a draft
+/// derived from, makes it burned.
+pub(crate) fn pending_body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Zeroizing<Vec<u8>>> {
+    crate::store::kept(body(tx, entry)?, "queued message body", || {
+        tx.exists("derived-burn-pending", &entry.id.0)
+    })
 }
 
 /// Drop the body an outbox entry kept for sending: once the message is sequenced its only
@@ -893,7 +905,7 @@ fn prepare_entry(
         }
         *record = space::load(ctx.tx, space)?;
     }
-    let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
+    let plaintext = pending_body(ctx.tx, &entry)?;
     let body = crate::store::stored_body(&plaintext)?;
     let (bucket, padded) = body.to_plaintext(&record.policy.buckets)?;
     let encoded = body.encode()?;
@@ -974,7 +986,7 @@ pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
         }
     }
     let record = space::load(ctx.tx, entry.space)?;
-    let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
+    let plaintext = pending_body(ctx.tx, &entry)?;
     let body = crate::store::stored_body(&plaintext)?;
     let (_, mut padded) = body.to_plaintext(&record.policy.buckets)?;
     let signed_len = usize::try_from(header.statement.size_bucket.0)

@@ -1336,7 +1336,8 @@ impl Endpoint {
             let Some(id) = outbox::replay_idempotent(ctx, space, key, intent)? else {
                 return Ok(None);
             };
-            let entry = outbox::load(ctx.tx, id)?.ok_or(SdkError::Invalid("submission outbox"))?;
+            let entry = outbox::load(ctx.tx, id)?
+                .ok_or_else(|| crate::store::missing("submitted outbox entry"))?;
             Ok(Some((id, entry.meta.request_id)))
         })
         .await

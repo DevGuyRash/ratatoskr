@@ -1885,6 +1885,72 @@ async fn a_self_remove_that_keeps_failing_to_be_queued_holds_the_client_after_th
     a.close().await;
 }
 
+/// A message queued in the space of a member who left is prepared on the way to queueing the
+/// member's removal. A queued message whose body the storage no longer returns is a fault of the
+/// endpoint's own storage, not a verdict on the message or on the removal: the pass does not queue
+/// the removal, and it is no success. It is counted like the others, so the client holds after the
+/// pass, saying which space, with the message still queued; started again once the body reads, it
+/// sends the message (§10.1: retries are bounded).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_body_that_is_missing_holds_the_client_when_a_self_removal_is_queued() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(209).await;
+    a.close().await;
+    // Bob asks to leave, and Alice has his request.
+    let cursor = alice.endpoint.space_info(space).await.unwrap().cursor;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let leave = bob.endpoint.request_space_leave(space).await.unwrap();
+    b.wait_accepted(leave, WAIT).await.unwrap();
+    b.close().await;
+    for delivery in items_after(&broker, space, cursor).await {
+        alice.endpoint.process_delivery(delivery).await.unwrap();
+    }
+    // A message of Alice's waits in the same space, and the body it keeps is gone.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "waits for its body".into())
+        .await
+        .unwrap();
+    let damage = DamagedBody::pending_missing(&alice);
+
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let a = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(broker.connector(), sessions.clone()),
+    );
+    let status = held(&a, &sessions).await;
+    assert!(
+        matches!(
+            status,
+            ClientStatus::SendHeld {
+                space: Some(_),
+                entry: None,
+                outcome: Outcome::Failed,
+            }
+        ),
+        "{status:?}"
+    );
+    assert_eq!(sessions.load(Ordering::SeqCst), 1, "no retry mends it");
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    damage.lift();
+    let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    b.wait_accepted(id, WAIT).await.unwrap();
+    a.close().await;
+    b.close().await;
+}
+
 /// A control whose effect cannot be applied is void: the message stays in the history without it.
 /// That is a verdict on the control. A control that meets a record this endpoint cannot read is
 /// not void, whatever it would have done: the delivery rolls back, the cursor stays before it, and

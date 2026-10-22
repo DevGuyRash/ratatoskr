@@ -1302,7 +1302,15 @@ pub(crate) fn accept_entry(
             )?;
         }
         EntryKind::Message => {
-            let body = outbox::body(ctx.tx, &entry)?;
+            // The entry kept its body for sending until now. Where the draft's source burned
+            // while it was in flight, the message is accepted and its content is gone; a body
+            // that is missing otherwise is a fault of this endpoint's storage, and the
+            // acceptance waits for it instead of recording a message without its content.
+            let body = match outbox::pending_body(ctx.tx, &entry) {
+                Ok(body) => Some(body),
+                Err(SdkError::Outcome(Outcome::TargetBurned)) => None,
+                Err(fault) => return Err(fault),
+            };
             ctx.tx.put_with_secret(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),

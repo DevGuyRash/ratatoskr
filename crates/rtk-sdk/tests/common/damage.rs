@@ -39,20 +39,28 @@ impl DamagedBody {
     }
     /// The body of the one message still waiting in the outbox.
     pub fn pending(member: &Member, alter: impl FnOnce(&mut Vec<u8>)) -> Self {
-        let database = rusqlite::Connection::open(&member.db).unwrap();
-        let key: Vec<u8> = database
-            .query_row(
-                "SELECT key FROM sdk_records WHERE kind='outbox' AND secret IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        drop(database);
+        let key = Self::pending_key(member);
         Self::of(member, "outbox", key, |kept| {
             let mut damaged = kept.to_vec();
             alter(&mut damaged);
             Some(damaged)
         })
+    }
+    /// The body of the one message still waiting in the outbox, which the database no longer
+    /// holds.
+    pub fn pending_missing(member: &Member) -> Self {
+        let key = Self::pending_key(member);
+        Self::of(member, "outbox", key, |_| None)
+    }
+    fn pending_key(member: &Member) -> Vec<u8> {
+        let database = rusqlite::Connection::open(&member.db).unwrap();
+        database
+            .query_row(
+                "SELECT key FROM sdk_records WHERE kind='outbox' AND secret IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
     }
     /// The key of the external effect of a request, which the database no longer holds.
     pub fn effect_key_missing(
