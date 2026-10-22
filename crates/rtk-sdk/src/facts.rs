@@ -484,14 +484,33 @@ pub(crate) fn check_certificate(
     }
 }
 
-/// The verifying key of an active device, from the recorded chain.
+/// The verifying key of a device active at `now`, from the authenticated history (§4.3, §6.5).
 pub(crate) fn device_key(
     tx: &Tx<'_>,
     now: Timestamp,
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<VerifyingKey> {
-    let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let mut facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    // A catch-up statement can precede later admissions or removals already recorded here.
+    // Replay the prefix through the identity crate, which owns device-set verification.
+    facts
+        .chain
+        .retain(|entry| entry.certificate.statement.issued_at <= now);
+    facts
+        .removals
+        .retain(|entry| entry.removal.statement.removed_at <= now);
+    facts
+        .recovery_changes
+        .retain(|entry| entry.rotation.statement.rotated_at <= now);
+    if facts
+        .recovery_binding
+        .as_ref()
+        .is_some_and(|binding| binding.statement.bound_at > now)
+    {
+        facts.recovery_binding = None;
+        facts.recovery_key = None;
+    }
     let set = facts.device_set(now)?;
     set.device(device)
         .filter(|device| device.is_active())

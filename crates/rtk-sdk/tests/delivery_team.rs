@@ -167,6 +167,76 @@ impl Team {
         self.through(client.wait_accepted(id, WAIT).await.unwrap())
             .await;
     }
+    async fn sequence_forged_control(mut self, name: &str, body: Vec<u8>) -> Self {
+        // Queue a generic sealed control, bypassing the lifecycle/safety/workflow API preview,
+        // then submit its immutable bytes through a raw authenticated broker session.
+        self.c.close().await;
+        let thread = self
+            .carol
+            .endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let id = self
+            .carol
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                self.space,
+                thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: name.into(),
+                    body,
+                }),
+            ))
+            .await
+            .unwrap();
+        let (_, send) = self
+            .carol
+            .endpoint
+            .outbox_batch(64)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(outbox, _)| *outbox == id)
+            .unwrap();
+        let accepted: rtk_proto::SendAccepted = self
+            .broker
+            .sequence_raw(self.carol.device, send.clone())
+            .await
+            .open()
+            .unwrap();
+        let message = accepted.annotation.statement.message_ref();
+        self.carol
+            .endpoint
+            .process_delivery(rtk_proto::Deliver {
+                annotation: accepted.annotation,
+                header: send.header,
+                mls: send.mls,
+            })
+            .await
+            .unwrap();
+        self.c = BrokerClient::start(self.carol.endpoint.clone(), self.broker.connector());
+        self.c.connected(WAIT).await.unwrap();
+        self.through(message.seq).await;
+        // Check both foreign receivers, plus the sender receiving its own sequenced control.
+        for member in [&self.alice, &self.bob] {
+            let history = member.endpoint.history(self.space).await.unwrap();
+            assert_eq!(
+                history
+                    .iter()
+                    .find(|row| row.message == message)
+                    .unwrap()
+                    .status,
+                rtk_sdk::HistoryStatus::Denied(Outcome::PolicyDenied)
+            );
+        }
+        assert_eq!(
+            self.carol.endpoint.outbox_status(id).await.unwrap(),
+            rtk_sdk::OutboxStatus::Failed(Outcome::PolicyDenied)
+        );
+        self
+    }
     async fn close(self) {
         self.a.close().await;
         self.b.close().await;
@@ -1432,7 +1502,7 @@ async fn a_clock_behind_the_sequencer_can_preview_and_accept_a_closed_request() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_workflow_owner_can_attest_completed_compensation() {
     use rtk_delivery::{CoordinationView, WorkflowStep, WorkflowStepState};
-    let team = Team::new(7790).await;
+    let mut team = Team::new(7790).await;
     let root = team.submit().await;
     let undo = team.submit().await;
     let workflow = RequestId::from_bytes([80; 16]);
@@ -1520,6 +1590,16 @@ async fn only_the_workflow_owner_can_attest_completed_compensation() {
         }
     }
     // The command is otherwise valid, so another request-owner guard cannot mask this one.
+    team = team
+        .sequence_forged_control(
+            "rtk-sdk.coordination",
+            rtk_codec::to_vec(&Coordinate::Compensated {
+                workflow,
+                request: root,
+            })
+            .unwrap(),
+        )
+        .await;
     assert_eq!(
         team.carol
             .endpoint
@@ -1850,4 +1930,242 @@ async fn corrupt_handling_and_closure_rows_do_not_block_recovery_or_dispatch() {
     );
     assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
     team.close().await;
+}
+
+#[derive(serde::Serialize)]
+enum ForgedLifecycle {
+    Accept(rtk_proto::Signed<rtk_delivery::AcceptanceStatement>),
+    DisputeEvidence {
+        request: RequestId,
+        reason: String,
+        evidence: Vec<AcceptanceEvidence>,
+        resolve: bool,
+    },
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_sequenced_bystander_acceptance_and_dispute_are_refused_by_every_receiver() {
+    let mut team = Team::new(7830).await;
+    let request = team.submit().await;
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    let thread = team
+        .bob
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = team
+        .bob
+        .endpoint
+        .send_result(
+            team.space,
+            thread,
+            request,
+            ResultStatus::Completed,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let key = rtk_crypto::KeyStore::signing_key(&*team.carol.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let evidence = vec![AcceptanceEvidence::ArtifactHash([83; 32])];
+    for change in [
+        ForgedLifecycle::Accept(
+            rtk_proto::Signed::sign(
+                rtk_delivery::AcceptanceStatement {
+                    request,
+                    generation: Generation(1),
+                    authority: team.carol.principal,
+                    evidence: evidence.clone(),
+                    at: team.pki.now(),
+                },
+                &key,
+            )
+            .unwrap(),
+        ),
+        ForgedLifecycle::DisputeEvidence {
+            request,
+            reason: "forged dispute".into(),
+            evidence,
+            resolve: false,
+        },
+    ] {
+        team = team
+            .sequence_forged_control(
+                "rtk-sdk.request-lifecycle",
+                rtk_codec::to_vec(&change).unwrap(),
+            )
+            .await;
+        for member in [&team.alice, &team.bob, &team.carol] {
+            let snapshot = member
+                .endpoint
+                .request_snapshot(team.space, request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (snapshot.state, snapshot.accepted),
+                (RequestState::OperationallyClosed, false)
+            );
+            assert!(
+                member
+                    .endpoint
+                    .request_dispute_evidence(team.space, request, false)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_sequenced_bystander_cancellation_is_refused_by_every_receiver() {
+    let mut team = Team::new(7840).await;
+    let request = team.submit().await;
+    team = team
+        .sequence_forged_control(
+            "rtk-sdk.safety",
+            rtk_codec::to_vec(&SafetyCommand::Cancel {
+                request,
+                cleanup: Vec::new(),
+                reason: "forged cancellation".into(),
+            })
+            .unwrap(),
+        )
+        .await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert_eq!(
+            member
+                .endpoint
+                .request_snapshot(team.space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RequestState::Submitted
+        );
+        assert!(
+            member
+                .endpoint
+                .cancellation(team.space, request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
+    let team = Team::new(7850).await;
+    let request = team.submit().await;
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    let thread = team
+        .bob
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = team
+        .bob
+        .endpoint
+        .send_result(
+            team.space,
+            thread,
+            request,
+            ResultStatus::Completed,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    // The broker sequences this acceptance while the signer is active, but its own endpoint
+    // loses the acknowledgment. Other members receive it immediately (§6.5, §10.1).
+    team.a.close().await;
+    let id = team
+        .alice
+        .endpoint
+        .accept_request(
+            team.space,
+            request,
+            vec![AcceptanceEvidence::ArtifactHash([85; 32])],
+        )
+        .await
+        .unwrap();
+    let (_, send) = team
+        .alice
+        .endpoint
+        .outbox_batch(64)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(outbox, _)| *outbox == id)
+        .unwrap();
+    let accepted: rtk_proto::SendAccepted = team
+        .broker
+        .sequence_raw(team.alice.device, send.clone())
+        .await
+        .open()
+        .unwrap();
+    let seq = accepted.annotation.statement.seq;
+    through(&team.bob, team.space, seq).await;
+    through(&team.carol, team.space, seq).await;
+    team.clock.advance(DurationMs::from_secs(1));
+    let key = rtk_crypto::KeyStore::signing_key(&*team.alice.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let mut facts = team.alice.facts.clone();
+    facts.removals.push(rtk_sdk::DeviceRemoval {
+        after_certificates: facts.chain.len(),
+        removal: rtk_proto::Signed::sign(
+            rtk_identity::DeviceSetRemoval {
+                principal: team.alice.principal,
+                device: team.alice.device,
+                removed_at: team.pki.now(),
+            },
+            &key,
+        )
+        .unwrap(),
+        signer: key.verifying_key(),
+    });
+    team.alice.endpoint.record_principal(facts).await.unwrap();
+    // A later device-set removal cannot invalidate the acceptance sequenced before it.
+    team.alice
+        .endpoint
+        .process_delivery(rtk_proto::Deliver {
+            annotation: accepted.annotation,
+            header: send.header,
+            mls: send.mls,
+        })
+        .await
+        .unwrap();
+    for member in [&team.alice, &team.bob, &team.carol] {
+        let snapshot = member
+            .endpoint
+            .request_snapshot(team.space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (snapshot.state, snapshot.accepted),
+            (RequestState::Accepted, true)
+        );
+    }
+    team.b.close().await;
+    team.c.close().await;
 }

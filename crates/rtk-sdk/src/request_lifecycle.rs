@@ -186,7 +186,7 @@ fn apply(
             )?;
         }
         Change::Accept(statement) => {
-            let key = crate::facts::device_key(ctx.tx, ctx.now, sender, device)?;
+            let key = crate::facts::device_key(ctx.tx, at, sender, device)?;
             lifecycle.accept(statement, &key, sender, &BTreeSet::from([sender]), at)?;
         }
         Change::Dispute { reason, .. } | Change::Resolve { reason, .. }

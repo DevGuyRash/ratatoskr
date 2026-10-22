@@ -1509,7 +1509,7 @@ fn foreign_delivery(
             )?));
         }
     };
-    receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
+    ctx.tx.raw().execute_batch("SAVEPOINT received_apply")?;
     ctx.tx.put_with_secret(
         kind::MESSAGE,
         &seq_key(message.space, message.seq),
@@ -1530,7 +1530,7 @@ fn foreign_delivery(
         },
         Some(&plaintext),
     )?;
-    crate::ops::apply_sequenced(
+    if let Some(outcome) = crate::ops::apply_sequenced(
         ctx,
         record,
         &annotation,
@@ -1539,7 +1539,23 @@ fn foreign_delivery(
         validated.body(),
         false,
         history_only,
-    )?;
+    )? {
+        ctx.tx
+            .raw()
+            .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
+        return Ok(Processed::Done(deny(
+            ctx,
+            &annotation,
+            &header,
+            &mls,
+            sender.principal,
+            4,
+            outcome,
+            receipts,
+        )?));
+    }
+    ctx.tx.raw().execute_batch("RELEASE received_apply")?;
+    receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
     crate::dispatch::enqueue(ctx, record, &validated, sender.principal, history_only)?;
     Ok(Processed::Done(DeliveryReport {
         message,
