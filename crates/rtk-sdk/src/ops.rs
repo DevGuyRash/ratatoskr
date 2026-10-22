@@ -34,6 +34,51 @@ use crate::store::{Tx, kind, seq_key};
 
 const CONSENT: &[u8] = b"consent-manifest";
 const AGENT_POLICY: &[u8] = b"agent-consent-policy";
+
+/// Queue a fenced result inside the caller's transaction (PRD §6.5, §10.4).
+pub(crate) fn queue_result(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    request: RequestId,
+    status: ResultStatus,
+    output: Vec<u8>,
+) -> Result<OutboxId> {
+    let held = crate::request::require(ctx.tx, space, request)?;
+    let claim = held
+        .claim
+        .filter(|claim| claim.device == ctx.inner.device)
+        .ok_or(SdkError::Outcome(Outcome::Fenced))?;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Result(ResultPayload {
+            request,
+            status,
+            output,
+        }),
+    );
+    compose.request = Some(RequestHeader {
+        request_id: RequestId::from_bytes(ctx.random()),
+        parent: Some((
+            request,
+            held.header.statement.ancestry_digest,
+            held.header.statement.hop_count,
+        )),
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    compose.state_change = Some((StateChange::Complete, claim.generation));
+    if let Some(id) = crate::delegate::before(ctx, &compose)? {
+        return Ok(id);
+    }
+    if held.result.is_some() {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    outbox::queue(ctx, compose)
+}
 pub(crate) const LOCATOR_KEY_CONTROL: &str = "rtk-sdk.locator-key";
 
 pub(crate) fn consent_config(
@@ -1624,44 +1669,8 @@ impl Endpoint {
         status: ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
-        let device = self.device();
-        self.run_changed(move |ctx| {
-            let held = crate::request::require(ctx.tx, space, request)?;
-            let claim = held
-                .claim
-                .filter(|claim| claim.device == device)
-                .ok_or(SdkError::Outcome(Outcome::Fenced))?;
-            let mut compose = Compose::new(
-                space,
-                thread,
-                Payload::Result(ResultPayload {
-                    request,
-                    status,
-                    output,
-                }),
-            );
-            compose.request = Some(RequestHeader {
-                request_id: RequestId::from_bytes(ctx.random()),
-                parent: Some((
-                    request,
-                    held.header.statement.ancestry_digest,
-                    held.header.statement.hop_count,
-                )),
-                op_class: rtk_types::OpClass::Inform,
-                effect_class: None,
-                capability: None,
-                effect_key: None,
-            });
-            compose.state_change = Some((StateChange::Complete, claim.generation));
-            if let Some(id) = crate::delegate::before(ctx, &compose)? {
-                return Ok(id);
-            }
-            if held.result.is_some() {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
-            outbox::queue(ctx, compose)
-        })
-        .await
+        self.run_changed(move |ctx| queue_result(ctx, space, thread, request, status, output))
+            .await
     }
 
     /// The result a held request received, if any.

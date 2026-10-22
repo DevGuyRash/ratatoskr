@@ -2213,19 +2213,24 @@ impl<S: ExternalSystem> Run<'_, S> {
         let id = match log.result {
             Some(id) => id,
             None => {
-                let id = self
-                    .endpoint()
-                    .send_result(
-                        log.space,
-                        log.thread,
-                        log.request,
-                        status.clone(),
-                        receipt.body,
-                    )
-                    .await?;
-                log.result = Some(id);
-                self.runner.save(&mut log).await?;
-                id
+                let status = status.clone();
+                // Commit the log before a transport can prepare this result. Its signed
+                // send generation must include the final rollback-sensitive write (§4.6).
+                self.endpoint()
+                    .run_changed(move |ctx| {
+                        let id = crate::ops::queue_result(
+                            ctx,
+                            log.space,
+                            log.thread,
+                            log.request,
+                            status,
+                            receipt.body,
+                        )?;
+                        log.result = Some(id);
+                        persist_log(ctx, &mut log)?;
+                        Ok(id)
+                    })
+                    .await?
             }
         };
         rtk_env::failpoint!("executor.pb5")?;

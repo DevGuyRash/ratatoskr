@@ -45,6 +45,194 @@ use rtk_types::{
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// PRD §4.6, §10.3 PB5: even a transport that prepares the result immediately registers
+/// the generation containing the effect's final log entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_write() {
+    use rtk_sdk::ExternalSystem;
+    use std::{
+        future::Future,
+        sync::{Mutex, mpsc},
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Artifact {
+        inner: HttpSystem,
+        lookup: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
+    }
+    impl ExternalSystem for Artifact {
+        fn declaration(&self) -> ExternalDeclaration {
+            self.inner.declaration()
+        }
+        fn target(&self) -> &str {
+            self.inner.target()
+        }
+        fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+            Some(rtk_sdk::Disclosure {
+                object: rtk_proto::DisclosedObject::Space,
+                path: rtk_proto::DisclosurePath::Archive,
+                recipient_class: rtk_proto::RecipientClass::NamedSink,
+                host_operated: false,
+                expiry: None,
+            })
+        }
+        async fn call(
+            &self,
+            permit: &rtk_sdk::EffectPermit,
+            op: &str,
+            args: &[u8],
+        ) -> rtk_sdk::CallResult {
+            self.inner.call(permit, op, args).await
+        }
+        async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+            let gate = self.lookup.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
+            self.inner.lookup(permit).await
+        }
+    }
+    // A public change observer can be scheduled before the caller resumes. Hold that
+    // notification until the transport has prepared its first result batch.
+    struct PrepareFirst {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<mpsc::SyncSender<()>>>>,
+    }
+    impl Wake for PrepareFirst {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                let (release, wait) = mpsc::sync_channel(1);
+                entered.send(release).unwrap();
+                wait.recv_timeout(WAIT).unwrap();
+            }
+        }
+    }
+
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        pki,
+        alice: _alice,
+        bob,
+        a,
+        b,
+        space,
+        request,
+    } = pair(CHARGE_E2, 4971).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let system = Arc::new(Artifact {
+        inner: HttpSystem::new(
+            loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]),
+            Limits::default(),
+            e2_target(&fake),
+        ),
+        lookup: Mutex::new(None),
+    });
+    let runner = EffectRunner::new(bob.endpoint.clone());
+    failpoints::set("executor.pb4", Action::Error);
+    let stopped = runner.run(&b, space, request, &*system).await;
+    failpoints::remove("executor.pb4");
+    assert!(stopped.is_err());
+    b.close().await;
+
+    // The control-only client cannot prepare the result ahead of this public driver.
+    let b = BrokerClient::start_bootstrap(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let (entered, lookup_entered) = tokio::sync::oneshot::channel();
+    let (release_lookup, release) = tokio::sync::oneshot::channel();
+    *system.lookup.lock().unwrap() = Some((entered, release));
+    let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let result = runner.run(&b, space, request, &*system).await;
+        b.close().await;
+        result
+    }));
+    tokio::time::timeout(WAIT, lookup_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut changes = bob.endpoint.changes();
+    let changed = changes.changed();
+    tokio::pin!(changed);
+    let (entered, result_queued) = tokio::sync::oneshot::channel();
+    let waker = Waker::from(Arc::new(PrepareFirst {
+        entered: Mutex::new(Some(entered)),
+    }));
+    assert!(matches!(
+        changed.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
+    release_lookup.send(()).unwrap();
+    let release = tokio::time::timeout(WAIT, result_queued)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, send) = bob
+        .endpoint
+        .outbox_batch(128)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(_, send)| {
+            send.header.statement.kind == rtk_types::Kind::Result
+                && send.header.statement.parent_request == Some(request)
+        })
+        .expect("the public transport sees the final result");
+    let registered_generation = send.device_generation;
+    release.try_send(()).unwrap();
+    let accepted: rtk_proto::SendAccepted = broker
+        .sequence_raw(bob.device, send.clone())
+        .await
+        .open()
+        .unwrap();
+    bob.endpoint
+        .process_delivery(rtk_proto::Deliver {
+            annotation: accepted.annotation,
+            header: send.header,
+            mls: send.mls,
+        })
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, rtk_sdk::EffectOutcome::Done { .. }));
+    assert_eq!(
+        fake.counts().requests,
+        1,
+        "resuming never repeats the effect"
+    );
+    let committed_generation = bob
+        .endpoint
+        .device_state()
+        .await
+        .unwrap()
+        .statement
+        .generation;
+    a.close().await;
+    drop(broker);
+    assert_eq!(
+        registered_generation, committed_generation,
+        "a completed result registers the final rollback-sensitive generation"
+    );
+}
+
 async fn authenticated_replay<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
