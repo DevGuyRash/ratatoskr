@@ -14,6 +14,47 @@ fn authority(device: DeviceId) -> Authority {
     }
 }
 
+/// A device that left and rejoined holds a newer stream reservation: its negotiation
+/// replaces the leg of the process that may never have been seen leaving, while a repeat
+/// of an answered offer is a conflict and the forwarder never exceeds its cap.
+#[test]
+fn rejoin_with_a_newer_stream_replaces_the_leg_and_a_repeat_conflicts() {
+    let mut f = CallFixture::new();
+    let device = f.devices[0].certificate.device;
+    let now = Instant::now();
+    let remote = "127.0.0.1:42100".parse().unwrap();
+    let local = "127.0.0.1:42101".parse().unwrap();
+    let mut sf = Forwarder::new(&f.call, remote, now).unwrap();
+    let offer = |f: &mut CallFixture| {
+        Endpoint::new(f.keys(0), 3, SpeakingMode::Hidden, local, remote, now)
+            .unwrap()
+            .1
+    };
+    let first = offer(&mut f);
+    sf.join(&f.call, device, &first, now).unwrap();
+    assert!(matches!(
+        sf.join(&f.call, device, &first, now),
+        Err(Error::Conflict)
+    ));
+    f.call.leave(device).unwrap();
+    f.call
+        .join(authority(device), SendProfile::HIDDEN_AUDIO)
+        .unwrap();
+    let second = offer(&mut f);
+    sf.join(&f.call, device, &second, now).unwrap();
+    assert_eq!(sf.participant_count(), 1);
+    assert!(matches!(
+        sf.join(&f.call, device, &second, now),
+        Err(Error::Conflict)
+    ));
+    // Another device still gets its own leg; the replacement did not consume a slot.
+    let other = f.devices[1].certificate.device;
+    let (_, other_offer, _) =
+        Endpoint::new(f.keys(1), 3, SpeakingMode::Hidden, local, remote, now).unwrap();
+    sf.join(&f.call, other, &other_offer, now).unwrap();
+    assert_eq!(sf.participant_count(), 2);
+}
+
 #[test]
 fn speaking_mode_change_retires_old_legs_and_requires_a_fresh_conforming_join() {
     let mut f = CallFixture::with_mode(SpeakingMode::Visible);

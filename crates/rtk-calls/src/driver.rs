@@ -67,6 +67,11 @@ impl Component {
         Ok(component)
     }
 
+    /// Whether the child has already exited (crashed or stopped), without waiting for it.
+    pub fn has_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
     pub async fn request(&mut self, command: Command) -> Result<Response, Error> {
         let mut stream = self.stream.take().ok_or(Error::Inactive)?;
         // A cancelled or failed request never puts a partially read stream back.

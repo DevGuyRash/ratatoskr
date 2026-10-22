@@ -5,7 +5,7 @@ use crate::{
     Error,
     audio::{Decoder, Encoder, MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio, SAMPLES_PER_FRAME},
     keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_MILLIS, MediaCrypto},
-    machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
+    machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode, StreamInstance},
 };
 use rtk_types::DeviceId;
 #[cfg(feature = "test-support")]
@@ -573,6 +573,8 @@ impl Endpoint {
 struct Leg {
     session: Session,
     slot: usize,
+    /// The send-counter reservation this leg was negotiated for.
+    stream: StreamInstance,
 }
 
 /// Reference SFU: only SDP, device IDs, WebRTC hop state and opaque payloads.
@@ -662,13 +664,20 @@ impl Forwarder {
         self.check_call(call)?;
         call.require_active()?;
         self.check_time(now)?;
-        if !call.participants().contains_key(&device) {
-            return Err(Error::PolicyDenied);
-        }
-        if self.legs.contains_key(&device) {
+        let stream = *call
+            .participants()
+            .get(&device)
+            .ok_or(Error::PolicyDenied)?;
+        // A rejoin holds a newer reservation and replaces the leg of the departed process,
+        // which may not have been observed leaving; a repeat of the same one is a conflict.
+        if self
+            .legs
+            .get(&device)
+            .is_some_and(|leg| leg.stream.generation() >= stream.generation())
+        {
             return Err(Error::Conflict);
         }
-        if self.legs.len() >= self.cap {
+        if self.legs.keys().filter(|id| **id != device).count() >= self.cap {
             return Err(Error::ParticipantCap);
         }
         validate_offer(offer, self.cap, self.mode)?;
@@ -684,9 +693,20 @@ impl Forwarder {
         batch.append(session.drain()?);
         // MediaAdded is emitted after DTLS connects, not during SDP acceptance.
         let slot = (0..self.cap)
-            .find(|slot| self.legs.values().all(|leg| leg.slot != *slot))
+            .find(|slot| {
+                self.legs
+                    .iter()
+                    .all(|(id, leg)| *id == device || leg.slot != *slot)
+            })
             .ok_or(Error::ParticipantCap)?;
-        self.legs.insert(device, Leg { session, slot });
+        self.legs.insert(
+            device,
+            Leg {
+                session,
+                slot,
+                stream,
+            },
+        );
         Ok((
             answer.to_sdp_string(),
             ForwarderOutput {
