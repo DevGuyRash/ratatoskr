@@ -217,6 +217,27 @@ impl PrincipalFacts {
         Ok(set)
     }
 
+    /// Replay the authenticated history through the time of a sequenced statement (§4.3, §6.5).
+    fn device_set_at(mut self, now: Timestamp) -> Result<DeviceSet> {
+        // A catch-up statement can precede later admissions or removals already recorded here.
+        // Replay the prefix through the identity crate, which owns device-set verification.
+        self.chain
+            .retain(|entry| entry.certificate.statement.issued_at <= now);
+        self.removals
+            .retain(|entry| entry.removal.statement.removed_at <= now);
+        self.recovery_changes
+            .retain(|entry| entry.rotation.statement.rotated_at <= now);
+        if self
+            .recovery_binding
+            .as_ref()
+            .is_some_and(|binding| binding.statement.bound_at > now)
+        {
+            self.recovery_binding = None;
+            self.recovery_key = None;
+        }
+        self.device_set(now)
+    }
+
     /// The chain entry that certifies `device`.
     pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
         self.chain
@@ -470,7 +491,7 @@ pub(crate) fn check_certificate(
         return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
     };
     let set = facts
-        .device_set(now)
+        .device_set_at(now)
         .map_err(|_| rtk_mls::Error::Credential)?;
     match set.device(cert.device) {
         Some(device)
@@ -491,27 +512,8 @@ pub(crate) fn device_key(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<VerifyingKey> {
-    let mut facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    // A catch-up statement can precede later admissions or removals already recorded here.
-    // Replay the prefix through the identity crate, which owns device-set verification.
-    facts
-        .chain
-        .retain(|entry| entry.certificate.statement.issued_at <= now);
-    facts
-        .removals
-        .retain(|entry| entry.removal.statement.removed_at <= now);
-    facts
-        .recovery_changes
-        .retain(|entry| entry.rotation.statement.rotated_at <= now);
-    if facts
-        .recovery_binding
-        .as_ref()
-        .is_some_and(|binding| binding.statement.bound_at > now)
-    {
-        facts.recovery_binding = None;
-        facts.recovery_key = None;
-    }
-    let set = facts.device_set(now)?;
+    let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let set = facts.device_set_at(now)?;
     set.device(device)
         .filter(|device| device.is_active())
         .map(|device| device.current_key())

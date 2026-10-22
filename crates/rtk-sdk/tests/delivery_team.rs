@@ -2057,7 +2057,7 @@ async fn raw_sequenced_bystander_cancellation_is_refused_by_every_receiver() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
-    let team = Team::new(7850).await;
+    let mut team = Team::new(7850).await;
     let request = team.submit().await;
     EffectRunner::new(team.bob.endpoint.clone())
         .claim(&team.b, team.space, request, Generation(1))
@@ -2084,9 +2084,43 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
         .unwrap();
     team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
         .await;
-    // The broker sequences this acceptance while the signer is active, but its own endpoint
-    // loses the acknowledgment. Other members receive it immediately (§6.5, §10.1).
+    // Bob receives the acceptance immediately; its sender loses the acknowledgment and
+    // Carol catches up only after learning of a later device removal (§6.5, §10.1).
     team.a.close().await;
+    team.c.close().await;
+    // Ordinary content from the same device must still face current admission checks.
+    let text_id = team
+        .alice
+        .endpoint
+        .send_text(team.space, thread, "ordinary content".into())
+        .await
+        .unwrap();
+    let (_, text_send) = team
+        .alice
+        .endpoint
+        .outbox_batch(64)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(outbox, _)| *outbox == text_id)
+        .unwrap();
+    let text: rtk_proto::SendAccepted = team
+        .broker
+        .sequence_raw(team.alice.device, text_send.clone())
+        .await
+        .open()
+        .unwrap();
+    let text_message = text.annotation.statement.message_ref();
+    through(&team.bob, team.space, text_message.seq).await;
+    team.alice
+        .endpoint
+        .process_delivery(rtk_proto::Deliver {
+            annotation: text.annotation,
+            header: text_send.header,
+            mls: text_send.mls,
+        })
+        .await
+        .unwrap();
     let id = team
         .alice
         .endpoint
@@ -2114,7 +2148,6 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
         .unwrap();
     let seq = accepted.annotation.statement.seq;
     through(&team.bob, team.space, seq).await;
-    through(&team.carol, team.space, seq).await;
     team.clock.advance(DurationMs::from_secs(1));
     let key = rtk_crypto::KeyStore::signing_key(&*team.alice.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
@@ -2133,7 +2166,12 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
         .unwrap(),
         signer: key.verifying_key(),
     });
-    team.alice.endpoint.record_principal(facts).await.unwrap();
+    team.alice
+        .endpoint
+        .record_principal(facts.clone())
+        .await
+        .unwrap();
+    team.carol.endpoint.record_principal(facts).await.unwrap();
     // A later device-set removal cannot invalidate the acceptance sequenced before it.
     team.alice
         .endpoint
@@ -2144,6 +2182,9 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
         })
         .await
         .unwrap();
+    team.c = BrokerClient::start(team.carol.endpoint.clone(), team.broker.connector());
+    team.c.connected(WAIT).await.unwrap();
+    through(&team.carol, team.space, seq).await;
     for member in [&team.alice, &team.bob, &team.carol] {
         let snapshot = member
             .endpoint
@@ -2156,6 +2197,23 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
             (RequestState::Accepted, true)
         );
     }
+    let history = team.carol.endpoint.history(team.space).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .find(|row| row.message == text_message)
+            .unwrap()
+            .status,
+        rtk_sdk::HistoryStatus::Denied(Outcome::NotAdmitted)
+    );
+    assert!(
+        team.carol
+            .endpoint
+            .inbox_entry(text_message)
+            .await
+            .unwrap()
+            .is_none()
+    );
     team.b.close().await;
     team.c.close().await;
 }

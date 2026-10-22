@@ -207,7 +207,17 @@ fn validate_steps(
 ) -> std::result::Result<ValidatedMessage, (u8, Outcome)> {
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
-    facts::check_certificate(ctx.tx, ctx.now, &ctx.inner.trust, sender)
+    // A sequenced lifecycle fact uses its historical admission (§6.5); later device removal
+    // cannot revoke an acceptance already observed by another member.
+    let certificate_at = if matches!(&opened.body().payload,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == crate::request_lifecycle::CONTROL)
+    {
+        opened.annotation().statement.delivered_at
+    } else {
+        ctx.now
+    };
+    facts::check_certificate(ctx.tx, certificate_at, &ctx.inner.trust, sender)
         .map_err(|_| (2, Outcome::NotAdmitted))?;
     let admission = AdmissionChecked::attest(&opened);
     // Step 3: header honesty, including the quote rules: a quote names a target in this space
