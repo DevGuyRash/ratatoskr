@@ -1,0 +1,925 @@
+//! The identity authority as a shipped role of `rtkd run` (PRD §4.2, §4.11, §17.5; spec 02):
+//! every call goes through the daemon's authenticated local API into the supervised process.
+#![cfg(unix)]
+#[path = "support/authority.rs"]
+mod support;
+use rtk_authority::{EnrollmentBearer, IssueTicket};
+use rtk_env::{Clock, SystemClock};
+use rtk_identity::{EnrollmentMode, EnrollmentProof};
+use rtk_proto::{Admitter, DeviceCertificate, Signed};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome};
+use rtkd_core::roles::{AuthorityRequest, AuthorityResponse};
+use support::{Daemon, Org, again, enrolled, issued};
+
+fn head(reply: AuthorityResponse) -> rtk_store::JournalHead {
+    let AuthorityResponse::Status { head, .. } = reply else {
+        panic!("a status")
+    };
+    head
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_without_a_provisioned_authority_refuses_authority_calls() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::Status)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::TargetUnavailable
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_api_authenticates_every_call_before_the_role_sees_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (_, wrong) = rtkd_core::api::bootstrap_token(zeroize::Zeroizing::new([34; 32])).unwrap();
+    assert_eq!(
+        rtkd_core::roles::call_local_authority(
+            &daemon.socket,
+            nix::unistd::geteuid().as_raw(),
+            &wrong.authorization_header(),
+            &AuthorityRequest::Status,
+            None
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+    let before = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
+    // A write whose token is revoked after the daemon authenticated it, but before the body
+    // reaches the role, is refused: revocation takes effect before dispatch.
+    let uid = nix::unistd::geteuid().as_raw();
+    let agent = rtkd_core::api::mint_local_agent(&daemon.socket, uid, &daemon.token)
+        .await
+        .unwrap();
+    let plan = org.human_plan(91);
+    let invitation = org.invitation(&plan);
+    let payload = [
+        &[0u8][..],
+        &rtk_codec::to_vec(&AuthorityRequest::IssueTicket(invitation)).unwrap(),
+    ]
+    .concat();
+    let mut stream = tokio::net::UnixStream::connect(&daemon.socket)
+        .await
+        .unwrap();
+    let headers = zeroize::Zeroizing::new(format!(
+        "POST /v1/authority HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        agent.authorization.as_str(),
+        payload.len()
+    ));
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    // The interim "100 Continue" is sent when the handler starts reading the body, after its
+    // token check: a transport barrier, not a timing guess.
+    let mut interim = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !interim.ends_with(b"\r\n\r\n") {
+            interim.push(stream.read_u8().await.unwrap());
+            assert!(interim.len() < 1024);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(interim.starts_with(b"HTTP/1.1 100 Continue"));
+    rtkd_core::api::revoke_local_agent(&daemon.socket, uid, &daemon.token, agent.principal)
+        .await
+        .unwrap();
+    stream.write_all(&payload).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_to_end(&mut reply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let body = &reply[reply
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .unwrap()
+        + 4..];
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(body["outcome"], serde_json::json!(Outcome::PolicyDenied));
+    assert_eq!(
+        head(daemon.call(AuthorityRequest::Status).await.unwrap().0),
+        before,
+        "the refused write left no journal entry"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tickets_enroll_a_human_and_an_agent_once_and_publish_both_in_kt() {
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, redemption) = org.prepare_human(&daemon, 2).await;
+    let replay = again(&redemption.request);
+    let result = enrolled(
+        daemon
+            .call_with(redemption.request, Some(redemption.bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(result.credential.statement.principal_id, human.principal);
+    assert_eq!(
+        org.kt_devices(&daemon, human.principal).await,
+        vec![result.certificate.statement.clone()]
+    );
+    // The invitation is single use, and only its own bearer opens it.
+    for bearer in [
+        redemption.bearer.as_bytes().to_vec(),
+        EnrollmentBearer::generate(&mut org.rng).as_bytes().to_vec(),
+    ] {
+        assert_eq!(
+            daemon
+                .call_with(again(&replay), Some(&bearer))
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::NotAdmitted
+        );
+    }
+
+    // An agent: the operator issues a ticket naming the human's device as the admitting device.
+    let controllers = org.controllers();
+    let plan = org.agent_plan(3, controllers);
+    let ticket_command = org.command(IssueTicket {
+        admitting_device: Some(human.device),
+        plan: plan.clone(),
+        mode: EnrollmentMode::AgentTicket,
+        lifetime: DurationMs::from_hours(1),
+    });
+    let (ticket, bearer) = issued(
+        daemon
+            .call(AuthorityRequest::IssueTicket(ticket_command))
+            .await
+            .unwrap(),
+    );
+    let device = DeviceId::from_bytes([3; 16]);
+    let key = rtk_crypto::SigningKey::generate(&mut org.rng, rtk_crypto::KeyClass::Device);
+    let certificate = Signed::sign(
+        DeviceCertificate {
+            device,
+            principal: plan.principal,
+            device_key: key.verifying_key(),
+            client_class: plan.client_class,
+            key_custody: plan.key_custody.clone(),
+            admitted_by: Admitter::Device(human.device),
+            issued_at: SystemClock.now(),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    let proof = EnrollmentProof::sign(&ticket, &bearer.token().unwrap(), device, &key).unwrap();
+    let redeem = || AuthorityRequest::Enroll {
+        ticket: ticket.id,
+        proof: proof.clone(),
+        certificate: Some(certificate.clone()),
+    };
+    // A device cannot redeem without the bearer.
+    assert_eq!(
+        daemon.call(redeem()).await.err().unwrap().outcome(),
+        Outcome::Malformed
+    );
+    let agent = enrolled(
+        daemon
+            .call_with(redeem(), Some(bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        agent.certificate.statement.admitted_by,
+        Admitter::Device(human.device)
+    );
+    assert_eq!(
+        org.kt_devices(&daemon, plan.principal).await,
+        vec![agent.certificate.statement.clone()]
+    );
+    assert_eq!(
+        daemon
+            .call_with(redeem(), Some(bearer.as_bytes()))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+
+    // The published identities outlive the daemon.
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    assert_eq!(org.kt_devices(&daemon, human.principal).await.len(), 1);
+    assert_eq!(org.kt_devices(&daemon, plan.principal).await.len(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
+    use rtk_authority::{CodeSelection, DeviceCodeDecision, DeviceCodePoll};
+    use rtk_crypto::{KeyClass, SigningKey};
+    use rtk_proto::{
+        CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, rendered_digest,
+    };
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, _) = org.enroll_human(&daemon, 2).await;
+    let agent = rtk_types::PrincipalId::from_bytes([5; 16]);
+
+    // The headless machine asks for a code and proves possession of its fresh key.
+    let (AuthorityResponse::DeviceCode { ticket, user_code }, Some(secret)) = daemon
+        .call(AuthorityRequest::BeginDeviceCode(agent))
+        .await
+        .unwrap()
+    else {
+        panic!("a device code and its bearer")
+    };
+    let bearer = EnrollmentBearer::from_bytes(&secret).unwrap();
+    let device = DeviceId::from_bytes([5; 16]);
+    let key = SigningKey::generate(&mut org.rng, KeyClass::Device);
+    let proof = EnrollmentProof::sign(&ticket, &bearer.token().unwrap(), device, &key).unwrap();
+    daemon
+        .call_with(
+            AuthorityRequest::ProveDeviceCode {
+                ticket: ticket.id,
+                proof,
+            },
+            Some(bearer.as_bytes()),
+        )
+        .await
+        .unwrap();
+    let poll = |key: &SigningKey| {
+        AuthorityRequest::PollDeviceCode(
+            Signed::sign(DeviceCodePoll { ticket: ticket.id }, key).unwrap(),
+        )
+    };
+    let pending = daemon.call(poll(&key)).await.unwrap().0;
+    assert!(matches!(pending, AuthorityResponse::DeviceCodeResult(None)));
+
+    // A human reads the code off the headless machine and approves a plan on their own device.
+    let controllers = org.controllers();
+    let plan = org.agent_plan(5, controllers);
+    let selection = Signed::sign(
+        CodeSelection {
+            code_digest: rtk_crypto::sha256(user_code.as_bytes()),
+            plan,
+            approver: human.device,
+            expiry: SystemClock.now().saturating_add(DurationMs::from_mins(5)),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    let (AuthorityResponse::Proposal(proposal), None) = daemon
+        .call(AuthorityRequest::DeviceCodeProposal(selection))
+        .await
+        .unwrap()
+    else {
+        panic!("a ceremony proposal")
+    };
+    assert_eq!(proposal.class, CeremonyClass::ApproveOnRedeem);
+    let decision: DeviceCodeDecision = rtk_codec::from_slice(&proposal.decision).unwrap();
+    assert_eq!(decision.certificate.device, device);
+    assert_eq!(
+        decision.certificate.admitted_by,
+        Admitter::Device(human.device)
+    );
+
+    // An approver that can only call the API gets `ceremony-required` and the proposal to
+    // confirm; so does a confirmation from a shell sharing the agent's channel.
+    let refusal = daemon
+        .call(AuthorityRequest::ApproveDeviceCode {
+            ticket: ticket.id,
+            confirmation: None,
+            certificate: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.outcome(), Outcome::CeremonyRequired);
+    assert_eq!(refusal.proposal, Some(proposal.id));
+    let confirm = |channel| {
+        Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rendered_digest(&proposal, &decision.render().unwrap()).unwrap(),
+                channel,
+                device: human.device,
+                confirmed_at: SystemClock.now(),
+            },
+            &human.device_key,
+        )
+        .unwrap()
+    };
+    let certificate = Signed::sign(decision.certificate.clone(), &human.device_key).unwrap();
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::ApproveDeviceCode {
+                ticket: ticket.id,
+                confirmation: Some(confirm(CeremonyChannel::SharedShell)),
+                certificate: Some(certificate.clone()),
+            })
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    assert!(matches!(
+        daemon.call(poll(&key)).await.unwrap().0,
+        AuthorityResponse::DeviceCodeResult(None)
+    ));
+
+    // The ceremony on the human's separate device signs the agent's certificate.
+    let approve = || AuthorityRequest::ApproveDeviceCode {
+        ticket: ticket.id,
+        confirmation: Some(confirm(CeremonyChannel::SeparateDevice)),
+        certificate: Some(certificate.clone()),
+    };
+    let result = enrolled(daemon.call(approve()).await.unwrap());
+    assert_eq!(result.certificate.statement.principal, agent);
+    assert_eq!(
+        result.certificate.statement.admitted_by,
+        Admitter::Device(human.device)
+    );
+    assert_eq!(
+        org.kt_devices(&daemon, agent).await,
+        vec![result.certificate.statement.clone()]
+    );
+    // Only the pending device's key retrieves the result, and an approval is consumed once.
+    let AuthorityResponse::DeviceCodeResult(Some(polled)) =
+        daemon.call(poll(&key)).await.unwrap().0
+    else {
+        panic!("the approved result")
+    };
+    assert_eq!(*polled, result);
+    let other = SigningKey::generate(&mut org.rng, KeyClass::Device);
+    assert_eq!(
+        daemon.call(poll(&other)).await.err().unwrap().outcome(),
+        Outcome::SignatureInvalid
+    );
+    assert!(daemon.call(approve()).await.is_err());
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn org_managed_enrollment_is_admitted_by_the_org_and_says_so() {
+    use rtk_authority::ProvisionApprovalKey;
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (operator, _) = org.enroll_human(&daemon, 2).await;
+    let agent = rtk_types::PrincipalId::from_bytes([7; 16]);
+    let provision = org.command(ProvisionApprovalKey {
+        principal: agent,
+        accountable_operator: operator.principal,
+        operator_separation: rtk_types::ControllerSeparation::Cc1,
+        keys_on_agent_host: false,
+    });
+    daemon
+        .call(AuthorityRequest::ProvisionApprovalKey(provision))
+        .await
+        .unwrap();
+    let (AuthorityResponse::Controllers(controllers), None) = daemon
+        .call(AuthorityRequest::OrgManagedControllers(agent))
+        .await
+        .unwrap()
+    else {
+        panic!("the provisioned controller set")
+    };
+    let ticket = |org: &mut Org, plan: rtk_authority::EnrollmentPlan, kind| {
+        org.command(IssueTicket {
+            admitting_device: None,
+            plan,
+            mode: kind,
+            lifetime: DurationMs::from_hours(1),
+        })
+    };
+
+    // The org-managed ticket must carry exactly the provisioned set, and only a configured
+    // operator can issue it.
+    let other = org.controllers();
+    let wrong = org.agent_plan(7, other);
+    let command = ticket(&mut org, wrong, EnrollmentMode::OrgManaged);
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::IssueTicket(command))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let plan = org.agent_plan(7, *controllers);
+    let mut command = ticket(&mut org, plan.clone(), EnrollmentMode::OrgManaged);
+    command.statement.nonce[15] ^= 1;
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::IssueTicket(command))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+
+    let command = ticket(&mut org, plan.clone(), EnrollmentMode::OrgManaged);
+    let (invitation, bearer) = issued(
+        daemon
+            .call(AuthorityRequest::IssueTicket(command))
+            .await
+            .unwrap(),
+    );
+    let device = DeviceId::from_bytes([7; 16]);
+    let key = rtk_crypto::SigningKey::generate(&mut org.rng, rtk_crypto::KeyClass::Device);
+    let proof = EnrollmentProof::sign(&invitation, &bearer.token().unwrap(), device, &key).unwrap();
+    let result = enrolled(
+        daemon
+            .call_with(
+                AuthorityRequest::Enroll {
+                    ticket: invitation.id,
+                    proof,
+                    certificate: None,
+                },
+                Some(bearer.as_bytes()),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        result.admitted_by_label.as_deref(),
+        Some("admitted by roles.invalid enrollment")
+    );
+    assert_eq!(
+        result.certificate.statement.admitted_by,
+        Admitter::OrgEnrollment(org.org)
+    );
+    // The org's identity-authority key signed the certificate, and KT publishes it.
+    result
+        .certificate
+        .verify(&org.configuration.organization.statement.authority.key)
+        .unwrap();
+    assert_eq!(
+        org.kt_devices(&daemon, agent).await,
+        vec![result.certificate.statement.clone()]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_monitor_polls_registered_bindings_and_one_failing_source_stalls_nothing() {
+    use std::sync::atomic::Ordering;
+    let mut org = Org::new();
+    let source = support::StatusSource::start().await;
+    org.trust_status_origin(&source.ca, &source.origin, source.address);
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, _) = org.enroll_human(&daemon, 2).await;
+    let polling = DurationMs::from_secs(3);
+    let (good, registration) =
+        org.monitor_binding(&human, vec![format!("{}/good", source.origin)], polling);
+    daemon.call(registration).await.unwrap();
+    let (bad, registration) =
+        org.monitor_binding(&human, vec![format!("{}/bad", source.origin)], polling);
+    daemon.call(registration).await.unwrap();
+    let authority_key = org.configuration.organization.statement.authority.key;
+
+    // Registration alone arms the poller: no explicit poll is ever requested.
+    let first = wait_for(|| async {
+        org.external_status(&daemon, human.principal, good)
+            .await
+            .high_water
+    })
+    .await;
+    first.verify(&authority_key).unwrap();
+    // A published document is only advisory evidence of the key's status.
+    assert!(first.statement.advisory_only);
+    assert_eq!(first.statement.principal, human.principal);
+
+    // The failing source is retried on backoff, never in a hot loop, and its failures leave the
+    // other binding on schedule.
+    let refreshed = wait_for(|| async {
+        let latest = org
+            .external_status(&daemon, human.principal, good)
+            .await
+            .high_water?;
+        (latest.statement.polled_at > first.statement.polled_at).then_some(latest)
+    })
+    .await;
+    let status = org.external_status(&daemon, human.principal, bad).await;
+    assert!(status.high_water.is_none() && status.stale);
+    assert_eq!(status.label(), Some("external-status-stale"));
+    assert_eq!(source.bad_polls.load(Ordering::SeqCst), 1);
+
+    // The schedule is journaled state: a restarted authority keeps polling the same bindings.
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    wait_for(|| async {
+        let latest = org
+            .external_status(&daemon, human.principal, good)
+            .await
+            .high_water?;
+        (latest.statement.polled_at > refreshed.statement.polled_at).then_some(latest)
+    })
+    .await;
+
+    // When the source stops answering, the last success ages past its polling bound and the
+    // binding is labeled stale, but it stays listed and keeps its role until it expires.
+    source.healthy.store(false, Ordering::SeqCst);
+    wait_for(|| async {
+        let status = org.external_status(&daemon, human.principal, good).await;
+        status.stale.then_some(status)
+    })
+    .await;
+    let status = org.external_status(&daemon, human.principal, good).await;
+    assert_eq!(status.label(), Some("external-status-stale"));
+    assert_eq!(
+        status.warning(),
+        Some("An external revocation could be unseen.")
+    );
+    assert!(status.high_water.is_some());
+    let (AuthorityResponse::KeyBindings(bindings), None) = daemon
+        .call(AuthorityRequest::KeyBindings(human.principal))
+        .await
+        .unwrap()
+    else {
+        panic!("key bindings")
+    };
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.iter().all(|(_, revoked, _)| !revoked));
+    daemon.stop().await;
+}
+
+/// Poll `probe` until it answers, within a generous bound.
+async fn wait_for<T, F: std::future::Future<Output = Option<T>>>(
+    mut probe: impl FnMut() -> F,
+) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if let Some(found) = probe().await {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the awaited condition holds")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opaque_serves_backup_retrieval_and_scoped_web_sessions_and_nothing_else() {
+    use rtk_authority::{
+        OPAQUE_HOST_PATH, OpaquePurpose, OpaqueRegistration, OpaqueRegistrationUpload,
+    };
+    use rtk_crypto::{OpaqueClientLogin, OpaqueClientRegistration, Passphrase};
+    use rtkd_core::roles::OpaqueOperation;
+    use zeroize::Zeroizing;
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, result) = org.enroll_human(&daemon, 2).await;
+    let device = result.certificate.statement.device;
+    let expiry = || SystemClock.now().saturating_add(DurationMs::from_mins(5));
+    let opaque = |operation| AuthorityRequest::Opaque(operation);
+
+    // Register one passphrase per permitted purpose; the device that owns the principal signs
+    // each registration and each upload, so a password alone never enrolls or changes anything.
+    let mut passphrases = Vec::new();
+    for (index, purpose) in [
+        OpaquePurpose::GatewaySession,
+        OpaquePurpose::BridgeSession,
+        OpaquePurpose::BackupRetrieval,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let passphrase = Passphrase::generate(&mut org.rng, 96).unwrap();
+        let (client, request) = OpaqueClientRegistration::start(&mut org.rng, &passphrase).unwrap();
+        let registration = Signed::sign(
+            OpaqueRegistration {
+                purpose,
+                principal: human.principal,
+                device,
+                request,
+                expiry: expiry(),
+            },
+            &human.device_key,
+        )
+        .unwrap();
+        let (
+            AuthorityResponse::OpaqueMessage {
+                response, label, ..
+            },
+            None,
+        ) = daemon
+            .call(opaque(OpaqueOperation::Register(registration)))
+            .await
+            .unwrap()
+        else {
+            panic!("a registration response")
+        };
+        // The record is held by the host operating this server, and says so.
+        assert_eq!(label, OPAQUE_HOST_PATH);
+        let (upload, _) = client.finish(&mut org.rng, &passphrase, &response).unwrap();
+        let backup = (purpose == OpaquePurpose::BackupRetrieval)
+            .then(|| b"user-held encrypted backup".to_vec());
+        let authorization = Signed::sign(
+            OpaqueRegistrationUpload {
+                purpose,
+                principal: human.principal,
+                device,
+                record_digest: rtk_crypto::sha256(&upload),
+                backup_digest: backup.as_deref().map(rtk_crypto::sha256),
+                nonce: [index as u8; 16],
+                expiry: expiry(),
+            },
+            &human.device_key,
+        )
+        .unwrap();
+        let store = |authorization: Signed<OpaqueRegistrationUpload>| {
+            opaque(OpaqueOperation::Upload {
+                authorization,
+                encrypted_backup: backup.clone(),
+            })
+        };
+        let mut forged = authorization.clone();
+        forged.statement.record_digest[0] ^= 1;
+        assert_eq!(
+            daemon
+                .call_with(store(forged), Some(&upload))
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::SignatureInvalid
+        );
+        daemon
+            .call_with(store(authorization.clone()), Some(&upload))
+            .await
+            .unwrap();
+        // An upload names its nonce once.
+        assert_eq!(
+            daemon
+                .call_with(store(authorization), Some(&upload))
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        passphrases.push((purpose, passphrase, backup));
+    }
+
+    // A login for each purpose: backup retrieval returns the encrypted backup and no session;
+    // a bridge or gateway login returns a credential that opens only that purpose.
+    let login =
+        |purpose: OpaquePurpose, passphrase: &Passphrase, rng: &mut rtk_crypto::SeededRng| {
+            let (client, request) = OpaqueClientLogin::start(rng, passphrase).unwrap();
+            (
+                client,
+                opaque(OpaqueOperation::Login {
+                    principal: human.principal,
+                    purpose,
+                    request,
+                }),
+            )
+        };
+    let mut sessions = Vec::new();
+    for (purpose, passphrase, backup) in &passphrases {
+        let (client, request) = login(*purpose, passphrase, &mut org.rng);
+        let (
+            AuthorityResponse::OpaqueMessage {
+                login: Some(id),
+                response,
+                ..
+            },
+            None,
+        ) = daemon.call(request).await.unwrap()
+        else {
+            panic!("a login response")
+        };
+        let (finalization, _, _) = client.finish(passphrase, &response).unwrap();
+        let (
+            AuthorityResponse::OpaqueAccess {
+                principal,
+                purpose: scope,
+                encrypted_backup,
+                label,
+                ..
+            },
+            credential,
+        ) = daemon
+            .call_with(opaque(OpaqueOperation::Finish(id)), Some(&finalization))
+            .await
+            .unwrap()
+        else {
+            panic!("an access")
+        };
+        assert_eq!(
+            (principal, scope, &encrypted_backup),
+            (human.principal, *purpose, backup)
+        );
+        assert_eq!(label, OPAQUE_HOST_PATH);
+        // A login state is consumed by its finish.
+        assert_eq!(
+            daemon
+                .call_with(opaque(OpaqueOperation::Finish(id)), Some(&finalization))
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::NotAdmitted
+        );
+        if *purpose == OpaquePurpose::BackupRetrieval {
+            assert!(credential.is_none());
+            continue;
+        }
+        let credential = credential.expect("a web-session credential");
+        let other = if *purpose == OpaquePurpose::GatewaySession {
+            OpaquePurpose::BridgeSession
+        } else {
+            OpaquePurpose::GatewaySession
+        };
+        assert_eq!(
+            daemon
+                .call_with(
+                    opaque(OpaqueOperation::WebSession(other)),
+                    Some(&credential)
+                )
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::NotAdmitted
+        );
+        let (
+            AuthorityResponse::OpaqueAccess {
+                principal,
+                purpose: scope,
+                ..
+            },
+            _,
+        ) = daemon
+            .call_with(
+                opaque(OpaqueOperation::WebSession(*purpose)),
+                Some(&credential),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("a session")
+        };
+        assert_eq!((principal, scope), (human.principal, *purpose));
+        sessions.push((*purpose, Zeroizing::new(credential.to_vec())));
+    }
+
+    // A password never signs in to the broker or reads a link, whatever the build.
+    for purpose in [OpaquePurpose::BrokerAuthentication, OpaquePurpose::LinkRead] {
+        assert_eq!(
+            daemon
+                .call(opaque(OpaqueOperation::Login {
+                    principal: human.principal,
+                    purpose,
+                    request: vec![],
+                }))
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
+
+    // Records outlive the daemon; sessions end with the process that issued them.
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    let (purpose, credential) = &sessions[0];
+    assert_eq!(
+        daemon
+            .call_with(
+                opaque(OpaqueOperation::WebSession(*purpose)),
+                Some(credential)
+            )
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (purpose, passphrase, backup) = passphrases.pop().unwrap();
+    let (client, request) = login(purpose, &passphrase, &mut org.rng);
+    let (
+        AuthorityResponse::OpaqueMessage {
+            login: Some(id),
+            response,
+            ..
+        },
+        _,
+    ) = daemon.call(request).await.unwrap()
+    else {
+        panic!("a login response after restart")
+    };
+    let (finalization, _, _) = client.finish(&passphrase, &response).unwrap();
+    let (
+        AuthorityResponse::OpaqueAccess {
+            encrypted_backup, ..
+        },
+        _,
+    ) = daemon
+        .call_with(opaque(OpaqueOperation::Finish(id)), Some(&finalization))
+        .await
+        .unwrap()
+    else {
+        panic!("an access after restart")
+    };
+    assert_eq!(encrypted_backup, backup);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_start_takes_the_next_generation_and_a_fenced_authority_writes_nothing() {
+    use rtk_store::JournalStore;
+    let mut org = Org::new();
+    let scope = rtk_store::Scope::Org(org.org);
+    let daemon = Daemon::start(org.state.path()).await;
+    let first = head(daemon.call(AuthorityRequest::Status).await.unwrap().0).generation;
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    let second = head(daemon.call(AuthorityRequest::Status).await.unwrap().0).generation;
+    assert!(second > first, "a restart fences the earlier incarnation");
+
+    // Another holder takes the org's fence while this authority runs: it must not write.
+    let journal = rtk_store::SqliteJournalStore::open(org.directory().join("journal.db")).unwrap();
+    journal
+        .advance_generation(
+            scope,
+            rtk_types::Generation(second.0 + 10),
+            rtk_proto::BrokerId::from_bytes([9; 32]),
+        )
+        .await
+        .unwrap();
+    let before = journal.head(scope).await.unwrap();
+    let plan = org.human_plan(9);
+    let command = org.invitation(&plan);
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::IssueTicket(command))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(journal.head(scope).await.unwrap(), before);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_local_journal_fails_closed_and_never_claims_independence() {
+    let mut org = Org::new();
+    org.configuration.restored = true;
+    org.write_configuration();
+    let daemon = Daemon::start(org.state.path()).await;
+    let AuthorityResponse::Status {
+        independent,
+        fail_closed,
+        ..
+    } = daemon.call(AuthorityRequest::Status).await.unwrap().0
+    else {
+        panic!("a status")
+    };
+    assert!(fail_closed && !independent);
+    let plan = org.human_plan(9);
+    let command = org.invitation(&plan);
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::IssueTicket(command))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::JournalUnavailable
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configuration_the_pinned_root_did_not_sign_never_starts_the_authority() {
+    let mut org = Org::new();
+    org.configuration.organization.statement.version += 1;
+    org.write_configuration();
+    let mut daemon = Daemon::spawn(org.state.path()).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(120), daemon.child.wait())
+        .await
+        .expect("the daemon fails closed instead of running without its required authority")
+        .unwrap();
+    assert!(!status.success());
+    assert!(!org.directory().join("primary.db").exists());
+    assert!(!org.directory().join("journal.db").exists());
+}

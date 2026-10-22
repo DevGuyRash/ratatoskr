@@ -6146,6 +6146,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rtk-api",
+ "rtk-authority",
  "rtk-broker",
  "rtk-calls",
  "rtk-codec",
