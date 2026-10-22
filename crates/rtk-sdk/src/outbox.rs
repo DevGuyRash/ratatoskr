@@ -1298,9 +1298,6 @@ fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     if !matches!(entry.state, EntryState::Prepared { .. }) {
         return Err(Outcome::PolicyDenied.into());
     }
-    if ctx.now.saturating_since(entry.created_at) >= rtk_types::defaults::REDRIVE_WINDOW {
-        return Err(Outcome::TimedOut.into());
-    }
     match entry_gate(ctx, &entry)? {
         SendGate::Open => {}
         SendGate::Paused(proposal) => return Err(SdkError::CeremonyRequired(proposal)),

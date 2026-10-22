@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 const RETRY: &str = "outbox-transmission-retry";
 const REDRIVE: &str = "outbox-transmission-redrive";
+const EXHAUSTED_AT: &str = "outbox-transmission-exhausted-at";
 
 #[derive(Serialize, Deserialize)]
 struct Retry {
@@ -24,12 +25,25 @@ fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
         return Ok(None);
     };
     let policy = crate::handling::policy(ctx)?;
-    if !retry.exhausted
-        && (ctx.now.saturating_since(retry.started) >= policy.horizon
-            || (retry.attempts >= policy.max_attempts && retry.due <= ctx.now))
-    {
+    let exhausted_at = ctx.tx.get::<Timestamp>(EXHAUSTED_AT, &id.0)?;
+    let horizon = retry.started.saturating_add(policy.horizon);
+    // Redrive cannot renew the original seven-day holding window (§25 C1).
+    let horizon = exhausted_at.map_or(horizon, |at| {
+        horizon.min(at.saturating_add(rtk_types::defaults::REDRIVE_WINDOW))
+    });
+    let at = if retry.attempts >= policy.max_attempts {
+        retry.due.min(horizon)
+    } else {
+        horizon
+    };
+    if !retry.exhausted && at <= ctx.now {
         retry.exhausted = true;
         ctx.tx.put(RETRY, &id.0, &retry)?;
+    }
+    if retry.exhausted && exhausted_at.is_none() {
+        // Also backfill an exhausted row from an older endpoint, using when it exhausted,
+        // rather than the later time at which this endpoint first observed it.
+        ctx.tx.put(EXHAUSTED_AT, &id.0, &at)?;
     }
     Ok(Some(retry))
 }
@@ -81,6 +95,7 @@ pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 }
 
 pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.delete(EXHAUSTED_AT, &id.0)?;
     tx.delete(REDRIVE, &id.0)?;
     tx.delete("outbox-transmission-refusals", &id.0)?;
     tx.delete(RETRY, &id.0)
@@ -107,7 +122,18 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     if !previous.exhausted {
         return Err(Outcome::PolicyDenied.into());
     }
+    let at = ctx
+        .tx
+        .get::<Timestamp>(EXHAUSTED_AT, &id.0)?
+        .ok_or(Outcome::Malformed)?;
+    if ctx.now < at {
+        return Err(Outcome::Malformed.into());
+    }
+    if ctx.now.saturating_since(at) >= rtk_types::defaults::REDRIVE_WINDOW {
+        return Err(Outcome::TimedOut.into());
+    }
     clear(ctx.tx, id)?;
+    ctx.tx.put(EXHAUSTED_AT, &id.0, &at)?;
     ctx.tx.put(
         RETRY,
         &id.0,
