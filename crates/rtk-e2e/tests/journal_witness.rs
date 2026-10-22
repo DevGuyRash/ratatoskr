@@ -542,7 +542,11 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         })
         .await;
         loop {
-            if let PeerMessage::Located { id: 701, relays } = peer.recv(WAIT).await.expect("peering survives the retained-file read failure") {
+            if let PeerMessage::Located { id: 701, relays } = peer
+                .recv(WAIT)
+                .await
+                .expect("peering survives the retained-file read failure")
+            {
                 assert_eq!(relays, None);
                 break;
             }
