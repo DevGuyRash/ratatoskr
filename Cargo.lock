@@ -6170,6 +6170,7 @@ dependencies = [
  "rtk-store-pg",
  "rtk-testkit",
  "rtk-types",
+ "rtk-wasm",
  "rtk-webhooks",
  "rtkd-core",
  "rusqlite",
@@ -6185,6 +6186,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
+ "wat",
  "zeroize",
 ]
 
@@ -6914,6 +6916,7 @@ dependencies = [
  "rtk-testkit",
  "rtk-types",
  "rtk-wake",
+ "rtk-wasm",
  "rtk-webhooks",
  "rustix",
  "rustls",

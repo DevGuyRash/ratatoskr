@@ -410,6 +410,16 @@ impl ExtensionHost for WasmtimeHost {
     }
 }
 
+impl Runtime {
+    /// The host for this runtime; an unbuilt Wasmtime is `capability-absent`.
+    pub fn host(self) -> Result<Box<dyn ExtensionHost>> {
+        select_runtime(match self {
+            Self::Wasmi => "wasmi",
+            Self::Wasmtime => "wasmtime",
+        })
+    }
+}
+
 /// Build-supported runtime selection. No first-party interpreter is installed;
 /// unknown names (including a homemade interpreter) and a disabled Wasmtime
 /// feature return `capability-absent`, never a weaker substitute.

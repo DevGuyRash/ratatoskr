@@ -1516,6 +1516,17 @@ where
         let digest = message.header.digest()?;
         let now = self.now();
         let retention_next = self.retention_deadline(&header, now)?;
+        // An operator-installed policy sees the public header and nothing else (§16.1). It runs
+        // before the transaction opens so that a slow policy never holds the store's writer.
+        // Its verdict is a deterministic function of the header, so a retry that the broker
+        // already accepted meets the same verdict.
+        if let Some(extension) = shared.metadata.clone() {
+            let public = header.clone();
+            run_compute(&shared, move || {
+                extension.admit(&public).map_err(BrokerError::refused)
+            })
+            .await?;
+        }
         let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;

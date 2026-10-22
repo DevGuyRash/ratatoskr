@@ -201,6 +201,16 @@ fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
 /// Start a broker from `config`. `restored` marks a start after loading the primary from a
 /// backup (§19).
 pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
+    launch_with_metadata(config, restored, None).await
+}
+
+/// [`launch`] with an operator-installed header policy (§16.1). The runtime that executes the
+/// policy belongs to a later tier, so the daemon assembler builds it and passes it in.
+pub async fn launch_with_metadata(
+    config: &BrokerConfig,
+    restored: bool,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+) -> BrokerResult<Launched> {
     #[cfg(not(feature = "acme"))]
     if config.acme.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
@@ -230,7 +240,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
                 open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path)).await?;
             let evidence =
                 open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path)).await?;
-            start(config, primary, authority, evidence, false, restored).await
+            start(
+                config, primary, authority, evidence, false, restored, metadata,
+            )
+            .await
         }
         #[cfg(feature = "postgres")]
         (StoreConfig::Postgres { conninfo, ca }, journals_a, journals_e) => {
@@ -239,7 +252,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
             match (journals_a, journals_e) {
                 (JournalTarget::Postgres { .. }, JournalTarget::Postgres { .. }) => {
                     let (authority, evidence) = pg_journals(config, &primary).await?;
-                    start(config, primary, authority, evidence, true, restored).await
+                    start(
+                        config, primary, authority, evidence, true, restored, metadata,
+                    )
+                    .await
                 }
                 (JournalTarget::Sqlite { path: a }, JournalTarget::Sqlite { path: e }) => {
                     let authority =
@@ -248,7 +264,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
                     let evidence =
                         open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path))
                             .await?;
-                    start(config, primary, authority, evidence, true, restored).await
+                    start(
+                        config, primary, authority, evidence, true, restored, metadata,
+                    )
+                    .await
                 }
                 _ => Err(BrokerError::Config(
                     "both journals must use the same backend".into(),
@@ -326,6 +345,7 @@ async fn start<P, J>(
     evidence: J,
     postgres: bool,
     restored: bool,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
 ) -> BrokerResult<Launched>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -474,6 +494,10 @@ where
     .kt_origin(KT_ORIGIN)
     .restored(restored)
     .postgres(postgres);
+    let broker = match metadata {
+        Some(extension) => broker.metadata_extension(extension),
+        None => broker,
+    };
     #[cfg(feature = "acme")]
     let broker = match renewal {
         Some(owner) => broker.certificate_renewal(owner),

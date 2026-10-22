@@ -77,6 +77,8 @@ pub(crate) struct Shared<P, J> {
     /// What the broker offers in capability negotiation (§23.4).
     pub(crate) offer: rtk_proto::CapabilityOffer,
     pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
+    /// An operator-installed policy over message headers (§16.1).
+    pub(crate) metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
 }
 
 impl<P, J> Shared<P, J>

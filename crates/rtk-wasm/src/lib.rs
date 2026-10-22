@@ -11,10 +11,12 @@
 //! invocation is metered and isolated from failed state updates. No WASI or ambient
 //! filesystem, credential, socket or process access is linked into a guest.
 #![forbid(unsafe_code)]
+mod broker;
 mod error;
 mod handles;
 mod manifest;
 mod meter;
+pub use broker::{BrokerMetadataHost, BrokerPolicy};
 pub use error::{Error, Invalid, Result};
 use handles::{Handle, HandleTable, Resource};
 pub use manifest::*;

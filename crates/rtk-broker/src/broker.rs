@@ -63,6 +63,7 @@ pub struct BrokerBuilder<P, J> {
     inclusion: Option<OperatorInclusion>,
     witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
 }
 
 /// The operator statement's inclusion in the release transparency log (§3.8), as that log's
@@ -124,6 +125,7 @@ where
             push,
             router: Router::default(),
             secret_revocations: None,
+            metadata: None,
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
@@ -186,6 +188,16 @@ where
         service: Arc<dyn crate::router::SecretRevocations>,
     ) -> Self {
         self.secret_revocations = Some(service);
+        self
+    }
+
+    /// Run an operator-installed policy over the public header of every message before the
+    /// broker sequences it (§16.1). The extension never receives message content.
+    pub fn metadata_extension(
+        mut self,
+        extension: Arc<dyn crate::metadata::MetadataExtension>,
+    ) -> Self {
+        self.metadata = Some(extension);
         self
     }
 
@@ -398,6 +410,7 @@ where
         };
         let shared = Arc::new(Shared {
             secret_revocations: self.secret_revocations,
+            metadata: self.metadata,
             journals,
             keys: Arc::new(self.keys),
             limits: self.limits,

@@ -70,6 +70,7 @@ mod kt;
 mod launch;
 mod lease;
 mod limits;
+pub mod metadata;
 pub mod mls;
 mod peer_trust;
 #[cfg(feature = "postgres")]
@@ -97,8 +98,9 @@ pub use error::{BrokerError, BrokerResult};
 pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
 pub use keys::BrokerKeys;
 pub use kt::KtLog;
-pub use launch::{launch, operator_statement};
+pub use launch::{launch, launch_with_metadata, operator_statement};
 pub use lease::Leases;
+pub use metadata::MetadataExtension;
 pub use peer_trust::PeerKt;
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;

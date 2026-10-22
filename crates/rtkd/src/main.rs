@@ -391,7 +391,8 @@ fn entry() -> Result<()> {
             {
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
-                    let broker = rtk_broker::launch(&config, restored)
+                    let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
+                    let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(service_error)?;
                     let stopped = shutdown_signal().await;
