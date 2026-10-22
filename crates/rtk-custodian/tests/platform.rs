@@ -463,6 +463,92 @@ async fn slack_definitive_provider_rejections_are_refused() {
     }
 }
 
+/// A reply a provider's rejection discards is still checked for an echo (§7.11 scrubbing: every
+/// match of the value is recorded as `secret-echo-detected`), toward a Tier H or M value too.
+/// A Slack post answered `{"ok": false}` is refused `failed`; the signed record of that refusal
+/// holds an echo exactly when the error body carried the value, and the creator is told to
+/// rotate at the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_h_or_m_rejection_records_the_echo_it_discards() {
+    // A Tier H token (the public cap is 48) and a Tier M one (cap 38).
+    for (value, cap) in [
+        ("Zk9vQ2mX7pLw4nRtY8cHj3Bd6FsA1eGu5oVi", 48),
+        ("Xc7Lp2Qm9Vr4Tn8Wb3Hj", 38),
+    ] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, move |seen| {
+            let mut body = json!({"ok": false, "error": "invalid_auth"});
+            if String::from_utf8_lossy(&seen.body).contains("echo") {
+                body["detail"] = json!(value);
+            }
+            Reply::Json(200, body)
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: "slack".into(),
+            account: "account".into(),
+            gateway: fake.origin.clone(),
+            gateway_pin: fake.pin,
+        };
+        let post = |text: &str| Request::Post {
+            target: "C1".into(),
+            text: text.into(),
+            files: vec![],
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            fake.destination(),
+            &post("hello"),
+            value.as_bytes(),
+        )
+        .await;
+        assert_eq!(custodian.explain(policy.handle).await.unwrap().cap, cap);
+        let use_once = |text: &str| {
+            custodian.use_secret(call(
+                &creator,
+                &cell,
+                &policy,
+                &profile,
+                &post(text),
+                effect(),
+                &env,
+            ))
+        };
+        let clean = use_once("hello").await;
+        assert_eq!(refusal(&clean), Outcome::Failed, "{value}");
+        assert!(!clean.ledger.unwrap().statement.echo_detected, "{value}");
+        assert!(
+            custodian
+                .explain(policy.handle)
+                .await
+                .unwrap()
+                .advice
+                .is_empty(),
+            "{value}: nothing echoed yet"
+        );
+        let echoed = use_once("echo").await;
+        assert_eq!(refusal(&echoed), Outcome::Failed, "{value}");
+        assert!(echoed.ledger.unwrap().statement.echo_detected, "{value}");
+        assert!(
+            !custodian
+                .explain(policy.handle)
+                .await
+                .unwrap()
+                .advice
+                .is_empty(),
+            "{value}: the creator is told to rotate"
+        );
+        assert_eq!(fake.seen().len(), 2, "{value}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody() {
     for smtp in [true, false] {
@@ -812,8 +898,11 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                     "revoking the socket credential closes it"
                 );
             } else {
+                // A long heartbeat interval: the bridge sends one heartbeat at once, and the
+                // gateway asks for the next when it wants it (op 1), so no heartbeat waits on
+                // the wall clock.
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                    json!({"op":10,"d":{"heartbeat_interval":100}})
+                    json!({"op":10,"d":{"heartbeat_interval":120000}})
                         .to_string()
                         .into(),
                 ))
@@ -843,6 +932,11 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 .unwrap();
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"message-1","content":"hello"}}).to_string().into())).await.unwrap();
                 delivered.notified().await;
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"op":1,"d":null}).to_string().into(),
+                ))
+                .await
+                .unwrap();
                 let next = ws.next().await.unwrap().unwrap();
                 let next: serde_json::Value = serde_json::from_slice(&next.into_data()).unwrap();
                 assert_eq!(next["op"], 1);
@@ -1012,11 +1106,12 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 .await;
             assert!(matches!(answer.result, UseResult::Refused(_)));
         };
-        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        // A hang guard only: the quiet Slack poll alone waits out its fifteen seconds.
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
             tokio::join!(server, client);
         })
         .await
-        .unwrap();
+        .expect("the socket sessions finish");
         gate.close().await;
     }
 }
@@ -1252,13 +1347,16 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
         let request = Request::Download {
             url: format!("{}{forbidden}", fake.origin),
         };
+        // High-entropy: refused uses spend nothing of it (a Tier L credential's admitted uses
+        // each spend one of N_try, refused or not).
+        let credential = format!("dl_{}", data_encoding::HEXLOWER.encode(&random16()));
         let (creator, cell, policy) = install(
             &custodian,
             &env,
             &profile,
             fake.destination(),
             &request,
-            b"test-download-credential",
+            credential.as_bytes(),
         )
         .await;
         for path in [
@@ -1320,12 +1418,1072 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
                 ))
                 .await;
             assert_eq!(
-                output(&answer, b"test-download-credential").1.as_slice(),
+                output(&answer, credential.as_bytes()).1.as_slice(),
                 b"downloaded file"
             );
             assert_eq!(fake.seen().len(), 1);
         }
     }
+}
+
+/// B3 (§7.11 Tier L: every comparison counts against N_try, recovery N_try · 2^−H; §7.11
+/// scrubbing: every match is recorded). A reveal-equivalent `receive` of a Tier L value hands
+/// what the platform returned to the release's one check as received: nothing is scrubbed
+/// before it, so no projection shows where the value was. A Matrix sync answers with the public
+/// dictionary of the 256 values 1007, 1017, …, 3557. Without the value it is released unchanged;
+/// with it, the use releases the handle as a whole, records `secret-echo-detected` and ends the
+/// lineage's comparisons, so the next receive is refused before the platform sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_receive_is_checked_as_it_was_received() {
+    fn dictionary(without: Option<&str>) -> Vec<u8> {
+        (0..256)
+            .map(|k| (1007 + 10 * k).to_string())
+            .filter(|entry| Some(entry.as_str()) != without)
+            .collect::<Vec<_>>()
+            .join(",")
+            .into_bytes()
+    }
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, move |seen| {
+        assert!(
+            seen.path.starts_with("/_matrix/client/v3/sync?"),
+            "{}",
+            seen.path
+        );
+        let without = seen.path.ends_with("since=s1").then_some(value);
+        Reply::Raw(200, vec![], dictionary(without))
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "matrix".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let poll = |cursor: Option<&str>| Request::Poll {
+        cursor: cursor.map(Into::into),
+    };
+    let creator = Creator::new(1);
+    let cell = Cell::register(&custodian, env.now()).await;
+    let mut clause = bound(
+        "bridge-platform",
+        "receive",
+        "bridge-platform",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E1,
+    );
+    for (name, parameter) in profile.parameters(&poll(None)).unwrap() {
+        let Parameter::Text(value) = parameter else {
+            panic!("text parameter");
+        };
+        clause.parameters.insert(
+            name.clone(),
+            if name == "content_sha256" {
+                ParameterRule::Text { max_bytes: 64 }
+            } else {
+                fixed(&value)
+            },
+        );
+    }
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let receive = |cursor: Option<&str>| {
+        let mut call = call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &poll(cursor),
+            UseEffect::Internal,
+            &env,
+        );
+        call.facts.grant = Some(facts.clone());
+        call
+    };
+    let answer = custodian.use_secret(receive(Some("s1"))).await;
+    let (status, body) = Output::decode(&done(&answer)).unwrap();
+    assert_eq!((status, body.to_vec()), (200, dictionary(Some(value))));
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: false,
+            ..
+        }
+    ));
+    let answer = custodian.use_secret(receive(None)).await;
+    assert_eq!(done(&answer), p.handle.to_string().into_bytes());
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert!(answer.ledger.unwrap().statement.echo_detected);
+    assert_eq!(
+        refusal(&custodian.use_secret(receive(Some("s2"))).await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    assert_eq!(fake.seen().len(), 2);
+}
+
+/// R7-B4 (§7.11 Tier L: any operation that compares an agent-supplied candidate with the whole
+/// value counts against N_try and the rate; the bounds table's N_try per lineage lifetime): a
+/// Tier L release is checked as a whole whatever its clause's class. A reviewed `receive` under
+/// the adapter's ordinary MRA-3 class, from a Matrix sync returning the public dictionary 1007,
+/// 1017, …, 3557: without the value the dictionary comes back unchanged; with it, the use
+/// returns the handle as a whole, records `secret-echo-detected` and ends the lineage's
+/// comparisons, so the next receive is refused `bound-violated: N_try` before the platform sees
+/// it. Restoring a snapshot taken before the match changes nothing: the restored custodian
+/// compares nothing more either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_tier_l_receive_is_checked_as_a_whole() {
+    fn dictionary(without: Option<&str>) -> Vec<u8> {
+        (0..256)
+            .map(|k| (1007 + 10 * k).to_string())
+            .filter(|entry| Some(entry.as_str()) != without)
+            .collect::<Vec<_>>()
+            .join(",")
+            .into_bytes()
+    }
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, move |seen| {
+        let without = seen.path.ends_with("since=s1").then_some(value);
+        Reply::Raw(200, vec![], dictionary(without))
+    })
+    .await;
+    let open = || async {
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        Custodian::open(config).await.unwrap()
+    };
+    let custodian = open().await;
+    let profile = Profile {
+        platform: "matrix".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let poll = |cursor: Option<&str>| Request::Poll {
+        cursor: cursor.map(Into::into),
+    };
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "bridge-platform",
+        "receive",
+        "bridge-platform",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    for (name, parameter) in profile.parameters(&poll(None)).unwrap() {
+        let Parameter::Text(value) = parameter else {
+            panic!("text parameter");
+        };
+        clause.parameters.insert(
+            name.clone(),
+            if name == "content_sha256" {
+                ParameterRule::Text { max_bytes: 64 }
+            } else {
+                fixed(&value)
+            },
+        );
+    }
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    p.acknowledgments.reviewed_not_tested = true;
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let receive = |custodian: Custodian, cursor: Option<&'static str>| {
+        let (env, creator, p, profile) = (&env, &creator, &p, &profile);
+        async move {
+            let cell = Cell::register(&custodian, env.now()).await;
+            let call = call(
+                creator,
+                &cell,
+                p,
+                profile,
+                &poll(cursor),
+                UseEffect::Internal,
+                env,
+            );
+            let answer = custodian.use_secret(call).await;
+            (custodian, answer)
+        }
+    };
+    let (custodian, clean) = receive(custodian, Some("s1")).await;
+    let (status, body) = Output::decode(&done(&clean)).unwrap();
+    assert_eq!((status, body.to_vec()), (200, dictionary(Some(value))));
+    drop(custodian);
+    let before_match = env.snapshot().await;
+    let (custodian, matched) = receive(open().await, None).await;
+    assert_eq!(done(&matched), p.handle.to_string().into_bytes());
+    assert!(matches!(
+        matched.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert!(matched.ledger.unwrap().statement.echo_detected);
+    let n_try = Outcome::BoundViolated {
+        parameter: rtk_types::Param::NTry,
+    };
+    let (custodian, after) = receive(custodian, Some("s2")).await;
+    assert_eq!(refusal(&after), n_try);
+    drop(custodian);
+    env.restore(&before_match).await;
+    let (_, restored) = receive(open().await, Some("s3")).await;
+    assert_eq!(refusal(&restored), n_try);
+    assert_eq!(
+        fake.seen().len(),
+        2,
+        "the platform saw the clean and the matching receive"
+    );
+}
+
+/// R7-B1 (§7.11 Tier L; §7.11 scrubbing: every match is recorded as `secret-echo-detected`):
+/// toward a Tier L release every reply a use reads is kept as it arrives, before an adapter
+/// reduces it to the fields it needs. A Matrix upload releases only the media upload reply's
+/// `content_uri`. With the value only in a field of that reply which the adapter discards, the
+/// use still returns the handle as a whole, records the echo and ends the lineage's
+/// comparisons, so the next upload is refused `bound-violated: N_try` before the platform sees
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_upload_checks_the_replies_it_discards() {
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, move |seen| {
+        if seen
+            .path
+            .starts_with("/_matrix/media/v3/upload?filename=echo")
+        {
+            Reply::Json(
+                200,
+                json!({"content_uri": "mxc://public/file", "discarded": value}),
+            )
+        } else {
+            Reply::Json(200, json!({"content_uri": "mxc://public/file"}))
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "matrix".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let upload = |name: &str| Request::Upload {
+        target: "room".into(),
+        file: File {
+            name: name.into(),
+            media_type: "text/plain".into(),
+            bytes: b"public notes".to_vec(),
+        },
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        fake.destination(),
+        &upload("clean.txt"),
+        value.as_bytes(),
+    )
+    .await;
+    let use_once = |name: &str| {
+        custodian.use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &upload(name),
+            effect(),
+            &env,
+        ))
+    };
+    let clean = use_once("clean.txt").await;
+    let (status, body) = Output::decode(&done(&clean)).unwrap();
+    assert_eq!(
+        (status, body.to_vec()),
+        (200, br#"{"url":"mxc://public/file"}"#.to_vec())
+    );
+    let echoed = use_once("echo.txt").await;
+    assert_eq!(done(&echoed), policy.handle.to_string().into_bytes());
+    assert!(matches!(
+        echoed.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        refusal(&use_once("later.txt").await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    assert_eq!(fake.seen().len(), 2);
+}
+
+/// R7-B1, a multi-step download: a Telegram file read asks `getFile` for the file's path, keeps
+/// only that path from the reply, then downloads the file. With the value only in a field of the
+/// `getFile` reply that the adapter discards, the use still returns the handle as a whole,
+/// records the echo and ends the lineage's comparisons, so the next download is refused
+/// `bound-violated: N_try` before the platform sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_download_checks_the_metadata_it_discards() {
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, move |seen| {
+        if seen.path.contains("/getFile?file_id=") {
+            let unique = if seen.path.ends_with("file_id=echo") {
+                value
+            } else {
+                "u1"
+            };
+            Reply::Json(
+                200,
+                json!({"ok": true, "result": {
+                    "file_id": "f1", "file_unique_id": unique, "file_path": "docs/note.txt"
+                }}),
+            )
+        } else {
+            Reply::Raw(200, vec![], b"public notes".to_vec())
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "telegram".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let download = |file_id: &str| Request::TelegramFile {
+        file_id: file_id.into(),
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        fake.destination(),
+        &download("clean"),
+        value.as_bytes(),
+    )
+    .await;
+    let use_once = |file_id: &str| {
+        custodian.use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &download(file_id),
+            UseEffect::Internal,
+            &env,
+        ))
+    };
+    let clean = use_once("clean").await;
+    let (status, body) = Output::decode(&done(&clean)).unwrap();
+    assert_eq!((status, body.to_vec()), (200, b"public notes".to_vec()));
+    let echoed = use_once("echo").await;
+    assert_eq!(done(&echoed), policy.handle.to_string().into_bytes());
+    assert!(matches!(
+        echoed.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        refusal(&use_once("later").await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    assert_eq!(
+        fake.seen().len(),
+        4,
+        "two downloads of two requests each reached the platform"
+    );
+}
+
+/// R7-B1 and R8-B3 (§7.11 Tier L; §7.11 scrubbing: every match is recorded): a mailbox read
+/// keeps every line as it arrived, one a timeout cut off included. Two Tier L passwords, each
+/// for its own IMAP session. For the first, the value is in a fetched message's literal. For the
+/// second, the mailbox is empty, and during IDLE the server sends a notification holding the
+/// value but never ends its line, so the IDLE wait and then the wait for its completion both
+/// time out and the read fails. Each read returns the handle as a whole and records the echo,
+/// and the next read is refused `bound-violated: N_try` without another command reaching the
+/// server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_mailbox_read_keeps_a_line_a_timeout_cut_off() {
+    for (value, partial) in [("2347", false), ("8352", true)] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let cert = ca.issue_localhost();
+        let pin = rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
+            .unwrap()
+            .0;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("imap://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: "email".into(),
+            account: "bridge@example.test".into(),
+            gateway: origin.clone(),
+            gateway_pin: pin,
+        };
+        let request = Request::Mailbox {
+            mailbox: "INBOX".into(),
+            after_uid: 0,
+            uid_validity: None,
+            idle: true,
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            Destination::Origin {
+                origin,
+                identity_pin: pin,
+            },
+            &request,
+            value.as_bytes(),
+        )
+        .await;
+        let server = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            tcp.write_all(b"* OK fixture\r\n").await.unwrap();
+            assert_eq!(line(&mut tcp).await, b"rtk0 STARTTLS\r\n");
+            tcp.write_all(b"rtk0 OK upgraded\r\n").await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()))
+                .accept(tcp)
+                .await
+                .unwrap();
+            assert_eq!(line(&mut tls).await, b"cap CAPABILITY\r\n");
+            tls.write_all(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE\r\ncap OK ready\r\n")
+                .await
+                .unwrap();
+            assert_eq!(line(&mut tls).await, b"auth AUTHENTICATE PLAIN\r\n");
+            tls.write_all(b"+\r\n").await.unwrap();
+            line(&mut tls).await;
+            tls.write_all(b"auth OK authenticated\r\n").await.unwrap();
+            assert_eq!(line(&mut tls).await, b"select SELECT \"INBOX\"\r\n");
+            tls.write_all(b"* OK [UIDVALIDITY 123] stable\r\nselect OK selected\r\n")
+                .await
+                .unwrap();
+            assert_eq!(line(&mut tls).await, b"search UID SEARCH UID 1:*\r\n");
+            if partial {
+                tls.write_all(b"* SEARCH\r\nsearch OK empty\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(line(&mut tls).await, b"idle IDLE\r\n");
+                tls.write_all(format!("+ waiting\r\n* 1 EXISTS {value}").as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(line(&mut tls).await, b"DONE\r\n");
+            } else {
+                tls.write_all(b"* SEARCH 7\r\nsearch OK found\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    line(&mut tls).await,
+                    b"fetch UID FETCH 7 (UID BODY.PEEK[])\r\n"
+                );
+                let mail = format!("Subject: note\r\n\r\ncode {value}");
+                tls.write_all(
+                    format!(
+                        "* 1 FETCH (UID 7 BODY[] {{{}}}\r\n{mail})\r\nfetch OK done\r\n",
+                        mail.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+            // The connection ends without another command: the failed read drops it, and the
+            // handle's burn retires a session kept for reuse.
+            let mut byte = [0];
+            assert!(
+                matches!(tls.read(&mut byte).await, Ok(0) | Err(_)),
+                "no command reaches the server after the read"
+            );
+        };
+        let client = async {
+            let read = || {
+                custodian.use_secret(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+            };
+            let echoed = read().await;
+            assert_eq!(done(&echoed), policy.handle.to_string().into_bytes());
+            assert!(matches!(
+                echoed.result,
+                UseResult::Done {
+                    echo_detected: true,
+                    ..
+                }
+            ));
+            assert_eq!(
+                refusal(&read().await),
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::NTry
+                }
+            );
+            custodian.burn(policy.handle).await.unwrap();
+        };
+        // A hang guard only: the partial line's two timeouts take six seconds.
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("the mailbox reads finish");
+    }
+}
+
+/// R7-B1, a failure: toward a Tier L release a reply that fails the use is kept before the
+/// adapter judges it. A Slack post answered `{"ok": false}` fails `failed`; when that error body
+/// also carries the value, the use returns the handle instead, records the echo and ends the
+/// lineage's comparisons, so the next post is refused before Slack sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_failure_is_checked_with_the_reply_that_caused_it() {
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, move |seen| {
+        let detail = String::from_utf8_lossy(&seen.body).contains("echo");
+        let mut body = json!({"ok": false, "error": "invalid_auth"});
+        if detail {
+            body["detail"] = json!(value);
+        }
+        Reply::Json(200, body)
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "slack".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let post = |text: &str| Request::Post {
+        target: "C1".into(),
+        text: text.into(),
+        files: vec![],
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        fake.destination(),
+        &post("hello"),
+        value.as_bytes(),
+    )
+    .await;
+    let use_once = |text: &str| {
+        custodian.use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &post(text),
+            effect(),
+            &env,
+        ))
+    };
+    assert_eq!(refusal(&use_once("hello").await), Outcome::Failed);
+    let echoed = use_once("echo").await;
+    assert_eq!(done(&echoed), policy.handle.to_string().into_bytes());
+    assert!(matches!(
+        echoed.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        refusal(&use_once("later").await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+    );
+    assert_eq!(fake.seen().len(), 2);
+}
+
+/// A Tier L token, `2347`, installed for socket uses of one platform, with a TLS gateway on
+/// loopback to serve them (§7.11 Tier L; §7.11 scrubbing: every match is recorded).
+struct Gateway {
+    env: Env,
+    custodian: Custodian,
+    fake: Fake,
+    listener: tokio::net::TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+    profile: Profile,
+    creator: Creator,
+    cell: Cell,
+    policy: UsePolicy,
+}
+type GatewaySocket =
+    tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>;
+impl Gateway {
+    async fn start(platform: &str) -> Self {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let certificate = ca.issue_localhost();
+        let pin = rtk_net::tls::SpkiPin::from_certificate(&certificate.chain()[0])
+            .unwrap()
+            .0;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = format!("wss://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let fake = Fake::start(&ca, {
+            let gateway = gateway.clone();
+            move |_| {
+                Reply::Json(
+                    200,
+                    json!({"ok": true, "url": format!("{gateway}/socket?ticket=ephemeral")}),
+                )
+            }
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin, &gateway], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: platform.into(),
+            account: "workspace".into(),
+            gateway,
+            gateway_pin: pin,
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            fake.destination(),
+            &Self::receive(),
+            Self::VALUE.as_bytes(),
+        )
+        .await;
+        Self {
+            env,
+            custodian,
+            fake,
+            listener,
+            tls: tokio_rustls::TlsAcceptor::from(Arc::new(certificate.server_config())),
+            profile,
+            creator,
+            cell,
+            policy,
+        }
+    }
+
+    const VALUE: &'static str = "2347";
+
+    fn receive() -> Request {
+        Request::Socket {
+            acknowledge: None,
+            resume: None,
+        }
+    }
+
+    /// The gateway's next client, upgraded to a WebSocket; Discord's hello and the client's
+    /// identification are exchanged first, when `hello` is set.
+    async fn accept(&self, hello: bool) -> GatewaySocket {
+        use futures::{SinkExt, StreamExt};
+        let (tcp, _) = self.listener.accept().await.unwrap();
+        let tls = self.tls.accept(tcp).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+        if hello {
+            // A long heartbeat interval: only the one sent at once is due during the test.
+            ws.send(ws_text(
+                json!({"op": 10, "d": {"heartbeat_interval": 120000}}),
+            ))
+            .await
+            .unwrap();
+            let identify = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&identify.into_data()).unwrap()["op"],
+                2
+            );
+        }
+        ws
+    }
+
+    async fn use_socket(&self, request: &Request) -> UseAnswer {
+        self.custodian
+            .use_secret(call(
+                &self.creator,
+                &self.cell,
+                &self.policy,
+                &self.profile,
+                request,
+                UseEffect::Internal,
+                &self.env,
+            ))
+            .await
+    }
+
+    /// `answer` returned the handle as a whole in place of what came back and recorded the echo,
+    /// in the use's signed record too; that ended the lineage's comparisons, so the next use is
+    /// refused `bound-violated: N_try` before the gateway is read again.
+    async fn assert_checked(&self, answer: UseAnswer, context: &str, connections: usize) {
+        if let UseResult::Refused(outcome) = &answer.result {
+            panic!("{context}: the use was refused: {outcome}");
+        }
+        assert_eq!(
+            done(&answer),
+            self.policy.handle.to_string().into_bytes(),
+            "{context}"
+        );
+        assert!(
+            matches!(
+                answer.result,
+                UseResult::Done {
+                    echo_detected: true,
+                    ..
+                }
+            ),
+            "{context}"
+        );
+        assert!(answer.ledger.unwrap().statement.echo_detected, "{context}");
+        assert_eq!(
+            refusal(&self.use_socket(&Self::receive()).await),
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::NTry
+            },
+            "{context}"
+        );
+        assert_eq!(
+            self.fake.seen().len(),
+            connections,
+            "{context}: connections"
+        );
+    }
+}
+
+/// A Tier L socket receive under the adapter's ordinary MRA-3 class (§7.11 Tier L; §7.11
+/// scrubbing: every match is recorded): after its handshake the `platform` gateway sends
+/// `frames`, the last a clean event, with the value `2347` somewhere outside what the event
+/// returns. The receive returns the handle as a whole and records the echo, which ends the
+/// lineage's comparisons, so the next receive is refused `bound-violated: N_try` before the
+/// gateway is read again.
+async fn a_tier_l_receive_checks_every_frame(
+    platform: &str,
+    frames: Vec<tokio_tungstenite::tungstenite::Message>,
+) {
+    use futures::SinkExt;
+    let gateway = Gateway::start(platform).await;
+    let done_reading = tokio::sync::Notify::new();
+    let server = async {
+        let mut ws = gateway.accept(platform == "discord").await;
+        for frame in frames {
+            ws.send(frame).await.unwrap();
+        }
+        done_reading.notified().await;
+        let _ = ws.close(None).await;
+    };
+    let uses = async {
+        let echoed = gateway.use_socket(&Gateway::receive()).await;
+        gateway
+            .assert_checked(echoed, platform, usize::from(platform == "slack"))
+            .await;
+        done_reading.notify_one();
+    };
+    // A hang guard only.
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        tokio::join!(server, uses);
+    })
+    .await
+    .expect("the receives finish");
+}
+
+fn ws_text(value: serde_json::Value) -> tokio_tungstenite::tungstenite::Message {
+    tokio_tungstenite::tungstenite::Message::Text(value.to_string().into())
+}
+
+/// R7-B1, a socket event: toward a Tier L release an event is queued with the frame it came in.
+/// A Slack Socket Mode frame carries the value only in a top-level field the adapter drops when
+/// it builds the event it returns; the receive still returns the handle as a whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_event_is_checked_as_its_frame_arrived() {
+    a_tier_l_receive_checks_every_frame(
+        "slack",
+        vec![
+            ws_text(json!({"type": "hello"})),
+            ws_text(
+                json!({"type": "events_api", "envelope_id": "env-1", "retry_reason": "2347",
+                "payload": {"event_id": "event-1", "event": {"text": "public"}}}),
+            ),
+        ],
+    )
+    .await;
+}
+
+/// R8-B1: a frame that queues no event is held for the session's next use, which keeps it with
+/// what it returns. The value is only in such a frame, followed by a clean event: a Slack
+/// `hello`, a ping's payload, a Discord heartbeat request and acknowledgment, and a `READY`
+/// dispatch. Each receive still returns the handle as a whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_control_frame_is_checked_with_the_next_event() {
+    use tokio_tungstenite::tungstenite::Message;
+    let event = || {
+        ws_text(json!({"type": "events_api", "envelope_id": "env-1",
+            "payload": {"event_id": "event-1", "event": {"text": "public"}}}))
+    };
+    let ready = |user: &str| {
+        ws_text(json!({"op": 0, "s": 1, "t": "READY",
+            "d": {"session_id": "session-1", "user": {"username": user}}}))
+    };
+    let message = || {
+        ws_text(json!({"op": 0, "s": 2, "t": "MESSAGE_CREATE",
+            "d": {"id": "message-1", "content": "public"}}))
+    };
+    a_tier_l_receive_checks_every_frame(
+        "slack",
+        vec![
+            ws_text(json!({"type": "hello", "debug_info": {"host": "2347"}})),
+            event(),
+        ],
+    )
+    .await;
+    a_tier_l_receive_checks_every_frame(
+        "slack",
+        vec![
+            Message::Ping(b"2347".to_vec().into()),
+            ws_text(json!({"type": "hello"})),
+            event(),
+        ],
+    )
+    .await;
+    a_tier_l_receive_checks_every_frame(
+        "discord",
+        vec![
+            ws_text(json!({"op": 1, "d": null, "trace": "2347"})),
+            ws_text(json!({"op": 11, "d": null})),
+            ready("bridge"),
+            message(),
+        ],
+    )
+    .await;
+    a_tier_l_receive_checks_every_frame(
+        "discord",
+        vec![
+            ws_text(json!({"op": 11, "d": null, "trace": "2347"})),
+            ready("bridge"),
+            message(),
+        ],
+    )
+    .await;
+    a_tier_l_receive_checks_every_frame("discord", vec![ready("2347"), message()]).await;
+}
+
+/// Runs a gateway's side of a socket test beside the uses, under a hang guard.
+async fn within_a_hang_guard(
+    server: impl std::future::Future<Output = ()>,
+    uses: impl std::future::Future<Output = ()>,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        tokio::join!(server, uses);
+    })
+    .await
+    .expect("the socket uses finish");
+}
+
+/// R9-1, an opening that fails: the control frames a socket read while it opened are checked
+/// with the use that took the failure. A Discord gateway sends a ping carrying the value, then
+/// a frame that is not its hello, and the opening fails; the use still returns the handle as a
+/// whole and records the echo, and ends the lineage's comparisons.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_ping_before_a_failed_hello_is_checked() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let gateway = Gateway::start("discord").await;
+    let done_reading = tokio::sync::Notify::new();
+    let server = async {
+        let mut ws = gateway.accept(false).await;
+        ws.send(Message::Ping(Gateway::VALUE.as_bytes().to_vec().into()))
+            .await
+            .unwrap();
+        ws.send(ws_text(json!({"op": 9, "d": false})))
+            .await
+            .unwrap();
+        done_reading.notified().await;
+        let _ = ws.close(None).await;
+    };
+    let uses = async {
+        let answer = gateway.use_socket(&Gateway::receive()).await;
+        gateway
+            .assert_checked(answer, "a ping before a failed hello", 0)
+            .await;
+        done_reading.notify_one();
+    };
+    within_a_hang_guard(server, uses).await;
+}
+
+/// A `platform` gateway closes its socket, giving the value as its reason, and the one use of
+/// the session is checked with that reason: the handle comes back as a whole.
+async fn a_close_reason_is_checked(platform: &str) {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::{
+        Message,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    };
+    let gateway = Gateway::start(platform).await;
+    let done_reading = tokio::sync::Notify::new();
+    let server = async {
+        let mut ws = gateway.accept(false).await;
+        if platform == "slack" {
+            ws.send(ws_text(json!({"type": "hello"}))).await.unwrap();
+        }
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: Gateway::VALUE.into(),
+        })))
+        .await
+        .unwrap();
+        done_reading.notified().await;
+    };
+    let uses = async {
+        let answer = gateway.use_socket(&Gateway::receive()).await;
+        gateway
+            .assert_checked(answer, platform, usize::from(platform == "slack"))
+            .await;
+        done_reading.notify_one();
+    };
+    within_a_hang_guard(server, uses).await;
+}
+
+/// R9-1, a close frame while a socket opens: the reason Discord's gateway gives for closing
+/// before its hello is checked with the use whose opening fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_close_reason_before_the_hello_is_checked() {
+    a_close_reason_is_checked("discord").await;
+}
+
+/// R9-1, a close frame that ends a session: the reason Slack's gateway gives for closing, after
+/// its hello, is checked with the use that takes the session's failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_close_reason_ending_a_session_is_checked() {
+    a_close_reason_is_checked("slack").await;
+}
+
+/// A Slack session hands over an event and then ends, so that the acknowledgment of the event
+/// cannot be enqueued. What the session read since and never handed over goes with that failure
+/// to the use's check: the value is in a ping it held (`ping`, whose pong shows the session read
+/// it), or in the frame that ended it. The use returns the handle as a whole.
+async fn an_acknowledgment_failure_is_checked(ping: bool) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let ending = if ping {
+        json!({"type": "disconnect"})
+    } else {
+        json!({"type": "disconnect", "reason": Gateway::VALUE})
+    };
+    let gateway = Gateway::start("slack").await;
+    let delivered = tokio::sync::Notify::new();
+    let ended = tokio::sync::Notify::new();
+    let server = async {
+        let mut ws = gateway.accept(false).await;
+        ws.send(ws_text(json!({"type": "hello"}))).await.unwrap();
+        ws.send(ws_text(
+            json!({"type": "events_api", "envelope_id": "env-1",
+                "payload": {"event_id": "event-1", "event": {"text": "public"}}}),
+        ))
+        .await
+        .unwrap();
+        delivered.notified().await;
+        if ping {
+            ws.send(Message::Ping(Gateway::VALUE.as_bytes().to_vec().into()))
+                .await
+                .unwrap();
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Pong(_))) => break,
+                    Some(Ok(_)) => {}
+                    other => panic!("the session answers the ping: {other:?}"),
+                }
+            }
+        }
+        // A message type the session does not know ends it, and it closes its socket.
+        ws.send(ws_text(ending)).await.unwrap();
+        while let Some(Ok(_)) = ws.next().await {}
+        ended.notify_one();
+    };
+    let uses = async {
+        let first = gateway.use_socket(&Gateway::receive()).await;
+        let (_, event) = Output::decode(&done(&first)).unwrap();
+        let event: serde_json::Value = serde_json::from_slice(&event).unwrap();
+        assert_eq!(event["acknowledge"], "env-1");
+        delivered.notify_one();
+        ended.notified().await;
+        let acknowledged = Request::Socket {
+            acknowledge: Some("env-1".into()),
+            resume: None,
+        };
+        let answer = gateway.use_socket(&acknowledged).await;
+        gateway.assert_checked(answer, "acknowledgment", 1).await;
+    };
+    within_a_hang_guard(server, uses).await;
+}
+
+/// R9-1, an acknowledgment that cannot be enqueued: a ping the ended session held is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_acknowledgment_failure_checks_the_pings_the_session_held() {
+    an_acknowledgment_failure_is_checked(true).await;
+}
+
+/// R9-1, an acknowledgment that cannot be enqueued: the frame that ended the session, queued
+/// with its failure, is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_acknowledgment_failure_checks_the_frame_that_ended_the_session() {
+    an_acknowledgment_failure_is_checked(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

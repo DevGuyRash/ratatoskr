@@ -3,19 +3,40 @@
 use crate::{Error, Result};
 use rtk_crypto::{HpkeEnvelope, KeyStore, OsRng, X25519Secret};
 use rtk_custodian::protocol::{CreatorContext, GrantFacts};
-use rtk_proto::{CeremonyConfirmation, Proposal, SecretPayload, Signed};
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-use rtk_secrets::policy::PolicyCredential;
-use rtk_secrets::policy::UsePolicy;
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-use rtk_types::Timestamp;
-use rtk_types::{Outcome, SecretHandleId};
+use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, Signed};
+use rtk_secrets::policy::{PolicyCredential, UsePolicy};
+use rtk_types::{Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::Path,
+    sync::{Arc, PoisonError, Weak},
+};
 
 const WRAP: &str = "rtkd.secret-policy-wrap";
 const INFO: &[u8] = b"ratatoskr.daemon.secret-policy-issuer";
-pub(crate) static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The writer lock of each secret's record that some task holds or awaits.
+static WRITERS: std::sync::Mutex<BTreeMap<SecretHandleId, Weak<tokio::sync::Mutex<()>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Hold the writer lock of one secret's record across the custodian and broker calls of its
+/// ceremony or reveal. Writers of other secrets, and every other proposal, never wait on it.
+pub(crate) async fn lock(handle: SecretHandleId) -> tokio::sync::OwnedMutexGuard<()> {
+    let writer = {
+        let mut writers = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
+        writers.retain(|_, writer| writer.strong_count() > 0);
+        match writers.get(&handle).and_then(Weak::upgrade) {
+            Some(writer) => writer,
+            None => {
+                let writer = Arc::new(tokio::sync::Mutex::new(()));
+                writers.insert(handle, Arc::downgrade(&writer));
+                writer
+            }
+        }
+    };
+    writer.lock_owned().await
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
@@ -29,6 +50,17 @@ pub(crate) struct Record {
     pub grants: Vec<GrantFacts>,
     #[serde(default)]
     pub reveal: Option<Proposal>,
+    /// The value sealed to the confirming device's key once `reveal` was confirmed.
+    #[serde(default)]
+    pub revealed: Option<SecretEnvelope>,
+    /// The reveal's use-ledger record while its publication to the space is outstanding. Saved
+    /// with `revealed`, so a crash between the two leaves an obligation to resume, not a reveal
+    /// missing from the space's use ledger (§7.11 step 8).
+    #[serde(default)]
+    pub pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
+    /// Where the reveal's use-ledger record was sequenced in the space.
+    #[serde(default)]
+    pub revealed_at: Option<rtk_types::Seq>,
 }
 
 pub(crate) fn load(state: &Path, handle: SecretHandleId) -> Result<Record> {
@@ -62,7 +94,14 @@ pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
     std::fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
+/// The policy-issuer key store holds an exclusive lock while open: uses running at once in this
+/// process take turns opening it, rather than finding it in use.
+static AUTHORITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn wrap(state: &Path, handle: SecretHandleId, seed: &[u8; 32]) -> Result<HpkeEnvelope> {
+    let _authority = AUTHORITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let keys = super::custody::key_store(&state.join("secret-authority"))?;
     let key = match keys.agreement_key(WRAP).map_err(super::custody::domain)? {
         Some(key) => key,
@@ -76,13 +115,15 @@ pub(crate) fn wrap(state: &Path, handle: SecretHandleId, seed: &[u8; 32]) -> Res
     rtk_crypto::hpke_seal(&key.public_key(), INFO, handle.as_bytes(), seed)
         .map_err(super::custody::domain)
 }
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) fn credential(
     state: &Path,
     record: &Record,
     holder: [u8; 32],
     now: Timestamp,
 ) -> Result<Vec<u8>> {
+    let _authority = AUTHORITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let keys = super::custody::key_store(&state.join("secret-authority"))?;
     let key = keys
         .agreement_key(WRAP)

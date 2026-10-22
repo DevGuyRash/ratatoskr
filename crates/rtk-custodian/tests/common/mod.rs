@@ -190,6 +190,56 @@ impl Creator {
     }
 }
 
+impl Creator {
+    /// The confirmation of an activation that grants pass-through uses: the confirming device
+    /// signs the whole policy together with the controller grants it rendered.
+    pub fn confirm_with_grants(
+        &self,
+        device: &SigningKey,
+        policy: &UsePolicy,
+        grants: &[Signed<rtk_secrets::policy::ControllerGrant>],
+        now: Timestamp,
+    ) -> Signed<CeremonyConfirmation> {
+        let mut confirmation = self.confirm(device, policy.handle, policy.generation, now);
+        confirmation.statement.rendered =
+            rtk_custodian::ingest::activation_grant_digest(policy, grants);
+        Signed::sign(confirmation.statement, device).unwrap()
+    }
+}
+
+/// The controller's signed pass-through grant of `clause` to the agent, acknowledging the use
+/// reveal-equivalent, as the gate hands it with a reveal-equivalent use.
+pub fn grant(
+    creator: &Creator,
+    policy: &UsePolicy,
+    clause: &UseClause,
+    now: Timestamp,
+) -> rtk_custodian::protocol::GrantFacts {
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Controller);
+    rtk_custodian::protocol::GrantFacts {
+        grant: Signed::sign(
+            rtk_secrets::policy::ControllerGrant {
+                kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                creator: creator.principal,
+                handle: policy.handle,
+                generation: policy.generation,
+                recipient: principal(AGENT),
+                destination: clause.destination.clone(),
+                use_name: clause.name.clone(),
+                expires: policy.expires,
+                acknowledgment: "acknowledged: reveal-equivalent".into(),
+            },
+            &key,
+        )
+        .unwrap(),
+        key: key.verifying_key(),
+        human: true,
+        separation: rtk_types::ControllerSeparation::Cc1,
+        user_verified: true,
+        ceremony_completed: now < policy.expires,
+    }
+}
+
 pub fn device_key() -> SigningKey {
     SigningKey::generate(&mut OsRng, KeyClass::Device)
 }
@@ -271,6 +321,33 @@ impl Env {
 
     pub async fn open(&self) -> Custodian {
         Custodian::open(self.config()).await.unwrap()
+    }
+
+    /// Wait until a dropped custodian's store connection closed (a finished use's task may
+    /// briefly outlive the answer): SQLite then checkpoints and removes its log files.
+    pub async fn closed(&self) {
+        let logs = ["custodian.db-wal", "custodian.db-shm"].map(|name| self.dir.path().join(name));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while logs.iter().any(|log| log.exists()) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the custodian store closed");
+    }
+
+    /// An operator's copy of the dropped custodian's database; the key store is not part of it.
+    pub async fn snapshot(&self) -> tempfile::TempDir {
+        self.closed().await;
+        let backup = tempfile::tempdir().unwrap();
+        std::fs::copy(self.db(), backup.path().join("custodian.db")).unwrap();
+        backup
+    }
+
+    /// Put a [`Self::snapshot`] back in place of the dropped custodian's database.
+    pub async fn restore(&self, backup: &tempfile::TempDir) {
+        self.closed().await;
+        std::fs::copy(backup.path().join("custodian.db"), self.db()).unwrap();
     }
 }
 
@@ -407,7 +484,16 @@ pub async fn import_payload(
         "{answer:?}"
     );
     let device = device_key();
-    let confirmation = creator.confirm(&device, policy.handle, policy.generation, now);
+    // A pass-through use is activated only with the confirmation that shows its policy.
+    let confirmation = if policy
+        .uses
+        .iter()
+        .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+    {
+        creator.confirm_with_grants(&device, policy, &[], now)
+    } else {
+        creator.confirm(&device, policy.handle, policy.generation, now)
+    };
     sealed(
         custodian
             .activate(
@@ -415,6 +501,7 @@ pub async fn import_payload(
                 policy.handle,
                 &confirmation,
                 &device.verifying_key(),
+                &[],
             )
             .await,
     )
@@ -939,4 +1026,78 @@ pub async fn crash_in_child(
         "the child crashed at the failpoint, not elsewhere: {stderr}"
     );
     assert!(!dir.join("answer").exists());
+}
+
+/// One sequenced space message carrying a signed spend proposal as a real committed `state`
+/// write, annotated by `broker` at `seq`, with its padded opening.
+pub fn reserve_message(
+    proposal: &Signed<rtk_secrets::sealed_register::SpendProposal>,
+    broker: &SigningKey,
+    seq: u64,
+    now: Timestamp,
+) -> rtk_custodian::protocol::ReserveProofItem {
+    let device = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let request = RequestId::from_bytes(random16());
+    let body = rtk_proto::SealedBody::new(
+        rtk_proto::Payload::State(rtk_proto::RegisterWrite {
+            register: rtk_secrets::sealed_register::register_name(proposal.statement.handle),
+            value: rtk_codec::to_vec(proposal).unwrap(),
+            if_seq: proposal.statement.if_seq,
+        }),
+        rtk_crypto::FrankingKey::from_bytes(random32()),
+    );
+    let (bucket, plaintext) = body.to_plaintext(&[4096, 8192]).unwrap();
+    let mut header = rtk_proto::PublicHeader {
+        space: space(),
+        thread: rtk_types::ThreadId::from_bytes([8; 16]),
+        sender_device: DeviceId::from_bytes([7; 16]),
+        kind: rtk_types::Kind::State,
+        op_class: rtk_types::OpClass::None,
+        request_id: request,
+        parent_request: None,
+        ancestry_digest: rtk_proto::AncestryDigest::root(&space(), &request),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: Generation(0),
+        size_bucket: bucket,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake_requested: rtk_types::WakeLevel::None,
+        wake_targets: BTreeSet::new(),
+        budget_claim: None,
+        burn_class: rtk_proto::HeaderBurnClass::default(),
+        retention_class: rtk_types::RetentionClass::default(),
+        effect_class: None,
+        idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+        policy_generation: Generation(1),
+        capability_ref: None,
+        prev_link: rtk_proto::ChainLink::GENESIS,
+    };
+    header.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &header.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
+    let header = Signed::sign(header, &device).unwrap();
+    let annotation = Signed::sign(
+        rtk_proto::DeliveryAnnotation {
+            space: space(),
+            seq: rtk_types::Seq(seq),
+            generation: Generation(1),
+            delivered_at: now,
+            wake_granted: rtk_types::WakeLevel::None,
+            header_digest: header.digest().unwrap(),
+            epoch: 1,
+            franking_tag: rtk_crypto::FrankingTag([0; 32]),
+        },
+        broker,
+    )
+    .unwrap();
+    rtk_custodian::protocol::ReserveProofItem {
+        annotation,
+        body: rtk_custodian::protocol::ReserveProofBody::Message {
+            header: Box::new(header),
+            opening: Some(plaintext.to_vec().into()),
+        },
+    }
 }

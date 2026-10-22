@@ -157,12 +157,74 @@ async fn run_secret(backend: common::Backend) {
             ..
         }
     ));
-    let accepted = fixture.daemon.call::<ops::Confirm>(&confirmation).await;
-    let accepted = completed(accepted);
+    ceremony_guards(&fixture, &proposal).await;
+    // Two confirmations at once: the secret's own lock lets exactly one activate it, and the
+    // other finds the activation completed.
+    let (first, second) = tokio::join!(
+        fixture.daemon.call::<ops::Confirm>(&confirmation),
+        fixture.daemon.call::<ops::Confirm>(&confirmation)
+    );
+    let (accepted, other) = match (first.reply, second.reply) {
+        (Reply::Completed { result }, other) | (other, Reply::Completed { result }) => {
+            (result, other)
+        }
+        replies => panic!("exactly one confirmation completes: {replies:?}"),
+    };
+    assert!(
+        matches!(
+            &other,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
+                ..
+            } if reason == "activation already completed"
+        ),
+        "the concurrent confirmation: {other:?}"
+    );
     assert_eq!(accepted.generation, Generation(1));
     assert!(accepted.seq.0 > 0);
+    // A completed activation cannot be confirmed again.
+    assert_eq!(
+        confirm_refusal(&fixture, &confirmation).await,
+        (
+            Outcome::PolicyDenied,
+            Some("activation already completed".into())
+        )
+    );
+    // §17.5, §7.11: S2 is never delivered to an unconfined local-API caller (SC-3, X0), even
+    // for this activated, in-policy secret and its own use; nothing reaches the API.
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let response = fixture
+        .daemon
+        .call::<ops::SecretUse>(&SecretUseRequest {
+            space: fixture.up.solo.space,
+            request: RequestId::from_bytes([50; 16]),
+            handle,
+            use_name: policy.uses[0].name.clone(),
+            args: serde_json::json!({}),
+            deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(DurationMs::from_mins(1)),
+        })
+        .await;
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::UnsupportedForRecipient,
+                ..
+            }
+        ),
+        "unconfined secret.use: {:?}",
+        response.reply
+    );
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 0);
     secret::scan_endpoint(&scanner, endpoint_pid);
-    let command = "env; curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\" || exit 91; if curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$2/resource\" 2>/dev/null; then exit 92; fi; printf '\\nUNPINNED_REFUSED\\n'; sleep 2";
+    // A burn in one of the caller's spaces is ordinary authority-feed content: every later
+    // secret use still refreshes its authority from the feed (§8.5, §7.11).
+    fixture.send_and_burn("burned before the secret use").await;
+    // The unpinned request prints the proxy's CONNECT status: a refusal by the sidecar, not a
+    // tool without a route.
+    let command = "env; curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\" || exit 91; printf '\\n'; if curl --fail --silent --show-error --write-out 'UNPINNED_CONNECT=%{http_connect}\\n' -H \"Authorization: Bearer $CREDENTIAL\" \"$2/resource\" 2>/dev/null; then exit 92; fi; sleep 2";
     let pinned = fixture.api.origin();
     let unpinned = fixture.other.origin();
     let arguments = [
@@ -195,44 +257,49 @@ async fn run_secret(backend: common::Backend) {
         }
     };
     let ((status, response), observed) = tokio::join!(request, observer);
-    let mut diagnostics = String::new();
-    if let Ok(files) = std::fs::read_dir(fixture.daemon.state.path().join("secret-runs")) {
-        for file in files {
-            let bytes = std::fs::read(file.unwrap().path()).unwrap();
-            assert!(
-                scanner.scan(&bytes).is_empty(),
-                "canary reached tool output"
-            );
-            diagnostics.push_str(&String::from_utf8_lossy(&bytes));
-        }
-    }
     assert!(
         status.success(),
-        "confined run must complete: {response}; tool output: {diagnostics}; daemon diagnostics: {}; broker diagnostics: {}",
+        "confined run must complete: {response}; daemon diagnostics: {}; broker diagnostics: {}",
         String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr()),
         String::from_utf8_lossy(&fixture.broker.as_ref().unwrap().stderr())
     );
     assert!(observed, "the pinned fake must see the credential");
-    assert_eq!(response["reply"]["result"]["enforcement"], "X2");
     assert_eq!(fixture.api.authorized(), 1);
     assert_eq!(fixture.api.refused(), 0);
     assert_eq!(fixture.other.authorized(), 0);
     assert_eq!(fixture.other.refused(), 0);
+    // The run returns the tool's exit status and its scrubbed stdout and stderr (§7.11), and
+    // keeps none of it.
     let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
-    let capture = std::fs::read(
-        fixture
-            .daemon
-            .state
-            .path()
-            .join("secret-runs")
-            .join(format!("{}.out", run.request)),
-    )
-    .unwrap();
-    let text = std::str::from_utf8(&capture).unwrap();
-    assert!(text.contains("CREDENTIAL=rtk-placeholder-"));
-    assert!(text.contains("{\"authorized\":true}"));
-    assert!(text.contains("UNPINNED_REFUSED"));
-    assert!(scanner.scan(&capture).is_empty());
+    assert_eq!(run.enforcement, EnforcementClass::X2);
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    let placeholder = |output: &str| {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("CREDENTIAL="))
+            .map(str::to_owned)
+    };
+    // The custodian's proxy mints the placeholder random throughout: forty lowercase letters
+    // and digits, with no fixed part a short value could fall into.
+    let minted = |placeholder: &str| {
+        placeholder.len() == 40
+            && placeholder
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    let first = placeholder(&run.output).expect("the tool's environment holds a placeholder");
+    assert!(minted(&first), "placeholder: {first}");
+    assert!(run.output.contains("{\"authorized\":true}"));
+    assert!(
+        run.output.contains("UNPINNED_CONNECT=403"),
+        "the sidecar refuses the unpinned origin at CONNECT: {}",
+        run.output
+    );
+    assert!(
+        !fixture.daemon.state.path().join("secret-runs").exists(),
+        "no tool output is kept"
+    );
     let view = completed(
         fixture
             .daemon
@@ -252,6 +319,42 @@ async fn run_secret(backend: common::Backend) {
     );
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].handle.decode().unwrap().id(), handle);
+    // The second use spends the slice's last unit. The third is refused by the custodian and
+    // the run reports that exact outcome, not a generic failure (§7.11 partitioned budgets).
+    let use_once = "printf 'CREDENTIAL=%s\\n' \"$CREDENTIAL\"; curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+    let once = [
+        "run",
+        "--secret",
+        &mount,
+        "--enforcement",
+        "X2",
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        use_once,
+        "tool",
+        &pinned,
+    ];
+    let (status, response) = fixture.daemon.cli(&once, None).await;
+    assert!(status.success(), "second use: {response}");
+    assert_eq!(fixture.api.authorized(), 2);
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    // Each run's placeholder is fresh: the custodian's proxy mints it for that run only.
+    let second = placeholder(&run.output).expect("the second run's placeholder");
+    assert!(minted(&second), "placeholder: {second}");
+    assert_ne!(second, first);
+    let (status, response) = fixture.daemon.cli(&once, None).await;
+    assert!(!status.success());
+    assert_eq!(
+        response["reply"]["outcome"], "secret-budget-exhausted",
+        "third use: {response}"
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        2,
+        "an exhausted budget sends nothing"
+    );
     secret::scan_endpoint(&scanner, endpoint_pid);
     fixture.stop().await;
     let mut files = 0;
@@ -266,6 +369,1485 @@ async fn run_secret(backend: common::Backend) {
         "scan endpoint, custodian, broker, journals, logs, keys and confirmation captures"
     );
 }
+#[cfg(target_os = "linux")]
+async fn confirm_refusal(
+    fixture: &secret::Fixture,
+    request: &ConfirmRequest,
+) -> (rtk_types::Outcome, Option<String>) {
+    match fixture.daemon.call::<ops::Confirm>(request).await.reply {
+        Reply::Reported {
+            outcome, reason, ..
+        } => (outcome, reason),
+        reply => panic!("the ceremony guard must refuse, got {reply:?}"),
+    }
+}
+
+/// Every activation guard (§20.1, §7.11 CI-3′ and D4) is reached by an input that is valid in
+/// every other respect, so each assertion fails if its own guard is removed.
+#[cfg(target_os = "linux")]
+async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Proposal) {
+    use rtk_proto::{CeremonyChannel, CeremonyDecision, RenderedDigest};
+    use rtk_types::*;
+    use secret::Fixture;
+    let grants = fixture.grants(proposal);
+    let digest = rtkd_core::ops::secret::render_activation(proposal, &grants)
+        .unwrap()
+        .1;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let keys = &fixture.keys;
+    let confirmed = |key, device, rendered, channel, decision, at, grants: &[_]| {
+        Fixture::crafted(
+            proposal, key, device, rendered, channel, decision, at, grants,
+        )
+    };
+    // The importing device cannot confirm its own import, even with everything else right.
+    let own = confirmed(
+        &keys.importing_device,
+        fixture.importing,
+        digest,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        now,
+        &grants,
+    );
+    assert_eq!(
+        confirm_refusal(fixture, &own).await.0,
+        Outcome::SeparationRequired
+    );
+    // A device outside the principal's authenticated device set confirms nothing.
+    let stranger = confirmed(
+        &keys.confirming_device,
+        DeviceId::from_bytes([77; 16]),
+        digest,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        now,
+        &grants,
+    );
+    assert_eq!(
+        confirm_refusal(fixture, &stranger).await.0,
+        Outcome::NotAdmitted
+    );
+    // A separate-device confirmation of the activation alone does not attest the grants: a
+    // controller key reachable on this CC-3 host is not a separated decision.
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let activation_only = RenderedDigest(
+        rtk_proto::tagged_digest("ratatoskr.secret.activate-import-and-grants", &policy).unwrap(),
+    );
+    let evidence = Some("creator controller grant evidence".to_owned());
+    for (rendered, channel) in [
+        (activation_only, CeremonyChannel::SeparateDevice),
+        (RenderedDigest([9; 32]), CeremonyChannel::SeparateDevice),
+        (digest, CeremonyChannel::HardwareAuthenticator),
+    ] {
+        let request = confirmed(
+            &keys.confirming_device,
+            fixture.confirming,
+            rendered,
+            channel,
+            CeremonyDecision::Confirm,
+            now,
+            &grants,
+        );
+        assert_eq!(
+            confirm_refusal(fixture, &request).await,
+            (Outcome::CeremonyRequired, evidence.clone())
+        );
+    }
+    // A declined decision, one dated before the proposal existed, or one dated in the future
+    // (still within the proposal's lifetime) binds nothing. An expired proposal is
+    // `expired_activation`'s case.
+    let binding = Some("secret activation binding".to_owned());
+    for (decision, at) in [
+        (CeremonyDecision::Decline, now),
+        (
+            CeremonyDecision::Confirm,
+            Timestamp::from_millis(proposal.created_at.as_millis() - 1),
+        ),
+        (
+            CeremonyDecision::Confirm,
+            now.saturating_add(DurationMs::from_mins(2)),
+        ),
+    ] {
+        let request = confirmed(
+            &keys.confirming_device,
+            fixture.confirming,
+            digest,
+            CeremonyChannel::SeparateDevice,
+            decision,
+            at,
+            &grants,
+        );
+        assert_eq!(
+            confirm_refusal(fixture, &request).await,
+            (Outcome::CeremonyRequired, binding.clone())
+        );
+    }
+    // Activating a pass-through use needs the creator controller's grant for it.
+    let ungranted = confirmed(
+        &keys.confirming_device,
+        fixture.confirming,
+        rtkd_core::ops::secret::render_activation(proposal, &[])
+            .unwrap()
+            .1,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        now,
+        &[],
+    );
+    assert_eq!(
+        confirm_refusal(fixture, &ungranted).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("creator pass-through grant is required for each use".into())
+        )
+    );
+}
+
+/// §7.11 steps 5–7: a use's rate is charged once, when the use is admitted; returning that
+/// use's scrubbed output is part of the same use. With a rate of one use a minute, the one
+/// permitted use reaches the destination and the run returns its scrubbed output.
+#[cfg(target_os = "linux")]
+async fn one_use_per_minute(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["contained_uses"][0]["rate"] =
+                serde_json::json!({"uses": 1, "per": 60_000});
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let response = use_once(&fixture, handle).await;
+    assert!(
+        ran(&response),
+        "a single admitted use returns its scrubbed output: {response}"
+    );
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert!(
+        run.output.contains("{\"authorized\":true}"),
+        "{}",
+        run.output
+    );
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_permitted_use_returns_its_scrubbed_output_sqlite() {
+    one_use_per_minute(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_permitted_use_returns_its_scrubbed_output_postgres() {
+    one_use_per_minute(common::Backend::Postgres).await;
+}
+
+/// §20.1 (the decision is the exact authorized one, within its expiry): a confirmation that
+/// was valid when the separate device signed it activates nothing once its proposal expired.
+#[cfg(target_os = "linux")]
+async fn expired_activation(backend: common::Backend) {
+    use rtk_proto::{CeremonyChannel, CeremonyDecision};
+    use rtk_types::*;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let (_, proposal) = fixture
+        .import_expiring(&canary, DurationMs::from_secs(8))
+        .await;
+    let grants = fixture.grants(&proposal);
+    let digest = rtkd_core::ops::secret::render_activation(&proposal, &grants)
+        .unwrap()
+        .1;
+    // Confirmed when the proposal was made: valid in every respect until the daemon's own clock
+    // passes the proposal's expiry, however long this test took to get here.
+    let confirmation = secret::Fixture::crafted(
+        &proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        digest,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        proposal.created_at,
+        &grants,
+    );
+    let wait = proposal
+        .expiry
+        .saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
+    tokio::time::sleep(std::time::Duration::from_millis(wait.as_millis() + 200)).await;
+    assert_eq!(
+        confirm_refusal(&fixture, &confirmation).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("secret activation binding".to_owned())
+        )
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_activation_proposal_activates_nothing_sqlite() {
+    expired_activation(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_activation_proposal_activates_nothing_postgres() {
+    expired_activation(common::Backend::Postgres).await;
+}
+
+/// SEC-7.11-REVOKE-BURN: revoking a secret stops its later uses. The creator's custodian stops
+/// first; this build's brokers supply no secret-revocation authority service, so publishing to
+/// the authority journal is refused and reported as that refusal.
+#[cfg(target_os = "linux")]
+async fn revoke_then_run(backend: common::Backend, used_first: bool) {
+    use rtk_types::*;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let use_once = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+    let once = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        use_once,
+        "tool",
+        &pinned,
+    ];
+    if used_first {
+        let (status, response) = fixture.daemon.cli(&once, None).await;
+        assert!(status.success(), "use before revocation: {response}");
+        assert_eq!(response["reply"]["result"]["exit"], 0, "{response}");
+        assert_eq!(fixture.api.authorized(), 1);
+    }
+    // Before the first use the creator's custodian does not hold the secret yet: it records
+    // the revocation as terminal, so the envelope the endpoint carries is never accepted.
+    let revoked = fixture
+        .daemon
+        .call::<ops::SecretRevoke>(&SecretRequest { handle })
+        .await;
+    assert!(
+        matches!(
+            &revoked.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
+                ..
+            } if reason == "broker secret-revocation authority service"
+        ),
+        "revoke: {:?}",
+        revoked.reply
+    );
+    let (status, response) = fixture.daemon.cli(&once, None).await;
+    assert!(!status.success());
+    assert_eq!(
+        response["reply"]["outcome"], "secret-use-denied",
+        "use after revocation: {response}"
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        usize::from(used_first),
+        "a revoked secret is never used"
+    );
+    fixture.stop().await;
+}
+/// §7.11 scrubbing, §17.5 (the endpoint never receives a secret value): a pinned destination
+/// that reflects the credential transformed hands the confined tool a value it can recover and
+/// print. Its stdout and stderr go only to the custodian's session, so the endpoint process
+/// never holds the value, even while the tool runs: it receives the output scrubbed.
+#[cfg(target_os = "linux")]
+async fn transformed_echo(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    // Uses enough that only the boundary, never the budget, stops the last request.
+    let principal = fixture.up.principal;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "partitioned", "uses": 4, "slices": [{"recipient": principal, "size": 4}]});
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    // The tool undoes the destination's transformation and prints the value, then waits.
+    let tool = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource/echo\" | rev; printf '\\nRECOVERED\\n'; sleep 4";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (finished, stopped) = tokio::sync::oneshot::channel();
+    let request = async {
+        let response = fixture.daemon.cli(&arguments, None).await;
+        let _ = finished.send(());
+        response
+    };
+    let observer = async {
+        tokio::select! {
+            _ = stopped => false,
+            observed = tokio::time::timeout(support::WAIT, async {
+                while fixture.api.authorized() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                // The tool has printed the recovered value by now and is still running.
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                secret::scan_endpoint(&scanner, endpoint_pid);
+            }) => observed.is_ok(),
+        }
+    };
+    let ((status, response), observed) = tokio::join!(request, observer);
+    assert!(status.success(), "echo run: {response}");
+    assert!(
+        observed,
+        "the endpoint was scanned while the tool held the value"
+    );
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    assert!(
+        run.output.contains(&handle.to_string()) && run.output.contains("RECOVERED"),
+        "the recovered value comes back as the handle: {}",
+        run.output
+    );
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    // The recovered value rides the tool's next request to the pinned API: custody refuses
+    // that request before any of it reaches the endpoint, the journal or the destination.
+    let tool = "recovered=$(curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource/echo\" | rev); curl --silent -H \"Authorization: Bearer $CREDENTIAL\" -H \"X-Returned: $recovered\" \"$1/resource\"; printf '\\nSECOND\\n'; sleep 4";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (finished, stopped) = tokio::sync::oneshot::channel();
+    let request = async {
+        let response = fixture.daemon.cli(&arguments, None).await;
+        let _ = finished.send(());
+        response
+    };
+    let observer = async {
+        tokio::select! {
+            _ = stopped => false,
+            observed = tokio::time::timeout(support::WAIT, async {
+                while fixture.api.authorized() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                // The refused second request has been made by now; the tool still runs.
+                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                secret::scan_endpoint(&scanner, endpoint_pid);
+            }) => observed.is_ok(),
+        }
+    };
+    let ((status, response), observed) = tokio::join!(request, observer);
+    assert!(status.success(), "second-request run: {response}");
+    assert!(
+        observed,
+        "the endpoint was scanned after the refused request"
+    );
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert!(run.output.contains("SECOND"), "tool output: {}", run.output);
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    assert_eq!(
+        (fixture.api.authorized(), fixture.api.refused()),
+        (2, 0),
+        "only the echo request reached the API"
+    );
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    // R5: the API returns the credential as a response header's name. Custody drops that header
+    // before the response reaches the endpoint's gate or the tool, which prints every header.
+    let tool = "curl --fail --silent --show-error --dump-header - -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource/named\"; printf '\\nNAMED\\n'; sleep 3";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (finished, stopped) = tokio::sync::oneshot::channel();
+    let request = async {
+        let response = fixture.daemon.cli(&arguments, None).await;
+        let _ = finished.send(());
+        response
+    };
+    let observer = async {
+        tokio::select! {
+            _ = stopped => false,
+            observed = tokio::time::timeout(support::WAIT, async {
+                while fixture.api.authorized() < 3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                // The response has crossed to the tool by now; the tool still runs.
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                secret::scan_endpoint(&scanner, endpoint_pid);
+            }) => observed.is_ok(),
+        }
+    };
+    let ((status, response), observed) = tokio::join!(request, observer);
+    assert!(status.success(), "header-name run: {response}");
+    assert!(observed, "the endpoint was scanned while the tool ran");
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    assert!(
+        run.output.contains("named") && run.output.contains("NAMED"),
+        "tool output: {}",
+        run.output
+    );
+    assert!(
+        !run.output.contains(&handle.to_string()),
+        "the header never reached the tool: {}",
+        run.output
+    );
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    assert_eq!(fixture.api.authorized(), 3);
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    fixture.stop().await;
+    let mut files = 0;
+    scan_files(&scanner, fixture.daemon.state.path(), &mut files);
+    scan_files(&scanner, fixture.env.dir.path(), &mut files);
+    if let Some(pg) = &fixture.env.pg {
+        scan_files(&scanner, pg.cluster.primary().data_dir(), &mut files);
+    }
+    assert!(
+        files > 10,
+        "endpoint, custodian, broker and journal stores were scanned"
+    );
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transformed_echo_never_reaches_the_endpoint_sqlite() {
+    transformed_echo(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transformed_echo_never_reaches_the_endpoint_postgres() {
+    transformed_echo(common::Backend::Postgres).await;
+}
+
+/// R4 and R2 end to end (§7.11 Tier L; bounds table: N_try): a four-digit credential's `rtk run`
+/// returns the API's ordinary response and the tool's output unchanged, each checked once
+/// against N_try. When the pinned API reflects the tool's thirteen guesses, one of them the
+/// value, the tool receives the handle in place of the whole response, and its output is the
+/// handle alone, so which guess matched never shows; the lineage then compares nothing more, and
+/// the next run is refused `bound-violated` before the API sees it.
+#[cfg(target_os = "linux")]
+async fn tier_l_releases(backend: common::Backend) {
+    let canary = Canary::new(b"4271".to_vec()).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let principal = fixture.up.principal;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            // A four-digit value is Tier L, whose charged-release cap is zero.
+            metadata["policy"]["q_l"] = 0.into();
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "partitioned", "uses": 4, "slices": [{"recipient": principal, "size": 4}]});
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let run = |tool: &'static str| {
+        let mount = mount.clone();
+        let pinned = pinned.clone();
+        let fixture = &fixture;
+        async move {
+            let arguments = [
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                tool,
+                "tool",
+                &pinned,
+            ];
+            fixture.daemon.cli(&arguments, None).await
+        }
+    };
+    let (status, response) = run(
+        "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"; printf '\\nORDINARY\\n'",
+    )
+    .await;
+    assert!(status.success(), "ordinary run: {response}");
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    assert_eq!(result.output, "{\"authorized\":true}\nORDINARY\n");
+    let (status, response) = run(
+        "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource/reflect?c=1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,1011,4271\"; printf '\\nREFLECTED\\n'",
+    )
+    .await;
+    assert!(status.success(), "reflected run: {response}");
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(
+        result.output,
+        handle.to_string(),
+        "the output is withheld whole"
+    );
+    assert_eq!(fixture.api.authorized(), 2);
+    let (status, response) = run(
+        "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"",
+    )
+    .await;
+    assert!(!status.success());
+    assert_eq!(
+        response["reply"]["outcome"],
+        rtk_types::Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry
+        }
+        .to_string(),
+        "after a match: {response}"
+    );
+    assert_eq!(
+        (fixture.api.authorized(), fixture.api.refused()),
+        (2, 0),
+        "the refused run never reached the API"
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_run_releases_output_and_reflected_guesses_only_as_a_whole_sqlite() {
+    tier_l_releases(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_run_releases_output_and_reflected_guesses_only_as_a_whole_postgres() {
+    tier_l_releases(common::Backend::Postgres).await;
+}
+
+/// §10.1 (every wait has a deadline), §20.1: a peer that hands the confirming device a reveal
+/// proposal and then stays silent with the device's input open cannot hold the device, or the
+/// reveal key it generated, past the decision's expiry.
+#[cfg(target_os = "linux")]
+async fn silent_peer(backend: common::Backend) {
+    use rtk_types::*;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let fixture = secret::Fixture::new(backend, &canary).await;
+    let (_, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["reveal"] = "controller".into()
+        })
+        .await;
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
+    let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let decision = rtkd_core::ops::secret::RevealDecision {
+        policy,
+        recipient: fixture.up.principal,
+        reveal_key: rtk_crypto::X25519Public::from_bytes(reveal_key),
+    };
+    let lapsing = rtk_proto::Proposal {
+        id: ProposalId::from_bytes([9; 16]),
+        class: rtk_proto::CeremonyClass::SecretReveal,
+        principal: fixture.up.principal,
+        decision: rtk_codec::to_vec(&decision).unwrap(),
+        created_at: now,
+        expiry: now.saturating_add(DurationMs::from_secs(3)),
+    };
+    let (waited, diagnostics) = tokio::task::block_in_place(|| device.lapse(&lapsing));
+    assert!(
+        waited < std::time::Duration::from_secs(20),
+        "the device waited {waited:?} for a decision that lapsed after three seconds"
+    );
+    assert!(diagnostics.contains("timed-out"), "{diagnostics}");
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_peer_cannot_hold_the_confirming_device_sqlite() {
+    silent_peer(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_peer_cannot_hold_the_confirming_device_postgres() {
+    silent_peer(common::Backend::Postgres).await;
+}
+
+/// §7.11 `reveal: controller`, §12.9, §20.1, §17.5: the creator's separate device generates a
+/// reveal key, confirms a reveal made for exactly that key with the controller's reveal grant,
+/// and is the only place the value is shown. The custodian seals it to that key, so the endpoint
+/// and the API caller relay ciphertext only.
+#[cfg(target_os = "linux")]
+async fn reveal_on_the_confirming_device(backend: common::Backend) {
+    use rtk_proto::{CeremonyChannel, CeremonyDecision};
+    use rtk_types::*;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["reveal"] = "controller".into()
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    // F1: a reveal is a high-risk statement. Under the org default's use threshold of one, one
+    // controller key's grant does not reveal at once.
+    let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
+    let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
+    let request = SecretRevealRequest {
+        handle,
+        recipient: fixture.up.principal,
+        reveal_key,
+    };
+    let view = completed(fixture.daemon.call::<ops::SecretReveal>(&request).await);
+    let proposal = view.proposal.decode().unwrap();
+    let (_, one_key) = tokio::task::block_in_place(|| device.confirm(&proposal));
+    assert_eq!(one_key.secret_grants.len(), 1);
+    assert_eq!(
+        confirm_refusal(&fixture, &one_key).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("controller grant threshold".into())
+        ),
+        "one key of an org-default set"
+    );
+    drop(device);
+    // §12.9: from now on any use of the controller needs two keys of the set.
+    fixture.require_two_controllers().await;
+    // An activation granted by one controller key is refused...
+    let other = Canary::generate(&mut rand_core::OsRng);
+    let (_, pending) = fixture.import(&other).await;
+    let one_key = fixture.confirm(&pending).await;
+    assert_eq!(
+        confirm_refusal(&fixture, &one_key).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("controller grant threshold".into())
+        )
+    );
+    // ...and so is a reveal confirmed with one key's grant, or with none.
+    let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
+    let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
+    let request = SecretRevealRequest {
+        handle,
+        recipient: fixture.up.principal,
+        reveal_key,
+    };
+    let view = completed(fixture.daemon.call::<ops::SecretReveal>(&request).await);
+    let proposal = view.proposal.decode().unwrap();
+    let (_, one_key) = tokio::task::block_in_place(|| device.confirm(&proposal));
+    assert_eq!(one_key.secret_grants.len(), 1);
+    assert_eq!(
+        confirm_refusal(&fixture, &one_key).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("controller grant threshold".into())
+        )
+    );
+    drop(device);
+    let digest = rtkd_core::ops::secret::render_reveal(&proposal, fixture.confirming, &[])
+        .unwrap()
+        .1;
+    let ungranted = secret::Fixture::crafted(
+        &proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        digest,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+        &[],
+    );
+    assert_eq!(
+        confirm_refusal(&fixture, &ungranted).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("controller grant threshold".into())
+        )
+    );
+    // The confirming device holding both keys of the set meets the threshold.
+    fixture.confirming_device_holds_both_controllers();
+    let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
+    let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
+    let request = SecretRevealRequest {
+        handle,
+        recipient: fixture.up.principal,
+        reveal_key,
+    };
+    let view = completed(fixture.daemon.call::<ops::SecretReveal>(&request).await);
+    assert!(
+        view.sealed.is_none(),
+        "nothing is sealed before the ceremony"
+    );
+    let proposal = view.proposal.decode().unwrap();
+    let (rendered, confirm) = tokio::task::block_in_place(|| device.confirm(&proposal));
+    assert!(
+        rendered["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("rotate the credential at its source")
+    );
+    assert_eq!(confirm.secret_grants.len(), 2);
+    // A crash after the custodian revealed and before the use-ledger record reached the space:
+    // the confirmation retried after a restart finishes that publication, and only that.
+    fixture
+        .restart(Some("secret.reveal.before_publication=crash"))
+        .await;
+    let crashed = fixture
+        .daemon
+        .client
+        .call::<ops::Confirm>(&confirm, support::WAIT)
+        .await;
+    assert!(
+        crashed.is_err(),
+        "the daemon crashed at the publication boundary: {:?}",
+        crashed.map(|response| response.reply)
+    );
+    assert!(
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+            .contains("rtk failpoint secret.reveal.before_publication: crash")
+    );
+    fixture.restart(None).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let committed = completed(fixture.daemon.call::<ops::Confirm>(&confirm).await);
+    assert!(
+        committed.seq.0 > 0,
+        "the reveal is in the space's use ledger"
+    );
+    assert_eq!(
+        confirm_refusal(&fixture, &confirm).await,
+        (
+            Outcome::PolicyDenied,
+            Some("reveal already completed".into())
+        )
+    );
+    let view = completed(fixture.daemon.call::<ops::SecretReveal>(&request).await);
+    let sealed = view
+        .sealed
+        .expect("sealed after the ceremony")
+        .decode()
+        .unwrap();
+    assert_eq!(sealed.custodian_key.to_bytes(), reveal_key);
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    let shown = tokio::task::block_in_place(move || device.show(&sealed));
+    assert_eq!(
+        shown["value"].as_str().unwrap().as_bytes(),
+        canary.value(),
+        "the confirming device shows the value"
+    );
+    fixture.stop().await;
+    let mut files = 0;
+    scan_files(&scanner, fixture.daemon.state.path(), &mut files);
+    scan_files(&scanner, fixture.env.dir.path(), &mut files);
+    if let Some(pg) = &fixture.env.pg {
+        scan_files(&scanner, pg.cluster.primary().data_dir(), &mut files);
+    }
+    assert!(
+        files > 10,
+        "endpoint, custodian, broker and journal stores were scanned"
+    );
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_is_revealed_only_on_the_confirming_device_sqlite() {
+    reveal_on_the_confirming_device(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_is_revealed_only_on_the_confirming_device_postgres() {
+    reveal_on_the_confirming_device(common::Backend::Postgres).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_secret_stops_later_runs_sqlite() {
+    revoke_then_run(common::Backend::Sqlite, true).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_revoked_before_its_first_use_is_never_used_sqlite() {
+    revoke_then_run(common::Backend::Sqlite, false).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_revoked_before_its_first_use_is_never_used_postgres() {
+    revoke_then_run(common::Backend::Postgres, false).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_secret_stops_later_runs_postgres() {
+    revoke_then_run(common::Backend::Postgres, true).await;
+}
+
+/// One use of the pinned credential through `rtk run`: the daemon's response.
+#[cfg(target_os = "linux")]
+async fn use_once(
+    fixture: &secret::Fixture,
+    handle: rtk_types::SecretHandleId,
+) -> serde_json::Value {
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    response
+}
+#[cfg(target_os = "linux")]
+fn ran(response: &serde_json::Value) -> bool {
+    response["reply"]["result"]["exit"] == 0
+}
+
+/// §7.11 "Routing a credential-bearing tool", §25 E1: a mount that names an adapter routes the
+/// confined tool's own requests through the adapter's closed grammar. The AWS SigV4 re-signer
+/// (a built, unreviewed adapter, so reveal-equivalent) signs a modeled S3 request inside custody
+/// toward the pinned origin, whose verifier accepts only that signature; the tool sees only the
+/// adapter's projection, and a request outside the published model is refused before sending.
+#[cfg(target_os = "linux")]
+async fn adapter_mount(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::with_features(backend, &canary, &["adapter-aws"]).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let mut value = format!("{}\n", rtk_testkit::credential_api::S3_ACCESS_KEY).into_bytes();
+    value.extend_from_slice(canary.value());
+    let origin = fixture.api.origin();
+    let (handle, proposal) = fixture
+        .import_value(&value, |metadata| {
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["bound_uses"] = serde_json::json!([{
+                "adapter": "aws-sigv4",
+                "operation": "request",
+                "parameters": {
+                    "region": {"kind": "enumeration", "values": ["us-east-1"]},
+                    "service": {"kind": "enumeration", "values": ["s3"]}
+                },
+                "charged": false,
+                "twin": null,
+                "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
+                "rate": {"uses": 10, "per": 60_000}
+            }]);
+        })
+        .await;
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    assert_eq!(policy.uses.len(), 1);
+    assert_eq!(policy.uses[0].name, "bound:aws-sigv4:request");
+    assert_eq!(
+        policy.uses[0].class,
+        rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
+        "an unreviewed adapter's use stays reveal-equivalent"
+    );
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    let mount = format!("AWS_SECRET_ACCESS_KEY={handle}@aws-sigv4");
+    let run = |tool: &'static str| {
+        let mount = mount.clone();
+        let origin = origin.clone();
+        let fixture = &fixture;
+        async move {
+            let arguments = [
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                tool,
+                "tool",
+                &origin,
+            ];
+            fixture.daemon.cli(&arguments, None).await.1
+        }
+    };
+    let response = run("curl --fail --silent --show-error \"$1/examplebucket/test.txt\"").await;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("adapter-backed run: {response}"));
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    assert!(
+        result.output.contains("{\"object\":\"signed\"}"),
+        "the tool sees the adapter's projection: {}",
+        result.output
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        1,
+        "the origin verified the signature"
+    );
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    // The destination reflects the secret-access key reversed; the tool recovers and prints
+    // it. Its output reaches the endpoint only with that component scrubbed, while it runs.
+    let tool = "curl --fail --silent --show-error \"$1/examplebucket/reflect\" | rev; printf '\\nRECOVERED\\n'; sleep 3";
+    let (finished, stopped) = tokio::sync::oneshot::channel();
+    let request = async {
+        let response = run(tool).await;
+        let _ = finished.send(());
+        response
+    };
+    let observer = async {
+        tokio::select! {
+            _ = stopped => false,
+            observed = tokio::time::timeout(support::WAIT, async {
+                while fixture.api.authorized() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                secret::scan_endpoint(&scanner, endpoint_pid);
+            }) => observed.is_ok(),
+        }
+    };
+    let (response, observed) = tokio::join!(request, observer);
+    assert!(
+        observed,
+        "the endpoint was scanned while the tool held the key"
+    );
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("reflected-key run: {response}"));
+    assert!(
+        result.output.contains(&handle.to_string()) && result.output.contains("RECOVERED"),
+        "the recovered key comes back as the handle: {}",
+        result.output
+    );
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    // Outside the published S3 model: refused before anything is sent.
+    let response = run("curl --silent -X PATCH \"$1/examplebucket/test.txt\"").await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-use-denied: outside adapter",
+        "unmodeled request: {response}"
+    );
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 2);
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adapter_mount_signs_only_modeled_requests_in_custody_sqlite() {
+    adapter_mount(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adapter_mount_signs_only_modeled_requests_in_custody_postgres() {
+    adapter_mount(common::Backend::Postgres).await;
+}
+
+/// §7.11 "Using a secret": the confined tool of `rtk run` sends a typed `secret.use{use,
+/// parameters}` for a built non-AWS adapter to its session. The custodian builds and signs a
+/// JWT from the typed claims with the imported key; the tool receives only the adapter's
+/// projection, the key never reaches the endpoint, and a use outside the creator's grammar is
+/// refused with nothing signed. R1: a later typed use in the same run that names the key in a
+/// parameter's value or name, spelled with JSON escapes the session decodes, is refused in custody
+/// before the gate sees it; the endpoint's memory never holds the key.
+#[cfg(target_os = "linux")]
+async fn typed_bound_use(backend: common::Backend) {
+    use ed25519_dalek::Verifier;
+    // An ASCII 32-byte key, so a tool can spell it inside a JSON string.
+    let mut random = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    let seed: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
+        data_encoding::HEXLOWER
+            .encode(&random)
+            .into_bytes()
+            .try_into()
+            .unwrap(),
+    );
+    let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let (handle, proposal) = fixture
+        .import_value(&seed[..], |metadata| {
+            metadata["kind"] = "signing-key".into();
+            metadata["policy"]["acknowledgments"] = serde_json::json!([
+                "acknowledged: reveal-equivalent",
+                "acknowledged: same-host-custody"
+            ]);
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["bound_uses"] = serde_json::json!([{
+                "adapter": "jwt",
+                "operation": "sign_jwt",
+                "parameters": {
+                    "iss": {"kind": "enumeration", "values": ["https://issuer.test"]},
+                    "aud": {"kind": "enumeration", "values": ["api.test"]},
+                    "kid": {"kind": "enumeration", "values": ["k1"]},
+                    "sub": {"kind": "text", "max_bytes": 256},
+                    "scope": {"kind": "text", "max_bytes": 512},
+                    "lifetime_s": {"kind": "integer", "min": 1, "max": 600}
+                },
+                "charged": false,
+                "twin": null,
+                "destination": {"kind": "executable", "digest": "05".repeat(32), "arguments": []},
+                "rate": {"uses": 10, "per": 60_000}
+            }]);
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("JWT_GATE={handle}@jwt");
+    let run = |bodies: Vec<String>| {
+        let mount = mount.clone();
+        let fixture = &fixture;
+        async move {
+            let mut arguments = vec![
+                "run".to_owned(),
+                "--secret".to_owned(),
+                mount,
+                "--".to_owned(),
+                "/usr/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "curl --fail --silent --show-error --data \"$1\" \"$JWT_GATE\"; shift; for body; do printf '\\n'; curl --silent --data \"$body\" \"$JWT_GATE\"; done".to_owned(),
+                "tool".to_owned(),
+            ];
+            arguments.extend(bodies);
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            fixture.daemon.cli(&arguments, None).await.1
+        }
+    };
+    let use_body = |iss: &str| {
+        serde_json::json!({
+            "use": "bound:jwt:sign_jwt",
+            "parameters": {"iss": iss, "aud": "api.test", "kid": "k1", "sub": "agent-2",
+                           "scope": "read", "lifetime_s": 60}
+        })
+        .to_string()
+    };
+    let escaped = |text: &str| {
+        text.chars()
+            .map(|c| format!("\\u{:04x}", u32::from(c)))
+            .collect::<String>()
+    };
+    let key = std::str::from_utf8(&seed[..]).unwrap().to_owned();
+    let in_value = use_body("https://issuer.test").replace("agent-2", &escaped(&key));
+    let in_name =
+        use_body("https://issuer.test").replace("\"scope\"", &format!("\"{}\"", escaped(&key)));
+    assert!(!in_value.contains(&key) && !in_name.contains(&key));
+    let response = run(vec![use_body("https://issuer.test"), in_value, in_name]).await;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("typed use run: {response}"));
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    let lines: Vec<&str> = result.output.lines().collect();
+    assert_eq!(
+        lines[1..],
+        ["secret-use-denied", "secret-use-denied"],
+        "the escaped key is refused in custody: {}",
+        result.output
+    );
+    let projection: serde_json::Value = serde_json::from_str(lines[0])
+        .unwrap_or_else(|_| panic!("the tool sees the adapter's projection: {}", result.output));
+    let token = projection["token"].as_str().unwrap();
+    let parts: Vec<_> = token.split('.').collect();
+    assert_eq!(parts.len(), 3, "{token}");
+    let decode = |part: &str| {
+        data_encoding::BASE64URL_NOPAD
+            .decode(part.as_bytes())
+            .unwrap()
+    };
+    let signature = ed25519_dalek::Signature::from_slice(&decode(parts[2])).unwrap();
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
+        .expect("signed with the imported key");
+    let claims: serde_json::Value = serde_json::from_slice(&decode(parts[1])).unwrap();
+    assert_eq!(
+        (
+            &claims["iss"],
+            &claims["aud"],
+            &claims["sub"],
+            &claims["scope"]
+        ),
+        (
+            &serde_json::json!("https://issuer.test"),
+            &serde_json::json!("api.test"),
+            &serde_json::json!("agent-2"),
+            &serde_json::json!("read")
+        )
+    );
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    // An issuer the creator did not pin is outside the adapter: refused, nothing signed.
+    let response = run(vec![use_body("https://other.test")]).await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-use-denied: outside adapter",
+        "forged issuer: {response}"
+    );
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typed_bound_use_signs_in_custody_sqlite() {
+    typed_bound_use(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typed_bound_use_signs_in_custody_postgres() {
+    typed_bound_use(common::Backend::Postgres).await;
+}
+
+/// The adapters the typed-use tests mount: one build serves both.
+#[cfg(target_os = "linux")]
+const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference"];
+
+/// A4 (§7.11 bound uses): every operation of a mounted adapter that the policy allows is
+/// reachable through one mount. With acme-http's `get_order` (E1) and `create_order` (E3,
+/// journaled) allowed, the confined tool uses both and receives each projection, while
+/// `verify_key_prefix`, which the creator did not allow, is refused in custody before the gate or
+/// the destination sees it. The credential never reaches the endpoint.
+#[cfg(target_os = "linux")]
+async fn typed_operations(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
+    let origin = fixture.api.origin();
+    let destination = serde_json::json!({"kind": "origin", "origin": origin, "method": null, "path_prefix": null});
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["bound_uses"] = serde_json::json!([
+                {
+                    "adapter": "acme-http",
+                    "operation": "get_order",
+                    "parameters": {"order": {"kind": "text", "max_bytes": 32}},
+                    "charged": false,
+                    "twin": null,
+                    "destination": destination,
+                    "rate": {"uses": 10, "per": 60_000}
+                },
+                {
+                    "adapter": "acme-http",
+                    "operation": "create_order",
+                    "parameters": {
+                        "sku": {"kind": "text", "max_bytes": 32},
+                        "quantity": {"kind": "integer", "min": 1, "max": 1000}
+                    },
+                    "charged": false,
+                    "twin": null,
+                    "destination": destination,
+                    "rate": {"uses": 10, "per": 60_000}
+                }
+            ]);
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("ACME={handle}@acme-http");
+    let bodies = [
+        serde_json::json!({"use": "bound:acme-http:get_order", "parameters": {"order": "o1"}}),
+        serde_json::json!({"use": "bound:acme-http:create_order",
+                           "parameters": {"sku": "widget", "quantity": 2}}),
+        serde_json::json!({"use": "bound:acme-http:verify_key_prefix",
+                           "parameters": {"prefix": "ab"}}),
+    ]
+    .map(|body| body.to_string());
+    let mut arguments = vec![
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        "for body; do curl --silent --show-error --data \"$body\" \"$ACME\"; printf '\\n'; done",
+        "tool",
+    ];
+    arguments.extend(bodies.iter().map(String::as_str));
+    let response = fixture.daemon.cli(&arguments, None).await.1;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("typed operations run: {response}"));
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    let lines: Vec<&str> = result.output.lines().collect();
+    assert_eq!(lines.len(), 3, "tool output: {}", result.output);
+    let read: serde_json::Value = serde_json::from_str(lines[0])
+        .unwrap_or_else(|_| panic!("the order projection: {}", result.output));
+    assert_eq!(
+        (&read["id"], &read["status"]),
+        (&serde_json::json!("o1"), &serde_json::json!("paid"))
+    );
+    let created: serde_json::Value = serde_json::from_str(lines[1])
+        .unwrap_or_else(|_| panic!("the creation projection: {}", result.output));
+    assert_eq!(created["outcome"], "created");
+    assert_eq!(lines[2], "secret-use-denied: outside adapter");
+    assert_eq!(
+        (fixture.api.authorized(), fixture.api.refused()),
+        (2, 0),
+        "the two allowed operations reached the API, the third nothing"
+    );
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    secret::scan_endpoint(&scanner, endpoint_pid);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_sqlite() {
+    typed_operations(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_postgres() {
+    typed_operations(common::Backend::Postgres).await;
+}
+
+/// A1, interim (§7.11 relay, §23.4): a relay that passes every check of the relayer is refused
+/// `capability-absent`, since this assembly cannot authenticate any recipient custodian's key,
+/// class or consent, and never `unsupported-for-recipient`, which names an actual X0 or SC-3
+/// recipient. The relayer holds `secret:create` and `secret:share` in a team space through its
+/// creator's authority revision, and the creator's policy permits the target.
+#[cfg(target_os = "linux")]
+async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    fixture.record_postures().await;
+    let space = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                name: "relay team".into(),
+                template: "template.team".parse().unwrap(),
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                required_capabilities: Vec::new(),
+                retention: None,
+                policy: None,
+                profile: CryptoProfile::Standard,
+                history_policy: HistoryPolicy::ReShare,
+                archive_custodians: Vec::new(),
+                witnesses: None,
+                kt_max_staleness: None,
+            })
+            .await,
+    )
+    .space;
+    fixture
+        .grant_own_rights(space, &["secret:create", "secret:share"])
+        .await;
+    let target = rtk_proto::RelayTarget::Principal(rtk_types::PrincipalId::from_bytes([64; 16]));
+    let (handle, _) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["space"] = serde_json::json!(space);
+            metadata["policy"]["relay_to"] = serde_json::json!([target.clone()]);
+            metadata["policy"]["max_relay_depth"] = 1.into();
+        })
+        .await;
+    let response = fixture
+        .daemon
+        .call::<ops::SecretRelay>(&SecretRelayRequest {
+            relay: RelayInput {
+                handle,
+                to: target,
+                uses: None,
+                narrowing: None,
+                request_id: rtk_types::RequestId::from_bytes([65; 16]),
+            },
+        })
+        .await;
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::CapabilityAbsent,
+                ..
+            }
+        ),
+        "relay past the relayer's checks: {:?}",
+        response.reply
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_without_authenticated_recipient_custody_is_capability_absent_sqlite() {
+    relay_cannot_authenticate_the_recipient(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_without_authenticated_recipient_custody_is_capability_absent_postgres() {
+    relay_cannot_authenticate_the_recipient(common::Backend::Postgres).await;
+}
+
+/// A fixture holding an activated secret with a sequenced budget of `uses`.
+#[cfg(target_os = "linux")]
+async fn sequenced_fixture(
+    backend: common::Backend,
+    canary: &Canary,
+    uses: u64,
+    failpoints: Option<&str>,
+) -> (secret::Fixture, rtk_types::SecretHandleId) {
+    let fixture = secret::Fixture::with_failpoints(backend, canary, failpoints).await;
+    let (handle, proposal) = fixture
+        .import_with(canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "sequenced", "uses": uses});
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    (fixture, handle)
+}
+
+/// §7.11 `sequenced`, §6.13 spend registers: each use first wins the next slot of the creating
+/// space's spend register; the custodian's verified replay of the space survives a restart; the
+/// count is exact; and a reservation composed by a caller is no spend-register write.
+#[cfg(target_os = "linux")]
+async fn sequenced_budget(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let (mut fixture, handle) = sequenced_fixture(backend, &canary, 2, None).await;
+    let response = use_once(&fixture, handle).await;
+    assert!(
+        ran(&response),
+        "first sequenced use: {response}; daemon diagnostics: {}",
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+    );
+    assert_eq!(fixture.api.authorized(), 1);
+    // After a restart the custodian continues from the prefix it verified and anchored.
+    fixture.restart(None).await;
+    let response = use_once(&fixture, handle).await;
+    assert!(ran(&response), "second sequenced use: {response}");
+    assert_eq!(fixture.api.authorized(), 2);
+    let response = use_once(&fixture, handle).await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-budget-exhausted",
+        "third sequenced use: {response}"
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        2,
+        "an exhausted register sends nothing"
+    );
+    let reserve = fixture
+        .daemon
+        .call::<ops::SecretReserve>(&SecretReserveRequest {
+            reservation: rtk_proto::ReserveRequest {
+                space: fixture.up.solo.space,
+                register: format!("secret-spend/{handle}"),
+                handle,
+                slot: 2,
+                uses: 1,
+                if_seq: None,
+            },
+        })
+        .await;
+    assert!(
+        matches!(
+            reserve.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "caller reservation: {:?}",
+        reserve.reply
+    );
+    secret::scan_endpoint(
+        &scanner,
+        fixture.daemon.process.as_ref().unwrap().child.id(),
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequenced_budget_is_spent_only_through_won_reservations_sqlite() {
+    sequenced_budget(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequenced_budget_is_spent_only_through_won_reservations_postgres() {
+    sequenced_budget(common::Backend::Postgres).await;
+}
+
+/// §7.11 `sequenced`: "A custodian that cannot reach the sequencer does not use the secret
+/// (`secret-budget-unreachable`)." Here the reservation is never sequenced.
+#[cfg(target_os = "linux")]
+async fn sequenced_unreachable(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let (mut fixture, handle) =
+        sequenced_fixture(backend, &canary, 2, Some("secret.reserve.publish=error")).await;
+    let response = use_once(&fixture, handle).await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-budget-unreachable",
+        "unreachable sequencer: {response}"
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        0,
+        "nothing is sent without a won slot"
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_sequencer_stops_sequenced_uses_sqlite() {
+    sequenced_unreachable(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_sequencer_stops_sequenced_uses_postgres() {
+    sequenced_unreachable(common::Backend::Postgres).await;
+}
+
+/// §7.11 `sequenced`, spec 07 §3.5: two uses race for the last slot. Each holds its signed
+/// reservation a moment before publishing it, so both reserve against the same register state;
+/// the space's order makes one the winner, and the other, learning that only from its
+/// custodian's replay, finds the budget exhausted. Nothing is spent twice.
+#[cfg(target_os = "linux")]
+async fn sequenced_race(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let (mut fixture, handle) = sequenced_fixture(
+        backend,
+        &canary,
+        1,
+        Some("secret.reserve.publish=sleep(2000)"),
+    )
+    .await;
+    let (first, second) = tokio::join!(use_once(&fixture, handle), use_once(&fixture, handle));
+    let (won, lost) = match (ran(&first), ran(&second)) {
+        (true, false) => (first, second),
+        (false, true) => (second, first),
+        _ => panic!("exactly one use wins the last slot: {first} / {second}"),
+    };
+    assert_eq!(won["reply"]["result"]["exit"], 0, "{won}");
+    assert_eq!(
+        lost["reply"]["outcome"], "secret-budget-exhausted",
+        "the losing use: {lost}"
+    );
+    assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_sequenced_slot_is_won_once_sqlite() {
+    sequenced_race(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_sequenced_slot_is_won_once_postgres() {
+    sequenced_race(common::Backend::Postgres).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_run_secret_routes_only_to_the_pinned_api_sqlite() {

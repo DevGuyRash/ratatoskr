@@ -2,7 +2,7 @@
 //! durably records the returned admission, its nonce, its count debit and response reserve.
 use crate::budget::{
     BudgetMode, CountBudget, RateWindow, SliceGrant, SpendStamp, WonReservation, check_freshness,
-    use_count_command,
+    epoch_count_command,
 };
 use crate::custody::{CarryMode, Custody, RecipientPath, check_recipient};
 use crate::ledger::LeakageLedger;
@@ -42,6 +42,10 @@ pub struct AdapterAdmission<'a> {
     pub compares_every_call: bool,
     pub issuer_expiring_credentials: bool,
     pub whole_value_candidate: bool,
+    /// Every field the operation releases is a boolean or one of its enumerated values: its
+    /// release comes from a public alphabet whatever the destination answers, so it can carry no
+    /// candidate and is compared with nothing (§7.11 Tier L).
+    pub closed_release: bool,
 }
 impl AdapterAdmission<'_> {
     pub fn crypto_metadata_complete(&self) -> bool {
@@ -118,6 +122,9 @@ pub struct UseContext<'a> {
     pub veiled_cell_available: bool,
     pub count_slice: SliceId,
     pub register: Option<&'a WonReservation>,
+    /// The custodian's restoration epoch: a sequenced winner counts only for this epoch's
+    /// command ([`epoch_count_command`]).
+    pub count_epoch: u64,
     pub leak_slice: SliceId,
     pub release: ReleaseId,
     pub gate_minted_lifetime: DurationMs,
@@ -145,6 +152,7 @@ pub struct AdmittedUse {
     pub(crate) response_alphabet: crate::ledger::Charge,
     pub(crate) charge_source: crate::release::ChargeSource,
     output: Option<crate::custody::OutputDisposition>,
+    candidates: u64,
 }
 
 impl AdmittedUse {
@@ -184,6 +192,11 @@ impl AdmittedUse {
     pub fn output(&self) -> Option<crate::custody::OutputDisposition> {
         self.output
     }
+    /// Whole-value comparisons of agent-supplied candidates this use makes, each one attempt
+    /// against N_try (§7.11 Tier L).
+    pub fn candidate_comparisons(&self) -> u64 {
+        self.candidates
+    }
 }
 
 struct AdmissionPlan {
@@ -191,7 +204,8 @@ struct AdmissionPlan {
     charged: bool,
     credential: CredentialAction,
     write_residual: bool,
-    candidate: bool,
+    /// Whole-value comparisons of agent-supplied candidates this use makes (§7.11 Tier L).
+    candidates: u64,
     output: Option<crate::custody::OutputDisposition>,
 }
 
@@ -286,6 +300,55 @@ impl UseState {
     }
     pub fn rotate_at_source(&self) -> bool {
         self.rotate_at_source
+    }
+    /// Admit one comparison of agent-supplied bytes with the value under a live
+    /// reveal-equivalent (MRA-4) clause: the scrubbing of a confined tool's output, or the check
+    /// that a typed use or a request it sends does not carry the value (§7.11 scrubbing). Only
+    /// an admitted comparison's result may become visible. A Tier H or M value is charged
+    /// nothing (a use's own admission charges its rate). Against a Tier L value the comparison
+    /// counts one attempt against N_try and one against the rate (§7.11 Tier L), however many
+    /// candidates the bytes hold: its result shows only as a whole, whether anything matched,
+    /// the first match ends the lineage's comparisons
+    /// ([`LeakageLedger::end_candidate_comparisons`]), and at most N_try − 1 are admitted. A
+    /// refusal changes nothing. It is never available for a revoked, burned or expired handle, or
+    /// for a use with any opacity.
+    pub fn admit_comparison(
+        &mut self,
+        policy: &UsePolicy,
+        custodian: CustodianId,
+        use_name: &str,
+        now: Timestamp,
+        ledger: &mut LeakageLedger,
+    ) -> Result<()> {
+        self.live(policy, now, now)?;
+        let clause = policy.clause(use_name)?;
+        if matches!(clause.form, UseForm::Veiled { .. })
+            || clause.class != UseClass::Mediated(MraClass::Mra4)
+        {
+            return Err(Error::denied(
+                "value comparison outside a reveal-equivalent use",
+            ));
+        }
+        if ledger.id() != policy.lineage {
+            return Err(Error::denied("wrong value-comparison lineage"));
+        }
+        if ledger.tier() != crate::ledger::Tier::L {
+            return Ok(());
+        }
+        let rate = clause
+            .rate
+            .ok_or_else(|| Error::bound(Param::SecretUseRate))?;
+        let mut window = self
+            .rates
+            .get(&(custodian, clause.name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let mut next = ledger.clone();
+        next.candidate_comparison()?;
+        window.admit(rate, now)?;
+        *ledger = next;
+        self.rates.insert((custodian, clause.name.clone()), window);
+        Ok(())
     }
     pub fn record_echo(&mut self) {
         self.rotate_at_source = true;
@@ -469,7 +532,8 @@ impl UseState {
         let mut charged = clause.charged || p.require_charged;
         let mut credential = CredentialAction::UseAtGate;
         let mut write_residual = false;
-        let mut candidate = false;
+        let mut candidates = 0;
+        let mut closed_release = false;
         let mut output = None;
         match &clause.form {
             UseForm::Bound { .. } => {
@@ -485,7 +549,8 @@ impl UseState {
                 {
                     return Err(Error::outside());
                 }
-                candidate = a.whole_value_candidate;
+                candidates = u64::from(a.whole_value_candidate);
+                closed_release = a.closed_release;
                 if !a.crypto_metadata_complete() {
                     return Err(Error::denied("crypto authority or output metadata missing"));
                 }
@@ -662,12 +727,22 @@ impl UseState {
             ) if context.journal_acknowledged => {}
             _ => return Err(Outcome::JournalUnavailable.into()),
         }
+        // A use's release is scrubbed in custody (§7.11 scrubbing), which checks whatever it
+        // carries against the value: a reply holding what others posted, a request echoed back,
+        // a plaintext the agent chose, whatever the clause's class. Against a Tier L value that
+        // check is one attempt against N_try and the rate, admitted with the use and before
+        // anything is sent (§7.11 Tier L); the release then shows only whether anything matched.
+        // A charged release (veiled ones included) is a fixed alphabet and is never scrubbed,
+        // and neither is a release drawn from a public alphabet: neither carries a candidate.
+        if !charged && !closed_release && ledger.tier() == crate::ledger::Tier::L {
+            candidates += 1;
+        }
         Ok(AdmissionPlan {
             class,
             charged,
             credential,
             write_residual,
-            candidate,
+            candidates,
             output,
         })
     }
@@ -691,7 +766,7 @@ impl UseState {
             charged,
             credential,
             write_residual,
-            candidate,
+            candidates,
             output,
         } = self.preflight(policy, passport, context, ledger, now)?;
         let p = policy.policy();
@@ -712,10 +787,10 @@ impl UseState {
             .unwrap_or_default();
         if let Some(rate) = clause.rate {
             window.admit(rate, now)?;
-        } else if candidate {
+        } else if candidates > 0 {
             return Err(Error::bound(Param::SecretUseRate));
         }
-        if candidate {
+        for _ in 0..candidates {
             new_ledger.candidate_comparison()?;
         }
         if charged {
@@ -739,7 +814,12 @@ impl UseState {
             BudgetMode::Sequenced => context
                 .register
                 .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
-                .validate(p, context.custodian, use_count_command(request)?, 1)?,
+                .validate(
+                    p,
+                    context.custodian,
+                    epoch_count_command(request, context.count_epoch)?,
+                    1,
+                )?,
         };
         self.observe_sequenced_count(p, stamp);
         self.counts = counts;
@@ -773,6 +853,7 @@ impl UseState {
                 custodian: context.custodian,
             },
             output,
+            candidates,
         })
     }
     /// D3 records the residual as soon as a controller grants a write without an
@@ -917,12 +998,10 @@ impl UseState {
         if !input.share_authorized {
             return Err(Outcome::PolicyDenied.into());
         }
-        let relay = p
-            .relay
-            .as_ref()
-            .ok_or_else(|| Error::denied("not relayable"))?;
-        if !relay.targets.contains(input.target)
-            || p.depth >= relay.maximum_depth
+        if p.relay.is_none() {
+            return Err(Error::denied("not relayable"));
+        }
+        if !p.relayable_to(input.target)
             || child.depth
                 != p.depth
                     .checked_add(1)

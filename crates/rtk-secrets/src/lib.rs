@@ -28,6 +28,7 @@ pub use error::{Error, Result};
 pub use ids::*;
 
 pub mod release;
+pub mod sealed_register;
 pub mod twin;
 
 pub mod issuance;

@@ -26,11 +26,24 @@ type Body = Full<Bytes>;
 
 /// A pending credential use. The receiver belongs to the daemon's gate, which checks the
 /// caller, journals through EffectRunner, signs the exact content digest and replies once.
+/// The tool's request itself never leaves custody (§17.5): only its origin and the digest of
+/// the use's content reach the gate, and for a typed use its parameters.
 pub struct PendingUse {
     pub handle: SecretHandleId,
     pub use_name: String,
     pub cell_key: VerifyingKey,
-    pub request: HttpUse,
+    /// The intercepted origin; empty for a typed use.
+    pub origin: String,
+    /// The use's exact `content`: the credential-free request for a pass-through use, the
+    /// adapter's own request for an adapter-backed one, a typed use's document if it has one.
+    /// It stays in custody: the custodian side of the gate channel uses it, and never forwards
+    /// it.
+    pub content: Option<Vec<u8>>,
+    /// SHA-256 of `content`, the only form of it the gate signs into the passport and journals.
+    pub content_digest: Option<[u8; 32]>,
+    /// A typed use's parameters, as the confined tool asked (§7.11 `secret.use{handle, use,
+    /// parameters}`); `None` for an intercepted request, whose parameters are the gate's.
+    pub parameters: Option<crate::adapter::ParamMap>,
     pub credential_required: bool,
     pub authorize: oneshot::Sender<Result<ProxyPermit>>,
     /// Receive the signed use-ledger result so the gate can finish EffectRunner's outcome.
@@ -55,19 +68,266 @@ pub struct ProxyInfo {
     pub placeholder: String,
 }
 
+/// How a session's credential requests reach the destination.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Pass-through (MRA-4): the custodian substitutes the credential at the declared position.
+    Substitute,
+    /// The AWS SigV4 adapter (§25 E1): the custodian re-signs the tool's request, admitted only
+    /// within the pinned S3 model, and returns the adapter's projection.
+    #[cfg(feature = "adapter-aws")]
+    Resign,
+    /// Any other reveal-equivalent bound use: the tool sends typed uses to the session's own
+    /// address ([`TYPED_USE_PATH`]), and none of its own requests carries the credential.
+    Typed,
+}
+
+/// Where the confined tool of a typed session sends `secret.use{use, parameters}`: a `POST` to
+/// its session's own address, which only the tool's network namespace reaches.
+pub const TYPED_USE_PATH: &str = "/secret.use";
+
 struct Session {
     custodian: Custodian,
     handle: SecretHandleId,
     use_name: String,
+    route: Route,
     cell_key: VerifyingKey,
     origin: String,
     intercept: std::collections::BTreeSet<rtk_net::Origin>,
-    scrubber: crate::scrub::Scrubber,
+    /// The placeholder and its encodings, which a public request leaves custody without.
+    placeholder_scrubber: crate::scrub::Scrubber,
+    /// The value, its components and their common encodings, without the placeholder: what
+    /// no tool-originated byte leaving custody may contain.
+    output_scrubber: crate::scrub::Scrubber,
+    /// The value is Tier L (§7.11): every comparison of bytes the tool supplied with it is a
+    /// check that N_try and the rate must admit first, and its result shows only as a whole.
+    tier_l: bool,
+    /// The uses a typed session's tool may name: every reveal-equivalent operation of the
+    /// mounted adapter the policy allows (§7.11 bound uses). Other sessions name their own.
+    uses: std::collections::BTreeSet<String>,
+    /// `secret-echo-detected` records of what the tool sent, each committed when its check
+    /// matched; the tool's output reports them.
+    echoes: Mutex<Vec<rtk_proto::Signed<crate::UseLedgerEntry>>>,
+    /// Credential uses the custodian admitted and performed in this session. The tool's output
+    /// is returned only as part of such a use (§7.11 step 7).
+    admitted: std::sync::atomic::AtomicU64,
     expires: Timestamp,
     placeholder: String,
     ca: Arc<Mutex<CertifiedIssuer<'static, KeyPair>>>,
     authorize: mpsc::Sender<PendingUse>,
 }
+/// A confined tool's stdout and stderr after its session scrubbed them, and the use-ledger
+/// records of `secret-echo-detected` of its session: what it sent, and the output itself.
+pub struct ToolOutput {
+    pub output: Vec<u8>,
+    pub echoes: Vec<rtk_proto::Signed<crate::UseLedgerEntry>>,
+}
+
+/// Collects a confined tool's stdout and stderr inside its custodian-owned session (§7.11
+/// scrubbing, §17.5: the endpoint never receives a value). The output is returned, scrubbed, only
+/// as part of a credential use the custodian admitted in this session, under its live
+/// reveal-equivalent clause. Against a Tier L value checking it is one comparison counted against
+/// N_try and the rate and made in the transaction that releases the output, whose result shows
+/// only as a whole: output holding the value anywhere is replaced by the handle as a whole and
+/// ends the lineage's comparisons, and once they ended the output is withheld uncompared. So the
+/// collector is no comparison service.
+#[derive(Clone)]
+pub struct OutputCollector(Arc<Session>);
+impl OutputCollector {
+    /// Read the tool's output to its end, at most [`crate::protocol::MAX_TOOL_OUTPUT`] bytes,
+    /// and return it scrubbed: the value and its common encodings are replaced by the handle.
+    pub async fn collect(
+        &self,
+        mut output: impl tokio::io::AsyncRead + Unpin,
+    ) -> Result<ToolOutput> {
+        use tokio::io::AsyncReadExt;
+        let limit = crate::protocol::MAX_TOOL_OUTPUT;
+        let mut captured = zeroize::Zeroizing::new(Vec::new());
+        let mut buffer = zeroize::Zeroizing::new([0u8; 8192]);
+        loop {
+            let count = output
+                .read(&mut buffer[..])
+                .await
+                .map_err(|_| Error::failed("tool output"))?;
+            if count == 0 {
+                break;
+            }
+            if captured.len() + count > limit {
+                return Err(Error::new(Outcome::Overloaded, "tool output bounds"));
+            }
+            captured.extend_from_slice(&buffer[..count]);
+        }
+        let session = &self.0;
+        // The records of what the tool sent, committed when their checks matched.
+        let reported = || {
+            std::mem::take(
+                &mut *session
+                    .echoes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        };
+        if captured.is_empty() {
+            return Ok(ToolOutput {
+                output: Vec::new(),
+                echoes: reported(),
+            });
+        }
+        if session.admitted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Err(Error::new(
+                Outcome::SecretUseDenied { reason: None },
+                "tool output without an admitted use",
+            ));
+        }
+        let placeholder = session.placeholder.as_bytes();
+        let checked = session
+            .custodian
+            .check_value(session.handle, &session.use_name, "tool output", || {
+                if session.tier_l {
+                    session
+                        .output_scrubber
+                        .found_whole(&[&captured], placeholder)
+                } else {
+                    session
+                        .output_scrubber
+                        .found_outside(&captured, placeholder)
+                }
+            })
+            .await?;
+        let handle = session.handle.to_string();
+        let mut echoes = reported();
+        let output = match checked {
+            Checked::Clean => captured.to_vec(),
+            // Withheld whole, uncompared, once a Tier L lineage's comparisons ended.
+            Checked::Ended => handle.into_bytes(),
+            Checked::Found(record) => {
+                echoes.push(*record);
+                if session.tier_l {
+                    handle.into_bytes()
+                } else {
+                    let (output, _) = session.output_scrubber.scrub_outside(
+                        &captured,
+                        handle.as_bytes(),
+                        placeholder,
+                    );
+                    output
+                }
+            }
+        };
+        if output.len() > 2 * limit {
+            return Err(Error::new(Outcome::Overloaded, "scrubbed output bounds"));
+        }
+        Ok(ToolOutput { output, echoes })
+    }
+}
+
+/// The result of one check of agent-supplied bytes against a session's value.
+enum Checked {
+    /// Nothing matched; the bytes are released as they are.
+    Clean,
+    /// The value was there: recorded as `secret-echo-detected`.
+    Found(Box<rtk_proto::Signed<crate::UseLedgerEntry>>),
+    /// The Tier L lineage's comparisons had ended: nothing was compared.
+    Ended,
+}
+
+impl Custodian {
+    /// One check of agent-supplied bytes against a session's value, in one transaction (§7.11):
+    /// admitted first by rtk-secrets for the live reveal-equivalent clause (free at Tier H and
+    /// M; at Tier L one attempt against N_try and the rate, refused once they are spent), then
+    /// made with `found`. A match is recorded as `secret-echo-detected`, with the handle's echo
+    /// state, and ends a Tier L lineage's comparisons, all before anything of it can show. Once
+    /// a Tier L lineage's comparisons ended, including by a detected restore, nothing is
+    /// compared: the caller withholds a release and refuses anything else.
+    async fn check_value(
+        &self,
+        handle: SecretHandleId,
+        use_name: &str,
+        destination: &str,
+        found: impl Fn() -> bool,
+    ) -> Result<Checked> {
+        let now = self.now();
+        let me = self.inner.keys.custodian_id();
+        let keys = &self.inner.keys;
+        self.transact(|txn, _| {
+            let mut record = txn
+                .handle(&handle)
+                .cloned()
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let lineage = record.lineage;
+            if crate::usepath::comparisons_ended(txn, lineage) {
+                return Ok(Checked::Ended);
+            }
+            let mut ledger = txn
+                .registry()
+                .ledgers()
+                .get(&lineage)
+                .cloned()
+                .ok_or_else(|| Error::denied("lineage ledger missing"))?;
+            let policy = record.bundle.policy.clone();
+            record
+                .state
+                .admit_comparison(&policy, me, use_name, now, &mut ledger)?;
+            if ledger.tier() == rtk_secrets::ledger::Tier::L {
+                txn.registry_mut().ledgers_mut().insert(lineage, ledger);
+                txn.put_handle(handle, record.clone());
+            }
+            if !found() {
+                return Ok(Checked::Clean);
+            }
+            if let Some(record) = txn.handle_mut(&handle) {
+                record.state.record_echo();
+                record.echoes += 1;
+            }
+            crate::usepath::end_comparisons(txn, lineage);
+            Ok(Checked::Found(Box::new(txn.record(
+                keys,
+                crate::UseLedgerEntry {
+                    seq: 0,
+                    use_class: None,
+                    handle,
+                    event: crate::LedgerEvent::Echo,
+                    use_name: use_name.to_owned(),
+                    destination: destination.to_owned(),
+                    stamp: None,
+                    at: now,
+                    outcome: None,
+                    reveal_equivalent: false,
+                    echo_detected: true,
+                    attempt: None,
+                },
+            )?)))
+        })
+        .await
+    }
+}
+
+/// Characters a placeholder is spelled with: lowercase letters and digits.
+const PLACEHOLDER_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+/// A placeholder's length: over 200 random bits.
+const PLACEHOLDER_LEN: usize = 40;
+
+/// A session's placeholder: random, and independent of the value, so it tells nothing of it
+/// however many sessions are opened. It may by chance contain an encoding of a short value:
+/// custody checks what the tool sends and releases around its exact occurrences, which are never
+/// part of a match.
+fn placeholder(custodian: &Custodian) -> String {
+    // Rejection sampling keeps every character uniform over the alphabet.
+    let limit = 256 - 256 % PLACEHOLDER_ALPHABET.len();
+    let mut placeholder = String::with_capacity(PLACEHOLDER_LEN);
+    while placeholder.len() < PLACEHOLDER_LEN {
+        for byte in custodian.random::<32>() {
+            let byte = usize::from(byte);
+            if byte < limit && placeholder.len() < PLACEHOLDER_LEN {
+                placeholder.push(char::from(
+                    PLACEHOLDER_ALPHABET[byte % PLACEHOLDER_ALPHABET.len()],
+                ));
+            }
+        }
+    }
+    placeholder
+}
+
 /// A custodian-owned proxy session. Dropping `serve` cancels its JoinSet and closes all client
 /// connections. The caller owns the task running `serve` and its shutdown future.
 pub struct EgressProxy {
@@ -88,12 +348,14 @@ impl EgressProxy {
         authorize: mpsc::Sender<PendingUse>,
     ) -> Result<Self> {
         let now = custodian.now();
-        let (origin, record) = custodian
+        let (origin, record, route, tier_l, uses) = custodian
             .read(|state, _| {
                 let record = state
                     .handles
                     .get(&handle)
                     .ok_or_else(|| Error::from(Outcome::NotFound))?;
+                // A revoked, burned or expired secret opens no session (§7.11 revoke and burn).
+                record.state.live(&record.bundle.policy, now, now)?;
                 let clause = record.bundle.policy.clause(&use_name)?;
                 let cell = state
                     .cells
@@ -111,19 +373,59 @@ impl EgressProxy {
                 {
                     return Err(Error::denied("proxy session lifetime or principal"));
                 }
-                if !matches!(clause.form, UseForm::Contained { .. }) {
-                    return Err(crate::adapter::schema::outside());
-                }
-                let Destination::Origin { origin, .. } = &clause.destination else {
-                    return Err(crate::adapter::schema::outside());
+                let route = match &clause.form {
+                    UseForm::Contained { .. } => Route::Substitute,
+                    #[cfg(feature = "adapter-aws")]
+                    UseForm::Bound {
+                        adapter, operation, ..
+                    } if adapter == "aws-sigv4" && operation == "request" => Route::Resign,
+                    // A session's tool output leaves scrubbed, which a reveal-equivalent use
+                    // alone admits; `rtk run` mounts no other.
+                    UseForm::Bound { .. }
+                        if clause.class
+                            == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4) =>
+                    {
+                        Route::Typed
+                    }
+                    _ => return Err(crate::adapter::schema::outside()),
                 };
-                Ok((
-                    rtk_net::Origin::parse(origin)?.as_str().to_owned(),
-                    record.clone(),
-                ))
+                // A typed session routes none of the tool's own requests to the credential.
+                let origin = match (&clause.destination, route) {
+                    (_, Route::Typed) => None,
+                    (Destination::Origin { origin, .. }, _) => {
+                        Some(rtk_net::Origin::parse(origin)?)
+                    }
+                    _ => return Err(crate::adapter::schema::outside()),
+                };
+                let tier_l = state
+                    .registry
+                    .ledgers()
+                    .get(&record.lineage)
+                    .ok_or_else(|| Error::denied("lineage ledger missing"))?
+                    .tier()
+                    == rtk_secrets::ledger::Tier::L;
+                let uses = match (&clause.form, route) {
+                    (UseForm::Bound { adapter, .. }, Route::Typed) => record
+                        .bundle
+                        .policy
+                        .uses
+                        .iter()
+                        .filter(|other| {
+                            matches!(&other.form, UseForm::Bound { adapter: own, .. } if own == adapter)
+                                && other.class
+                                    == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
+                        })
+                        .map(|other| other.name.clone())
+                        .collect(),
+                    _ => std::collections::BTreeSet::from([clause.name.clone()]),
+                };
+                Ok((origin, record.clone(), route, tier_l, uses))
             })
             .await?;
-        let mut intercept = std::collections::BTreeSet::from([rtk_net::Origin::parse(&origin)?]);
+        let mut intercept: std::collections::BTreeSet<_> = origin.iter().cloned().collect();
+        let origin = origin
+            .map(|origin| origin.as_str().to_owned())
+            .unwrap_or_default();
         if let Some(network) = &custodian.inner.network {
             intercept.extend(network.policy.allowed_origins.iter().cloned());
             intercept.extend(
@@ -186,10 +488,6 @@ impl EgressProxy {
                     .map_err(|_| Error::failed("proxy CA certificate"))
             })
             .await??;
-        let placeholder = format!(
-            "rtk-placeholder-{}",
-            data_encoding::HEXLOWER.encode(&custodian.random::<16>())
-        );
         let value = custodian
             .open_envelope(
                 record
@@ -198,9 +496,13 @@ impl EgressProxy {
                 record.bundle.policy.clone(),
             )
             .await?;
-        let mut scrubber =
-            crate::scrub::Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
-        scrubber.extend(placeholder.as_bytes());
+        let kind = record.bundle.policy.evidence.kind;
+        let output_scrubber = credential_scrubber(&value, kind, route)?;
+        if tier_l && !output_scrubber.comparable() {
+            return Err(crate::scrub::incomparable());
+        }
+        let placeholder = placeholder(&custodian);
+        let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {
             address: listener
                 .local_addr()
@@ -214,10 +516,16 @@ impl EgressProxy {
                 custodian,
                 handle,
                 use_name,
+                route,
                 cell_key,
                 origin,
                 intercept,
-                scrubber,
+                placeholder_scrubber,
+                output_scrubber,
+                tier_l,
+                uses,
+                echoes: Mutex::new(Vec::new()),
+                admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
                 placeholder,
                 ca: Arc::new(Mutex::new(issuer)),
@@ -228,6 +536,10 @@ impl EgressProxy {
     }
     pub fn info(&self) -> &ProxyInfo {
         &self.info
+    }
+    /// The collector of this session's tool output: the only way that output leaves custody.
+    pub fn output_collector(&self) -> OutputCollector {
+        OutputCollector(self.session.clone())
     }
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let mut tasks = JoinSet::new();
@@ -263,6 +575,18 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
         let tx = upgrade_tx.clone();
         let session = connection_session.clone();
         async move {
+            if request.method() == http::Method::POST
+                && request.uri().authority().is_none()
+                && request.uri().path() == TYPED_USE_PATH
+            {
+                let result =
+                    tokio::time::timeout(REQUEST_DEADLINE, typed_use(request, session)).await;
+                return Ok::<_, Infallible>(match result {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => refusal(error.outcome),
+                    Err(_) => refusal(Outcome::OutcomeUnknown { reason: None }),
+                });
+            }
             let origin = request
                 .uri()
                 .authority()
@@ -272,7 +596,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
                     && !o.as_str().contains(&session.placeholder)
                     && session.intercept.contains(o)
             }) else {
-                return Ok::<_, Infallible>(refusal(Outcome::SecretUseDenied { reason: None }));
+                return Ok(refusal(Outcome::SecretUseDenied { reason: None }));
             };
             let Some(network) = session.custodian.network(None) else {
                 return Ok(refusal(Outcome::CapabilityAbsent));
@@ -375,7 +699,7 @@ async fn request_use(
     if session.custodian.now() >= session.expires {
         return Err(Outcome::PolicyInputStale.into());
     }
-    let (parts, mut incoming) = request.into_parts();
+    let (parts, incoming) = request.into_parts();
     let host = parts
         .headers
         .get(http::header::HOST)
@@ -387,16 +711,7 @@ async fn request_use(
     {
         return Err(crate::adapter::schema::outside());
     }
-    let mut body = Vec::new();
-    while let Some(frame) = incoming.frame().await {
-        let frame = frame.map_err(|_| Error::malformed("proxy body"))?;
-        if let Ok(bytes) = frame.into_data() {
-            if bytes.len() > MAX_HTTP_BYTES.saturating_sub(body.len()) {
-                return Err(Outcome::Malformed.into());
-            }
-            body.extend_from_slice(&bytes);
-        }
-    }
+    let body = read_body(incoming).await?;
     let headers = parts
         .headers
         .iter()
@@ -428,9 +743,32 @@ async fn request_use(
         body,
         placeholder: session.placeholder.clone(),
     };
-    let content = request.encode()?;
     let credential_required = origin == session.origin;
-    let original = request.clone();
+    // A request whose method, path, headers or body carries the value, a component of it or an
+    // encoding of either is refused here, before any part of it leaves custody, and recorded as
+    // an echo (§7.11 scrubbing). The origin and the placeholder are the session's own. Checking
+    // is comparing the tool's bytes with the value, so it is admitted first, and nothing of its
+    // result shows before. A Tier L value is compared with no request (each comparison would
+    // spend one of N_try, §7.11 Tier L): its credential request reaches only the pinned origin,
+    // which receives the credential itself, and any request reaches the gate only as its origin
+    // and digest; one elsewhere leaves custody only on the gate's permit, without the
+    // placeholder, and carries nothing custody put in it.
+    if !session.tier_l {
+        let mut fields: Vec<&[u8]> = vec![request.method.as_bytes(), request.path.as_bytes()];
+        for (name, value) in &request.headers {
+            fields.extend([name.as_bytes(), value.as_bytes()]);
+        }
+        fields.push(&request.body);
+        refuse_carried(&session, &session.use_name, &fields).await?;
+    }
+    let resigned = credential_required && session.route != Route::Substitute;
+    let content = if resigned {
+        adapter_request(&request)?
+    } else {
+        request.encode()?
+    };
+    let content_digest = rtk_crypto::sha256(&content);
+    let original = request;
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();
     session
@@ -439,7 +777,10 @@ async fn request_use(
             handle: session.handle,
             use_name: session.use_name.clone(),
             cell_key: session.cell_key,
-            request,
+            origin: origin.clone(),
+            content: Some(content.clone()),
+            content_digest: Some(content_digest),
+            parameters: None,
             credential_required,
             authorize,
             completed,
@@ -449,15 +790,20 @@ async fn request_use(
         .await
         .map_err(|_| Error::from(Outcome::JournalUnavailable))??;
     let answer = match permit {
-        ProxyPermit::Credential(call) if credential_required => {
+        ProxyPermit::Credential(mut call) if credential_required => {
+            // The gate signed the digest only; the exact content joins the call in custody,
+            // where the use checks it against that digest.
             if call.passport.statement.cell_key != session.cell_key
                 || call.passport.statement.handle != session.handle
                 || call.passport.statement.use_name != session.use_name
-                || call.content.as_ref().map(|c| c.as_slice()) != Some(content.as_slice())
+                || call.content.is_some()
             {
                 return Err(Outcome::HeaderMismatch.into());
             }
-            session.custodian.use_secret(*call).await
+            call.content = Some(content.into());
+            let answer = session.custodian.use_secret(*call).await;
+            admitted(&session, &answer);
+            answer
         }
         ProxyPermit::Public(permit) if !credential_required => {
             match forward_public(&session, original, permit).await {
@@ -486,8 +832,11 @@ async fn request_use(
         };
         return Err(outcome.into());
     };
-    let output: HttpOutput =
-        rtk_codec::from_slice(&output).map_err(|_| Error::malformed("proxy output"))?;
+    let output: HttpOutput = if resigned {
+        projected_response(&output)?
+    } else {
+        rtk_codec::from_slice(&output).map_err(|_| Error::malformed("proxy output"))?
+    };
     let mut response = hyper::Response::builder().status(output.status);
     for (name, value) in output.headers {
         response = response.header(name, value);
@@ -496,6 +845,290 @@ async fn request_use(
         .body(Full::new(Bytes::from(output.body)))
         .map_err(|_| Error::malformed("proxy output headers"))
 }
+/// Count a use the custodian performed in this session.
+fn admitted(session: &Session, answer: &UseAnswer) {
+    if matches!(answer.result, UseResult::Done { .. }) {
+        session
+            .admitted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Refuse what the tool sent if any of `fields` carries the value, a component of it or an
+/// encoding of either, outside the session's placeholder. The check is admitted before it is
+/// made (§7.11 Tier L: one attempt against N_try and the rate for all of `fields`), so its result
+/// shows only within N_try and the rate, and only as a whole; a match is recorded as
+/// `secret-echo-detected` and ends a Tier L lineage's comparisons in the same transaction,
+/// before the refusal shows.
+async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> Result<()> {
+    let placeholder = session.placeholder.as_bytes();
+    let checked = session
+        .custodian
+        .check_value(session.handle, use_name, "tool request", || {
+            if session.tier_l {
+                session.output_scrubber.found_whole(fields, placeholder)
+            } else {
+                fields
+                    .iter()
+                    .any(|field| session.output_scrubber.found_outside(field, placeholder))
+            }
+        })
+        .await?;
+    match checked {
+        Checked::Clean => Ok(()),
+        Checked::Ended => Err(Error::new(
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::NTry,
+            },
+            "comparisons ended",
+        )),
+        Checked::Found(record) => {
+            session
+                .echoes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(*record);
+            Err(Error::new(
+                Outcome::SecretUseDenied { reason: None },
+                "the request carries the secret value",
+            ))
+        }
+    }
+}
+
+/// A request body, at most [`MAX_HTTP_BYTES`].
+async fn read_body(mut incoming: Incoming) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.map_err(|_| Error::malformed("proxy body"))?;
+        if let Ok(bytes) = frame.into_data() {
+            if bytes.len() > MAX_HTTP_BYTES.saturating_sub(body.len()) {
+                return Err(Outcome::Malformed.into());
+            }
+            body.extend_from_slice(&bytes);
+        }
+    }
+    Ok(body)
+}
+
+/// A typed use as the confined tool sends it (JSON): the session's use, its parameters and, for
+/// an operation that consumes a document, the document.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypedUse {
+    #[serde(rename = "use")]
+    use_name: String,
+    parameters: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    content_base64: Option<String>,
+}
+
+/// `secret.use{handle, use, parameters}` from a typed session's confined tool (§7.11 "Using a
+/// secret"). Like an intercepted request it reaches the gate only as its decoded parameters and
+/// the digest of its document, which stays in custody, and is refused here if what would cross
+/// carries the value; the gate journals and authorizes it, and the reply is the adapter's typed
+/// projection.
+async fn typed_use(
+    request: hyper::Request<Incoming>,
+    session: Arc<Session>,
+) -> Result<hyper::Response<Body>> {
+    use rtk_secrets::policy::Parameter;
+    if session.route != Route::Typed {
+        return Err(crate::adapter::schema::outside());
+    }
+    if session.custodian.now() >= session.expires {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let body = read_body(request.into_body()).await?;
+    let typed: TypedUse =
+        serde_json::from_slice(&body).map_err(|_| Error::malformed("typed secret use"))?;
+    // Any operation of the mounted adapter the policy allows; the gate and the passport carry
+    // the one named.
+    if !session.uses.contains(&typed.use_name) {
+        return Err(crate::adapter::schema::outside());
+    }
+    let mut parameters = crate::adapter::ParamMap::new();
+    for (name, value) in typed.parameters {
+        let value = match value {
+            serde_json::Value::String(text) => Parameter::Text(text),
+            serde_json::Value::Bool(flag) => Parameter::Boolean(flag),
+            serde_json::Value::Number(number) => Parameter::Integer(
+                number
+                    .as_i64()
+                    .ok_or_else(|| Error::malformed("typed secret use parameter"))?,
+            ),
+            _ => return Err(Error::malformed("typed secret use parameter")),
+        };
+        // The gate binds the document by its digest; the tool names none.
+        if name == "content_sha256" {
+            return Err(crate::adapter::schema::outside());
+        }
+        parameters.insert(name, value);
+    }
+    let content = typed
+        .content_base64
+        .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
+        .transpose()
+        .map_err(|_| Error::malformed("typed secret use content"))?;
+    // What crosses to the gate are the decoded parameter names and values, as the gate signs
+    // and journals them, so those are what is checked: JSON escapes are already undone here.
+    // The document stays in custody and goes only to the adapter; like a Tier L credential
+    // request it is checked only where checking costs no N_try.
+    let rendered: Vec<Vec<u8>> = parameters
+        .values()
+        .map(|value| match value {
+            Parameter::Text(text) => text.as_bytes().to_vec(),
+            Parameter::Integer(number) => number.to_string().into_bytes(),
+            Parameter::Boolean(flag) => flag.to_string().into_bytes(),
+        })
+        .collect();
+    let mut fields: Vec<&[u8]> = parameters.keys().map(|name| name.as_bytes()).collect();
+    fields.extend(rendered.iter().map(Vec::as_slice));
+    if !session.tier_l
+        && let Some(content) = &content
+    {
+        fields.push(content);
+    }
+    refuse_carried(&session, &typed.use_name, &fields).await?;
+    let content_digest = content.as_deref().map(rtk_crypto::sha256);
+    let mut signed = parameters.clone();
+    if let Some(digest) = &content_digest {
+        signed.insert(
+            "content_sha256".into(),
+            Parameter::Text(data_encoding::HEXLOWER.encode(digest)),
+        );
+    }
+    let (authorize, permit) = oneshot::channel();
+    let (completion, completed) = oneshot::channel();
+    session
+        .authorize
+        .try_send(PendingUse {
+            handle: session.handle,
+            use_name: typed.use_name.clone(),
+            cell_key: session.cell_key,
+            origin: String::new(),
+            content: content.clone(),
+            content_digest,
+            parameters: Some(parameters),
+            credential_required: true,
+            authorize,
+            completed,
+        })
+        .map_err(|_| Error::from(Outcome::Overloaded))?;
+    let ProxyPermit::Credential(mut call) = permit
+        .await
+        .map_err(|_| Error::from(Outcome::JournalUnavailable))??
+    else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    // The gate signed exactly the tool's parameters and the document's digest; the document
+    // joins the call in custody.
+    let statement = &call.passport.statement;
+    if statement.cell_key != session.cell_key
+        || statement.handle != session.handle
+        || statement.use_name != typed.use_name
+        || call.content.is_some()
+        || rtk_codec::from_slice::<crate::adapter::ParamMap>(&statement.parameters).ok()
+            != Some(signed)
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    call.content = content.map(Into::into);
+    let answer = session.custodian.use_secret(*call).await;
+    admitted(&session, &answer);
+    let _ = completion.send(answer.clone());
+    match answer.result {
+        UseResult::Done { output, .. } => hyper::Response::builder()
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(output)))
+            .map_err(|_| Error::malformed("typed secret use output")),
+        UseResult::Refused(outcome) => Err(outcome.into()),
+    }
+}
+
+/// The value and its common encodings, and a structured credential's components on their own:
+/// what the session scrubs from what it returns and refuses in what it forwards.
+fn credential_scrubber(
+    value: &crate::value::SecretValue,
+    kind: rtk_types::SecretKind,
+    route: Route,
+) -> Result<crate::scrub::Scrubber> {
+    let scrubber = crate::scrub::Scrubber::for_kind(value.expose(), kind);
+    match route {
+        Route::Substitute | Route::Typed => Ok(scrubber),
+        #[cfg(feature = "adapter-aws")]
+        Route::Resign => {
+            let mut scrubber = scrubber;
+            crate::adapter::aws::extend_scrubber(&mut scrubber, value)?;
+            Ok(scrubber)
+        }
+    }
+}
+
+/// The adapter's own request for a re-signed use: the tool's request without any credential,
+/// signature or transport framing. The custodian signs everything that remains.
+#[cfg(feature = "adapter-aws")]
+fn adapter_request(request: &HttpUse) -> Result<Vec<u8>> {
+    let mut headers = std::collections::BTreeMap::new();
+    for (name, value) in &request.headers {
+        let name = name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "authorization"
+                | "host"
+                | "x-amz-date"
+                | "x-amz-content-sha256"
+                | "x-amz-security-token"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "upgrade"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "user-agent"
+        ) {
+            continue;
+        }
+        if headers.insert(name, value.clone()).is_some() {
+            return Err(crate::adapter::schema::outside());
+        }
+    }
+    Ok(rtk_codec::to_vec(&crate::adapter::aws::Request {
+        method: request.method.clone(),
+        path: request.path.clone(),
+        headers,
+        body: request.body.clone(),
+    })?)
+}
+#[cfg(not(feature = "adapter-aws"))]
+fn adapter_request(_: &HttpUse) -> Result<Vec<u8>> {
+    Err(crate::adapter::schema::outside())
+}
+
+/// The adapter's projection (`status`, `body_base64`) as the tool's response: nothing else
+/// of the destination's response is returned.
+fn projected_response(output: &[u8]) -> Result<HttpOutput> {
+    let projection: serde_json::Value =
+        serde_json::from_slice(output).map_err(|_| Error::malformed("adapter projection"))?;
+    let status = projection["status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok())
+        .ok_or_else(|| Error::malformed("adapter projection status"))?;
+    let body = data_encoding::BASE64
+        .decode(
+            projection["body_base64"]
+                .as_str()
+                .ok_or_else(|| Error::malformed("adapter projection body"))?
+                .as_bytes(),
+        )
+        .map_err(|_| Error::malformed("adapter projection body"))?;
+    Ok(HttpOutput {
+        status,
+        headers: Vec::new(),
+        body,
+    })
+}
+
 fn refusal(outcome: Outcome) -> hyper::Response<Body> {
     let mut response = hyper::Response::new(Full::new(Bytes::from(outcome.to_string())));
     *response.status_mut() = http::StatusCode::FORBIDDEN;
@@ -509,7 +1142,7 @@ async fn forward_public(
     request: HttpUse,
     permit: rtk_delivery::CallPermit,
 ) -> Result<HttpOutput> {
-    let scrubber = &session.scrubber;
+    let scrubber = &session.placeholder_scrubber;
     let (body, _) = scrubber.scrub(&request.body, b"");
     let (path, _) = scrubber.scrub(request.path.as_bytes(), b"");
     let path = String::from_utf8(path).map_err(|_| Error::malformed("public proxy path"))?;

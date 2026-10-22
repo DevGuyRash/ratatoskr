@@ -39,7 +39,7 @@ use rtk_proto::ExtKey;
 use rtk_secrets::policy::UseClause;
 use rtk_types::{PrincipalId, Timestamp};
 
-pub use registry::{AdapterEvidence, AdapterStatus, QUEUE, review_identity};
+pub use registry::{AdapterEvidence, AdapterStatus, QUEUE, built, review_identity};
 pub use schema::{
     AdapterKind, AdapterManifest, Charset, CredentialPlacement, FieldRuleSpec, FieldSpec,
     FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType, PredicateSpec,
@@ -211,6 +211,7 @@ pub(crate) fn admission_metadata<'a>(
         compares_every_call: true,
         issuer_expiring_credentials: manifest.id == "assertion-exchange",
         whole_value_candidate: manifest.id == "webhook-verify",
+        closed_release: operation.is_some_and(|op| op.closed_release()),
     }
 }
 

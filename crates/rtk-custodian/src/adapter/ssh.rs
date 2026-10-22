@@ -175,6 +175,7 @@ impl Custodian {
         plan: &SshPlan,
         destination: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
     ) -> Result<Projection> {
         let Destination::Origin {
             origin,
@@ -231,6 +232,12 @@ impl Custodian {
                 return Err(Error::denied("SSH host authentication"));
             }
         };
+        // Each stream as it arrived, kept toward a Tier L release once the command ends, however
+        // it ends (a deadline included): a value split across channel messages is still one
+        // occurrence in its stream (§7.11 Tier L). stdout and stderr stay separate streams, each
+        // under the same bound.
+        let mut stdout = Zeroizing::new(Vec::new());
+        let mut stderr = Zeroizing::new(Vec::new());
         let run = async {
             let authenticated = session
                 .authenticate_publickey_with(
@@ -251,7 +258,6 @@ impl Custodian {
                 .exec(true, plan.command.as_bytes())
                 .await
                 .map_err(|_| Error::unknown("SSH command start"))?;
-            let mut output = Zeroizing::new(Vec::new());
             let mut status = None;
             // Duplex channel traffic is polled together: a full receive window cannot prevent
             // input delivery, and a command producing output before stdin EOF cannot deadlock.
@@ -267,10 +273,16 @@ impl Custodian {
                 while let Some(message) = receiver.wait().await {
                     match message {
                         russh::ChannelMsg::Data { data } => {
-                            if data.len() > 524288usize.saturating_sub(output.len()) {
+                            stdout.extend_from_slice(&data);
+                            if stdout.len() > 524288 {
                                 return Err(Error::unknown("SSH output bound"));
                             }
-                            output.extend_from_slice(&data);
+                        }
+                        russh::ChannelMsg::ExtendedData { data, .. } if received.keeps() => {
+                            stderr.extend_from_slice(&data);
+                            if stderr.len() > 524288 {
+                                return Err(Error::unknown("SSH output bound"));
+                            }
                         }
                         russh::ChannelMsg::ExtendedData { .. } => {}
                         russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
@@ -282,21 +294,23 @@ impl Custodian {
                 }
                 Ok(())
             };
-            let (sent, received) = tokio::join!(send, receive);
+            let (sent, read) = tokio::join!(send, receive);
             sent?;
-            received?;
+            read?;
             let status = status
                 .filter(|s| *s <= 255)
                 .ok_or_else(|| Error::unknown("SSH exit status missing"))?;
-            let (output, echo) = scrubber.scrub(&output, b"[sealed credential]");
+            let output = received.scrub(&scrubber, &stdout, b"[sealed credential]");
             ssh::project(
                 plan.operation,
                 &serde_json::json!({"status":status,"stdout_base64":data_encoding::BASE64.encode(&output)}),
-            ).map(|projection| projection.with_echo(echo))
+            )
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), run)
             .await
             .unwrap_or_else(|_| Err(Error::unknown("SSH deadline")));
+        received.keep(&stdout);
+        received.keep(&stderr);
         let _ = session
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await;

@@ -14,7 +14,7 @@ use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::scrub::Scrubber;
 use crate::state::HandleRecord;
-use crate::usepath::Prepared;
+use crate::usepath::{Check, Prepared, Received, Release};
 use crate::value::SecretValue;
 use rtk_proto::UseRequest;
 use rtk_secrets::ledger::Charge;
@@ -125,8 +125,8 @@ impl Custodian {
         })
         .await
     }
-    /// One twin-gated read. Returns the released projection (only matched fields) and whether
-    /// scrubbing found the value, or `sealed` after a persistent mismatch.
+    /// One twin-gated read (§7.11). Releases only matched fields, or `sealed` after a persistent
+    /// mismatch, and retains either credential's echoes for the signed use even on refusal.
     pub(crate) async fn twin_read(
         &self,
         record: &HandleRecord,
@@ -135,7 +135,7 @@ impl Custodian {
         admitted: &AdmittedUse,
         value: SecretValue,
         now: Timestamp,
-    ) -> Result<(Vec<u8>, bool)> {
+    ) -> Result<Release> {
         let primary_id = request.handle;
         let twin_id = record.twin.ok_or_else(|| Error::denied("no twin"))?;
         let twin = self
@@ -176,6 +176,7 @@ impl Custodian {
             Ok(())
         })
         .await?;
+        let mut echo = false;
         let result = async {
             rtk_env::failpoint!("custodian.twin.after_prepare")?;
             let twin_value = self
@@ -193,16 +194,45 @@ impl Custodian {
             for _ in 0..2 {
                 // Random order, independent connections, no role metadata.
                 let primary_first = self.random::<1>()[0] & 1 == 0;
-                let run_primary =
-                    self.execute(adapter.as_ref(), prepared, request, record, &value, now);
-                let run_twin =
-                    self.execute(adapter.as_ref(), prepared, request, &twin, &twin_value, now);
+                let primary_received = Received::for_release(
+                    Check::Scrub,
+                    &value,
+                    record.bundle.policy.evidence.kind,
+                    prepared.plan.as_ref(),
+                )?;
+                let twin_received = Received::for_release(
+                    Check::Scrub,
+                    &twin_value,
+                    twin.bundle.policy.evidence.kind,
+                    prepared.plan.as_ref(),
+                )?;
+                let run_primary = self.execute(
+                    adapter.as_ref(),
+                    prepared,
+                    request,
+                    record,
+                    &value,
+                    now,
+                    &primary_received,
+                );
+                let run_twin = self.execute(
+                    adapter.as_ref(),
+                    prepared,
+                    request,
+                    &twin,
+                    &twin_value,
+                    now,
+                    &twin_received,
+                );
                 let (primary, twin_projection) = if primary_first {
                     tokio::join!(run_primary, run_twin)
                 } else {
                     let (t, p) = tokio::join!(run_twin, run_primary);
                     (p, t)
                 };
+                // Both requests finished, including any rejected reply. Preserve their scans
+                // before propagating either refusal, and across a comparison's reissue.
+                echo |= primary_received.echo() || twin_received.echo();
                 let (primary, twin_projection) = match (primary, twin_projection) {
                     (Ok(primary), Ok(twin)) => (primary, twin),
                     (Err(error), _) | (_, Err(error)) => return Err(error),
@@ -241,7 +271,10 @@ impl Custodian {
                         let output = primary.release(|name| fields.contains(name));
                         let scrubber =
                             Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
-                        return Ok(scrubber.scrub(&output, request.handle.to_string().as_bytes()));
+                        let (output, found) =
+                            scrubber.scrub(&output, request.handle.to_string().as_bytes());
+                        echo |= found;
+                        return Ok(output);
                     }
                     TwinDecision::Reissue => continue,
                     TwinDecision::Quarantined { .. } => break,
@@ -253,7 +286,7 @@ impl Custodian {
                 adapter = adapter.manifest().id,
                 "twin mismatch persisted: orp-reflection-suspected"
             );
-            Ok((crate::protocol::SEALED.to_vec(), false))
+            Ok(crate::protocol::SEALED.to_vec())
         }
         .await;
         if result.is_err() {
@@ -270,6 +303,9 @@ impl Custodian {
             })
             .await?;
         }
-        result
+        Ok(match result {
+            Ok(output) => Release::Ready(output, echo),
+            Err(error) => Release::Ready(Vec::new(), echo).refused(error),
+        })
     }
 }

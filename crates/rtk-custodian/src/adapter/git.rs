@@ -444,6 +444,7 @@ impl crate::Custodian {
         plan: &GitPlan,
         destination: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
     ) -> Result<Projection> {
         // A push pack is validated before any external request can begin.
         if plan.operation == "push" {
@@ -461,12 +462,17 @@ impl crate::Custodian {
             canonical_objects(&plan.request.body[end..], plan.want.as_deref()).await?;
         }
         let (status, body) = self
-            .send_http(&git_http::MANIFEST, destination, &plan.request, value)
+            .send_http(
+                &git_http::MANIFEST,
+                destination,
+                &plan.request,
+                value,
+                received,
+            )
             .await?;
         if !(200..300).contains(&status) {
             return Err(fixed_error());
         }
-        let mut echo = false;
         let result = match plan.operation {
             "list_refs" => serde_json::json!({ "refs": refs(&body)? }),
             "fetch" => {
@@ -475,10 +481,11 @@ impl crate::Custodian {
                 let scrubber =
                     crate::scrub::Scrubber::for_kind(value.expose(), rtk_types::SecretKind::Login);
                 for object in &mut objects {
-                    let (clean, found) = scrubber.scrub(&object.data, b"[sealed credential]");
+                    // Decompressed, an object shows what its pack hid.
+                    received.keep(&object.data);
+                    let clean = received.scrub(&scrubber, &object.data, b"[sealed credential]");
                     zeroize::Zeroize::zeroize(&mut object.data);
                     object.data = clean;
-                    echo |= found;
                 }
                 serde_json::json!({ "objects_base64": data_encoding::BASE64.encode(&rtk_codec::to_vec(&objects)?) })
             }
@@ -503,6 +510,6 @@ impl crate::Custodian {
             }
             _ => return Err(outside()),
         };
-        git_http::project(plan.operation, &result).map(|projection| projection.with_echo(echo))
+        git_http::project(plan.operation, &result)
     }
 }

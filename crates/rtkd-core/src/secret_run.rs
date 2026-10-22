@@ -1,18 +1,19 @@
 //! §7.11 handle-only execution. The sandbox owns confinement; the custodian owns credential
 //! placement; the SDK owns authority and journal-before-call. This assembler sees no value.
 use crate::{Result, ops::DispatchContext};
-use rtk_api::{
-    OperationId,
-    dto::{RunRequest, SecretUseRequest},
-};
+use rtk_api::{OperationId, dto::RunRequest};
 use rtk_types::{CustodianClass, EnforcementClass, Outcome};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) async fn use_secret(
-    input: SecretUseRequest,
-    context: Arc<DispatchContext>,
-) -> Result<Value> {
+/// `secret.use` through the local API. S2 needs SC-1 or SC-2 and X1 or X2 on the path of use
+/// (§7.11, §12.6), and every caller this build can classify is SC-3: an agent running
+/// unconfined as the user gets SC-3 on a Linux user install (§17.5), the confined tool of
+/// `rtk run` cannot reach this API (its seccomp filter denies AF_UNIX) and uses its mount
+/// through the sidecar instead, and neither the system-install separation nor a remote
+/// custodian is assembled. The PRD's refusal is `unsupported-for-recipient`; a caller somehow
+/// classified otherwise gets `capability-absent`, never a use on an unbuilt construction.
+pub(crate) async fn use_secret(context: Arc<DispatchContext>) -> Result<Value> {
     context.endpoint()?;
     if context.classes.custodian == CustodianClass::Sc3
         || context.classes.enforcement == EnforcementClass::X0
@@ -21,23 +22,15 @@ pub(crate) async fn use_secret(
             OperationId::SecretUse,
             Outcome::UnsupportedForRecipient,
             None,
-            None,
+            Some("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
         );
     }
-    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-    {
-        implementation::use_secret(input, context).await
-    }
-    #[cfg(not(all(target_os = "linux", feature = "egress-proxy")))]
-    {
-        let _ = input;
-        crate::api::reported(
-            OperationId::SecretUse,
-            Outcome::CapabilityAbsent,
-            None,
-            None,
-        )
-    }
+    crate::api::reported(
+        OperationId::SecretUse,
+        Outcome::CapabilityAbsent,
+        None,
+        Some("local-API secret use needs a separated custodian construction this build lacks"),
+    )
 }
 
 pub(crate) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
@@ -72,12 +65,15 @@ mod implementation {
     use crate::{
         platform::{AgentPlacement, ClassContext, classify, probe_host},
         sandbox::{SandboxLauncher, SandboxRequest, ToolBootstrap},
-        secret_proxy::{ProxyConnection, ProxyRequest},
+        secret_proxy::{ProxyConnection, ProxyEvent, ProxyRequest},
     };
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::{
-        protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
-        sidecar::{HttpOutput, HttpUse},
+        protocol::{
+            AcceptFacts, GateAnswer, GateCall, GateFacts, ReserveProgress, ReserveProofBody,
+            ReserveProofItem, UseAnswer, UseCall,
+        },
+        sidecar::HttpOutput,
     };
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
     use rtk_sdk::{
@@ -90,10 +86,15 @@ mod implementation {
         collections::{BTreeMap, BTreeSet},
         io::Write,
         path::{Path, PathBuf},
+        sync::{
+            Mutex, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
-    use tokio::io::AsyncReadExt;
     const WAIT: Duration = Duration::from_secs(30);
+    /// Reservations one use makes before it gives up on a contended spend register.
+    const RESERVE_ROUNDS: usize = 8;
 
     fn random_id() -> RequestId {
         let mut bytes = [0; 16];
@@ -109,19 +110,40 @@ mod implementation {
         peer: crate::custody::CustodianPeer,
         state: PathBuf,
         record: crate::secret_state::Record,
-        clause: UseClause,
+        /// The mounted clauses: the mount's own, or every allowed operation of a typed mount's
+        /// adapter. A request names one of them.
+        clauses: Vec<UseClause>,
         key: SigningKey,
         attestation: Vec<u8>,
         parameters: BTreeMap<String, Parameter>,
         enforcement: EnforcementClass,
     }
     impl Binding {
+        /// The mounted clause a request names.
+        fn clause(&self, use_name: &str) -> Result<&UseClause> {
+            self.clauses
+                .iter()
+                .find(|clause| clause.name == use_name)
+                .ok_or_else(|| {
+                    Error::refused(
+                        Outcome::SecretUseDenied {
+                            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+                        },
+                        "the use is not mounted",
+                    )
+                })
+        }
+        /// A passport for one use of the mounted clause `use_name`: the mount's fixed
+        /// parameters, or a typed use's own, and the digest of the content that stays in custody.
         async fn call(
             &self,
             request: RequestId,
             effect: UseEffect,
-            content: Option<Vec<u8>>,
+            use_name: &str,
+            typed: Option<&BTreeMap<String, Parameter>>,
+            content_digest: Option<[u8; 32]>,
         ) -> Result<UseCall> {
+            let clause = self.clause(use_name)?;
             if self
                 .endpoint
                 .secret_is_revoked(self.record.policy.handle)
@@ -140,22 +162,19 @@ mod implementation {
                 .map_err(domain)?;
             let mut nonce = [0; 32];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
-            let mut parameters = self.parameters.clone();
-            if let Some(content) = &content {
-                parameters.insert(
-                    "content_sha256".to_owned(),
-                    Parameter::Text(hex(&rtk_crypto::sha256(content))),
-                );
+            let mut parameters = typed.unwrap_or(&self.parameters).clone();
+            if let Some(digest) = &content_digest {
+                parameters.insert("content_sha256".to_owned(), Parameter::Text(hex(digest)));
             }
             let passport = Signed::sign(
                 UseRequest {
                     handle: self.record.policy.handle,
-                    use_name: self.clause.name.clone(),
+                    use_name: clause.name.clone(),
                     parameters: rtk_codec::to_vec(&parameters).map_err(domain)?,
                     space: self.record.space,
                     request_id: request,
                     effect,
-                    clause: self.clause.name.clone(),
+                    clause: clause.name.clone(),
                     nonce,
                     cell_key: self.key.verifying_key(),
                     attestation: self.attestation.clone(),
@@ -176,19 +195,20 @@ mod implementation {
                     model_reservation: None,
                     caller_is_agent: state.caller_is_agent,
                     enforcement: self.enforcement,
-                    authority_allowed: true,
-                    approvals_satisfied: true,
-                    andon_clear: true,
+                    authority_allowed: state.authority_allowed,
+                    approvals_satisfied: state.approvals_satisfied,
+                    andon_clear: state.andon_clear,
                     revoked: state.revoked,
                     revocation_as_of: state.revocation_as_of,
                     grant: self
                         .record
                         .grants
                         .iter()
-                        .find(|grant| grant.grant.statement.use_name == self.clause.name)
+                        .find(|grant| grant.grant.statement.use_name == clause.name)
                         .cloned(),
                 },
-                content: content.map(Into::into),
+                // The content stays with the custodian's session, which adds it in custody.
+                content: None,
                 register: None,
             })
         }
@@ -197,34 +217,226 @@ mod implementation {
             ledger: Signed<rtk_custodian::UseLedgerEntry>,
             client: &rtk_sdk::BrokerClient,
         ) -> Result<()> {
-            let info = self
-                .endpoint
-                .space_info(self.record.space)
+            crate::ops::secret::post_ledger(&self.endpoint, client, self.record.space, &ledger)
                 .await
-                .map_err(domain)?;
+                .map(|_| ())
+        }
+        /// §7.11 `sequenced`: before a use, win the next slot of the creating space's spend
+        /// register (§6.13). The custodian runs the use's every check, signs its reservation and
+        /// decides the winner from its own verified replay of the space; this endpoint only
+        /// carries the sealed write and the space's messages, and the broker learns nothing.
+        /// `Some` is the custodian's refusal of the use; a sequencer this endpoint cannot reach
+        /// is `secret-budget-unreachable`, and no free slot `secret-budget-exhausted`.
+        async fn reserve(
+            &self,
+            call: &UseCall,
+            proxy: &ProxyConnection,
+            client: &rtk_sdk::BrokerClient,
+        ) -> Result<Option<UseAnswer>> {
+            // The preflight runs in the custodian's session, which alone holds the request.
+            match proxy.preflight(call.clone()).await? {
+                // This use's winner, or its bound attempt, is already held in custody.
+                None => return Ok(None),
+                Some(answer) if answer.reserve.is_none() => return Ok(Some(answer)),
+                Some(_) => {}
+            }
+            let passport = &call.passport;
+            let mut progress = match self
+                .peer
+                .gate(GateCall::ReserveStatus {
+                    passport: passport.clone(),
+                })
+                .await?
+            {
+                GateAnswer::ReserveProgress(progress) => progress,
+                GateAnswer::Refused(outcome) => {
+                    return Err(Error::refused(outcome, "spend-register progress"));
+                }
+                _ => return Err(Error::malformed("spend-register progress")),
+            };
+            for _ in 0..RESERVE_ROUNDS {
+                // Sign against everything this endpoint already holds, then let the space's
+                // order decide; a lost race shows only in the custodian's replay.
+                let held = self
+                    .endpoint
+                    .space_info(self.record.space)
+                    .await
+                    .map_err(domain)?
+                    .cursor;
+                progress = self.replay(passport, progress, held).await?;
+                if progress.winner.is_some() {
+                    return Ok(None);
+                }
+                let proposal = match self
+                    .peer
+                    .gate(GateCall::PrepareReserve {
+                        passport: passport.clone(),
+                    })
+                    .await?
+                {
+                    GateAnswer::ReserveProposal(proposal) => proposal,
+                    GateAnswer::Refused(outcome) => {
+                        return Err(Error::refused(outcome, "spend-register reservation"));
+                    }
+                    _ => return Err(Error::malformed("spend-register reservation")),
+                };
+                let sequenced = self.publish_reservation(&proposal, client).await?;
+                progress = self.replay(passport, progress, sequenced).await?;
+                if progress.winner.is_some() {
+                    return Ok(None);
+                }
+            }
+            Err(Error::refused(
+                Outcome::SecretBudgetUnreachable,
+                "spend-register contention",
+            ))
+        }
+        /// Publish a custodian-signed reservation as an ordinary sealed `state` write and return
+        /// a sequence the space holds it by: its own, or, when this endpoint's register view saw a
+        /// conflicting write first, the space's position after it.
+        async fn publish_reservation(
+            &self,
+            proposal: &Signed<rtk_secrets::sealed_register::SpendProposal>,
+            client: &rtk_sdk::BrokerClient,
+        ) -> Result<rtk_types::Seq> {
+            let unreachable = || {
+                Error::refused(
+                    Outcome::SecretBudgetUnreachable,
+                    "the space sequencer did not sequence the reservation",
+                )
+            };
+            rtk_env::failpoint!("secret.reserve.publish").map_err(|_| unreachable())?;
+            let space = self.record.space;
+            let info = self.endpoint.space_info(space).await.map_err(domain)?;
+            let value = rtk_codec::to_vec(proposal).map_err(domain)?;
+            let intent =
+                rtk_proto::tagged_digest("ratatoskr.secret.spend-reservation/1", &(space, &value))
+                    .map_err(domain)?;
+            let key = RequestId::from_bytes(
+                intent[..16]
+                    .try_into()
+                    .map_err(|_| Error::malformed("reservation key"))?,
+            );
             let outbox = self
                 .endpoint
-                .send(rtk_sdk::Compose::new(
-                    self.record.space,
-                    info.main_thread,
-                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: "rtk.secret.use-ledger/1".into(),
-                        body: rtk_codec::to_vec(&ledger).map_err(domain)?,
-                    }),
-                ))
+                .send_idempotent(
+                    rtk_sdk::Compose::new(
+                        space,
+                        info.main_thread,
+                        rtk_proto::Payload::State(rtk_proto::RegisterWrite {
+                            register: rtk_secrets::sealed_register::register_name(
+                                self.record.policy.handle,
+                            ),
+                            value,
+                            if_seq: proposal.statement.if_seq,
+                        }),
+                    ),
+                    key,
+                    intent,
+                )
                 .await
-                .map_err(domain)?;
-            client.wait_accepted(outbox, WAIT).await.map_err(domain)?;
-            Ok(())
+                .map_err(|_| unreachable())?;
+            match client.wait_accepted(outbox, WAIT).await {
+                Ok(seq) => Ok(seq),
+                Err(error) if error.outcome() == Outcome::CasConflict => Ok(self
+                    .endpoint
+                    .space_info(space)
+                    .await
+                    .map_err(domain)?
+                    .cursor),
+                Err(_) => Err(unreachable()),
+            }
+        }
+        /// Carry the space's messages through `terminal` to the custodian, a bounded page at a
+        /// time. A message not yet held here is waited for, within the deadline.
+        async fn replay(
+            &self,
+            passport: &Signed<UseRequest>,
+            mut progress: ReserveProgress,
+            terminal: rtk_types::Seq,
+        ) -> Result<ReserveProgress> {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            while progress.through < terminal {
+                let page = self
+                    .endpoint
+                    .secret_spend_prefix(self.record.space, progress.through, terminal)
+                    .await
+                    .map_err(domain)?;
+                if page.is_empty() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Error::refused(
+                            Outcome::SecretBudgetUnreachable,
+                            "the space's messages before the reservation",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                let items = page
+                    .into_iter()
+                    .map(|item| ReserveProofItem {
+                        annotation: item.annotation,
+                        body: match item.body {
+                            rtk_sdk::secret_gate::SpendPrefixBody::Message {
+                                header,
+                                mut opening,
+                            } => ReserveProofBody::Message {
+                                header,
+                                opening: opening
+                                    .as_mut()
+                                    .map(|opening| std::mem::take(&mut **opening).into()),
+                            },
+                            rtk_sdk::secret_gate::SpendPrefixBody::Notice(encoded) => {
+                                ReserveProofBody::Notice(encoded.into())
+                            }
+                        },
+                    })
+                    .collect();
+                let previous = progress.through;
+                progress = match self
+                    .peer
+                    .gate(GateCall::ReplayReserve {
+                        passport: passport.clone(),
+                        terminal,
+                        items,
+                    })
+                    .await?
+                {
+                    GateAnswer::ReserveProgress(progress) => progress,
+                    GateAnswer::Refused(outcome) => {
+                        return Err(Error::refused(outcome, "spend-register proof"));
+                    }
+                    _ => return Err(Error::malformed("spend-register proof")),
+                };
+                if progress.through <= previous {
+                    return Err(Error::refused(
+                        Outcome::SecretBudgetUnreachable,
+                        "the spend-register proof did not progress",
+                    ));
+                }
+            }
+            Ok(progress)
         }
     }
     struct ProxyEffect<'a> {
         binding: &'a Binding,
-        proxy: Option<ProxyConnection>,
-        content: Option<Vec<u8>>,
+        proxy: ProxyConnection,
+        /// The mounted clause the request is for.
+        use_name: String,
+        /// A pass-through use, whose answer is the scrubbed HTTP response.
+        contained: bool,
+        /// SHA-256 of the use's content, which stays in custody.
+        content_digest: Option<[u8; 32]>,
+        /// A typed use's parameters.
+        parameters: Option<BTreeMap<String, Parameter>>,
+        /// The journaled request's arguments: the content digest, and a typed use's parameters.
         arguments: Vec<u8>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
+        /// The proxy's pending request has its one decision: a permit or a refusal.
+        decided: AtomicBool,
+        /// Why the gate refused a use it never sent: the typed outcome and its reason.
+        refused: Mutex<Option<(Outcome, &'static str)>>,
     }
     impl ExternalSystem for ProxyEffect<'_> {
         fn declaration(&self) -> ExternalDeclaration {
@@ -250,33 +462,27 @@ mod implementation {
                 .call(
                     permit.request,
                     permit.custodian_effect(),
-                    self.content.clone(),
+                    &self.use_name,
+                    self.parameters.as_ref(),
+                    self.content_digest,
                 )
                 .await
             {
                 Ok(call) => call,
-                Err(error) => {
-                    if let Some(proxy) = &self.proxy {
-                        let _ = proxy.refuse(error.outcome()).await;
-                    }
-                    return CallResult::NotSent;
+                Err(error) => return self.not_sent(error).await,
+            };
+            // A sequenced use wins its slot before the tool's pending request gets its one
+            // decision: the custodian's use, or this refusal.
+            if self.binding.record.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced
+            {
+                match self.binding.reserve(&call, &self.proxy, self.client).await {
+                    Ok(None) => {}
+                    Ok(Some(answer)) => return self.refused_use(answer).await,
+                    Err(error) => return self.not_sent(error).await,
                 }
-            };
-            let reply = match &self.proxy {
-                Some(proxy) => proxy.authorize(call).await,
-                None => self
-                    .binding
-                    .peer
-                    .gate(GateCall::Use(Box::new(call)))
-                    .await
-                    .and_then(|answer| match answer {
-                        GateAnswer::Use(answer) => Ok(answer),
-                        GateAnswer::Refused(outcome) => {
-                            Err(Error::refused(outcome, "custodian use"))
-                        }
-                        _ => Err(Error::malformed("custodian use reply")),
-                    }),
-            };
+            }
+            self.decided.store(true, Ordering::SeqCst);
+            let reply = self.proxy.authorize(call).await;
             let answer = match reply {
                 Ok(answer) => answer,
                 Err(_) => {
@@ -310,11 +516,164 @@ mod implementation {
             LookupAnswer::Unknown
         }
     }
+    impl ProxyEffect<'_> {
+        /// The gate refuses a use it never sent; the run reports this typed outcome.
+        async fn not_sent(&self, error: Error) -> CallResult {
+            self.decided.store(true, Ordering::SeqCst);
+            let _ = self.proxy.refuse(error.outcome()).await;
+            *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some((
+                error.outcome(),
+                error.context().unwrap_or("secret effect gate"),
+            ));
+            CallResult::NotSent
+        }
+        /// The custodian refused the use before performing it, and recorded why.
+        async fn refused_use(&self, answer: UseAnswer) -> CallResult {
+            self.decided.store(true, Ordering::SeqCst);
+            let outcome = match &answer.result {
+                UseResult::Refused(outcome) => outcome.clone(),
+                UseResult::Done { .. } => Outcome::Malformed,
+            };
+            let _ = self.proxy.refuse(outcome).await;
+            let response = ExternalResponse {
+                status: None,
+                body: rtk_codec::to_vec(&answer).unwrap_or_default(),
+            };
+            if let Some(ledger) = answer.ledger
+                && self.binding.ledger(ledger, self.client).await.is_err()
+            {
+                return CallResult::Ambiguous(response);
+            }
+            CallResult::Refused(response)
+        }
+    }
 
+    /// One intercepted request or typed use of a confined run: journal it, ask the custodian
+    /// through the proxy and return the custodian's typed outcome. The proxy gets exactly one
+    /// decision for the request: the custodian's answer once the use was permitted, otherwise
+    /// this refusal.
     async fn execute_request(
         binding: &Binding,
         proxy: ProxyConnection,
-        request: HttpUse,
+        request: crate::secret_proxy::ProxyUse,
+        client: &rtk_sdk::BrokerClient,
+    ) -> Result<()> {
+        // The gate's own check: only a mounted clause is ever authorized.
+        let clause = match binding.clause(&request.use_name) {
+            Ok(clause) => clause,
+            Err(error) => {
+                let _ = proxy.refuse(error.outcome()).await;
+                return Err(error);
+            }
+        };
+        if clause.effect == rtk_types::EffectClass::E1 {
+            return Box::pin(execute_internal(binding, proxy, request, client)).await;
+        }
+        // The journal holds the digest of the use's content and a typed use's operation and
+        // parameters, never the request or the value (§7.11 step 4).
+        let arguments = match &request.parameters {
+            None => request
+                .content_digest
+                .map_or_else(Vec::new, |digest| digest.to_vec()),
+            Some(parameters) => {
+                rtk_codec::to_vec(&(&request.use_name, parameters, request.content_digest))
+                    .map_err(domain)?
+            }
+        };
+        let system = ProxyEffect {
+            binding,
+            proxy: proxy.clone(),
+            use_name: request.use_name.clone(),
+            contained: matches!(clause.form, UseForm::Contained { .. }),
+            content_digest: request.content_digest,
+            parameters: request.parameters,
+            arguments: arguments.clone(),
+            target: request.origin,
+            client,
+            decided: AtomicBool::new(false),
+            refused: Mutex::new(None),
+        };
+        let result = Box::pin(perform_request(binding, &system, arguments, client)).await;
+        if let Err(error) = &result
+            && !system.decided.load(Ordering::SeqCst)
+        {
+            let _ = proxy.refuse(error.outcome()).await;
+        }
+        result
+    }
+
+    /// A typed E1 use: no external effect to journal (§7.11 step 4). The gate checks the
+    /// caller's current authority, wins a sequenced slot first, and gives the pending request its
+    /// one decision; the custodian records the use in the use ledger.
+    async fn execute_internal(
+        binding: &Binding,
+        proxy: ProxyConnection,
+        request: crate::secret_proxy::ProxyUse,
+        client: &rtk_sdk::BrokerClient,
+    ) -> Result<()> {
+        let decided = AtomicBool::new(false);
+        let result = async {
+            client
+                .refresh_authority()
+                .await
+                .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
+            binding
+                .endpoint
+                .secret_gate_state(binding.record.space, "secret:use".into())
+                .await
+                .and_then(|state| state.require())
+                .map_err(|error| Error::refused(error.outcome(), "secret use authority"))?;
+            let call = binding
+                .call(
+                    random_id(),
+                    UseEffect::Internal,
+                    &request.use_name,
+                    request.parameters.as_ref(),
+                    request.content_digest,
+                )
+                .await?;
+            let answer = match binding.record.policy.budget.mode {
+                rtk_secrets::budget::BudgetMode::Sequenced => {
+                    binding.reserve(&call, &proxy, client).await?
+                }
+                _ => None,
+            };
+            decided.store(true, Ordering::SeqCst);
+            let answer = match answer {
+                // The custodian refused before performing anything.
+                Some(answer) => {
+                    let outcome = match &answer.result {
+                        UseResult::Refused(outcome) => outcome.clone(),
+                        UseResult::Done { .. } => Outcome::Malformed,
+                    };
+                    proxy.refuse(outcome).await?;
+                    answer
+                }
+                None => proxy.authorize(call).await?,
+            };
+            if let Some(ledger) = answer.ledger.clone() {
+                binding.ledger(ledger, client).await?;
+            }
+            match answer.result {
+                UseResult::Done { .. } => Ok(()),
+                UseResult::Refused(outcome) => {
+                    Err(Error::refused(outcome, "custodian refused the secret use"))
+                }
+            }
+        }
+        .await;
+        if let Err(error) = &result
+            && !decided.load(Ordering::SeqCst)
+        {
+            let _ = proxy.refuse(error.outcome()).await;
+        }
+        result
+    }
+
+    async fn perform_request(
+        binding: &Binding,
+        system: &ProxyEffect<'_>,
+        content: Vec<u8>,
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
         client
@@ -325,6 +684,7 @@ mod implementation {
             .endpoint
             .secret_gate_state(binding.record.space, "secret:use".into())
             .await
+            .and_then(|state| state.require())
             .map_err(|error| Error::refused(error.outcome(), "secret effect authority"))?;
         let id = random_id();
         let info = binding
@@ -337,7 +697,6 @@ mod implementation {
             .now()
             .saturating_add(DurationMs::from_secs(30))
             .min(binding.record.policy.expires);
-        let content = request.encode().map_err(domain)?;
         let capability = binding
             .endpoint
             .request_capability(
@@ -354,7 +713,7 @@ mod implementation {
                     space: binding.record.space,
                     thread: info.main_thread,
                     op: "secret.use".into(),
-                    args: content.clone(),
+                    args: content,
                     capability,
                     deadline,
                     parent: None,
@@ -378,220 +737,60 @@ mod implementation {
             .claim(client, binding.record.space, id, rtk_types::Generation(1))
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect claim"))?;
-        let system = ProxyEffect {
-            binding,
-            proxy: Some(proxy),
-            arguments: content.clone(),
-            content: Some(content),
-            target: request.origin,
-            client,
+        let outcome = match Box::pin(runner.run(client, binding.record.space, id, system)).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A use the gate refused before sending ends the attempt as not sent; the
+                // caller learns the gate's typed refusal, not the runner's retry outcome.
+                let refused = system
+                    .refused
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                return Err(match refused {
+                    Some((outcome, reason)) => Error::refused(outcome, reason),
+                    None => Error::refused(error.outcome(), "secret effect runner"),
+                });
+            }
         };
-        let outcome = Box::pin(runner.run(client, binding.record.space, id, &system))
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect runner"))?;
         match outcome {
             rtk_sdk::EffectOutcome::Done { response, .. } => {
                 let answer: rtk_custodian::protocol::UseAnswer =
                     rtk_codec::from_slice(&response.body)
                         .map_err(|_| Error::malformed("secret effect output"))?;
-                if let UseResult::Done { output, .. } = answer.result {
+                // A pass-through use returns the scrubbed response; an adapter-backed one only
+                // the adapter's projection, which the custodian's session already decoded.
+                if let UseResult::Done { output, .. } = answer.result
+                    && system.contained
+                {
                     let _: HttpOutput = rtk_codec::from_slice(&output)
                         .map_err(|_| Error::malformed("scrubbed HTTP output"))?;
                 }
                 Ok(())
             }
+            // The custodian's definite refusal (budget, rate, policy, revocation, expiry)
+            // is the run's outcome, in the PRD's exact words.
+            rtk_sdk::EffectOutcome::FailedDefinite { response, .. } => {
+                let answer: rtk_custodian::protocol::UseAnswer =
+                    rtk_codec::from_slice(&response.body)
+                        .map_err(|_| Error::malformed("secret effect answer"))?;
+                match answer.result {
+                    UseResult::Refused(outcome) => {
+                        Err(Error::refused(outcome, "custodian refused the secret use"))
+                    }
+                    UseResult::Done { .. } => Err(Error::malformed("secret effect answer")),
+                }
+            }
             rtk_sdk::EffectOutcome::OutcomeUnknown { reason } => Err(Error::refused(
                 Outcome::OutcomeUnknown { reason },
                 "secret effect outcome",
             )),
-            _ => Err(Error::refused(Outcome::Failed, "secret effect refused")),
-        }
-    }
-
-    pub(super) async fn use_secret(
-        input: SecretUseRequest,
-        context: Arc<DispatchContext>,
-    ) -> Result<Value> {
-        let runtime = context.endpoint()?;
-        runtime
-            .sequencer()
-            .await?
-            .refresh_authority()
-            .await
-            .map_err(domain)?;
-        let endpoint = runtime.endpoint().clone();
-        let record = crate::secret_state::load(&context.state_dir, input.handle)?;
-        if record.space != input.space || input.deadline <= endpoint.now() {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "secret request scope or deadline",
-            ));
-        }
-        endpoint
-            .secret_gate_state(input.space, "secret:use".into())
-            .await
-            .map_err(domain)?;
-        if endpoint
-            .request_snapshot(input.space, input.request)
-            .await
-            .map_err(domain)?
-            .is_none()
-        {
-            return Err(Error::refused(
-                Outcome::NotFound,
-                "executing secret request",
-            ));
-        }
-        let clause = record
-            .policy
-            .clause(&input.use_name)
-            .map_err(domain)?
-            .clone();
-        let (parameters, content) = if matches!(clause.form, UseForm::Contained { .. }) {
-            let http: HttpUse = serde_json::from_value(input.args.clone())
-                .map_err(|_| Error::malformed("credential-free HTTP use"))?;
-            (BTreeMap::new(), Some(http.encode().map_err(domain)?))
-        } else {
-            let object = input
-                .args
-                .as_object()
-                .ok_or_else(|| Error::malformed("adapter parameters"))?;
-            let mut parameters = BTreeMap::new();
-            for (name, value) in object {
-                let parameter = match value {
-                    Value::String(value) => Parameter::Text(value.clone()),
-                    Value::Bool(value) => Parameter::Boolean(*value),
-                    Value::Number(value) => Parameter::Integer(
-                        value
-                            .as_i64()
-                            .ok_or_else(|| Error::malformed("adapter integer"))?,
-                    ),
-                    _ => return Err(Error::malformed("adapter parameter type")),
-                };
-                parameters.insert(name.clone(), parameter);
+            rtk_sdk::EffectOutcome::Recovered { .. } | rtk_sdk::EffectOutcome::Abandoned => {
+                Err(Error::refused(
+                    Outcome::Failed,
+                    "secret effect ended without this run's call",
+                ))
             }
-            (parameters, None)
-        };
-        let peer = context
-            .custodian
-            .as_ref()
-            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?
-            .clone();
-        let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
-        let expires = input.deadline.min(record.policy.expires);
-        let (cell, attestation) = match peer
-            .gate(GateCall::RegisterCell {
-                kind: rtk_custodian::CellKind::Execution,
-                principal: runtime.principal(),
-                key: key.verifying_key(),
-                valid_until: expires,
-                need_bits: 0,
-            })
-            .await?
-        {
-            GateAnswer::Cell { cell, attestation } => (cell, attestation),
-            GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "secret use cell")),
-            _ => return Err(Error::malformed("secret use cell reply")),
-        };
-        let result = async {
-            let client = runtime.sequencer().await?;
-            let binding = Binding {
-                endpoint: endpoint.clone(),
-                peer: peer.clone(),
-                state: context.state_dir.clone(),
-                record,
-                clause: clause.clone(),
-                key,
-                attestation,
-                parameters,
-                enforcement: context.classes.enforcement,
-            };
-            let runner = EffectRunner::new(endpoint);
-            runner
-                .claim(
-                    &client,
-                    input.space,
-                    input.request,
-                    rtk_types::Generation(1),
-                )
-                .await
-                .map_err(domain)?;
-            let target = match &clause.destination {
-                Destination::Origin { origin, .. } => origin.clone(),
-                Destination::Executable { digest, .. } => hex(digest),
-            };
-            let system = ProxyEffect {
-                binding: &binding,
-                proxy: None,
-                content,
-                arguments: rtk_codec::to_vec(&input.args).map_err(domain)?,
-                target,
-                client: &client,
-            };
-            let outcome = runner
-                .run(&client, input.space, input.request, &system)
-                .await
-                .map_err(domain)?;
-            let response = match outcome {
-                rtk_sdk::EffectOutcome::Done { response, .. }
-                | rtk_sdk::EffectOutcome::FailedDefinite { response, .. } => response,
-                rtk_sdk::EffectOutcome::OutcomeUnknown { reason } => {
-                    return crate::api::reported(
-                        OperationId::SecretUse,
-                        Outcome::OutcomeUnknown { reason },
-                        None,
-                        None,
-                    );
-                }
-                _ => {
-                    return Err(Error::refused(
-                        Outcome::OutcomeUnknown { reason: None },
-                        "secret effect recovery",
-                    ));
-                }
-            };
-            let answer: rtk_custodian::protocol::UseAnswer = rtk_codec::from_slice(&response.body)
-                .map_err(|_| Error::malformed("secret effect answer"))?;
-            match answer.result {
-                UseResult::Refused(outcome) => {
-                    crate::api::reported(OperationId::SecretUse, outcome, None, None)
-                }
-                UseResult::Done { output, .. } => {
-                    let output = if matches!(clause.form, UseForm::Contained { .. }) {
-                        let http: HttpOutput = rtk_codec::from_slice(&output)
-                            .map_err(|_| Error::malformed("scrubbed HTTP output"))?;
-                        serde_json::to_value(http)
-                            .map_err(|_| Error::malformed("scrubbed HTTP output"))?
-                    } else {
-                        serde_json::from_slice(&output)
-                            .map_err(|_| Error::malformed("adapter projection"))?
-                    };
-                    let attempt = runner
-                        .attempts(input.space, input.request)
-                        .await
-                        .map_err(domain)?
-                        .last()
-                        .copied();
-                    crate::api::completed(
-                        OperationId::SecretUse,
-                        rtk_api::dto::SecretUseResult {
-                            handle: input.handle,
-                            output,
-                            use_class: clause.class,
-                            attempt,
-                            reveal_equivalent: clause.class == UseClass::Mediated(MraClass::Mra4),
-                        },
-                    )
-                }
-            }
-        }
-        .await;
-        let destroyed = peer.gate(GateCall::DestroyCell { cell }).await;
-        let value = result?;
-        match destroyed? {
-            GateAnswer::Done => Ok(value),
-            GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "secret use cell cleanup")),
-            _ => Err(Error::malformed("secret use cell cleanup")),
         }
     }
 
@@ -612,9 +811,11 @@ mod implementation {
                 Some("secret import activation"),
             );
         };
-        let origin = rtk_net::Origin::parse(&mount.destination).map_err(domain)?;
-        let clause = record.policy.uses.iter().find(|clause| matches!(&clause.destination, Destination::Origin { origin: allowed, .. } if rtk_net::Origin::parse(allowed).ok().as_ref() == Some(&origin)) && matches!(clause.form, UseForm::Contained { .. })).cloned().ok_or_else(|| Error::refused(Outcome::SecretUseDenied { reason: None }, "secret mount destination"))?;
-        if clause.class != UseClass::Mediated(MraClass::Mra4) {
+        let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
+        if clauses
+            .iter()
+            .any(|clause| clause.class != UseClass::Mediated(MraClass::Mra4))
+        {
             return Err(Error::refused(
                 Outcome::SecretUseDenied {
                     reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
@@ -622,11 +823,12 @@ mod implementation {
                 "tool adapter grammar",
             ));
         }
-        if !record
-            .grants
-            .iter()
-            .any(|grant| grant.grant.statement.use_name == clause.name)
-        {
+        if !clauses.iter().all(|clause| {
+            record
+                .grants
+                .iter()
+                .any(|grant| grant.grant.statement.use_name == clause.name)
+        }) {
             return crate::api::reported(
                 OperationId::Run,
                 Outcome::CeremonyRequired,
@@ -639,13 +841,15 @@ mod implementation {
             .as_ref()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?
             .clone();
+        // Decide on current authority: a restarted endpoint refreshes it before its first use.
+        let client = endpoint.sequencer().await?;
+        client.refresh_authority().await.map_err(domain)?;
         endpoint
             .endpoint()
             .secret_gate_state(record.space, "secret:use".into())
             .await
+            .and_then(|state| state.require())
             .map_err(domain)?;
-        let client = endpoint.sequencer().await?;
-        client.refresh_authority().await.map_err(domain)?;
         let executable = if Path::new(&input.command[0]).is_absolute() {
             PathBuf::from(&input.command[0])
         } else {
@@ -662,20 +866,28 @@ mod implementation {
             .insert("PATH".into(), "/usr/bin:/bin".into());
         request.environment.insert("LANG".into(), "C".into());
         // Validates the environment name and origin before any process is started.
-        let plan = crate::forms::PassThroughPlan::new(
-            mount.handle,
-            &format!("{}/", origin.as_str()),
-            &mount.environment_name,
-            request,
-            &mut OsRng,
-        )?;
+        let sandbox = match &origin {
+            Some(origin) => {
+                crate::forms::PassThroughPlan::new(
+                    mount.handle,
+                    &format!("{}/", origin.as_str()),
+                    &mount.environment_name,
+                    request,
+                )?
+                .sandbox
+            }
+            None => {
+                crate::forms::check_variable(&mount.environment_name)?;
+                request
+            }
+        };
         let launcher = SandboxLauncher::new(std::env::current_exe()?);
         let (gate, child_gate) = std::os::unix::net::UnixStream::pair()?;
         gate.set_read_timeout(Some(WAIT))?;
         gate.set_write_timeout(Some(WAIT))?;
         let (host, mut child, listener) = tokio::task::spawn_blocking(move || {
             let host = probe_host(&launcher)?;
-            let child = launcher.launch_proxy(plan.sandbox, child_gate)?;
+            let child = launcher.launch_proxy(sandbox, child_gate)?;
             let listener = crate::descriptor::receive(&gate)
                 .map_err(|error| Error::refused(error.outcome(), "sandbox proxy listener"))?;
             Ok::<_, Error>((host, child, (listener, gate)))
@@ -691,6 +903,13 @@ mod implementation {
             },
         );
         report.require_s2()?;
+        // The caller's floor: a run never starts below the enforcement class it asked for.
+        if report.x.class < input.enforcement {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "requested enforcement class",
+            ));
+        }
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let expires = record.policy.expires.min(
             endpoint
@@ -708,56 +927,58 @@ mod implementation {
             .await?;
         let run_id = random_id();
         let result = async {
-            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: None, twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters: BTreeMap::new(), enforcement: report.x.class };
-            let grant_call = binding.call(run_id, UseEffect::Internal, None).await?;
-            match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
-                GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
-                GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
-                _ => return Err(Error::malformed("controller grant ledger")),
+            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clauses, key, attestation, parameters, enforcement: report.x.class };
+            // D4: each mounted clause's pass-through grant is recorded before any use.
+            for clause in &binding.clauses {
+                let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None).await?;
+                match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
+                    GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
+                    GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
+                    _ => return Err(Error::malformed("controller grant ledger")),
+                }
             }
-            let proxy = peer.proxy(ProxyRequest { handle: mount.handle, use_name: binding.clause.name.clone(), cell_key: binding.key.verifying_key(), expires }, listener).await?;
+            // The session owns the tool's output socket: stdout and stderr reach this endpoint
+            // only scrubbed by the custodian (§7.11 scrubbing, §17.5).
+            let proxy = peer.proxy(ProxyRequest { handle: mount.handle, use_name: binding.clauses[0].name.clone(), cell_key: binding.key.verifying_key(), expires }, listener, gate.try_clone()?).await?;
             let ca = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", data_encoding::BASE64.encode(&proxy.info.ca_der));
             let address = format!("http://{}", proxy.info.address);
-            let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), proxy.info.placeholder.clone()), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
+            // A typed mount's variable names where the tool sends `secret.use`: its session's
+            // own address. Otherwise it holds the session's placeholder.
+            let mounted = match &origin {
+                Some(_) => proxy.info.placeholder.clone(),
+                None => format!("{address}{}", rtk_custodian::sidecar::TYPED_USE_PATH),
+            };
+            let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
             let bootstrap = serde_json::to_vec(&ToolBootstrap { environment, ca_pem: ca }).map_err(|_| Error::malformed("tool bootstrap"))?;
             gate.write_all(&(bootstrap.len() as u32).to_be_bytes())?;
             gate.write_all(&bootstrap)?;
-            gate.set_nonblocking(true)?;
-            let mut output = tokio::net::UnixStream::from_std(gate)?;
-            let capture_dir = context.state_dir.join("secret-runs");
-            rtk_ipc::ensure_secure_socket_dir(&capture_dir)?;
-            let mut capture = std::fs::File::create(capture_dir.join(format!("{run_id}.out")))?;
-            let mut captured = 0usize;
+            drop(gate);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let mut buffer = [0; 8192];
-            let mut pending = next_request(proxy.clone());
-            loop {
+            let mut pending = next_event(proxy.clone());
+            let output = loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => return Err(Error::refused(Outcome::TimedOut, "tool run deadline")),
-                    ready = &mut pending => {
-                        let ready = ready.map_err(|_| Error::refused(Outcome::Failed, "proxy request task"))??;
-                        if !ready.credential_required { proxy.refuse(Outcome::SecretUseDenied { reason: None }).await?; }
-                        else if let Err(error) = Box::pin(execute_request(&binding, proxy.clone(), ready.request, &client)).await { let _ = proxy.refuse(error.outcome()).await; return Err(error); }
-                        pending = next_request(proxy.clone());
-                    },
-                    bytes = output.read(&mut buffer) => {
-                        let count = bytes?;
-                        if count == 0 { break; }
-                        captured += count;
-                        if captured > 1024 * 1024 { return Err(Error::refused(Outcome::Overloaded, "tool output bounds")); }
-                        capture.write_all(&buffer[..count])?;
+                    event = &mut pending => match event.map_err(|_| Error::refused(Outcome::Failed, "proxy event task"))?? {
+                        ProxyEvent::Use(ready) => {
+                            if !ready.credential_required { proxy.refuse(Outcome::SecretUseDenied { reason: None }).await?; }
+                            else { Box::pin(execute_request(&binding, proxy.clone(), ready, &client)).await?; }
+                            pending = next_event(proxy.clone());
+                        }
+                        ProxyEvent::Output(scrubbed) => {
+                            let scrubbed = (*scrubbed).map_err(|outcome| Error::refused(outcome, "tool output"))?;
+                            for ledger in scrubbed.echoes { binding.ledger(ledger, &client).await?; }
+                            break scrubbed.output;
+                        }
                     },
                 }
-            }
-            capture.sync_all()?;
+            };
             let status = child.wait()?;
-            if !status.success() { return Err(Error::refused(Outcome::Failed, "tool exit")); }
-            Ok(())
+            Ok((status.code(), String::from_utf8_lossy(&output).into_owned()))
         }.await;
         let terminated = child.terminate();
         let destroyed = peer.gate(GateCall::DestroyCell { cell }).await;
-        result?;
+        let (exit, output) = result?;
         terminated?;
         match destroyed? {
             GateAnswer::Done => {}
@@ -771,12 +992,93 @@ mod implementation {
             rtk_api::dto::RunResult {
                 request: run_id,
                 enforcement: report.x.class,
+                exit,
+                output,
             },
         )
     }
-    fn next_request(
+    /// A mount's clauses, the origin its tool's own requests reach (none for a typed mount), and
+    /// the fixed parameters the gate signs for them.
+    type Mount = (
+        Vec<UseClause>,
+        Option<rtk_net::Origin>,
+        BTreeMap<String, Parameter>,
+    );
+    /// The clauses a mount names (§7.11 "Routing a credential-bearing tool"): an origin selects
+    /// its pass-through use, and an adapter (`<handle>@<adapter>`) its adapter-backed uses. The
+    /// adapter that routes a tool's own requests to its origin is the AWS SigV4 re-signer,
+    /// whose grammar decides what reaches that origin; its fixed parameters are the creator's
+    /// single enumerated values. Every other built adapter's uses are typed: the tool sends
+    /// `secret.use{use, parameters}` to its session naming any operation of the adapter the
+    /// policy allows (no origin, no fixed parameters).
+    fn mount_clauses(policy: &rtk_secrets::policy::UsePolicy, destination: &str) -> Result<Mount> {
+        let unknown = || {
+            Error::refused(
+                Outcome::SecretUseDenied { reason: None },
+                "secret mount destination",
+            )
+        };
+        if let Ok(origin) = rtk_net::Origin::parse(destination) {
+            let clause = policy
+                .uses
+                .iter()
+                .find(|clause| {
+                    matches!(clause.form, UseForm::Contained { .. })
+                        && matches!(&clause.destination, Destination::Origin { origin: allowed, .. }
+                            if rtk_net::Origin::parse(allowed).ok().as_ref() == Some(&origin))
+                })
+                .cloned()
+                .ok_or_else(unknown)?;
+            return Ok((vec![clause], Some(origin), BTreeMap::new()));
+        }
+        let clause = policy
+            .uses
+            .iter()
+            .find(|clause| matches!(&clause.form, UseForm::Bound { adapter, .. } if adapter == destination))
+            .cloned()
+            .ok_or_else(unknown)?;
+        if rtk_custodian::adapter::built(destination).is_none() {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "the mounted adapter is not built",
+            ));
+        }
+        if !matches!(&clause.form, UseForm::Bound { adapter, operation, .. }
+            if adapter == "aws-sigv4" && operation == "request")
+        {
+            let clauses = policy
+                .uses
+                .iter()
+                .filter(|clause| matches!(&clause.form, UseForm::Bound { adapter, .. } if adapter == destination))
+                .cloned()
+                .collect();
+            return Ok((clauses, None, BTreeMap::new()));
+        }
+        let Destination::Origin { origin, .. } = &clause.destination else {
+            return Err(unknown());
+        };
+        let origin = rtk_net::Origin::parse(origin).map_err(domain)?;
+        let mut parameters = BTreeMap::new();
+        for (name, rule) in &clause.parameters {
+            if name == "content_sha256" {
+                continue;
+            }
+            let rtk_secrets::policy::ParameterRule::Enumeration(values) = rule else {
+                return Err(unknown());
+            };
+            let [value] = values.iter().collect::<Vec<_>>()[..] else {
+                return Err(unknown());
+            };
+            parameters.insert(name.clone(), Parameter::Text(value.clone()));
+        }
+        Ok((vec![clause], Some(origin), parameters))
+    }
+
+    fn next_event(
         proxy: ProxyConnection,
-    ) -> tokio_util::task::AbortOnDropHandle<Result<crate::secret_proxy::ProxyUse>> {
-        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move { proxy.pending().await }))
+    ) -> tokio_util::task::AbortOnDropHandle<Result<ProxyEvent>> {
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            async move { proxy.next_event().await },
+        ))
     }
 }

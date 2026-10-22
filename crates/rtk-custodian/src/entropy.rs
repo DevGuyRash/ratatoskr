@@ -4,6 +4,9 @@
 //! length × log2(alphabet) after their recognized public structure is stripped.
 //! This is an advisory estimate, not an entropy proof: the small dictionary and
 //! pattern rules cannot detect weak generator seeds or all human choices (T-ENTROPY).
+//! Every estimate is a function of the value's exact length, so it is conditional on the
+//! length and on anything coarser a use makes public, such as whether a Tier L value or
+//! component exceeds the comparison bound (`scrub::WHOLE_VALUE_BOUND`).
 use rtk_types::SecretKind;
 
 /// Public prefixes of well-known token formats, stripped before estimating. Split so the
@@ -172,6 +175,26 @@ fn patterned(value: &[u8]) -> bool {
         w.windows(2).all(|p| p[0].checked_add(1) == Some(p[1]))
             || w.windows(2).all(|p| p[1].checked_add(1) == Some(p[0]))
     })
+}
+
+/// An adapter's documented credential structure supplies the secret part: an AWS credential's
+/// is its secret-access key, the access-key ID being public structure. Otherwise as
+/// [`estimate_kind`].
+pub(crate) fn estimate_for_policy(
+    value: &[u8],
+    kind: SecretKind,
+    policy: &rtk_secrets::policy::UsePolicy,
+) -> u32 {
+    #[cfg(feature = "adapter-aws")]
+    if policy.uses.iter().any(|clause| {
+        matches!(&clause.form, rtk_secrets::policy::UseForm::Bound { adapter, .. } if adapter == "aws-sigv4")
+    }) && let Some(key) = crate::adapter::aws::secret_access_key(value)
+    {
+        return estimate(key);
+    }
+    #[cfg(not(feature = "adapter-aws"))]
+    let _ = policy;
+    estimate_kind(value, kind)
 }
 
 /// Login names are public structure, not password entropy. Unknown compound token encodings

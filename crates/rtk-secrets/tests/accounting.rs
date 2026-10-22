@@ -119,9 +119,12 @@ fn tier_l_and_zero_budget_refusals() {
         l.require_veiled().unwrap_err().outcome(),
         Outcome::SecretBudgetZeroVeiledRefused
     );
-    for _ in 0..5 {
+    // N_try = 5: four comparisons; the fifth unit is the final unassisted guess's, so the
+    // recovery bound stays 5 · 2^-H.
+    for _ in 0..4 {
         l.candidate_comparison().unwrap();
     }
+    assert!(!l.candidate_comparisons_ended());
     assert_eq!(
         l.candidate_comparison().unwrap_err().outcome(),
         Outcome::BoundViolated {
@@ -138,6 +141,19 @@ fn tier_l_and_zero_budget_refusals() {
             parameter: Param::NTry
         }
     );
+    // Ending a Tier L lineage's comparisons (a match, or a detected restore) survives its
+    // snapshot and refuses the comparison its count would still allow; a Tier H lineage has none
+    // to end.
+    let mut ended = LeakageLedger::new(LineageId::from_bytes([4; 16]), 20, 80, None).unwrap();
+    ended.candidate_comparison().unwrap();
+    ended.end_candidate_comparisons();
+    let mut ended: LeakageLedger =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&ended).unwrap()).unwrap();
+    assert!(ended.candidate_comparisons_ended());
+    assert!(ended.candidate_comparison().is_err());
+    let mut high = LeakageLedger::new(LineageId::from_bytes([5; 16]), 128, 80, None).unwrap();
+    high.end_candidate_comparisons();
+    assert!(!high.candidate_comparisons_ended());
     assert!(LeakageLedger::new(l.id(), 128, 63, None).is_err());
     assert!(LeakageLedger::new(l.id(), 128, 80, Some(49)).is_err());
     assert_eq!(tier(80, 80), Tier::M);

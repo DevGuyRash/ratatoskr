@@ -236,13 +236,16 @@ impl Daemon {
         (process, client, authorization)
     }
     pub async fn restart(&mut self) {
+        self.relaunch(None).await;
+    }
+    /// Restart with failpoints configured (§15.4 fault injection) until the next restart.
+    pub async fn restart_with_failpoints(&mut self, spec: &str) {
+        self.relaunch(Some(spec)).await;
+    }
+    async fn relaunch(&mut self, failpoints: Option<&str>) {
         drop(self.process.take());
-        let (process, client, authorization) = Self::launch(
-            self.state.path(),
-            &self.executable,
-            self.failpoints.as_deref(),
-        )
-        .await;
+        let (process, client, authorization) =
+            Self::launch(self.state.path(), &self.executable, failpoints).await;
         self.process = Some(process);
         self.client = client;
         self.authorization = authorization;

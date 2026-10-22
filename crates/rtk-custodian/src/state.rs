@@ -26,6 +26,11 @@ pub(crate) struct Meta {
     /// Set when this custodian detected its own restoration (§4.6): every slice it held was
     /// discarded, and its leakage ledgers can no longer be shown complete.
     pub restored_at: Option<Timestamp>,
+    /// The key store's counter when this custodian last detected its restoration, 0 if never.
+    /// Every sequenced count command since is salted with it: a winner proved before the
+    /// restoration may already have been used, and authorizes nothing more.
+    #[serde(default)]
+    pub count_epoch: u64,
     /// Next use-ledger sequence number.
     pub ledger_seq: u64,
 }
@@ -50,6 +55,10 @@ pub(crate) struct HandleRecord {
     pub state: UseState,
     /// The sequencer key of the space whose spend register holds a sequenced budget.
     pub sequencer: Option<VerifyingKey>,
+    /// A sequenced budget's authenticated private spend-register prefix (§6.13, §7.11),
+    /// persisted under the same anchored head as the use state.
+    #[serde(default)]
+    pub spend: Option<rtk_secrets::sealed_register::SealedSpendLog>,
     /// The twin's handle, when a twin is armed for this secret's MRA-2 reads.
     pub twin: Option<SecretHandleId>,
     /// Destinations that echoed the value (scrubbing matches); rotate at source.
@@ -162,9 +171,15 @@ impl AttemptStage {
 }
 
 /// A use admitted by the sequenced preflight, waiting for its register winner. The passport's
-/// nonce is already consumed; this record lets the same passport complete admission once.
+/// nonce is already consumed; this record lets the same passport complete admission once, and
+/// lets the gate reserve only for the exact passport and cell that passed every check.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Preflight {
+    #[serde(default)]
+    pub cell: Option<CellId>,
+    /// The tagged digest of the exact signed passport.
+    #[serde(default)]
+    pub passport: [u8; 32],
     pub handle: SecretHandleId,
     pub command: [u8; 32],
     pub at: Timestamp,
@@ -245,6 +260,16 @@ pub enum LedgerEvent {
     Revocation,
     /// Burn: the envelope was deleted.
     Burn,
+    /// The value or one of its common encodings was in a confined tool's output and was
+    /// replaced by the handle there (`secret-echo-detected`).
+    Echo,
+    /// A ceremony-confirmed reveal: the value was sealed to this device of the recipient.
+    Reveal {
+        /// The recipient.
+        recipient: PrincipalId,
+        /// Its confirming device.
+        device: rtk_types::DeviceId,
+    },
 }
 
 /// A charged release reserved but not yet emitted; settled after a restart.
@@ -308,6 +333,7 @@ impl State {
             meta: Meta {
                 custodian,
                 restored_at: None,
+                count_epoch: 0,
                 ledger_seq: 0,
             },
             registry: LineageRegistry::default(),

@@ -61,8 +61,30 @@ pub(crate) fn apply_policy_cap(
 impl Custodian {
     /// Accept a `secret` message sealed to this custodian, or a rotation of one it holds.
     pub async fn accept(&self, payload: SecretPayload, facts: AcceptFacts) -> Result<SecretHandle> {
-        self.accept_with_custody(payload, facts, self.custody())
-            .await
+        self.accept_with_custody(
+            payload,
+            facts,
+            self.custody(),
+            rtk_secrets::custody::CarryMode::S2Bound,
+        )
+        .await
+    }
+
+    /// Hold a secret sealed to this custodian only so it can be revealed (S3, §7.11): the
+    /// readable path's custody floor applies, not S2's. Holding it permits no S2 use here; every
+    /// use still checks this custodian's class on its path of use.
+    pub(crate) async fn accept_for_reveal(
+        &self,
+        payload: SecretPayload,
+        facts: AcceptFacts,
+    ) -> Result<SecretHandle> {
+        self.accept_with_custody(
+            payload,
+            facts,
+            self.custody(),
+            rtk_secrets::custody::CarryMode::S3,
+        )
+        .await
     }
 
     /// Delivery qualified only toward an execution cell the trusted launcher confined.
@@ -101,7 +123,13 @@ impl Custodian {
                 })
             })
             .await?;
-        self.accept_with_custody(payload, facts, custody).await
+        self.accept_with_custody(
+            payload,
+            facts,
+            custody,
+            rtk_secrets::custody::CarryMode::S2Bound,
+        )
+        .await
     }
 
     async fn accept_with_custody(
@@ -109,6 +137,7 @@ impl Custodian {
         payload: SecretPayload,
         facts: AcceptFacts,
         custody: rtk_secrets::custody::Custody,
+        mode: rtk_secrets::custody::CarryMode,
     ) -> Result<SecretHandle> {
         let now = self.now();
         let bundle = PolicyBundle::decode(&payload.policy)?;
@@ -175,7 +204,7 @@ impl Custodian {
         rtk_secrets::custody::check_recipient(
             &self.observed_capabilities(&policy),
             rtk_secrets::custody::RecipientPath {
-                mode: rtk_secrets::custody::CarryMode::S2Bound,
+                mode,
                 agent: recipient.agent,
                 enforcement: rtk_types::EnforcementClass::X1,
                 custody,
@@ -236,6 +265,7 @@ impl Custodian {
         let record = self
             .transact_v(
                 |state, verifier| {
+                    Self::register_current(state)?;
                     let mut commands = Vec::new();
                     if !state.handles.contains_key(&policy.handle)
                         && let Some((fingerprint, _)) = device_import
@@ -270,6 +300,9 @@ impl Custodian {
                     Ok(commands)
                 },
                 |txn, durable, grants| {
+                    if txn.registry().slot_terminated(policy.handle) {
+                        return Err(Error::denied("expired, revoked or burned handle"));
+                    }
                     let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
                     let version = version_id(policy.handle, policy.generation);
@@ -387,6 +420,9 @@ impl Custodian {
                             old.lineage = policy.lineage;
                             old.leak_slice = slice;
                             old.sequencer = facts.sequencer.or(old.sequencer);
+                            // The new generation's count is its own: its private replay
+                            // starts again under the new policy digest.
+                            old.spend = None;
                             txn.record(
                                 keys,
                                 UseLedgerEntry {
@@ -421,6 +457,7 @@ impl Custodian {
                             importer: policy.creator,
                             state: UseState::new(&policy, now)?,
                             sequencer: facts.sequencer,
+                            spend: None,
                             twin: None,
                             echoes: 0,
                             relay_signers: facts.relay_signers.clone(),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::usepath::Received;
 use rtk_net::{Connection, Limits, Protocol, SendProgress};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -21,32 +22,56 @@ fn limits() -> Limits {
         ..Default::default()
     }
 }
-async fn line(c: &mut Connection) -> Result<Vec<u8>> {
+async fn line(c: &mut Connection, received: &Received) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    read_line(c, &mut bytes).await?;
+    read_line(c, &mut bytes, received).await?;
     Ok(bytes)
 }
-async fn read_line(c: &mut Connection, bytes: &mut Vec<u8>) -> Result<()> {
-    for _ in bytes.len()..8192 {
-        let b = c.read_u8().await.map_err(|_| fixed_error())?;
-        bytes.push(b);
+/// What a line read holds is kept as it arrived when the read ends, fails, or is abandoned
+/// midway by a timeout that cancels it (§7.11 Tier L).
+struct Kept<'a> {
+    bytes: &'a mut Vec<u8>,
+    received: &'a Received,
+}
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        self.received.keep(self.bytes);
+    }
+}
+/// Read one line onto `bytes`, which may already hold the start of a line a timed-out read left
+/// there. The line is kept as it arrived, before anything judges it (§7.11 Tier L): once it
+/// ends or fails, or, if a timeout cancels the read, as far as it got; a later read that
+/// completes it keeps it whole.
+async fn read_line(c: &mut Connection, bytes: &mut Vec<u8>, received: &Received) -> Result<()> {
+    let mut ended = false;
+    let line = Kept {
+        bytes: &mut *bytes,
+        received,
+    };
+    for _ in line.bytes.len()..8192 {
+        let Ok(b) = c.read_u8().await else {
+            break;
+        };
+        line.bytes.push(b);
         if b == b'\n' {
-            if !bytes.ends_with(b"\r\n") {
-                return Err(fixed_error());
-            }
-            bytes.truncate(bytes.len() - 2);
-            return Ok(());
+            ended = true;
+            break;
         }
     }
-    Err(fixed_error())
+    drop(line);
+    if !ended || !bytes.ends_with(b"\r\n") {
+        return Err(fixed_error());
+    }
+    bytes.truncate(bytes.len() - 2);
+    Ok(())
 }
 async fn write(c: &mut Connection, bytes: &[u8]) -> Result<()> {
     c.write_all(bytes).await.map_err(|_| fixed_error())
 }
-async fn smtp_reply(c: &mut Connection, code: &[u8]) -> Result<Vec<Vec<u8>>> {
+async fn smtp_reply(c: &mut Connection, code: &[u8], received: &Received) -> Result<Vec<Vec<u8>>> {
     let mut lines = Vec::new();
     for _ in 0..64 {
-        let bytes = line(c).await?;
+        let bytes = line(c, received).await?;
         if bytes.get(..3) != Some(code) {
             return Err(fixed_error());
         }
@@ -79,6 +104,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
         from: &str,
         to: &str,
         mime: &[u8],
@@ -101,9 +127,9 @@ impl Custodian {
             )
             .await
             .map_err(|e| Error::new(rtk_types::HasOutcome::outcome(&e), crate::net::NOT_SENT))?;
-        smtp_reply(&mut c, b"220").await?;
+        smtp_reply(&mut c, b"220", received).await?;
         write(&mut c, b"EHLO localhost\r\n").await?;
-        let capabilities = smtp_reply(&mut c, b"250").await?;
+        let capabilities = smtp_reply(&mut c, b"250", received).await?;
         if !capabilities.iter().any(|l| {
             l.get(4..).is_some_and(|b| {
                 b.starts_with(b"AUTH ") && b.split(|c| *c == b' ').any(|m| m == b"PLAIN")
@@ -113,13 +139,13 @@ impl Custodian {
         }
         let auth = Zeroizing::new(format!("AUTH PLAIN {}\r\n", *sasl(&plan.account, value)?));
         write(&mut c, auth.as_bytes()).await?;
-        smtp_reply(&mut c, b"235").await?;
+        smtp_reply(&mut c, b"235", received).await?;
         write(&mut c, format!("MAIL FROM:<{from}>\r\n").as_bytes()).await?;
-        smtp_reply(&mut c, b"250").await?;
+        smtp_reply(&mut c, b"250", received).await?;
         write(&mut c, format!("RCPT TO:<{to}>\r\n").as_bytes()).await?;
-        smtp_reply(&mut c, b"250").await?;
+        smtp_reply(&mut c, b"250", received).await?;
         write(&mut c, b"DATA\r\n").await?;
-        smtp_reply(&mut c, b"354").await?;
+        smtp_reply(&mut c, b"354", received).await?;
         let mut wire = Zeroizing::new(Vec::new());
         let has_id = mime
             .split(|b| *b == b'\n')
@@ -149,7 +175,7 @@ impl Custodian {
         write(&mut c, &wire)
             .await
             .map_err(|_| Error::unknown("mail delivery ambiguous"))?;
-        smtp_reply(&mut c, b"250")
+        smtp_reply(&mut c, b"250", received)
             .await
             .map_err(|_| Error::unknown("mail delivery ambiguous"))?;
         Ok((250, Zeroizing::new(Vec::new())))
@@ -160,6 +186,7 @@ impl Custodian {
         dest: &Destination,
         value: &SecretValue,
         session: Option<super::Session>,
+        received: &crate::usepath::Received,
     ) -> Result<(super::Session, Vec<u8>)> {
         let Request::Mailbox {
             mailbox,
@@ -175,7 +202,10 @@ impl Custodian {
         }
         let mut session = match session {
             Some(super::Session::Mailbox(s)) if s.mailbox == *mailbox => s,
-            _ => self.mailbox_open(plan, dest, value, mailbox).await?,
+            _ => {
+                self.mailbox_open(plan, dest, value, received, mailbox)
+                    .await?
+            }
         };
         if uid_validity.is_some_and(|v| v != session.validity) {
             return Err(Outcome::PolicyInputStale.into());
@@ -183,10 +213,10 @@ impl Custodian {
         let c = &mut session.connection;
         c.begin_operation(limits(), SendProgress::default())?;
         let after = after_uid.checked_add(1).ok_or_else(outside)?;
-        let mut uid = search(c, after).await?;
+        let mut uid = search(c, after, received).await?;
         if uid.is_none() && *idle {
             write(c, b"idle IDLE\r\n").await?;
-            if !line(c).await?.starts_with(b"+") {
+            if !line(c, received).await?.starts_with(b"+") {
                 return Err(fixed_error());
             }
             c.begin_operation(limits(), SendProgress::default())?;
@@ -195,15 +225,15 @@ impl Custodian {
             let mut pending = Vec::new();
             match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                read_line(c, &mut pending),
+                read_line(c, &mut pending, received),
             )
             .await
             {
                 Ok(bytes) => {
                     bytes?;
                     write(c, b"DONE\r\n").await?;
-                    tagged(c, b"idle").await?;
-                    uid = search(c, after).await?;
+                    tagged(c, b"idle", received).await?;
+                    uid = search(c, after, received).await?;
                 }
                 Err(_) => {
                     write(c, b"DONE\r\n").await?;
@@ -211,9 +241,9 @@ impl Custodian {
                     // mistake the tail of a split server line for the tagged IDLE result.
                     tokio::time::timeout(std::time::Duration::from_secs(1), async {
                         if !pending.is_empty() {
-                            read_line(c, &mut pending).await?;
+                            read_line(c, &mut pending, received).await?;
                         }
-                        tagged(c, b"idle").await
+                        tagged(c, b"idle", received).await
                     })
                     .await
                     .map_err(|_| fixed_error())??;
@@ -239,7 +269,7 @@ impl Custodian {
         .await?;
         let mut mail: Option<Vec<u8>> = None;
         for _ in 0..64 {
-            let bytes = line(c).await?;
+            let bytes = line(c, received).await?;
             if bytes.starts_with(b"fetch OK ") {
                 let bytes = mail.ok_or_else(fixed_error)?;
                 let body = serde_json::to_vec(&serde_json::json!({"uid_validity":session.validity,"uid":uid,"mail":data_encoding::BASE64.encode(&bytes)})).map_err(|_| fixed_error())?;
@@ -259,10 +289,14 @@ impl Custodian {
                     return Err(fixed_error());
                 }
                 let mut data = Zeroizing::new(vec![0; n]);
-                c.read_exact(&mut data).await.map_err(|_| fixed_error())?;
-                let (clean, _) =
-                    crate::scrub::Scrubber::new(value.expose()).scrub(&data, b"[redacted]");
-                mail = Some(clean);
+                let read = c.read_exact(&mut data).await;
+                received.keep(&data);
+                read.map_err(|_| fixed_error())?;
+                mail = Some(received.scrub(
+                    &crate::scrub::Scrubber::new(value.expose()),
+                    &data,
+                    b"[redacted]",
+                ));
             }
         }
         Err(fixed_error())
@@ -272,6 +306,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
         mailbox: &str,
     ) -> Result<Session> {
         let Destination::Origin {
@@ -289,11 +324,11 @@ impl Custodian {
         let mut c = network
             .connect_imap(destination, limits(), SendProgress::default())
             .await?;
-        if implicit && !line(&mut c).await?.starts_with(b"* OK ") {
+        if implicit && !line(&mut c, received).await?.starts_with(b"* OK ") {
             return Err(fixed_error());
         }
         write(&mut c, b"cap CAPABILITY\r\n").await?;
-        let caps = tagged(&mut c, b"cap").await?;
+        let caps = tagged(&mut c, b"cap", received).await?;
         if !caps
             .iter()
             .any(|l| l.split(|b| *b == b' ').any(|m| m == b"AUTH=PLAIN"))
@@ -301,18 +336,18 @@ impl Custodian {
             return Err(outside());
         }
         write(&mut c, b"auth AUTHENTICATE PLAIN\r\n").await?;
-        if !line(&mut c).await?.starts_with(b"+") {
+        if !line(&mut c, received).await?.starts_with(b"+") {
             return Err(fixed_error());
         }
         let auth = Zeroizing::new(format!("{}\r\n", *sasl(&plan.account, value)?));
         write(&mut c, auth.as_bytes()).await?;
-        tagged(&mut c, b"auth").await?;
+        tagged(&mut c, b"auth", received).await?;
         write(
             &mut c,
             format!("select SELECT \"{mailbox}\"\r\n").as_bytes(),
         )
         .await?;
-        let lines = tagged(&mut c, b"select").await?;
+        let lines = tagged(&mut c, b"select", received).await?;
         let validity = lines
             .iter()
             .find_map(|l| {
@@ -329,10 +364,10 @@ impl Custodian {
         })
     }
 }
-async fn tagged(c: &mut Connection, tag: &[u8]) -> Result<Vec<Vec<u8>>> {
+async fn tagged(c: &mut Connection, tag: &[u8], received: &Received) -> Result<Vec<Vec<u8>>> {
     let mut lines = Vec::new();
     for _ in 0..64 {
-        let l = line(c).await?;
+        let l = line(c, received).await?;
         let mut words = l.split(|b| *b == b' ');
         if words.next() == Some(tag) {
             if words.next() != Some(b"OK") {
@@ -345,9 +380,9 @@ async fn tagged(c: &mut Connection, tag: &[u8]) -> Result<Vec<Vec<u8>>> {
     }
     Err(fixed_error())
 }
-async fn search(c: &mut Connection, after: u32) -> Result<Option<u32>> {
+async fn search(c: &mut Connection, after: u32, received: &Received) -> Result<Option<u32>> {
     write(c, format!("search UID SEARCH UID {after}:*\r\n").as_bytes()).await?;
-    let lines = tagged(c, b"search").await?;
+    let lines = tagged(c, b"search", received).await?;
     let mut found = None;
     for l in lines {
         if let Some(ids) = l.strip_prefix(b"* SEARCH") {

@@ -7,7 +7,7 @@ use crate::{Error, Result, VersionId};
 use rtk_proto::IngestOrigin;
 use rtk_types::{LineageId, Outcome, Param, PrincipalId, SecretHandleId, Timestamp, defaults};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 /// Not printable or serializable. The register stores the keyed comparison index only in
 /// its encrypted snapshot. No decision receives the value from which it was computed.
@@ -72,6 +72,10 @@ pub struct LineageRegistry {
     epoch: Option<Epoch>,
     imports: u64,
     live_limit: u64,
+    /// Handles this custodian created that were revoked or burned before it held them: their
+    /// envelopes are never accepted here (§7.11 revoke and burn).
+    #[serde(default)]
+    terminated: BTreeSet<SecretHandleId>,
 }
 impl Default for LineageRegistry {
     fn default() -> Self {
@@ -86,6 +90,7 @@ impl Default for LineageRegistry {
             epoch: None,
             imports: 0,
             live_limit: defaults::UNEVIDENCED_LIVE_VALUES_PER_SLOT,
+            terminated: BTreeSet::new(),
         }
     }
 }
@@ -102,6 +107,20 @@ pub struct Recovery {
     pub guarantee_available: bool,
 }
 impl LineageRegistry {
+    /// Revoke or burn a handle this custodian created (registered here) but does not hold, for
+    /// example an activated import whose envelope its creator's endpoint still carries. It is
+    /// terminal: that envelope is never accepted here afterwards.
+    pub fn terminate_slot(&mut self, slot: SecretHandleId) -> Result<()> {
+        if !self.current.contains_key(&slot) {
+            return Err(Error::new(Outcome::NotFound, "unknown handle"));
+        }
+        self.terminated.insert(slot);
+        Ok(())
+    }
+    /// Whether the handle was revoked or burned before this custodian held it.
+    pub fn slot_terminated(&self, slot: SecretHandleId) -> bool {
+        self.terminated.contains(&slot)
+    }
     pub fn ledgers(&self) -> &BTreeMap<LineageId, LeakageLedger> {
         &self.ledgers
     }

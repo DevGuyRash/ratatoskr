@@ -78,6 +78,7 @@ pub mod protocol;
 mod relay;
 #[cfg(feature = "remote-custodian")]
 pub mod remote;
+pub mod reveal;
 pub mod routing;
 pub mod scrub;
 pub mod serve;

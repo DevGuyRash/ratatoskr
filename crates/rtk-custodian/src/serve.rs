@@ -214,9 +214,10 @@ async fn ingest_call(
             handle,
             confirmation,
             device_key,
+            grants,
         } => {
             custodian
-                .activate(&creator, handle, &confirmation, &device_key)
+                .activate(&creator, handle, &confirmation, &device_key, &grants)
                 .await
         }
         IngestCall::Finalize {
@@ -256,6 +257,28 @@ async fn serve_gate(
 pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
+        GateCall::PreflightReserve(call) => custodian
+            .preflight_reserve(*call)
+            .await
+            .map_or_else(refused, |answer| {
+                answer.map_or(GateAnswer::Done, GateAnswer::Use)
+            }),
+        GateCall::ReserveStatus { passport } => custodian
+            .reserve_status(&passport)
+            .await
+            .map_or_else(refused, GateAnswer::ReserveProgress),
+        GateCall::PrepareReserve { passport } => custodian
+            .prepare_reserve(&passport)
+            .await
+            .map_or_else(refused, GateAnswer::ReserveProposal),
+        GateCall::ReplayReserve {
+            passport,
+            terminal,
+            items,
+        } => custodian
+            .replay_reserve(&passport, terminal, &items)
+            .await
+            .map_or_else(refused, GateAnswer::ReserveProgress),
         GateCall::Inventory { principal, space } => custodian
             .inventory(principal, space)
             .await
@@ -296,6 +319,15 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
                         transferred,
                         ledger,
                     }
+                })
+        }
+        GateCall::Reveal(call) => {
+            custodian
+                .reveal(*call)
+                .await
+                .map_or_else(refused, |(envelope, ledger)| GateAnswer::Revealed {
+                    envelope,
+                    ledger,
                 })
         }
         GateCall::Revoke { handle } => custodian

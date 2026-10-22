@@ -91,7 +91,8 @@ impl Custodian {
         Ok(handles)
     }
     /// Revoke: this custodian performs no further use (within the revocation feed's bound
-    /// elsewhere). Refusing every later use is the effect; nothing is un-disclosed.
+    /// elsewhere). Refusing every later use is the effect; nothing is un-disclosed. An import
+    /// still waiting for its activation is discarded, so no ceremony can make it usable.
     pub async fn revoke(&self, handle: SecretHandleId) -> Result<()> {
         self.lifecycle(handle, LedgerEvent::Revocation).await
     }
@@ -105,9 +106,34 @@ impl Custodian {
         let now = self.now();
         let keys = &self.inner.keys;
         self.transact(|txn, _| {
-            let record = txn
-                .handle_mut(&handle)
-                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let Some(record) = txn.handle_mut(&handle) else {
+                // The staged value of a pending import is its only envelope here. An activated
+                // import not held yet has its envelope at its creator's endpoint: the revocation
+                // or burn is recorded as terminal, so that envelope is never accepted here.
+                if txn.pending(&handle).is_some() {
+                    txn.remove_pending(handle);
+                } else {
+                    txn.registry_mut().terminate_slot(handle)?;
+                }
+                txn.record(
+                    keys,
+                    UseLedgerEntry {
+                        seq: 0,
+                        use_class: None,
+                        handle,
+                        event: event.clone(),
+                        use_name: String::new(),
+                        destination: String::new(),
+                        stamp: None,
+                        at: now,
+                        outcome: None,
+                        reveal_equivalent: false,
+                        echo_detected: false,
+                        attempt: None,
+                    },
+                )?;
+                return Ok(());
+            };
             match event {
                 LedgerEvent::Burn => {
                     record.state.burn();
@@ -211,6 +237,9 @@ impl Custodian {
             }
             if restored {
                 labels.push("Unavailable: this custodian was restored from an earlier state; its slices were discarded and its leakage ledger cannot be shown complete".to_owned());
+            }
+            if ledger.tier() == rtk_secrets::ledger::Tier::L {
+                labels.push(crate::scrub::comparison_bound_label());
             }
             labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
             panel.handle = SecretHandle::new(

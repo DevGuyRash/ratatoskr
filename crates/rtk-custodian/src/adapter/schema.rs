@@ -280,6 +280,14 @@ impl AdapterManifest {
 }
 
 impl OperationManifest {
+    /// Every field the operation releases is a boolean or one of its enumerated values: its
+    /// release comes from a public alphabet whatever the destination answers, so it can carry
+    /// no candidate value (§7.11 Tier L).
+    pub(crate) fn closed_release(&self) -> bool {
+        self.projection
+            .iter()
+            .all(|field| matches!(field.ty, FieldType::Boolean | FieldType::Enum(_)))
+    }
     /// The schema's entire response alphabet, including sealed and error symbols, with one
     /// fixed timing bucket. A projection too large for Q_L cannot be made a charged channel.
     /// Appendix G's explicitly declared boolean predicate uses its specified two symbols.
@@ -483,25 +491,13 @@ impl ProjectedValue {
 pub struct Projection {
     operation: &'static str,
     fields: Vec<(&'static str, ProjectedValue)>,
-    echo_detected: bool,
 }
 impl Projection {
     pub(crate) fn new(
         operation: &'static str,
         fields: Vec<(&'static str, ProjectedValue)>,
     ) -> Self {
-        Self {
-            operation,
-            fields,
-            echo_detected: false,
-        }
-    }
-    pub(crate) fn with_echo(mut self, echo: bool) -> Self {
-        self.echo_detected |= echo;
-        self
-    }
-    pub(crate) fn echo_detected(&self) -> bool {
-        self.echo_detected
+        Self { operation, fields }
     }
     /// The operation.
     pub fn operation(&self) -> &'static str {

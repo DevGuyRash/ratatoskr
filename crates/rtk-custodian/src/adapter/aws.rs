@@ -292,6 +292,30 @@ impl BoundAdapter for Adapter {
     }
 }
 
+/// The secret part of a well-formed AWS credential triple: its secret-access key.
+pub(crate) fn secret_access_key(value: &[u8]) -> Option<&[u8]> {
+    let owned = SecretValue::new(Zeroizing::new(value.to_vec()));
+    credentials(&owned).ok()?;
+    value.split(|b| *b == b'\n').nth(1)
+}
+
+/// Add the credential's components to `scrubber`: the access-key ID, the secret-access key and
+/// any session token each appear on their own, never as the stored triple. A missing session
+/// token still holds its place, so every AWS credential has the same components to check.
+pub(crate) fn extend_scrubber(
+    scrubber: &mut crate::scrub::Scrubber,
+    value: &SecretValue,
+) -> Result<()> {
+    let (id, key, token) = credentials(value)?;
+    scrubber.extend(id.as_bytes());
+    scrubber.extend(key);
+    match token {
+        Some(token) => scrubber.extend(token.as_bytes()),
+        None => scrubber.extend_missing(),
+    }
+    Ok(())
+}
+
 /// Secret fields are borrowed directly from the zeroizing value. No Deserialize, Debug or
 /// standalone credential configuration exists for AWS.
 fn credentials(value: &SecretValue) -> Result<(&str, &[u8], Option<&str>)> {
@@ -433,11 +457,12 @@ impl crate::Custodian {
         plan: AwsPlan,
         destination: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
     ) -> Result<Projection> {
         let owned = SecretValue::new(Zeroizing::new(value.expose().to_vec()));
         let http = self.compute(move || sign(plan, &owned)).await??;
         let (status, body) = self
-            .send_http(&aws_sigv4::MANIFEST, destination, &http, value)
+            .send_http(&aws_sigv4::MANIFEST, destination, &http, value, received)
             .await?;
         let (id, key, token) = credentials(value)?;
         let mut scrubber = crate::scrub::Scrubber::new(key);
@@ -445,10 +470,10 @@ impl crate::Custodian {
         if let Some(token) = token {
             scrubber.extend(token.as_bytes());
         }
-        let (body, echo) = scrubber.scrub(&body, b"[sealed credential]");
+        let body = received.scrub(&scrubber, &body, b"[sealed credential]");
         aws_sigv4::project(
             "request",
             &serde_json::json!({ "status": status, "body_base64": data_encoding::BASE64.encode(&body) }),
-        ).map(|projection| projection.with_echo(echo))
+        )
     }
 }

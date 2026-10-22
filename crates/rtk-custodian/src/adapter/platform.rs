@@ -498,6 +498,7 @@ impl Custodian {
         destination: &Destination,
         value: &SecretValue,
         handle: SecretHandleId,
+        received: &crate::usepath::Received,
     ) -> Result<Projection> {
         let (status, body) = match &plan.request {
             Request::Notify { target, notice } if plan.platform == "email" => {
@@ -512,6 +513,7 @@ impl Custodian {
                     plan,
                     destination,
                     value,
+                    received,
                     &plan.account,
                     target,
                     mime.as_bytes(),
@@ -525,10 +527,11 @@ impl Custodian {
                     text: std::str::from_utf8(notice).map_err(|_| outside())?.into(),
                     files: vec![],
                 };
-                self.platform_transfer(&post, destination, value).await?
+                self.platform_transfer(&post, destination, value, received)
+                    .await?
             }
             Request::Mail { from, to, mime } => {
-                self.platform_mail(plan, destination, value, from, to, mime)
+                self.platform_mail(plan, destination, value, received, from, to, mime)
                     .await?
             }
             Request::Mailbox { .. } | Request::Socket { .. } => {
@@ -550,11 +553,11 @@ impl Custodian {
                 let operation = async {
                     Ok::<_, Error>(match &plan.request {
                         Request::Mailbox { .. } => {
-                            self.platform_mailbox(plan, destination, value, session)
+                            self.platform_mailbox(plan, destination, value, session, received)
                                 .await?
                         }
                         _ => {
-                            self.platform_socket(plan, destination, value, session)
+                            self.platform_socket(plan, destination, value, received, session)
                                 .await?
                         }
                     })
@@ -610,7 +613,10 @@ impl Custodian {
             }
             #[cfg(not(feature = "adapter-platform-twilio"))]
             Request::VerifyTwilio { .. } => return Err(Outcome::CapabilityAbsent.into()),
-            _ => self.platform_transfer(plan, destination, value).await?,
+            _ => {
+                self.platform_transfer(plan, destination, value, received)
+                    .await?
+            }
         };
         // Match the SDK HTTP boundary's ambiguous statuses. Do not cache a transient
         // refusal as a completed use: a later journaled chat/notify attempt must reach the
@@ -620,9 +626,14 @@ impl Custodian {
         {
             return Err(Error::unknown("transient platform outcome"));
         }
-        // Scrub the raw response BEFORE its binary transport encoding (and again in usepath).
-        let (body, _) =
-            crate::scrub::Scrubber::new(value.expose()).scrub(&body, handle.to_string().as_bytes());
+        // Scrub the raw response before its binary transport encoding (and the projection again
+        // in usepath). Toward a Tier L release nothing is scrubbed: every reply was kept as it
+        // arrived, before the transient-status check above, for the release's check.
+        let body = received.scrub(
+            &crate::scrub::Scrubber::new(value.expose()),
+            &body,
+            handle.to_string().as_bytes(),
+        );
         bridge_platform::project(
             plan.request.operation(),
             &serde_json::json!({

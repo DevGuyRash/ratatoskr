@@ -22,6 +22,11 @@ use serde::{Deserialize, Serialize};
 /// Largest call frame either socket accepts (the value itself streams separately).
 pub const MAX_CALL_BYTES: usize = 1024 * 1024;
 
+/// Largest stdout and stderr of one confined tool run that its pass-through session collects,
+/// scrubs and returns (§7.11 advisory scrubbing). Scrubbed, it stays within twice this, so the
+/// run's reply fits one frame.
+pub const MAX_TOOL_OUTPUT: usize = 64 * 1024;
+
 /// The constant `sealed` output a use returns when its result is withheld (a twin-gated read
 /// whose primary and twin persistently disagree, §7.11 MRA-2). It carries nothing about the
 /// value.
@@ -138,6 +143,8 @@ pub enum IngestCall {
         confirmation: Signed<CeremonyConfirmation>,
         /// That device's key, from KT.
         device_key: VerifyingKey,
+        /// The controller grants the confirming device rendered with the activation.
+        grants: Vec<Signed<ControllerGrant>>,
     },
     /// Re-sign an activated import whose lineage differs from the proposed one.
     Finalize {
@@ -289,7 +296,8 @@ pub struct UseCall {
     pub facts: GateFacts,
     /// The document a crypto adapter operation consumes (bound by `content_sha256`).
     pub content: Option<serde_bytes::ByteBuf>,
-    /// The sequenced spend register's signed winner, on the second call of a sequenced use.
+    /// Always `None` for a use: a sequenced use's winner is the one this custodian proved by
+    /// replaying the creating space itself (`ReplayReserve`); any supplied winner is refused.
     pub register: Option<Signed<RegisterWin>>,
 }
 
@@ -301,7 +309,8 @@ pub struct UseAnswer {
     pub result: UseResult,
     /// The use-ledger record of this use or refusal.
     pub ledger: Option<Signed<UseLedgerEntry>>,
-    /// Reserve this slot in the space's spend register, then repeat the call with the winner.
+    /// The use waits for its spend-register winner: reserve (`PrepareReserve`, publish,
+    /// `ReplayReserve`), then repeat the call with the same passport.
     pub reserve: Option<ReserveRequest>,
 }
 
@@ -335,6 +344,41 @@ pub struct RelayCall {
     pub register: Option<Signed<RegisterWin>>,
 }
 
+/// A reveal (§7.11 `reveal`, §20.1): the creator's policy must permit it, and the recipient's
+/// separate device must have confirmed exactly this reveal to its ephemeral key. The custodian
+/// verifies that confirmation itself; the gate supplies the device key from KT and, for a
+/// `controller` reveal, the creator controller's grant with its evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealCall {
+    /// The secret.
+    pub handle: SecretHandleId,
+    /// Its `secret` message, held here for the reveal if it is not held already.
+    pub payload: SecretPayload,
+    /// The authenticated facts for holding it.
+    pub accept: AcceptFacts,
+    /// Whom it is revealed to.
+    pub recipient: PrincipalId,
+    /// The confirming device of that principal.
+    pub device: rtk_types::DeviceId,
+    /// The key that device generated for this reveal; the value is sealed to it.
+    pub reveal_key: X25519Public,
+    /// The current capability token for the policy, holder-bound to `holder`.
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+    /// The token holder key.
+    pub holder: [u8; 32],
+    /// The gate's facts. Their `grant` is unused here: a reveal carries `grants`.
+    pub facts: GateFacts,
+    /// The creator controller's reveal grants the confirming device rendered and signed over:
+    /// one statement, each signed by a distinct key of the current controller set, as many as
+    /// the set's use threshold needs (the gate counts them against the set; §12.9).
+    pub grants: Vec<GrantFacts>,
+    /// The confirming device's signed confirmation of the reveal digest.
+    pub confirmation: Signed<CeremonyConfirmation>,
+    /// That device's key, from KT.
+    pub device_key: VerifyingKey,
+}
+
 /// The child policy a relay asks for and its token, attenuated by the relayer's endpoint
 /// through rtk-policy. The custodian checks the child is the parent intersected with the
 /// narrowing; it never widens.
@@ -347,10 +391,90 @@ pub struct RelayNarrowing {
     pub token: Vec<u8>,
 }
 
+/// One sequenced position of the space for the private spend-register proof: its sequencing
+/// annotation, and the member message or broker notice it names. Debug shows presence only;
+/// dropping it clears a `state` message's opening.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReserveProofItem {
+    pub annotation: rtk_proto::SignedAnnotation,
+    pub body: ReserveProofBody,
+}
+/// A member message, with the exact padded plaintext opening of a `state` message, or a broker
+/// notice's canonical encoding.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReserveProofBody {
+    Message {
+        header: Box<rtk_proto::SignedHeader>,
+        opening: Option<serde_bytes::ByteBuf>,
+    },
+    Notice(serde_bytes::ByteBuf),
+}
+impl ReserveProofItem {
+    /// The borrowed form the spend-register verifier reads.
+    pub fn borrowed(&self) -> rtk_secrets::sealed_register::SealedRegisterItem<'_> {
+        use rtk_secrets::sealed_register::{SealedRegisterBody, SealedRegisterItem};
+        SealedRegisterItem {
+            annotation: &self.annotation,
+            body: match &self.body {
+                ReserveProofBody::Message { header, opening } => SealedRegisterBody::Message {
+                    header: header.as_ref(),
+                    opening: opening.as_ref().map(|bytes| bytes.as_slice()),
+                },
+                ReserveProofBody::Notice(encoded) => SealedRegisterBody::Notice(encoded),
+            },
+        }
+    }
+}
+impl std::fmt::Debug for ReserveProofItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("ReserveProofItem");
+        debug.field("seq", &self.annotation.statement.seq);
+        match &self.body {
+            ReserveProofBody::Message { opening, .. } => debug.field("opened", &opening.is_some()),
+            ReserveProofBody::Notice(_) => debug.field("notice", &true),
+        };
+        debug.finish_non_exhaustive()
+    }
+}
+impl Drop for ReserveProofItem {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let ReserveProofBody::Message {
+            opening: Some(bytes),
+            ..
+        } = &mut self.body
+        {
+            bytes.as_mut_slice().zeroize();
+        }
+    }
+}
+
+/// How far this custodian has verified the space, and the slot this passport's use won.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReserveProgress {
+    pub through: Seq,
+    pub winner: Option<rtk_secrets::budget::SpendStamp>,
+}
+
 /// Calls on the use socket (the gate only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// A sequenced use's checks without its use: every preceding check passes, then the passport
+    /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
+    /// existing attempt is already held here; the use itself rechecks all of it.
+    PreflightReserve(Box<UseCall>),
+    /// This custodian's private spend-register progress for an exact preflighted passport.
+    ReserveStatus { passport: Signed<UseRequest> },
+    /// Sign the reservation of the next slot for an exact preflighted passport; the endpoint
+    /// publishes it as an ordinary sealed `state` write (§6.13).
+    PrepareReserve { passport: Signed<UseRequest> },
+    /// Apply the next gap-free page of the space, with the opening of every `state` message.
+    ReplayReserve {
+        passport: Signed<UseRequest>,
+        terminal: Seq,
+        items: Vec<ReserveProofItem>,
+    },
     /// Principal-scoped current handle inventory.
     Inventory {
         principal: PrincipalId,
@@ -388,6 +512,8 @@ pub enum GateCall {
     RecordGrant(Box<UseCall>),
     /// `secret.relay`.
     Relay(Box<RelayCall>),
+    /// A ceremony-confirmed reveal to the confirming device's key.
+    Reveal(Box<RevealCall>),
     /// Revoke a secret: no further uses here.
     Revoke {
         /// The secret.
@@ -419,6 +545,10 @@ pub enum GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    /// Private spend-register progress, and this passport's won slot once proven.
+    ReserveProgress(ReserveProgress),
+    /// A reservation signed by this custodian, to publish in the creating space.
+    ReserveProposal(Signed<rtk_secrets::sealed_register::SpendProposal>),
     /// Current metadata only.
     Inventory(Vec<SecretHandle>),
     AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),
@@ -445,6 +575,13 @@ pub enum GateAnswer {
         /// Uses transferred.
         transferred: u64,
         /// The ledger record of the relay.
+        ledger: Signed<UseLedgerEntry>,
+    },
+    /// A revealed value sealed to the confirming device's key, and the ledger record of it.
+    Revealed {
+        /// The value, sealed to the reveal key; only the confirming device can open it.
+        envelope: rtk_proto::SecretEnvelope,
+        /// The use-ledger record of the reveal.
         ledger: Signed<UseLedgerEntry>,
     },
     /// What `rtk explain secret` shows.

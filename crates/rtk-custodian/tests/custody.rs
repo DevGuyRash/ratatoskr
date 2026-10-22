@@ -210,6 +210,7 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
             handle: policy.handle,
             confirmation: creator.confirm(&device, policy.handle, policy.generation, env.now()),
             device_key: device.verifying_key(),
+            grants: Vec::new(),
         },
     )
     .await
@@ -460,6 +461,7 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
             second.handle,
             &confirmation,
             &device.verifying_key(),
+            &[],
         )
         .await;
     assert_eq!(
@@ -497,11 +499,94 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
                 &creator.context(),
                 third.handle,
                 &forged,
-                &device.verifying_key()
+                &device.verifying_key(),
+                &[],
             )
             .await,
         IngestAnswer::Refused(Outcome::CeremonyRequired)
     );
+}
+
+/// §7.11 revoke: a secret revoked after its activation but before this custodian first held it
+/// is never accepted here, so the envelope its creator's endpoint still carries cannot become
+/// usable; a handle this custodian never created cannot be revoked here.
+#[tokio::test]
+async fn a_secret_revoked_before_it_is_held_is_never_accepted() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let now = env.now();
+    let policy = policy_for_token(&creator, key, now);
+    let payload = import_payload(&custodian, &creator, &policy, &bearer(), now).await;
+    custodian.revoke(policy.handle).await.unwrap();
+    assert_eq!(
+        custodian
+            .accept(payload, creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap_err()
+            .reason,
+        "expired, revoked or burned handle"
+    );
+    assert_eq!(
+        custodian
+            .revoke(rtk_types::SecretHandleId::from_bytes([7; 16]))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
+}
+
+/// §20.1 "what is shown is what is signed": a pass-through (MRA-4) use is granted at activation,
+/// so such a policy activates only with a confirmation over the whole policy and the controller
+/// grants, never with the bare activation digest, which covers neither destinations, uses nor
+/// lifetime.
+#[tokio::test]
+async fn a_pass_through_policy_activates_only_with_the_whole_policy_confirmed() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let now = env.now();
+    let mut policy = policy_for_token(&creator, key, now);
+    policy.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    policy.acknowledgments.reveal_equivalent = true;
+    let value = bearer();
+    let request = creator.request(&policy, IngestOrigin::Import, key, value.len(), now);
+    assert!(matches!(
+        custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let device = device_key();
+    let bare = creator.confirm(&device, policy.handle, policy.generation, now);
+    assert_eq!(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &bare,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    );
+    let whole = creator.confirm_with_grants(&device, &policy, &[], now);
+    assert!(matches!(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &whole,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+        IngestAnswer::Sealed { .. }
+    ));
 }
 
 /// SEC-7.11-S1-CARRY: an S1 envelope sealed to the final custodian is forwarded unchanged; the
@@ -537,6 +622,7 @@ async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact
                 policy.handle,
                 &confirmation,
                 &device.verifying_key(),
+                &[],
             )
             .await,
     );
@@ -966,6 +1052,7 @@ async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
                 p.handle,
                 &confirmation,
                 &device.verifying_key(),
+                &[],
             )
             .await,
     );
@@ -1059,4 +1146,152 @@ async fn dotted_bearers_estimate_only_the_secret_part() {
             expected_cap
         );
     }
+}
+
+/// §7.11 `reveal`, §12.9, §20.1, §17.5: the custodian lets a value out only for a reveal the
+/// creator's policy permits, confirmed by the recipient's separate device over exactly this
+/// reveal, and only sealed to the key that device generated. `reveal: controller` also needs the
+/// creator controller's reveal grant. The reveal makes the secret S3 and is in the use ledger.
+#[tokio::test]
+async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
+    use rtk_custodian::protocol::{GrantFacts, RevealCall};
+    use rtk_proto::{CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision};
+    use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let now = env.now();
+    let mut policy = policy_for_token(&creator, key, now);
+    policy.reveal = Reveal::Controller;
+    let value = bearer();
+    let payload = import_payload(&custodian, &creator, &policy, &value, now).await;
+    let recipient = principal(AGENT);
+    let device = device_key();
+    let device_id = rtk_types::DeviceId::from_bytes([3; 16]);
+    let reveal_key = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let controller = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Controller);
+    let grant = rtk_proto::Signed::sign(
+        ControllerGrant {
+            kind: ControllerGrantKind::Reveal,
+            creator: creator.principal,
+            handle: policy.handle,
+            generation: policy.generation,
+            recipient,
+            destination: Destination::Executable {
+                digest: [0; 32],
+                arguments: Vec::new(),
+            },
+            use_name: "reveal".into(),
+            expires: policy.expires,
+            acknowledgment: "reveal".into(),
+        },
+        &controller,
+    )
+    .unwrap();
+    let facts = GrantFacts {
+        grant: grant.clone(),
+        key: controller.verifying_key(),
+        human: true,
+        separation: rtk_types::ControllerSeparation::Cc1,
+        user_verified: true,
+        ceremony_completed: true,
+    };
+    let holder = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
+    let call = |grant: Option<GrantFacts>, rendered: rtk_proto::RenderedDigest| RevealCall {
+        handle: policy.handle,
+        payload: payload.clone(),
+        accept: creator.facts(IngestOrigin::Import),
+        recipient,
+        device: device_id,
+        reveal_key: reveal_key.public_key(),
+        token: creator.token(&policy, &holder.verifying_key(), now),
+        holder: holder.verifying_key().to_bytes(),
+        facts: gate_facts(now),
+        grants: grant.into_iter().collect(),
+        confirmation: rtk_proto::Signed::sign(
+            CeremonyConfirmation {
+                proposal: rtk_types::ProposalId::from_bytes(random16()),
+                class: CeremonyClass::SecretReveal,
+                decision: CeremonyDecision::Confirm,
+                rendered,
+                channel: CeremonyChannel::SeparateDevice,
+                device: device_id,
+                confirmed_at: now,
+            },
+            &device,
+        )
+        .unwrap(),
+        device_key: device.verifying_key(),
+    };
+    let digest = |grants: &[_]| {
+        rtk_custodian::reveal::reveal_digest(
+            &policy,
+            recipient,
+            device_id,
+            &reveal_key.public_key(),
+            grants,
+        )
+    };
+    // A confirmation of a reveal to another key, or without the controller's grant, opens
+    // nothing.
+    let other = rtk_crypto::X25519Secret::generate(&mut OsRng).public_key();
+    let elsewhere = rtk_custodian::reveal::reveal_digest(
+        &policy,
+        recipient,
+        device_id,
+        &other,
+        std::slice::from_ref(&grant),
+    );
+    assert_eq!(
+        custodian
+            .reveal(call(Some(facts.clone()), elsewhere))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CeremonyRequired
+    );
+    assert_eq!(
+        custodian
+            .reveal(call(None, digest(&[])))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CeremonyRequired
+    );
+    // An andon in force (or a missing right or approval) as the gate found it stops a reveal.
+    let mut paused = call(Some(facts.clone()), digest(std::slice::from_ref(&grant)));
+    paused.facts.andon_clear = false;
+    assert_eq!(
+        custodian.reveal(paused).await.unwrap_err().outcome,
+        Outcome::PolicyDenied
+    );
+    let (sealed, ledger) = custodian
+        .reveal(call(Some(facts), digest(std::slice::from_ref(&grant))))
+        .await
+        .unwrap();
+    assert_eq!(
+        (sealed.device, sealed.custodian_key),
+        (device_id, reveal_key.public_key())
+    );
+    let shown = rtk_crypto::hpke_open(
+        &reveal_key,
+        rtk_custodian::reveal::REVEAL_INFO,
+        &rtk_custodian::reveal::reveal_aad(&policy, recipient, device_id),
+        &sealed.envelope,
+    )
+    .unwrap();
+    assert_eq!(shown.as_slice(), value.as_slice());
+    assert!(matches!(
+        ledger.statement.event,
+        rtk_custodian::LedgerEvent::Reveal { device, .. } if device == device_id
+    ));
+    let explained = custodian.explain(policy.handle).await.unwrap();
+    assert!(
+        explained
+            .advice
+            .iter()
+            .any(|advice| advice.starts_with(rtk_custodian::lifecycle::ROTATE_AT_SOURCE)),
+        "a revealed secret is S3: rotate it at its source"
+    );
 }

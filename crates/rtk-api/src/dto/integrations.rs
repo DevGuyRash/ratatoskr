@@ -176,7 +176,9 @@ pub struct SecretPolicyRequest {
     pub statement: Rce<rtk_proto::SignedControllerStatement>,
 }
 
-/// Propose a separated reveal; the result is a ceremony proposal, never JSON secret material.
+/// Propose a separated reveal to the confirming device's ephemeral key. The result is a ceremony
+/// proposal and, once that device confirmed it, the value sealed to that key: never JSON secret
+/// material, and nothing the caller can open.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretRevealRequest {
@@ -184,6 +186,24 @@ pub struct SecretRevealRequest {
     pub handle: SecretHandleId,
     #[schemars(with = "Via<PrincipalId>")]
     pub recipient: PrincipalId,
+    /// The X25519 public key the confirming device generated for this reveal, as lowercase hex.
+    #[serde(with = "hex32")]
+    #[schemars(schema_with = "hex32::schema")]
+    pub reveal_key: [u8; 32],
+}
+
+/// The reveal proposal and, after its ceremony, the value sealed to the confirming device's
+/// reveal key: an envelope only that device can open.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretRevealView {
+    #[schemars(
+        description = "Canonical RCE artifact: Proposal. Signatures and authority are verified by the executor."
+    )]
+    pub proposal: Rce<rtk_proto::Proposal>,
+    #[schemars(
+        description = "Canonical RCE artifact: SecretEnvelope sealed to reveal_key for the confirming device; absent until that device confirmed the reveal."
+    )]
+    pub sealed: Option<Rce<rtk_proto::SecretEnvelope>>,
 }
 
 /// Register a specific webhook kind with its declared policy and effect scope.

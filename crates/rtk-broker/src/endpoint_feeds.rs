@@ -1,18 +1,42 @@
-//! Native endpoint authority freshness (§4.6, §7.11). A signed response binds the caller,
-//! fresh challenge and exact space set to durable authority heads observed by this broker.
+//! Native endpoint authority freshness (§4.6, §7.11, §8.5). A signed response binds the caller,
+//! fresh challenge, exact space set and the endpoint's durable per-scope cursors to the durable
+//! authority heads observed by this broker. Only the entries after each cursor are read, so a
+//! refresh costs what was journaled since the last one. Burns are carried as their burn-feed
+//! notices; secret revocations as their handles.
 use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{AuthorityEvent, FeedHead, Frame, KtTreeHead, Scope, Signed, Statement};
+use rtk_proto::{
+    AuthorityEvent, BurnNotice, EntryHash, FeedHead, Frame, KtTreeHead, Scope, Signed, Statement,
+};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
 use rtk_types::{DeviceId, Outcome, SecretHandleId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+/// Journal entries one refresh reads before it answers with a partial snapshot. The endpoint
+/// persists the partial cursors and asks again; only a complete snapshot claims fresh heads.
+pub const MAX_FEED_ENTRIES: usize = 4096;
+const PAGE: usize = 128;
+
+/// One authority-journal scope that an endpoint has applied through `position`, whose entry
+/// hash is `hash`. A scope without a cursor is read from its first entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedCursor {
+    pub scope: Scope,
+    pub position: u64,
+    pub hash: EntryHash,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FeedQuery {
     pub nonce: [u8; 32],
     pub device: DeviceId,
     pub spaces: Vec<SpaceId>,
+    /// The endpoint's durable cursors, one per scope at most, positions above zero.
+    pub cursors: Vec<FeedCursor>,
 }
 impl Statement for FeedQuery {
     fn statement_class(&self) -> StatementClass {
@@ -40,8 +64,17 @@ pub struct FeedSnapshot {
     pub nonce: [u8; 32],
     pub device: DeviceId,
     pub spaces: Vec<SpaceId>,
-    pub feeds: Signed<AuthorityFeeds>,
+    /// The query's cursors this snapshot continues from.
+    pub after: Vec<FeedCursor>,
+    /// Where each scope was read through; the endpoint persists them as its next cursors.
+    pub cursors: Vec<FeedCursor>,
+    /// Signed heads, present only when every scope was read through its head. A partial
+    /// snapshot claims no freshness: the endpoint persists its cursors and asks again.
+    pub feeds: Option<Signed<AuthorityFeeds>>,
+    /// Secret revocations journaled after the cursors.
     pub revoked_secrets: Vec<SecretHandleId>,
+    /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
+    pub burns: Vec<BurnNotice>,
 }
 impl Statement for FeedSnapshot {
     fn statement_class(&self) -> StatementClass {
@@ -95,77 +128,140 @@ where
         }
         scopes.insert(Scope::Space(*space));
     }
+    let mut after = BTreeMap::new();
+    for cursor in &query.cursors {
+        if cursor.position == 0
+            || !scopes.contains(&cursor.scope)
+            || after.insert(cursor.scope, *cursor).is_some()
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+    }
+    let mut budget = MAX_FEED_ENTRIES;
+    let mut complete = true;
     let mut position = 0u64;
     let mut heads = Vec::new();
+    let mut cursors = Vec::new();
     let mut revoked_secrets = BTreeSet::new();
+    let mut burns = Vec::new();
     for scope in scopes {
         let head = shared.journals.authority.head(scope).await?;
         position = position
             .checked_add(head.position)
             .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
         heads.push((scope, head.position, head.hash));
-        let mut from = 1;
-        while from <= head.position {
+        let mut through = match after.get(&scope) {
+            Some(cursor) => {
+                // The endpoint applied entries this journal no longer has: the authority
+                // journal is incomplete here, which fails closed (§19).
+                if cursor.position > head.position {
+                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
+                }
+                let hash = if cursor.position == head.position {
+                    head.hash
+                } else {
+                    shared
+                        .journals
+                        .authority
+                        .read_from(scope, cursor.position, 1)
+                        .await?
+                        .first()
+                        .filter(|entry| entry.position() == cursor.position)
+                        .map(rtk_proto::JournalEntry::hash)
+                        .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?
+                };
+                // A different entry at an applied position is a forked authority history.
+                if hash != cursor.hash {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                *cursor
+            }
+            None => FeedCursor {
+                scope,
+                position: 0,
+                hash: EntryHash::GENESIS,
+            },
+        };
+        while through.position < head.position && budget > 0 {
+            let from = through
+                .position
+                .checked_add(1)
+                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
             let entries = shared
                 .journals
                 .authority
-                .read_from(scope, from, 128)
+                .read_from(scope, from, PAGE.min(budget))
                 .await?;
             if entries.is_empty() {
                 return Err(BrokerError::refused(Outcome::JournalUnavailable));
             }
             for entry in entries {
-                if entry.position() > head.position {
+                if entry.position() > head.position || budget == 0 {
                     break;
                 }
-                from = entry
-                    .position()
-                    .checked_add(1)
-                    .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-                let (event, _) = crate::journal::authority_record(entry.body())?;
-                match event {
+                // The hash chain continues from the cursor; a gap is a journal failure.
+                if entry.position() != through.position + 1 || entry.prev_hash() != through.hash {
+                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
+                }
+                budget -= 1;
+                through = FeedCursor {
+                    scope,
+                    position: entry.position(),
+                    hash: entry.hash(),
+                };
+                match crate::journal::authority_record(entry.body())?.0 {
                     AuthorityEvent::Revocation {
                         target: rtk_proto::RevocationTarget::Secret { handle, .. },
                         ..
                     } => {
                         revoked_secrets.insert(handle);
                     }
-                    // Native legacy burns retain only a notice, not the full authenticated
-                    // tombstone. Such a feed cannot truthfully claim complete burn freshness.
-                    AuthorityEvent::Burn(_) => {
-                        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+                    AuthorityEvent::Burn(notice) if scope == Scope::Space(notice.space) => {
+                        burns.push(notice);
                     }
                     _ => {}
                 }
             }
         }
+        complete &= through.position == head.position;
+        if through.position > 0 {
+            cursors.push(through);
+        }
     }
-    let head = FeedHead {
-        position,
-        hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set", &heads)?,
+    let feeds = if complete {
+        let head = FeedHead {
+            position,
+            hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set", &heads)?,
+        };
+        let kt = shared.kt.head();
+        Some(Signed::sign(
+            AuthorityFeeds {
+                revocation_head: Some((head, at)),
+                revoked_tokens: Vec::new(),
+                // Every burn journaled through this head is in `burns`, so the head is complete.
+                burn_head: Some((head, at)),
+                tombstones: Vec::new(),
+                kt_head: Some(KtTreeHead {
+                    tree_size: kt.size,
+                    root_hash: kt.root,
+                }),
+                kt_at: Some(at),
+            },
+            shared.keys.signing(),
+        )?)
+    } else {
+        None
     };
-    let kt = shared.kt.head();
-    let feeds = Signed::sign(
-        AuthorityFeeds {
-            revocation_head: Some((head, at)),
-            revoked_tokens: Vec::new(),
-            burn_head: Some((head, at)),
-            tombstones: Vec::new(),
-            kt_head: Some(KtTreeHead {
-                tree_size: kt.size,
-                root_hash: kt.root,
-            }),
-            kt_at: Some(at),
-        },
-        shared.keys.signing(),
-    )?;
     let snapshot = Signed::sign(
         FeedSnapshot {
             nonce: query.nonce,
             device: query.device,
             spaces: query.spaces.clone(),
+            after: query.cursors.clone(),
+            cursors,
             feeds,
             revoked_secrets: revoked_secrets.into_iter().collect(),
+            burns,
         },
         shared.keys.signing(),
     )?;

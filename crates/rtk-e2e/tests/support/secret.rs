@@ -20,15 +20,45 @@ pub struct Fixture {
     pub other: CredentialApi,
     pub up: UpResult,
     pub binary: std::path::PathBuf,
+    pub keys: devices::Keys,
+    /// The importing (daemon) device and the separately enrolled confirming device.
+    pub importing: DeviceId,
+    pub confirming: DeviceId,
+    /// The remote broker the daemon connects to with `up`.
+    pub remote: String,
 }
 impl Fixture {
     pub async fn new(backend: Backend, canary: &Canary) -> Self {
+        Self::with_failpoints(backend, canary, None).await
+    }
+    /// A fixture whose daemon runs with failpoints until its first restart.
+    pub async fn with_failpoints(
+        backend: Backend,
+        canary: &Canary,
+        failpoints: Option<&str>,
+    ) -> Self {
+        Self::launch(backend, canary, failpoints, &[]).await
+    }
+    /// A fixture whose daemon is built with these additional features, such as an adapter.
+    pub async fn with_features(
+        backend: Backend,
+        canary: &Canary,
+        features: &[&'static str],
+    ) -> Self {
+        Self::launch(backend, canary, None, features).await
+    }
+    async fn launch(
+        backend: Backend,
+        canary: &Canary,
+        failpoints: Option<&str>,
+        features: &[&'static str],
+    ) -> Self {
         let env = Env::new(backend).await.expect("PostgreSQL is required");
         let api = CredentialApi::start(&env.ca, canary.value()).await;
         let other = CredentialApi::start(&env.ca, canary.value()).await;
         let state = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        let bootstrap = devices::enroll(state.path(), second.path()).await;
+        let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
         let broker_state = env.path("secret-broker");
         std::fs::create_dir_all(&broker_state).unwrap();
         let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
@@ -38,6 +68,8 @@ impl Fixture {
         .identity
         .certificate
         .statement;
+        let importing = bootstrap.identity.certificate.statement.device;
+        let confirming = cert.device;
         let entry = rtk_kt::KtEntry {
             principal: bootstrap.identity.credential.statement.principal_id,
             devices: vec![bootstrap.identity.certificate.statement.clone(), cert],
@@ -103,16 +135,18 @@ impl Fixture {
             rtk_codec::to_vec(&network).unwrap(),
         )
         .unwrap();
-        let binary = tokio::task::spawn_blocking(|| {
-            rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["postgres"])
+        let mut features = features.to_vec();
+        features.push("postgres");
+        let binary = tokio::task::spawn_blocking(move || {
+            rtk_testkit::bin_path_with_features("rtkd", "rtkd", &features)
         })
         .await
         .unwrap();
-        let daemon = Daemon::resume_binary(state, binary.clone()).await;
+        let daemon = Daemon::resume_binary_with_failpoints(state, binary.clone(), failpoints).await;
         let up = completed(
             daemon
                 .call::<ops::Up>(&UpRequest {
-                    broker: Some(remote.endpoint),
+                    broker: Some(remote.endpoint.clone()),
                     display_name: None,
                 })
                 .await,
@@ -126,9 +160,285 @@ impl Fixture {
             other,
             up,
             binary,
+            keys,
+            importing,
+            confirming,
+            remote: remote.endpoint,
         }
     }
+    /// Raise the controller set's use threshold to two keys (§12.9): a `controller:change`
+    /// signed by both keys of the set, which meets its change threshold.
+    pub async fn require_two_controllers(&self) {
+        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal: self.up.principal,
+                body: rtk_proto::ControllerStatementBody::ControllerChange {
+                    base_version: 1,
+                    change: rtk_proto::ControllerSetChange::SetThresholds {
+                        use_threshold: 2,
+                        change_threshold: 2,
+                    },
+                    proposed_at: now,
+                },
+                signed_at: now,
+            },
+            &[&self.keys.controller, &self.keys.recovery_controller],
+        )
+        .unwrap();
+        let reply = self
+            .daemon
+            .call::<ops::ControllerChange>(&ControllerStatementRequest {
+                statement: Rce::new(&signed).unwrap(),
+            })
+            .await
+            .reply;
+        assert!(
+            matches!(
+                reply,
+                Reply::Completed { .. }
+                    | Reply::Reported {
+                        outcome: Outcome::DurablyQueued,
+                        ..
+                    }
+            ),
+            "controller change: {reply:?}"
+        );
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let view = completed(
+                    self.daemon
+                        .call::<ops::ControllerGet>(&PrincipalRequest {
+                            principal: self.up.principal,
+                        })
+                        .await,
+                );
+                if view.controller_set.decode().unwrap().use_threshold() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the two-key use threshold is in force");
+    }
+    /// Restart the daemon, with failpoints until its next restart, and reconnect it.
+    pub async fn restart(&mut self, failpoints: Option<&str>) {
+        match failpoints {
+            Some(spec) => self.daemon.restart_with_failpoints(spec).await,
+            None => self.daemon.restart().await,
+        }
+        let response = self
+            .daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: Some(self.remote.clone()),
+                display_name: None,
+            })
+            .await;
+        if !matches!(response.reply, Reply::Completed { .. }) {
+            panic!(
+                "restart Up: {:?}; daemon diagnostics: {}",
+                response.reply,
+                String::from_utf8_lossy(&self.daemon.process.as_ref().unwrap().stderr())
+            );
+        }
+        let up = completed(response);
+        assert_eq!(up.principal, self.up.principal);
+    }
+    /// Stop the daemon and open its endpoint in this process, attached to the broker as the
+    /// daemon would be, for a change the local API does not offer.
+    async fn offline(
+        &mut self,
+    ) -> (
+        rtkd_core::endpoint::EndpointRuntime,
+        std::sync::Arc<rtk_sdk::BrokerClient>,
+    ) {
+        drop(self.daemon.process.take());
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(self.daemon.state.path())
+            .await
+            .unwrap();
+        runtime.start_remote_broker(&self.remote).await.unwrap();
+        let client = runtime.sequencer().await.unwrap();
+        (runtime, client)
+    }
+    /// Register the endpoint's state with the broker after an offline change, as the daemon
+    /// does after each attachment, so the restarted daemon resumes without a safe rejoin; then
+    /// start the daemon again.
+    async fn online(
+        &mut self,
+        runtime: rtkd_core::endpoint::EndpointRuntime,
+        client: std::sync::Arc<rtk_sdk::BrokerClient>,
+    ) {
+        client.register_endpoint_state().await.unwrap();
+        client.stop().await.unwrap();
+        drop(client);
+        drop(runtime);
+        self.restart(None).await;
+    }
+    /// F1 (§12.9): the org's signed posture for each of the principal's devices, its controllers
+    /// at CC-1 and off the agent host, as the deployment authority would record it; a team
+    /// template's floor rights need it.
+    pub async fn record_postures(&mut self) {
+        // The org root is read while neither the daemon nor this process holds the key store.
+        drop(self.daemon.process.take());
+        let root = devices::org_root(self.daemon.state.path());
+        let (runtime, client) = self.offline().await;
+        let identity = runtime.endpoint().identity().await.unwrap();
+        let set = identity.credential.statement.controller_set.unwrap();
+        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        for device in [self.importing, self.confirming] {
+            let posture = rtk_proto::Signed::sign(
+                rtk_sdk::MemberPosture {
+                    principal: self.up.principal,
+                    device,
+                    generation: Generation(1),
+                    at: now,
+                    expires: now.saturating_add(DurationMs::from_days(1)),
+                    declaration: rtk_policy::MemberDeclaration {
+                        controller_separation: ControllerSeparation::Cc1,
+                        ..Default::default()
+                    },
+                    controllers: set
+                        .keys()
+                        .iter()
+                        .cloned()
+                        .map(|key| rtk_sdk::ControllerLocation {
+                            key,
+                            separation: ControllerSeparation::Cc1,
+                            on_agent_host: false,
+                        })
+                        .collect(),
+                },
+                &root,
+            )
+            .unwrap();
+            runtime.endpoint().record_posture(posture).await.unwrap();
+        }
+        self.online(runtime, client).await;
+    }
+    /// As `space`'s creator, publish and sequence an authority revision for itself that adds
+    /// `rights`.
+    pub async fn grant_own_rights(&mut self, space: SpaceId, rights: &[&str]) {
+        let (runtime, client) = self.offline().await;
+        // Publishing authority needs fresh revocation, burn and KT marks, as the daemon's
+        // effect-starting operations do.
+        client.refresh_authority().await.unwrap();
+        let principal = self.up.principal;
+        let generation = runtime
+            .endpoint()
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation;
+        let mut granted = runtime
+            .endpoint()
+            .authority_view(space, principal)
+            .await
+            .unwrap()
+            .rights;
+        granted.extend(
+            rights
+                .iter()
+                .map(|right| rtk_policy::Right::new(*right).unwrap()),
+        );
+        let published = runtime
+            .endpoint()
+            .publish_authority(
+                space,
+                principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(granted),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        client.flush();
+        client.wait_accepted(published, WAIT).await.unwrap();
+        self.online(runtime, client).await;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let view = completed(
+                    self.daemon
+                        .call::<ops::SpaceGet>(&SpaceRequest { space })
+                        .await,
+                );
+                if view.policy_generation > generation {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the authority revision is applied");
+    }
+    /// The confirming device also holds the recovery controller, so it signs with both keys.
+    pub fn confirming_device_holds_both_controllers(&self) {
+        devices::hold_controller(
+            self.second.path(),
+            "daemon-recovery-controller",
+            &self.keys.recovery_controller,
+        );
+    }
     pub async fn import(&self, canary: &Canary) -> (SecretHandleId, rtk_proto::Proposal) {
+        self.import_with(canary, |_| {}).await
+    }
+    /// Import with the fixture's policy, adjusted by `adjust` before submission.
+    pub async fn import_with(
+        &self,
+        canary: &Canary,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
+        self.import_value(canary.value(), adjust).await
+    }
+    /// Import `value` with the fixture's policy, adjusted by `adjust` before submission.
+    pub async fn import_value(
+        &self,
+        value: &[u8],
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
+        let (status, response) = self.submit(value, adjust).await;
+        self.pending(status, response).await
+    }
+    /// Import the canary under a policy that expires `margin` after the import starts. An
+    /// import that outlasts its own expiry is refused `policy-denied`, and that is all a slow
+    /// host changes: the margin then grows to twice the time that import took, until an import
+    /// beats it. The proposal that comes back is always a live one, whatever the host's speed,
+    /// and the caller waits on its expiry instead of racing it.
+    pub async fn import_expiring(
+        &self,
+        canary: &Canary,
+        margin: DurationMs,
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
+        let clock = &rtk_env::SystemClock;
+        // Building the CLI is not the import, and must not count against its expiry.
+        crate::support::binary("rtk-cli", "rtk").await;
+        let mut margin = margin;
+        loop {
+            let started = std::time::Instant::now();
+            let expiry = rtk_env::Clock::now(clock).saturating_add(margin);
+            let (status, response) = self
+                .submit(canary.value(), |metadata| {
+                    metadata["policy"]["expiry"] = serde_json::json!(expiry);
+                })
+                .await;
+            if response["reply"]["outcome"] != "policy-denied" {
+                return self.pending(status, response).await;
+            }
+            assert!(
+                rtk_env::Clock::now(clock) >= expiry,
+                "the import was refused before its expiry passed: {response}"
+            );
+            margin = DurationMs::from_millis(2 * started.elapsed().as_millis() as u64);
+        }
+    }
+    /// What `rtk secret put` answers for `value` under the fixture's policy, adjusted by
+    /// `adjust` before submission.
+    async fn submit(
+        &self,
+        value: &[u8],
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (std::process::ExitStatus, serde_json::Value) {
         let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rtk-api/tests/golden/requests.json"
         ))
@@ -138,7 +448,7 @@ impl Fixture {
         metadata["recipients"] = serde_json::json!([self.up.principal]);
         metadata["display_name"] = "pinned e2e credential".into();
         metadata["origin"] = "import".into();
-        metadata["value_len"] = canary.value().len().into();
+        metadata["value_len"] = value.len().into();
         metadata["declared_entropy_bits"] = 256.into();
         metadata["policy"]["budget"] = serde_json::json!({"mode":"partitioned","uses":2,"slices":[{"recipient":self.up.principal,"size":2}]});
         metadata["policy"]["expiry"] = serde_json::json!(
@@ -148,16 +458,23 @@ impl Fixture {
         metadata["policy"]["require_charged"] = false.into();
         metadata["policy"]["acknowledgments"] =
             serde_json::json!(["acknowledged: reveal-equivalent"]);
-        metadata["policy"]["contained_uses"] = serde_json::json!([{"form":{"kind":"http-header","name":"authorization"},"destination":{"kind":"origin","origin":self.api.origin(),"method":"GET","path_prefix":"/resource"},"rate":{"uses":2,"per":60_000}}]);
+        metadata["policy"]["contained_uses"] = serde_json::json!([{"form":{"kind":"http-header","name":"authorization"},"destination":{"kind":"origin","origin":self.api.origin(),"method":"GET","path_prefix":"/resource"},"rate":{"uses":10,"per":60_000}}]);
+        adjust(&mut metadata);
         let _: SecretMetadataInput = serde_json::from_value(metadata.clone())
             .expect("fixture uses the public secret metadata contract");
-        let (status, response) = self
-            .daemon
+        self.daemon
             .cli(
                 &["secret", "put", "--metadata", &metadata.to_string()],
-                Some(canary.value()),
+                Some(value),
             )
-            .await;
+            .await
+    }
+    /// The proposal an import left pending activation.
+    async fn pending(
+        &self,
+        status: std::process::ExitStatus,
+        response: serde_json::Value,
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
         assert!(!status.success(), "an upload is still pending activation");
         assert_eq!(
             response["reply"]["outcome"],
@@ -216,16 +533,8 @@ impl Fixture {
                     .unwrap()
                     .contains("reveal-equivalent")
             );
-            assert_eq!(
-                rendered["digest"],
-                data_encoding::HEXLOWER.encode(
-                    &rtkd_core::ops::secret::render_activation(&proposal)
-                        .unwrap()
-                        .1
-                        .0
-                )
-            );
-            // The independent fixture's human acts only after seeing this device's rendering.
+            // The test plays the human: it types back the code this device printed. A real
+            // human compares the code shown on both sides (§20.1); the digest is checked below.
             stdin
                 .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
                 .unwrap();
@@ -235,10 +544,153 @@ impl Fixture {
                 "confirming device exited successfully"
             );
             let response = process.stdout();
-            serde_json::from_slice(response.split(|byte| *byte == b'\n').nth(1).unwrap()).unwrap()
+            let request: ConfirmRequest =
+                serde_json::from_slice(response.split(|byte| *byte == b'\n').nth(1).unwrap())
+                    .unwrap();
+            let grants: Vec<_> = request
+                .secret_grants
+                .iter()
+                .map(|grant| grant.decode().unwrap())
+                .collect();
+            // What the device showed, and the human confirmed, covers the activation and these
+            // exact controller grants.
+            assert_eq!(
+                rendered["digest"],
+                data_encoding::HEXLOWER.encode(
+                    &rtkd_core::ops::secret::render_activation(&proposal, &grants)
+                        .unwrap()
+                        .1
+                        .0
+                )
+            );
+            request
         })
         .await
         .unwrap()
+    }
+    /// The pass-through grants the confirming device's controller signs for `proposal`.
+    pub fn grants(
+        &self,
+        proposal: &rtk_proto::Proposal,
+    ) -> Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>> {
+        let policy: rtk_secrets::policy::UsePolicy =
+            rtk_codec::from_slice(&proposal.decision).unwrap();
+        policy
+            .uses
+            .iter()
+            .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+            .map(|clause| {
+                rtk_proto::Signed::sign(
+                    rtk_secrets::policy::ControllerGrant {
+                        kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                        creator: policy.creator,
+                        handle: policy.handle,
+                        generation: policy.generation,
+                        recipient: policy.creator,
+                        destination: clause.destination.clone(),
+                        use_name: clause.name.clone(),
+                        expires: policy.expires,
+                        acknowledgment: "acknowledged: reveal-equivalent".into(),
+                    },
+                    &self.keys.controller,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+    /// A confirmation request for `proposal` with explicit ceremony inputs, for the guards that
+    /// must refuse it. `rendered` is what the signing device claims it showed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crafted(
+        proposal: &rtk_proto::Proposal,
+        key: &rtk_crypto::SigningKey,
+        device: DeviceId,
+        rendered: rtk_proto::RenderedDigest,
+        channel: rtk_proto::CeremonyChannel,
+        decision: rtk_proto::CeremonyDecision,
+        confirmed_at: Timestamp,
+        grants: &[rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>],
+    ) -> ConfirmRequest {
+        let confirmation = rtk_proto::Signed::sign(
+            rtk_proto::CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision,
+                rendered,
+                channel,
+                device,
+                confirmed_at,
+            },
+            key,
+        )
+        .unwrap();
+        ConfirmRequest {
+            proposal: proposal.id,
+            confirmation: Some(Rce::new(&confirmation).unwrap()),
+            secret_grants: grants
+                .iter()
+                .map(|grant| Rce::new(grant).unwrap())
+                .collect(),
+        }
+    }
+    /// Send a message to the solo space and burn it through the public API.
+    pub async fn send_and_burn(&self, text: &str) {
+        let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../rtk-api/tests/golden/requests.json"
+        ))
+        .unwrap();
+        let mut send = golden["message.send"].clone();
+        send["space"] = serde_json::json!(self.up.solo.space);
+        send["text"] = text.into();
+        let mut key = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+        send["idempotency_key"] = serde_json::json!(RequestId::from_bytes(key));
+        let queued = self
+            .daemon
+            .call::<ops::MessageSend>(&serde_json::from_value(send).unwrap())
+            .await;
+        assert!(matches!(
+            queued.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ));
+        let sent = tokio::time::timeout(WAIT, async {
+            loop {
+                let page = completed(
+                    self.daemon
+                        .call::<ops::MessageSearch>(&SearchRequest {
+                            space: Some(self.up.solo.space),
+                            query: text.into(),
+                            page: PageRequest {
+                                space: Some(self.up.solo.space),
+                                cursor: None,
+                                limit: 32,
+                            },
+                        })
+                        .await,
+                );
+                if let Some(message) = page
+                    .items
+                    .into_iter()
+                    .find(|item| item.text.as_deref() == Some(text))
+                {
+                    return message;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the sent message is sequenced");
+        let burned = completed(
+            self.daemon
+                .call::<ops::Burn>(&BurnRequest {
+                    message: sent.message,
+                })
+                .await,
+        );
+        assert!(burned.seq.0 > 0, "the burn is sequenced");
     }
     pub async fn stop(&mut self) {
         drop(self.daemon.process.take());
@@ -356,4 +808,112 @@ pub fn scan_endpoint(scanner: &CanaryScanner, pid: u32) {
     }
     assert!(scanned_pages > 100, "scan covers actual application memory");
     assert!(mappings > 10, "scan covers heap, stacks and image mappings");
+}
+
+/// The confirming device's reveal session (`rtkd secret-confirm --reveal`): it hands out the
+/// key it generated, confirms the reveal proposal made for that key, and finally shows the value
+/// sealed to it. Its captures live in the confirming device's own directory, apart from the
+/// importing daemon's.
+pub struct RevealDevice {
+    process: Process,
+    stdin: std::process::ChildStdin,
+    lines: usize,
+}
+impl RevealDevice {
+    pub fn start(fixture: &Fixture) -> Self {
+        let mut command = Command::new(&fixture.binary);
+        command
+            .args(["secret-confirm", "--reveal", "--state-dir"])
+            .arg(fixture.second.path())
+            .env_clear();
+        let mut process = Process::spawn(
+            command,
+            &fixture.second.path().join("captures"),
+            "reveal-device",
+        );
+        let stdin = process.child.stdin.take().unwrap();
+        Self {
+            process,
+            stdin,
+            lines: 0,
+        }
+    }
+    /// The next JSON line the device printed.
+    pub fn line(&mut self) -> serde_json::Value {
+        let until = std::time::Instant::now() + WAIT;
+        loop {
+            let bytes = self.process.stdout();
+            let complete: Vec<_> = bytes.split(|byte| *byte == b'\n').collect();
+            if complete.len() > self.lines + 1 {
+                self.lines += 1;
+                return serde_json::from_slice(complete[self.lines - 1]).unwrap();
+            }
+            assert!(
+                self.process.child.try_wait().unwrap().is_none(),
+                "reveal device ended: {}",
+                String::from_utf8_lossy(&self.process.stderr())
+            );
+            assert!(std::time::Instant::now() < until, "reveal device deadline");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    pub fn reveal_key(&mut self) -> [u8; 32] {
+        let line = self.line();
+        data_encoding::HEXLOWER
+            .decode(line["reveal_key"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+    fn send<T: serde::Serialize>(&mut self, value: &T) {
+        let bytes = rtk_codec::to_vec(value).unwrap();
+        self.stdin
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        self.stdin.write_all(&bytes).unwrap();
+        self.stdin.flush().unwrap();
+    }
+    /// Show the device the proposal, play the human typing back the rendered code, and return
+    /// the confirmation request it produced with the rendering.
+    pub fn confirm(
+        &mut self,
+        proposal: &rtk_proto::Proposal,
+    ) -> (serde_json::Value, ConfirmRequest) {
+        self.send(proposal);
+        let rendered = self.line();
+        self.stdin
+            .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+            .unwrap();
+        self.stdin.flush().unwrap();
+        let request = serde_json::from_value(self.line()).unwrap();
+        (rendered, request)
+    }
+    /// Hand the device a proposal, then stay silent with its input still open. Returns how long
+    /// the device waited after rendering it before it gave up, and its diagnostics.
+    pub fn lapse(mut self, proposal: &rtk_proto::Proposal) -> (Duration, String) {
+        self.send(proposal);
+        self.line();
+        let rendered = std::time::Instant::now();
+        loop {
+            if let Some(status) = self.process.child.try_wait().unwrap() {
+                assert!(!status.success(), "a lapsed decision is no confirmation");
+                return (
+                    rendered.elapsed(),
+                    String::from_utf8_lossy(&self.process.stderr()).into_owned(),
+                );
+            }
+            assert!(
+                rendered.elapsed() < WAIT,
+                "the device outlived its deadline"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    /// Hand the device the sealed value; it opens and shows it on its own output.
+    pub fn show(mut self, sealed: &rtk_proto::SecretEnvelope) -> serde_json::Value {
+        self.send(sealed);
+        let shown = self.line();
+        assert!(self.process.child.wait().unwrap().success());
+        shown
+    }
 }

@@ -29,7 +29,28 @@ fn rtk_ipc_dir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
-pub async fn enroll(state: &Path, second: &Path) -> rtkd_core::endpoint::PublicBootstrap {
+/// The local org's root key, which signs its deployment declarations (postures). Read only
+/// while no daemon holds the key store.
+pub fn org_root(state: &Path) -> rtk_crypto::SigningKey {
+    keys(state).signing_key("daemon-org-root").unwrap().unwrap()
+}
+/// Signing keys the fixture keeps to play forged or misdirected ceremony inputs. They are read
+/// before either process starts; the daemon holds its key store exclusively while it runs.
+pub struct Keys {
+    pub importing_device: rtk_crypto::SigningKey,
+    pub confirming_device: rtk_crypto::SigningKey,
+    pub controller: rtk_crypto::SigningKey,
+    /// The set's offline recovery controller; it stays on the importing device's store.
+    pub recovery_controller: rtk_crypto::SigningKey,
+}
+
+/// Give the confirming device another controller key of the set, as a human holding both
+/// would, so it can sign with each (§12.9 use threshold).
+pub fn hold_controller(second: &Path, name: &str, key: &rtk_crypto::SigningKey) {
+    keys(second).put_signing_key(name, key).unwrap();
+}
+
+pub async fn enroll(state: &Path, second: &Path) -> (rtkd_core::endpoint::PublicBootstrap, Keys) {
     let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
         .await
         .unwrap();
@@ -134,6 +155,15 @@ pub async fn enroll(state: &Path, second: &Path) -> rtkd_core::endpoint::PublicB
         .put_signing_key("daemon-working-controller", &controller)
         .unwrap();
     assert!(first_keys.remove("daemon-working-controller").unwrap());
+    let keys = Keys {
+        importing_device: first_keys.signing_key("rtk-sdk.device").unwrap().unwrap(),
+        confirming_device: second_keys.signing_key("rtk-sdk.device").unwrap().unwrap(),
+        controller,
+        recovery_controller: first_keys
+            .signing_key("daemon-recovery-controller")
+            .unwrap()
+            .unwrap(),
+    };
     drop(first_keys);
     drop(second_keys);
     std::fs::write(
@@ -145,5 +175,8 @@ pub async fn enroll(state: &Path, second: &Path) -> rtkd_core::endpoint::PublicB
         .unwrap(),
     )
     .unwrap();
-    rtkd_core::endpoint::PublicBootstrap { identity, anchor }
+    (
+        rtkd_core::endpoint::PublicBootstrap { identity, anchor },
+        keys,
+    )
 }

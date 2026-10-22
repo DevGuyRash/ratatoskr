@@ -71,6 +71,7 @@ enum Command {
         handle: rtk_types::SecretHandleId,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
+        grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
     },
     #[cfg(target_os = "linux")]
     IsolatedCell {
@@ -129,6 +130,7 @@ impl CustodianPeer {
         handle: rtk_types::SecretHandleId,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
+        grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
@@ -138,6 +140,7 @@ impl CustodianPeer {
                     handle,
                     confirmation,
                     device_key,
+                    grants,
                 })?)
                 .await?,
         )? {
@@ -207,17 +210,20 @@ impl CustodianPeer {
         &self,
         request: crate::secret_proxy::ProxyRequest,
         listener: std::net::TcpListener,
+        output: std::os::unix::net::UnixStream,
     ) -> Result<crate::secret_proxy::ProxyConnection> {
         let mut seed = Zeroizing::new([0; 32]);
         rand_core::OsRng
             .try_fill_bytes(&mut *seed)
             .map_err(|_| Error::refused(Outcome::Failed, "proxy entropy"))?;
         let (_, token) = token_from_entropy(seed.clone())?;
-        let mut bytes = encode(&Command::Proxy(request))?;
+        // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
+        let mut bytes = Zeroizing::new(encode(&Command::Proxy(request))?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.0.call(bytes).await?)? {
+        match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => {
-                crate::secret_proxy::ProxyConnection::connect(&socket, token, listener).await
+                crate::secret_proxy::ProxyConnection::connect(&socket, token, listener, output)
+                    .await
             }
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian proxy")),
             _ => Err(Error::malformed("custodian proxy reply")),
@@ -263,13 +269,14 @@ impl CustodianPeer {
             .try_fill_bytes(&mut *seed)
             .map_err(|_| Error::refused(Outcome::Failed, "creator token entropy"))?;
         let (_, token) = token_from_entropy(seed.clone())?;
-        let mut bytes = encode(&if http {
+        // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
+        let mut bytes = Zeroizing::new(encode(&if http {
             Command::HttpCreator(principal)
         } else {
             Command::Creator(principal)
-        })?;
+        })?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.0.call(bytes).await?)? {
+        match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => Ok(CreatorConnection { socket, token }),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "creator lease")),
             _ => Err(Error::malformed("creator lease reply")),
@@ -492,9 +499,10 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                         handle,
                         confirmation,
                         device_key,
+                        grants,
                     }) => Answer::Ingest(Box::new(
                         custodian
-                            .activate(&creator, handle, &confirmation, &device_key)
+                            .activate(&creator, handle, &confirmation, &device_key, &grants)
                             .await,
                     )),
                     #[cfg(target_os = "linux")]

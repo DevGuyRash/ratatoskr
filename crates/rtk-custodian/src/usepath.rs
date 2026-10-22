@@ -15,17 +15,18 @@ use crate::adapter::{
     BoundAdapter, Finish, Plan, PlanInput, Projection, StepResult, schema::outside,
 };
 use crate::cells::{channel, charge_sources, release_id};
+use crate::commit::Txn;
 use crate::custodian::Custodian;
 use crate::envelope;
 use crate::error::{Error, Result};
-use crate::protocol::{RegisterWin, UseAnswer, UseCall};
+use crate::protocol::{ReserveProgress, ReserveProofItem, UseAnswer, UseCall};
 use crate::scrub::Scrubber;
 use crate::state::{
     AttemptBinding, AttemptStage, CellRecord, HandleRecord, LedgerEvent, Preflight, UseLedgerEntry,
 };
 use crate::value::SecretValue;
 use rtk_proto::{ExternalClass, ReserveRequest, Signed, UseEffect, UseRequest, UseResult};
-use rtk_secrets::budget::{BudgetMode, SpendStamp, WonReservation, use_count_command};
+use rtk_secrets::budget::{BudgetMode, SpendStamp, epoch_count_command};
 use rtk_secrets::custody::DecryptionFormat;
 use rtk_secrets::machine::{AdapterAdmission, AdmittedUse, UseContext};
 use rtk_secrets::passport::{CellAttestation, PassportBook};
@@ -35,9 +36,10 @@ use rtk_secrets::policy::{
 };
 use rtk_secrets::release::ObservationClass;
 use rtk_secrets::{CellId, CustodianId, SliceId};
-use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretHandleId, Timestamp, UseClass};
+use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Parameters of one use decode under these limits (rtk-secrets applies the same).
 const PARAM_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
@@ -69,6 +71,8 @@ pub(crate) struct Prepared {
 
 /// What admission decided.
 enum Admitted {
+    /// A reserve-only preflight found this use's winner or its bound attempt already held here.
+    Ready,
     /// Proceed with the use.
     Use(Box<AdmittedUse>, Option<Bound>),
     /// Resume a bound E2/E3 use without a new spend.
@@ -180,8 +184,9 @@ impl Custodian {
     }
 
     async fn use_owned(&self, call: UseCall) -> UseAnswer {
-        match Box::pin(self.use_inner(&call)).await {
-            Ok(answer) => answer,
+        match Box::pin(self.use_inner(&call, false)).await {
+            Ok(Some(answer)) => answer,
+            Ok(None) => refused(Outcome::Malformed, None),
             Err(e) => {
                 tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
                 let ledger = self
@@ -238,8 +243,32 @@ impl Custodian {
         .await
     }
 
-    async fn use_inner(&self, call: &UseCall) -> Result<UseAnswer> {
+    /// A sequenced use's every check without the use (§7.11 `sequenced`): `None` when this
+    /// use's winner or its bound attempt is already held here, otherwise the use's answer — a
+    /// refusal, or `reserve` once the passport waits for its spend-register winner. Nothing is
+    /// performed; the use that follows rechecks everything.
+    pub async fn preflight_reserve(&self, call: UseCall) -> Result<Option<UseAnswer>> {
+        match Box::pin(self.use_inner(&call, true)).await {
+            Ok(answer) => Ok(answer),
+            Err(e) => {
+                let ledger = self
+                    .record_refusal(&call, e.outcome.clone())
+                    .await
+                    .ok()
+                    .flatten();
+                Ok(Some(refused(e.outcome, ledger)))
+            }
+        }
+    }
+
+    /// The use's answer; `None` only for a reserve-only preflight that needs no reservation.
+    async fn use_inner(&self, call: &UseCall, reserve_only: bool) -> Result<Option<UseAnswer>> {
         let request = call.passport.statement.clone();
+        // A sequenced count's authority is this custodian's own verified replay of the space;
+        // no signed winner from anyone else is accepted (§6.13: the broker takes no part).
+        if call.register.is_some() {
+            return Err(Error::denied("a caller-supplied register winner"));
+        }
         let _in_flight = if let Some(bound) = bound(&request) {
             let mut active = self
                 .inner
@@ -312,14 +341,19 @@ impl Custodian {
             None => None,
         };
         let now = self.now();
-        let register = match &call.register {
-            Some(win) => Some(self.verify_register(&record, win)?),
-            None => None,
-        };
         let admitted = self
-            .admit_use(call, &request, content, &prepared, cell_id, register, now)
+            .admit_use(
+                call,
+                &request,
+                content,
+                &prepared,
+                cell_id,
+                now,
+                reserve_only,
+            )
             .await?;
         match admitted {
+            Admitted::Ready => Ok(None),
             Admitted::Answer(answer, charged) => {
                 if matches!(answer.result, UseResult::Done { .. }) {
                     self.deliver_into_cell(
@@ -337,23 +371,23 @@ impl Custodian {
                 ) {
                     tokio::time::sleep(std::time::Duration::from_millis(predicate.delay_ms)).await;
                 }
-                Ok(answer)
+                Ok(Some(answer))
             }
-            Admitted::Reserve(reserve) => Ok(UseAnswer {
+            Admitted::Reserve(reserve) => Ok(Some(UseAnswer {
                 result: UseResult::Refused(Outcome::SecretBudgetUnreachable),
                 ledger: None,
                 reserve: Some(reserve),
-            }),
-            Admitted::Resume(bound, binding) => {
-                self.resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
-                    .await
-            }
-            Admitted::Use(admitted, attempt) => {
-                self.perform_use(
+            })),
+            Admitted::Resume(bound, binding) => self
+                .resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
+                .await
+                .map(Some),
+            Admitted::Use(admitted, attempt) => self
+                .perform_use(
                     &record, &request, prepared, cell_id, *admitted, attempt, now,
                 )
                 .await
-            }
+                .map(Some),
         }
     }
 
@@ -543,25 +577,6 @@ impl Custodian {
             .await?
     }
 
-    fn verify_register(
-        &self,
-        record: &HandleRecord,
-        win: &Signed<RegisterWin>,
-    ) -> Result<WonReservation> {
-        let key = record
-            .sequencer
-            .as_ref()
-            .ok_or_else(|| Error::denied("no sequencer key for this secret"))?;
-        let statement = win
-            .verify(key)
-            .map_err(|_| Error::new(Outcome::SignatureInvalid, "register winner signature"))?;
-        if statement.handle != record.bundle.policy.handle {
-            return Err(Error::denied("register winner names another secret"));
-        }
-        rtk_codec::from_slice(&statement.reservation)
-            .map_err(|_| Error::malformed("register winner"))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn admit_use(
         &self,
@@ -570,8 +585,8 @@ impl Custodian {
         content: Option<&[u8]>,
         prepared: &Prepared,
         cell_id: CellId,
-        register: Option<WonReservation>,
         now: Timestamp,
+        reserve_only: bool,
     ) -> Result<Admitted> {
         let me = self.inner.keys.custodian_id();
         let default_custody = self.custody();
@@ -580,11 +595,30 @@ impl Custodian {
         let keys = &self.inner.keys;
         let passport_key =
             rtk_crypto::sha256(&rtk_codec::to_vec(&(&request.cell_key, &request.nonce))?);
+        let passport_digest = reserve_passport_digest(&call.passport)?;
         self.transact(|txn, _| {
             let record = txn
                 .handle(&request.handle)
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let count_epoch = txn.meta().count_epoch;
+            let command = epoch_count_command(request, count_epoch)?;
+            // The winner this custodian proved for exactly this use's command, if any.
+            let register = record
+                .spend
+                .as_ref()
+                .and_then(|log| log.winner(&command))
+                .cloned();
+            if reserve_only {
+                if record.bundle.policy.budget.mode != BudgetMode::Sequenced {
+                    return Err(Error::policy("reserve preflight needs a sequenced budget"));
+                }
+                if register.is_some()
+                    || bound(request).is_some_and(|effect| txn.attempt(&effect.key).is_some())
+                {
+                    return Ok(Admitted::Ready);
+                }
+            }
             // A version this custodian registered must still be live: activated, not retired,
             // its lineage not frozen (CI-3′, R-IND′).
             if txn.registry().version(record.version).is_some() {
@@ -611,14 +645,20 @@ impl Custodian {
             let mut scratch = PassportBook::default();
             let mut real = txn.passports().clone();
             let passport = match &preflighted {
-                // The sequenced preflight already consumed this passport's nonce.
-                Some(p) if p.handle == request.handle => scratch.redeem(
-                    &call.passport,
-                    &attestation,
-                    cell.principal,
-                    request.request_id,
-                    now,
-                )?,
+                // The sequenced preflight already consumed this exact passport's nonce.
+                Some(p)
+                    if p.handle == request.handle
+                        && p.command == command
+                        && p.passport == passport_digest =>
+                {
+                    scratch.redeem(
+                        &call.passport,
+                        &attestation,
+                        cell.principal,
+                        request.request_id,
+                        now,
+                    )?
+                }
                 _ => real.redeem(
                     &call.passport,
                     &attestation,
@@ -762,11 +802,13 @@ impl Custodian {
                 veiled_cell_available: veiled_available,
                 count_slice,
                 register: register.as_ref(),
+                count_epoch,
                 leak_slice: record.leak_slice,
                 release: release_id(&request.cell_key, &request.nonce)?,
                 gate_minted_lifetime: gate_minted,
             };
             let charged_restored = txn.meta().restored_at.is_some();
+            let comparisons_closed = comparisons_ended(txn, record.lineage);
             let mut ledger = txn
                 .registry()
                 .ledgers()
@@ -930,11 +972,22 @@ impl Custodian {
                         },
                         "restored custodian: leakage ledger unverifiable",
                     ))
+                } else if comparisons_closed && admitted.candidate_comparisons() > 0 {
+                    // After a detected restore the restored count admits comparisons that may
+                    // already have been made: they ended with the restore.
+                    Err(rtk_secrets::Error::new(
+                        Outcome::BoundViolated {
+                            parameter: rtk_types::Param::NTry,
+                        },
+                        "comparisons ended",
+                    ))
                 } else {
                     Ok(admitted)
                 }
             });
             match decision {
+                // Unreachable: without its winner a sequenced use stops at its spend.
+                Ok(_) if reserve_only => Err(Error::denied("reserve preflight admitted a use")),
                 Ok(admitted) => {
                     if let Some(preflight) = &preflighted
                         && preflight.handle == request.handle
@@ -972,18 +1025,21 @@ impl Custodian {
                         && register.is_none()
                         && policy.budget.mode == BudgetMode::Sequenced =>
                 {
-                    // Every preceding check passed: the gate may now reserve at the register.
+                    // Every preceding check passed: the gate may now reserve at the register, for
+                    // exactly this passport in this cell.
                     txn.put_preflight(
                         passport_key,
                         Preflight {
+                            cell: Some(cell_id),
+                            passport: passport_digest,
                             handle: request.handle,
-                            command: use_count_command(request)?,
+                            command,
                             at: now,
                         },
                     );
                     Ok(Admitted::Reserve(ReserveRequest {
                         space: request.space,
-                        register: register_name(request.handle),
+                        register: rtk_secrets::sealed_register::register_name(request.handle),
                         handle: request.handle,
                         slot: 0,
                         uses: 1,
@@ -1063,31 +1119,39 @@ impl Custodian {
                     &prepared,
                     &admitted,
                     attempt,
-                    observable.to_vec(),
-                    false,
+                    Release::Ready(observable.to_vec(), false),
                     now,
                 )
                 .await;
         }
         #[cfg(feature = "egress-proxy")]
         if let Some(plan) = &prepared.contained {
+            let whole = self.release_check(record, &prepared).await? == Check::Whole;
             self.mark_calling(attempt.as_ref()).await?;
             let result = async {
-                let (output, echo) = self
-                    .execute_contained(plan, &prepared.clause.destination, &value, request.handle)
+                let release = self
+                    .execute_contained(
+                        plan,
+                        &prepared.clause.destination,
+                        &value,
+                        request.handle,
+                        whole,
+                    )
                     .await?;
-                self.deliver_into_cell(
-                    cell_id,
-                    record,
-                    rtk_secrets::release::Provenance::UncertifiedMediated,
-                )
-                .await
-                .map_err(|error| Error::unknown(error.reason))?;
-                self.finish_use(
-                    record, request, &prepared, &admitted, attempt, output, echo, now,
-                )
-                .await
-                .map_err(|error| Error::unknown(error.reason))
+                let release = match self
+                    .deliver_into_cell(
+                        cell_id,
+                        record,
+                        rtk_secrets::release::Provenance::UncertifiedMediated,
+                    )
+                    .await
+                {
+                    Ok(()) => release,
+                    Err(error) => release.refused(Error::unknown(error.reason)),
+                };
+                self.finish_use(record, request, &prepared, &admitted, attempt, release, now)
+                    .await
+                    .map_err(|error| Error::unknown(error.reason))
             }
             .await;
             return match result {
@@ -1156,8 +1220,7 @@ impl Custodian {
                     &prepared,
                     &admitted,
                     attempt,
-                    observable.to_vec(),
-                    false,
+                    Release::Ready(observable.to_vec(), false),
                     now,
                 )
                 .await;
@@ -1172,10 +1235,18 @@ impl Custodian {
                 predicate.delay_ms,
             )?;
             let deadline = predicate.delay_ms.saturating_sub(50);
+            let received = Received::new(Check::Scrub);
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
-                    let run =
-                        self.execute(adapter.as_ref(), &prepared, request, record, &value, now);
+                    let run = self.execute(
+                        adapter.as_ref(),
+                        &prepared,
+                        request,
+                        record,
+                        &value,
+                        now,
+                        &received,
+                    );
                     match tokio::time::timeout(std::time::Duration::from_millis(deadline), run)
                         .await
                     {
@@ -1194,8 +1265,7 @@ impl Custodian {
                     &prepared,
                     &admitted,
                     attempt,
-                    observable.to_vec(),
-                    false,
+                    Release::Ready(observable.to_vec(), false),
                     now,
                 )
                 .await;
@@ -1209,13 +1279,21 @@ impl Custodian {
                 now,
                 20_000,
             )?;
+            let received = Received::new(Check::Scrub);
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
                     if self.mark_calling(attempt.as_ref()).await.is_err() {
                         return 1;
                     }
-                    let run =
-                        self.execute(adapter.as_ref(), &prepared, request, record, &value, now);
+                    let run = self.execute(
+                        adapter.as_ref(),
+                        &prepared,
+                        request,
+                        record,
+                        &value,
+                        now,
+                        &received,
+                    );
                     match tokio::time::timeout(std::time::Duration::from_millis(19_950), run).await
                     {
                         Ok(Ok(projection)) => op.encode_charged(&projection).unwrap_or(1),
@@ -1230,8 +1308,7 @@ impl Custodian {
                     &prepared,
                     &admitted,
                     attempt,
-                    observable.to_vec(),
-                    false,
+                    Release::Ready(observable.to_vec(), false),
                     now,
                 )
                 .await;
@@ -1241,16 +1318,47 @@ impl Custodian {
             self.twin_read(record, request, &prepared, &admitted, value, now)
                 .await
         } else {
+            let check = self.release_check(record, &prepared).await?;
+            let scrubber = release_scrubber(
+                &value,
+                record.bundle.policy.evidence.kind,
+                prepared.plan.as_ref(),
+            )?;
+            if check == Check::Whole && !scrubber.comparable() {
+                return self
+                    .fail_use(
+                        request,
+                        &prepared,
+                        &admitted,
+                        attempt,
+                        crate::scrub::incomparable(),
+                        now,
+                    )
+                    .await;
+            }
             self.mark_calling(attempt.as_ref()).await?;
+            let received = Received::for_release(
+                check,
+                &value,
+                record.bundle.policy.evidence.kind,
+                prepared.plan.as_ref(),
+            )?;
             let projection = self
-                .execute(adapter.as_ref(), &prepared, request, record, &value, now)
+                .execute(
+                    adapter.as_ref(),
+                    &prepared,
+                    request,
+                    record,
+                    &value,
+                    now,
+                    &received,
+                )
                 .await;
-            match projection {
+            let mut delivered = Ok(());
+            let output = match projection {
                 Ok(projection) => {
                     let provenance = output_provenance(class, admitted.charged());
-                    self.deliver_into_cell(cell_id, record, provenance).await?;
-                    let scrubber =
-                        Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
+                    delivered = self.deliver_into_cell(cell_id, record, provenance).await;
                     // Fields a persistent twin mismatch dropped for this secret never leave,
                     // including through the MRA-3 fallback the quarantine leaves the read at.
                     let dropped = self
@@ -1262,20 +1370,21 @@ impl Custodian {
                                 .unwrap_or_default())
                         })
                         .await?;
-                    let output = projection.release(|name| !dropped.contains(name));
-                    let (output, echo) =
-                        scrubber.scrub(&output, request.handle.to_string().as_bytes());
-                    Ok((output, echo || projection.echo_detected()))
+                    Ok(projection.release(|name| !dropped.contains(name)))
                 }
                 Err(e) => Err(e),
-            }
+            };
+            released_projection(scrubber, output, received, request.handle).map(|release| {
+                match delivered {
+                    Ok(()) => release,
+                    Err(error) => release.refused(error),
+                }
+            })
         };
         match result {
-            Ok((output, echo)) => {
-                self.finish_use(
-                    record, request, &prepared, &admitted, attempt, output, echo, now,
-                )
-                .await
+            Ok(release) => {
+                self.finish_use(record, request, &prepared, &admitted, attempt, release, now)
+                    .await
             }
             Err(e) => {
                 self.fail_use(request, &prepared, &admitted, attempt, e, now)
@@ -1285,6 +1394,8 @@ impl Custodian {
     }
 
     /// Run the adapter's plan to its output with the credential placed by the custodian.
+    /// What the destination returns is scrubbed, or kept for a Tier L release's check, as
+    /// `received` says.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute(
         &self,
@@ -1294,6 +1405,7 @@ impl Custodian {
         record: &HandleRecord,
         value: &SecretValue,
         now: Timestamp,
+        received: &Received,
     ) -> Result<Projection> {
         let op = prepared.operation.ok_or_else(outside)?;
         let ext_key = match request.effect {
@@ -1318,7 +1430,13 @@ impl Custodian {
                 #[cfg(feature = "adapter-platform")]
                 Plan::Platform(plan) => {
                     return self
-                        .execute_platform(plan, &prepared.clause.destination, value, request.handle)
+                        .execute_platform(
+                            plan,
+                            &prepared.clause.destination,
+                            value,
+                            request.handle,
+                            received,
+                        )
                         .await;
                 }
                 #[cfg(feature = "adapter-cloud")]
@@ -1332,19 +1450,19 @@ impl Custodian {
                 #[cfg(feature = "adapter-ssh")]
                 Plan::Ssh(ssh) => {
                     return self
-                        .execute_ssh(ssh, &prepared.clause.destination, value)
+                        .execute_ssh(ssh, &prepared.clause.destination, value, received)
                         .await;
                 }
                 #[cfg(feature = "adapter-git")]
                 Plan::Git(git) => {
                     return self
-                        .execute_git(git, &prepared.clause.destination, value)
+                        .execute_git(git, &prepared.clause.destination, value, received)
                         .await;
                 }
                 #[cfg(feature = "adapter-aws")]
                 Plan::Aws(aws) => {
                     return self
-                        .execute_aws(aws.clone(), &prepared.clause.destination, value)
+                        .execute_aws(aws.clone(), &prepared.clause.destination, value, received)
                         .await;
                 }
                 Plan::Http(http) => {
@@ -1354,6 +1472,7 @@ impl Custodian {
                             &prepared.clause.destination,
                             http,
                             value,
+                            received,
                         )
                         .await?;
                     adapter.finish(
@@ -1487,28 +1606,25 @@ impl Custodian {
         prepared: &Prepared,
         admitted: &AdmittedUse,
         attempt: Option<Bound>,
-        output: Vec<u8>,
-        echo: bool,
+        release: Release,
         now: Timestamp,
     ) -> Result<UseAnswer> {
         rtk_env::failpoint!("custodian.use.after_call")?;
         let keys = &self.inner.keys;
         let stamp = admitted.count();
-        let signed = self
+        let (signed, output, echo) = self
             .transact(|txn, _| {
+                let (output, echo) = release.decide(txn, record.lineage);
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
-                    binding.stage = AttemptStage::Done {
-                        output: output.clone(),
-                        echo_detected: echo,
-                    };
+                    binding.stage = stage(&output, echo);
                 }
                 if echo && let Some(r) = txn.handle_mut(&record.bundle.policy.handle) {
                     r.state.record_echo();
                     r.echoes += 1;
                 }
-                txn.record(
+                let signed = txn.record(
                     keys,
                     UseLedgerEntry {
                         seq: 0,
@@ -1519,22 +1635,26 @@ impl Custodian {
                         destination: destination_label(&prepared.clause.destination),
                         stamp: Some(stamp),
                         at: now,
-                        outcome: None,
+                        outcome: output.as_ref().err().map(|error| error.outcome.clone()),
                         reveal_equivalent: admitted.reveal_equivalent(),
                         echo_detected: echo,
                         attempt: attempt.map(|a| a.attempt),
                     },
-                )
+                )?;
+                Ok((signed, output, echo))
             })
             .await?;
-        Ok(UseAnswer {
-            result: UseResult::Done {
-                output,
-                echo_detected: echo,
-                ledger_ordinal: ordinal(stamp),
+        Ok(match output {
+            Ok(output) => UseAnswer {
+                result: UseResult::Done {
+                    output,
+                    echo_detected: echo,
+                    ledger_ordinal: ordinal(stamp),
+                },
+                ledger: Some(signed),
+                reserve: None,
             },
-            ledger: Some(signed),
-            reserve: None,
+            Err(error) => refused(error.outcome, Some(signed)),
         })
     }
 
@@ -1600,59 +1720,88 @@ impl Custodian {
         let value = self
             .open_envelope(envelope, record.bundle.policy.clone())
             .await?;
+        let check = self.release_check(record, &prepared).await?;
+        let scrubber = release_scrubber(
+            &value,
+            record.bundle.policy.evidence.kind,
+            prepared.plan.as_ref(),
+        )?;
         self.mark_calling(Some(&bound)).await?;
         let keys = &self.inner.keys;
         let run = async {
+            if check == Check::Whole && !scrubber.comparable() {
+                return Err(crate::scrub::incomparable());
+            }
             #[cfg(feature = "egress-proxy")]
             if let Some(plan) = &prepared.contained {
                 return self
-                    .execute_contained(plan, &prepared.clause.destination, &value, request.handle)
+                    .execute_contained(
+                        plan,
+                        &prepared.clause.destination,
+                        &value,
+                        request.handle,
+                        check == Check::Whole,
+                    )
                     .await;
             }
             let adapter = prepared
                 .adapter
                 .as_ref()
                 .ok_or_else(|| Error::denied("adapter absent"))?;
-            let projection = self
-                .execute(adapter.as_ref(), &prepared, request, record, &value, now)
-                .await?;
-            let scrubber = Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
-            let (output, echo) = scrubber.scrub(
-                &projection.release(|_| true),
-                request.handle.to_string().as_bytes(),
-            );
-            Ok::<_, Error>((output, echo || projection.echo_detected()))
-        };
-        let (stage, outcome, output) = match run.await {
-            Ok((output, echo)) => {
-                self.deliver_into_cell(
-                    cell,
+            let received = Received::for_release(
+                check,
+                &value,
+                record.bundle.policy.evidence.kind,
+                prepared.plan.as_ref(),
+            )?;
+            let output = self
+                .execute(
+                    adapter.as_ref(),
+                    &prepared,
+                    request,
                     record,
-                    output_provenance(prepared.clause.class, binding.release.is_some()),
+                    &value,
+                    now,
+                    &received,
                 )
                 .await
-                .map_err(|error| Error::unknown(error.reason))?;
-                (
-                    AttemptStage::Done {
-                        output: output.clone(),
-                        echo_detected: echo,
-                    },
-                    None,
-                    Some((output, echo)),
-                )
-            }
-            Err(e) => (
-                AttemptStage::after(crate::net::external_result(&e), e.outcome.clone()),
-                Some(e.outcome),
-                None,
-            ),
+                .map(|projection| projection.release(|_| true));
+            released_projection(scrubber, output, received, request.handle)
         };
-        let signed = self
+        let release = match run.await {
+            // A rejected projection delivers nothing. Decide it below so its echo is still
+            // recorded without replacing the adapter's refusal with a cell-delivery failure.
+            Ok(release @ Release::Refused(..)) => Ok(release),
+            Ok(release) => Ok(
+                match self
+                    .deliver_into_cell(
+                        cell,
+                        record,
+                        output_provenance(prepared.clause.class, binding.release.is_some()),
+                    )
+                    .await
+                {
+                    Ok(()) => release,
+                    Err(error) => release.refused(Error::unknown(error.reason)),
+                },
+            ),
+            Err(e) => Err(e),
+        };
+        let (signed, output, echo) = self
             .transact(|txn, _| {
+                // The release is decided here, in the transaction that records it.
+                let (output, echo) = match &release {
+                    Ok(release) => release.decide(txn, record.lineage),
+                    Err(error) => (Err(error.clone()), false),
+                };
                 if let Some(b) = txn.attempt_mut(&bound.key) {
-                    b.stage = stage.clone();
+                    b.stage = stage(&output, echo);
                 }
-                txn.record(
+                if echo && let Some(r) = txn.handle_mut(&request.handle) {
+                    r.state.record_echo();
+                    r.echoes += 1;
+                }
+                let signed = txn.record(
                     keys,
                     UseLedgerEntry {
                         seq: 0,
@@ -1663,17 +1812,18 @@ impl Custodian {
                         destination: destination_label(&prepared.clause.destination),
                         stamp: Some(binding.stamp),
                         at: now,
-                        outcome: outcome.clone(),
+                        outcome: output.as_ref().err().map(|error| error.outcome.clone()),
                         reveal_equivalent: prepared.clause.class
                             == UseClass::Mediated(MraClass::Mra4),
-                        echo_detected: output.as_ref().is_some_and(|(_, echo)| *echo),
+                        echo_detected: echo,
                         attempt: Some(bound.attempt),
                     },
-                )
+                )?;
+                Ok((signed, output, echo))
             })
             .await?;
-        Ok(match (output, outcome) {
-            (Some((output, echo)), _) => UseAnswer {
+        Ok(match output {
+            Ok(output) => UseAnswer {
                 result: UseResult::Done {
                     output,
                     echo_detected: echo,
@@ -1682,7 +1832,30 @@ impl Custodian {
                 ledger: Some(signed),
                 reserve: None,
             },
-            (None, outcome) => refused(outcome.unwrap_or(Outcome::Failed), Some(signed)),
+            Err(error) => refused(error.outcome, Some(signed)),
+        })
+    }
+
+    /// How a use's release is checked against the value (§7.11 scrubbing, Tier L): against a
+    /// Tier L value as a whole whatever the clause's class, unless the release comes from a
+    /// public alphabet and carries no candidate; scrubbed otherwise. Admission counted the whole
+    /// check against N_try and the rate (`rtk_secrets::machine`, the same rule).
+    async fn release_check(&self, record: &HandleRecord, prepared: &Prepared) -> Result<Check> {
+        let lineage = record.lineage;
+        let tier_l = self
+            .read(move |state, _| {
+                Ok(state
+                    .registry
+                    .ledgers()
+                    .get(&lineage)
+                    .is_some_and(|ledger| ledger.tier() == rtk_secrets::ledger::Tier::L))
+            })
+            .await?;
+        let closed = prepared.operation.is_some_and(|op| op.closed_release());
+        Ok(match (tier_l, closed) {
+            (false, _) => Check::Scrub,
+            (true, false) => Check::Whole,
+            (true, true) => Check::Unchecked,
         })
     }
 
@@ -1698,6 +1871,288 @@ impl Custodian {
             .validate(destination, rtk_net::Limits::default())
             .await
             .is_ok()
+    }
+}
+
+/// What a use releases (§7.11 step 7).
+pub(crate) enum Release {
+    /// Bytes released as they are, and whether scrubbing found the value in them.
+    Ready(Vec<u8>, bool),
+    /// A Tier L reveal-equivalent release, checked once and as a whole in the transaction that
+    /// releases it (§7.11 Tier L).
+    Whole(WholeRelease),
+    /// A release refused by a failure after what it came from was received, such as a delivery
+    /// into the cell that failed: it is still decided, so a match is recorded and, toward a
+    /// Tier L value, ends the comparisons, but the use is refused with the failure whatever its
+    /// check finds.
+    Refused(Box<Release>, Error),
+}
+
+/// A Tier L release before its check. Its check, already admitted against N_try with its use,
+/// is made only when it is released, in the transaction that records it: one release at a time
+/// per deployment, so the first match ends the lineage's comparisons before any other result
+/// shows, and every release after it is withheld without being compared. Nothing before that
+/// check depends on the value: the adapter scrubbed nothing, so a failure to project or encode
+/// what it received is decided there too.
+pub(crate) struct WholeRelease {
+    pub(crate) scrubber: Scrubber,
+    /// The session's placeholder, which is never part of a match.
+    pub(crate) opaque: Vec<u8>,
+    /// What is checked: what the destination returned, as received, and what is released.
+    pub(crate) checked: Vec<Zeroizing<Vec<u8>>>,
+    /// Released when nothing matched: the release, or the failure that refuses it.
+    pub(crate) released: Result<Vec<u8>>,
+    /// Released instead, as a whole: the handle in place of the release.
+    pub(crate) withheld: Vec<u8>,
+}
+
+impl Release {
+    /// This release, refused by `error`, a failure after what it came from was received.
+    pub(crate) fn refused(self, error: Error) -> Self {
+        Self::Refused(Box::new(self), error)
+    }
+
+    /// What is released and whether it held the value, or the failure that refuses it, decided
+    /// inside the transaction that records the release. Once the lineage's comparisons ended,
+    /// a Tier L release is withheld, and a failure refuses, uncompared. Otherwise everything
+    /// checked is one comparison, made with the same work wherever and whether it matches; a
+    /// match replaces the release or the failure by the handle and ends the comparisons, in
+    /// this same transaction.
+    pub(crate) fn decide(
+        &self,
+        txn: &mut Txn<'_>,
+        lineage: rtk_types::LineageId,
+    ) -> (Result<Vec<u8>>, bool) {
+        let whole = match self {
+            Self::Ready(output, echo) => return (Ok(output.clone()), *echo),
+            Self::Whole(whole) => whole,
+            Self::Refused(release, error) => {
+                let (_, echo) = release.decide(txn, lineage);
+                return (Err(error.clone()), echo);
+            }
+        };
+        if comparisons_ended(txn, lineage) {
+            let withheld = whole.released.as_ref().map(|_| whole.withheld.clone());
+            return (withheld.map_err(Clone::clone), false);
+        }
+        let checked: Vec<&[u8]> = whole.checked.iter().map(|part| part.as_slice()).collect();
+        if whole.scrubber.found_whole(&checked, &whole.opaque) {
+            end_comparisons(txn, lineage);
+            return (Ok(whole.withheld.clone()), true);
+        }
+        (whole.released.clone(), false)
+    }
+}
+
+/// The attempt stage a decided release leaves: done with what it released, or after the
+/// failure that refused it.
+fn stage(output: &Result<Vec<u8>>, echo: bool) -> AttemptStage {
+    match output {
+        Ok(output) => AttemptStage::Done {
+            output: output.clone(),
+            echo_detected: echo,
+        },
+        Err(error) => {
+            AttemptStage::after(crate::net::external_result(error), error.outcome.clone())
+        }
+    }
+}
+
+/// How a use's release is checked against the value (§7.11 scrubbing, Tier L).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// Tier H and M: every match is scrubbed as it is received, and from the release.
+    Scrub,
+    /// Tier L, a release that can carry a candidate: what is received is kept as it is for the
+    /// release's one whole check ([`WholeRelease`]).
+    Whole,
+    /// Tier L, a release from a public alphabet: it carries no candidate, and nothing is
+    /// compared with the value.
+    Unchecked,
+}
+
+/// What a use's adapter receives from its destination (§7.11 step 7). Ordinarily it is
+/// scrubbed as it arrives, and any match noted. Toward a Tier L release ([`Check::Whole`])
+/// nothing is scrubbed: every reply is kept as it is received, before it is validated, parsed,
+/// reduced to the fields an adapter reads or followed by another request, for the release's
+/// one check, so nothing shows of the value before that check, neither in a release nor in a
+/// failure.
+pub(crate) struct Received {
+    check: Check,
+    /// Toward a Tier H or M release: what every reply is looked at with as it arrives.
+    scanner: Option<Scrubber>,
+    kept: std::sync::Mutex<Vec<Zeroizing<Vec<u8>>>>,
+    echo: std::sync::atomic::AtomicBool,
+}
+
+impl Received {
+    /// What an adapter receives toward a release checked as `check` says.
+    pub(crate) fn new(check: Check) -> Self {
+        Self {
+            check,
+            scanner: None,
+            kept: Default::default(),
+            echo: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// What an adapter receives toward a use's release, checked as `check` says. Toward a Tier H
+    /// or M release every reply received is also looked at for the value as it arrives, so that
+    /// a reply the adapter rejects, and the failure that follows, still record an echo (§7.11
+    /// scrubbing: every match is recorded).
+    pub(crate) fn for_release(
+        check: Check,
+        value: &SecretValue,
+        kind: rtk_types::SecretKind,
+        plan: Option<&Plan>,
+    ) -> Result<Self> {
+        let mut received = Self::new(check);
+        if check == Check::Scrub {
+            received.scanner = Some(release_scrubber(value, kind, plan)?);
+        }
+        Ok(received)
+    }
+
+    /// Whether what is received is kept for a Tier L release's whole check.
+    pub(crate) fn keeps(&self) -> bool {
+        self.check == Check::Whole
+    }
+
+    /// `data` with every match of `scrubber` replaced by `replacement`, any match noted. Toward
+    /// a Tier L release `data` as it is: what it came from was kept when it was received.
+    pub(crate) fn scrub(&self, scrubber: &Scrubber, data: &[u8], replacement: &[u8]) -> Vec<u8> {
+        if self.check != Check::Scrub {
+            return data.to_vec();
+        }
+        let (clean, found) = scrubber.scrub(data, replacement);
+        self.echo
+            .fetch_or(found, std::sync::atomic::Ordering::SeqCst);
+        clean
+    }
+
+    /// Keep `data`, as received, for a Tier L release's whole check. Toward a Tier H or M
+    /// release, note whether it holds the value, and keep nothing.
+    pub(crate) fn keep(&self, data: &[u8]) {
+        if self.keeps() {
+            self.kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Zeroizing::new(data.to_vec()));
+        } else if self.scanner.as_ref().is_some_and(|s| s.found(data)) {
+            self.echo.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Keep a reply's every header name and value and its body, as [`Self::keep`] does.
+    pub(crate) fn keep_reply(&self, headers: &::http::HeaderMap, body: &[u8]) {
+        for (name, value) in headers {
+            self.keep(name.as_str().as_bytes());
+            self.keep(value.as_bytes());
+        }
+        self.keep(body);
+    }
+
+    /// Whether scrubbing or a scan found the value in what was received.
+    pub(crate) fn echo(&self) -> bool {
+        self.echo.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Everything kept.
+    pub(crate) fn into_kept(self) -> Vec<Zeroizing<Vec<u8>>> {
+        self.kept
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// What a use's release is checked for (§7.11 scrubbing): the value and its common encodings,
+/// and a structured credential's components on their own, as its adapter scrubs them.
+fn release_scrubber(
+    value: &SecretValue,
+    kind: rtk_types::SecretKind,
+    plan: Option<&Plan>,
+) -> Result<Scrubber> {
+    let scrubber = Scrubber::for_kind(value.expose(), kind);
+    Ok(match plan {
+        #[cfg(feature = "adapter-aws")]
+        Some(Plan::Aws(_)) => {
+            let mut scrubber = scrubber;
+            crate::adapter::aws::extend_scrubber(&mut scrubber, value)?;
+            scrubber
+        }
+        #[cfg(feature = "adapter-git")]
+        Some(Plan::Git(_)) if kind != rtk_types::SecretKind::Login => {
+            let mut scrubber = scrubber;
+            scrubber.extend_password(value.expose());
+            scrubber
+        }
+        _ => scrubber,
+    })
+}
+
+/// An adapter's result as its use releases it (§7.11 step 7, scrubbing). Toward a Tier L value
+/// ([`Check::Whole`]) it is checked as a whole when it is released, with everything received,
+/// and a failure is decided there too. A Tier L release from a public alphabet is released as it
+/// is. Otherwise every match of the value is replaced by the handle, and a failure releases
+/// nothing.
+fn released_projection(
+    scrubber: Scrubber,
+    output: Result<Vec<u8>>,
+    received: Received,
+    handle: rtk_types::SecretHandleId,
+) -> Result<Release> {
+    let handle = handle.to_string();
+    match received.check {
+        Check::Scrub => {
+            return Ok(match output {
+                Ok(output) => {
+                    let output = received.scrub(&scrubber, &output, handle.as_bytes());
+                    Release::Ready(output, received.echo())
+                }
+                // A failure releases nothing, but what it came from may hold the value: that is
+                // recorded, and the use is still refused with the failure.
+                Err(error) => Release::Ready(Vec::new(), received.echo()).refused(error),
+            });
+        }
+        Check::Unchecked => return Ok(Release::Ready(output?, false)),
+        Check::Whole => {}
+    }
+    let mut checked = received.into_kept();
+    if let Ok(output) = &output {
+        checked.push(Zeroizing::new(output.clone()));
+    }
+    Ok(Release::Whole(WholeRelease {
+        scrubber,
+        opaque: Vec::new(),
+        checked,
+        released: output,
+        withheld: handle.into_bytes(),
+    }))
+}
+
+/// Whether a Tier L lineage's comparisons ended: a release matched, or this custodian detected
+/// a restore, after which what N_try spent is unknown for every lineage (§7.11 Tier L; the
+/// bounds table's N_try per lineage lifetime). The restore's mark is durable and never cleared.
+pub(crate) fn comparisons_ended(txn: &Txn<'_>, lineage: rtk_types::LineageId) -> bool {
+    let restored = txn.meta().restored_at.is_some();
+    txn.registry()
+        .ledgers()
+        .get(&lineage)
+        .is_some_and(|ledger| {
+            ledger.candidate_comparisons_ended()
+                || restored && ledger.tier() == rtk_secrets::ledger::Tier::L
+        })
+}
+
+/// End a Tier L lineage's comparisons in the transaction that shows why: a release that
+/// matched (§7.11 Tier L, N_try).
+pub(crate) fn end_comparisons(txn: &mut Txn<'_>, lineage: rtk_types::LineageId) {
+    if let Some(mut ledger) = txn.registry().ledgers().get(&lineage).cloned()
+        && ledger.tier() == rtk_secrets::ledger::Tier::L
+        && !ledger.candidate_comparisons_ended()
+    {
+        ledger.end_candidate_comparisons();
+        txn.registry_mut().ledgers_mut().insert(lineage, ledger);
     }
 }
 
@@ -1718,11 +2173,6 @@ pub(crate) fn ordinal(stamp: SpendStamp) -> u64 {
         SpendStamp::Partitioned { ordinal, .. } => ordinal,
         SpendStamp::Sequenced { slot, .. } => slot,
     }
-}
-
-/// The spend register's name in the creating space.
-pub(crate) fn register_name(handle: SecretHandleId) -> String {
-    format!("secret-spend/{handle}")
 }
 
 /// The reviewed adapter facts admission reads (never from the cell).
@@ -1766,5 +2216,213 @@ fn output_provenance(class: UseClass, charged: bool) -> rtk_secrets::release::Pr
         Provenance::KeyBound
     } else {
         Provenance::UncertifiedMediated
+    }
+}
+
+/// Binds a reservation to the exact signed passport whose preflight passed every check.
+fn reserve_passport_digest(passport: &Signed<UseRequest>) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.custodian.reserve-passport/1",
+        passport,
+    )?)
+}
+
+/// The preflight record of a signed passport, keyed as admission keys it.
+fn reserve_preflight_key(passport: &Signed<UseRequest>) -> Result<[u8; 32]> {
+    passport
+        .verify(&passport.statement.cell_key)
+        .map_err(|_| Error::new(Outcome::SignatureInvalid, "reserve passport"))?;
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        &passport.statement.cell_key,
+        &passport.statement.nonce,
+    ))?))
+}
+
+/// A reservation step proceeds only for the exact passport, in its live cell, whose sequenced
+/// preflight passed every check here within the revocation-freshness bound, on a live secret.
+/// Returns the use's count command at the custodian's restoration epoch.
+fn check_reserve_preflight(
+    record: &HandleRecord,
+    preflight: Option<&Preflight>,
+    cell: Option<&CellRecord>,
+    passport: &Signed<UseRequest>,
+    epoch: u64,
+    now: Timestamp,
+) -> Result<[u8; 32]> {
+    let command = epoch_count_command(&passport.statement, epoch)?;
+    let digest = reserve_passport_digest(passport)?;
+    let policy = &record.bundle.policy;
+    if policy.budget.mode != BudgetMode::Sequenced
+        || record.revoked
+        || record.envelope.is_none()
+        || now >= policy.expires
+        || record.space != passport.statement.space
+        || !cell.is_some_and(|cell| {
+            !cell.destroyed && now < cell.valid_until && cell.key == passport.statement.cell_key
+        })
+        || !preflight.is_some_and(|p| {
+            p.handle == policy.handle
+                && p.command == command
+                && p.passport == digest
+                && now >= p.at
+                && now.saturating_since(p.at) <= policy.revocation_freshness
+        })
+    {
+        return Err(Error::denied(
+            "a reservation needs this exact passport's current preflight",
+        ));
+    }
+    if record
+        .spend
+        .as_ref()
+        .is_some_and(|log| log.policy_digest() != policy.digest().unwrap_or_default())
+    {
+        return Err(Error::new(Outcome::EpochStale, "reserve policy changed"));
+    }
+    Ok(command)
+}
+
+fn reserve_progress(record: &HandleRecord, command: &[u8; 32]) -> ReserveProgress {
+    let log = record.spend.as_ref();
+    ReserveProgress {
+        through: log.map_or(rtk_types::Seq(0), |log| log.through()),
+        winner: log
+            .and_then(|log| log.winner(command))
+            .map(|winner| winner.stamp()),
+    }
+}
+
+impl Custodian {
+    /// How far this custodian has verified the creating space, and the slot an exact
+    /// preflighted passport's use won, if it has won.
+    pub async fn reserve_status(&self, passport: &Signed<UseRequest>) -> Result<ReserveProgress> {
+        let now = self.now();
+        let key = reserve_preflight_key(passport)?;
+        self.read(|state, _| {
+            let record = state
+                .handles
+                .get(&passport.statement.handle)
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let preflight = state.preflights.get(&key);
+            let cell = preflight
+                .and_then(|p| p.cell)
+                .and_then(|id| state.cells.get(&id));
+            let command = check_reserve_preflight(
+                record,
+                preflight,
+                cell,
+                passport,
+                state.meta.count_epoch,
+                now,
+            )?;
+            Ok(reserve_progress(record, &command))
+        })
+        .await
+    }
+
+    /// Sign the reservation of the next slot for an exact preflighted passport, against the
+    /// prefix this custodian verified (§7.11 `sequenced`). The endpoint publishes it sealed; only
+    /// this custodian's replay decides whether it won.
+    pub async fn prepare_reserve(
+        &self,
+        passport: &Signed<UseRequest>,
+    ) -> Result<Signed<rtk_secrets::sealed_register::SpendProposal>> {
+        let now = self.now();
+        let key = reserve_preflight_key(passport)?;
+        let me = self.inner.keys.custodian_id();
+        let proposal = self
+            .read(|state, _| {
+                let record = state
+                    .handles
+                    .get(&passport.statement.handle)
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                let preflight = state.preflights.get(&key);
+                let cell = preflight
+                    .and_then(|p| p.cell)
+                    .and_then(|id| state.cells.get(&id));
+                let command = check_reserve_preflight(
+                    record,
+                    preflight,
+                    cell,
+                    passport,
+                    state.meta.count_epoch,
+                    now,
+                )?;
+                let log = match &record.spend {
+                    Some(log) => log.clone(),
+                    None => rtk_secrets::sealed_register::SealedSpendLog::new(
+                        record.space,
+                        &record.bundle.policy,
+                    )?,
+                };
+                Ok(log.proposal(me, command, 1)?)
+            })
+            .await?;
+        Ok(Signed::sign(proposal, self.inner.keys.device())?)
+    }
+
+    /// Verify and apply the next page of the creating space: every message after this
+    /// custodian's progress, gap-free and sequencer-signed, with the opening of every `state`
+    /// message. A page that fails verification changes nothing. Messages this custodian already
+    /// verified, for another use of the same secret, are skipped.
+    pub async fn replay_reserve(
+        &self,
+        passport: &Signed<UseRequest>,
+        terminal: rtk_types::Seq,
+        items: &[ReserveProofItem],
+    ) -> Result<ReserveProgress> {
+        let now = self.now();
+        let key = reserve_preflight_key(passport)?;
+        let me = self.inner.keys.custodian_id();
+        let own = self.inner.keys.statement_key();
+        self.transact(|txn, _| {
+            let mut record = txn
+                .handle(&passport.statement.handle)
+                .cloned()
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let preflight = txn.preflight(&key);
+            let cell = preflight.and_then(|p| p.cell).and_then(|id| txn.cell(&id));
+            let command = check_reserve_preflight(
+                &record,
+                preflight,
+                cell,
+                passport,
+                txn.meta().count_epoch,
+                now,
+            )?;
+            let broker = record.sequencer.ok_or_else(|| {
+                Error::new(
+                    Outcome::PolicyInputStale,
+                    "the space sequencer's key is unknown",
+                )
+            })?;
+            let policy = record.bundle.policy.clone();
+            let mut log = match record.spend.take() {
+                Some(log) => log,
+                None => rtk_secrets::sealed_register::SealedSpendLog::new(record.space, &policy)?,
+            };
+            let through = log.through();
+            let fresh: Vec<_> = items
+                .iter()
+                .filter(|item| item.annotation.statement.seq > through)
+                .map(ReserveProofItem::borrowed)
+                .collect();
+            if terminal > through && !fresh.is_empty() {
+                let mut custodians: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record
+                    .relay_signers
+                    .iter()
+                    .map(|(key, signer)| (CustodianId::from(*key), *signer))
+                    .collect();
+                custodians.insert(me, own);
+                log.replay_page(&policy, &broker, &custodians, terminal, &fresh)?;
+                record.spend = Some(log);
+                let progress = reserve_progress(&record, &command);
+                txn.put_handle(passport.statement.handle, record);
+                return Ok(progress);
+            }
+            record.spend = Some(log);
+            Ok(reserve_progress(&record, &command))
+        })
+        .await
     }
 }

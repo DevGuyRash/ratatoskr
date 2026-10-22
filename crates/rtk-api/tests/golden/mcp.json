@@ -1555,7 +1555,7 @@
   },
   {
     "name": "run",
-    "description": "Launch an agent with scoped per-process secret mounts.",
+    "description": "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.",
     "inputSchema": {
       "$defs": {
         "EnforcementClass": {
@@ -1619,7 +1619,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.run/2:request",
+      "$id": "urn:ratatoskr:cli.json.run/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",
@@ -10003,6 +10003,17 @@
             "charged": {
               "type": "boolean"
             },
+            "destination": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretDestination"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where the adapter's operation goes: the exact origin of a network adapter, or the\nexecutable a key adapter's object returns to."
+            },
             "operation": {
               "type": "string"
             },
@@ -10012,6 +10023,17 @@
               },
               "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
               "type": "object"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretUseRate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The per-custodian rate; required while the use is reveal-equivalent (an unreviewed\nadapter's, §25 E1), as it is for every contained use."
             },
             "twin": {
               "anyOf": [
@@ -12323,7 +12345,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/11:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/12:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -15875,6 +15897,17 @@
             "charged": {
               "type": "boolean"
             },
+            "destination": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretDestination"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where the adapter's operation goes: the exact origin of a network adapter, or the\nexecutable a key adapter's object returns to."
+            },
             "operation": {
               "type": "string"
             },
@@ -15884,6 +15917,17 @@
               },
               "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
               "type": "object"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretUseRate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The per-custodian rate; required while the use is reveal-equivalent (an unreviewed\nadapter's, §25 E1), as it is for every contained use."
             },
             "twin": {
               "anyOf": [
@@ -16632,7 +16676,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/6:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -16873,6 +16917,17 @@
             "charged": {
               "type": "boolean"
             },
+            "destination": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretDestination"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where the adapter's operation goes: the exact origin of a network adapter, or the\nexecutable a key adapter's object returns to."
+            },
             "operation": {
               "type": "string"
             },
@@ -16882,6 +16937,17 @@
               },
               "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
               "type": "object"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretUseRate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The per-custodian rate; required while the use is reveal-equivalent (an unreviewed\nadapter's, §25 E1), as it is for every contained use."
             },
             "twin": {
               "anyOf": [
@@ -17588,7 +17654,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/6:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",
@@ -17799,7 +17865,7 @@
   },
   {
     "name": "secret_reveal",
-    "description": "Propose a separated reveal; no value can be returned by this API.",
+    "description": "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.",
     "inputSchema": {
       "$defs": {
         "PrincipalId": {
@@ -17812,37 +17878,49 @@
         },
         "SecretRevealRequest": {
           "additionalProperties": false,
-          "description": "Propose a separated reveal; the result is a ceremony proposal, never JSON secret material.",
+          "description": "Propose a separated reveal to the confirming device's ephemeral key. The result is a ceremony\nproposal and, once that device confirmed it, the value sealed to that key: never JSON secret\nmaterial, and nothing the caller can open.",
           "properties": {
             "handle": {
               "$ref": "#/$defs/SecretHandleId"
             },
             "recipient": {
               "$ref": "#/$defs/PrincipalId"
+            },
+            "reveal_key": {
+              "description": "The X25519 public key the confirming device generated for this reveal, as lowercase hex.",
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
             }
           },
           "required": [
             "handle",
-            "recipient"
+            "recipient",
+            "reveal_key"
           ],
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.reveal/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.reveal/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Propose a separated reveal; the result is a ceremony proposal, never JSON secret material.",
+      "description": "Propose a separated reveal to the confirming device's ephemeral key. The result is a ceremony\nproposal and, once that device confirmed it, the value sealed to that key: never JSON secret\nmaterial, and nothing the caller can open.",
       "properties": {
         "handle": {
           "$ref": "#/$defs/SecretHandleId"
         },
         "recipient": {
           "$ref": "#/$defs/PrincipalId"
+        },
+        "reveal_key": {
+          "description": "The X25519 public key the confirming device generated for this reveal, as lowercase hex.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
         }
       },
       "required": [
         "handle",
-        "recipient"
+        "recipient",
+        "reveal_key"
       ],
       "type": "object"
     },

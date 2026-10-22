@@ -3,9 +3,9 @@
 use crate::{TestCa, https::HttpsServer};
 use axum::{
     Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    routing::get,
+    extract::{Path, State},
+    http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_TYPE},
+    routing::{get, post},
 };
 use std::sync::{
     Arc,
@@ -31,6 +31,12 @@ impl CredentialApi {
         });
         let router = Router::new()
             .route("/resource", get(resource))
+            .route("/resource/echo", get(echo))
+            .route("/resource/named", get(named))
+            .route("/resource/reflect", get(reflect))
+            .route("/examplebucket/{key}", get(s3_object))
+            .route("/v1/orders", post(create_order))
+            .route("/v1/orders/{order}", get(get_order))
             .with_state(state.clone());
         Self {
             server: HttpsServer::start(ca, router).await,
@@ -65,4 +71,200 @@ async fn resource(
         state.refused.fetch_add(1, Ordering::SeqCst);
         (StatusCode::UNAUTHORIZED, "credential-refused")
     }
+}
+
+/// The part of Appendix G's `acme` API that `bound:acme-http` reads and writes: an order and
+/// an order creation, each answering only the expected value as its bearer credential.
+type Json = (
+    StatusCode,
+    [(axum::http::HeaderName, &'static str); 1],
+    String,
+);
+fn acme(
+    state: &ApiState,
+    headers: &HeaderMap,
+    answer: impl FnOnce() -> (StatusCode, String),
+) -> Json {
+    let json = [(CONTENT_TYPE, "application/json")];
+    if headers
+        .get("authorization")
+        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
+        == Some(state.expected.as_slice())
+    {
+        state.authorized.fetch_add(1, Ordering::SeqCst);
+        let (status, body) = answer();
+        (status, json, body)
+    } else {
+        state.refused.fetch_add(1, Ordering::SeqCst);
+        (
+            StatusCode::UNAUTHORIZED,
+            json,
+            "{\"error\":\"unauthorized\"}".into(),
+        )
+    }
+}
+async fn get_order(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Path(order): Path<String>,
+) -> Json {
+    acme(&state, &headers, || {
+        let body = serde_json::json!({
+            "id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"
+        });
+        (StatusCode::OK, body.to_string())
+    })
+}
+async fn create_order(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
+    acme(&state, &headers, || {
+        let body = serde_json::json!({"outcome": "created", "id": "ord-1"});
+        (StatusCode::CREATED, body.to_string())
+    })
+}
+
+/// The access-key ID the S3 route expects, signing with the expected value as the secret key.
+pub const S3_ACCESS_KEY: &str = "RTKTESTACCESSKEY";
+
+/// A path-style S3 object that answers only an AWS SigV4 request signed with the expected
+/// value as the secret access key: it recomputes the signature over what it received. The
+/// object `reflect` holds that secret key reversed, which no response scrubbing recognizes.
+async fn s3_object(
+    State(state): State<Arc<ApiState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> (StatusCode, Vec<u8>) {
+    if sigv4_valid(&state.expected, &method, &uri, &headers) {
+        state.authorized.fetch_add(1, Ordering::SeqCst);
+        if uri.path() == "/examplebucket/reflect" {
+            return (
+                StatusCode::OK,
+                state.expected.iter().rev().copied().collect(),
+            );
+        }
+        (StatusCode::OK, b"{\"object\":\"signed\"}".to_vec())
+    } else {
+        state.refused.fetch_add(1, Ordering::SeqCst);
+        (StatusCode::FORBIDDEN, b"signature-refused".to_vec())
+    }
+}
+fn sigv4_valid(secret: &[u8], method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let Some(authorization) = header("authorization") else {
+        return false;
+    };
+    let Some(fields) = authorization.strip_prefix("AWS4-HMAC-SHA256 ") else {
+        return false;
+    };
+    let field = |name: &str| {
+        fields
+            .split(", ")
+            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+    };
+    let (Some(credential), Some(signed), Some(signature), Some(date)) = (
+        field("Credential"),
+        field("SignedHeaders"),
+        field("Signature"),
+        header("x-amz-date"),
+    ) else {
+        return false;
+    };
+    let Some((access, scope)) = credential.split_once('/') else {
+        return false;
+    };
+    let parts: Vec<&str> = scope.split('/').collect();
+    let [day, region, service, "aws4_request"] = parts[..] else {
+        return false;
+    };
+    let mut canonical = format!("{method}\n{}\n{}\n", uri.path(), uri.query().unwrap_or(""));
+    for name in signed.split(';') {
+        let Some(value) = header(name) else {
+            return false;
+        };
+        canonical.push_str(&format!("{name}:{}\n", value.trim()));
+    }
+    canonical.push_str(&format!(
+        "\n{signed}\n{}",
+        header("x-amz-content-sha256").unwrap_or("")
+    ));
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+        hex(&rtk_crypto::sha256(canonical.as_bytes()))
+    );
+    let mut key = Zeroizing::new(b"AWS4".to_vec());
+    key.extend_from_slice(secret);
+    let mut key = Zeroizing::new(rtk_crypto::hmac_sha256(&key, day.as_bytes()));
+    for part in [region, service, "aws4_request"] {
+        key = Zeroizing::new(rtk_crypto::hmac_sha256(&*key, part.as_bytes()));
+    }
+    access == S3_ACCESS_KEY
+        && signed.split(';').any(|name| name == "host")
+        && signature == hex(&rtk_crypto::hmac_sha256(&*key, to_sign.as_bytes()))
+}
+
+/// A destination that reflects the credential transformed (its bytes reversed), which no
+/// response scrubbing can recognize; a tool that undoes the transformation holds the value.
+async fn echo(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> (StatusCode, Vec<u8>) {
+    match headers
+        .get("authorization")
+        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
+    {
+        Some(value) if value == state.expected.as_slice() => {
+            state.authorized.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::OK, value.iter().rev().copied().collect())
+        }
+        _ => {
+            state.refused.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::UNAUTHORIZED, b"credential-refused".to_vec())
+        }
+    }
+}
+
+/// Whether the request presents the expected value as its bearer credential, counted.
+fn presented(state: &ApiState, headers: &HeaderMap) -> bool {
+    let presented = headers
+        .get("authorization")
+        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
+        == Some(state.expected.as_slice());
+    let counter = if presented {
+        &state.authorized
+    } else {
+        &state.refused
+    };
+    counter.fetch_add(1, Ordering::SeqCst);
+    presented
+}
+
+/// A destination that returns the credential as the name of a response header, when it is a
+/// valid header name.
+async fn named(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap, &'static str) {
+    let mut named = HeaderMap::new();
+    if !presented(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, named, "credential-refused");
+    }
+    if let Ok(name) = axum::http::HeaderName::from_bytes(&state.expected) {
+        named.insert(name, axum::http::HeaderValue::from_static("1"));
+    }
+    (StatusCode::OK, named, "named")
+}
+
+/// A destination that reflects the request's `c` query verbatim and never reads the
+/// credential beyond authorizing the request.
+async fn reflect(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> (StatusCode, String) {
+    if !presented(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "credential-refused".into());
+    }
+    let list = uri
+        .query()
+        .and_then(|query| query.strip_prefix("c="))
+        .unwrap_or("");
+    (StatusCode::OK, list.to_owned())
 }

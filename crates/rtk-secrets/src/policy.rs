@@ -175,6 +175,16 @@ pub struct RelayPolicy {
     pub maximum_depth: u32,
 }
 
+impl UsePolicy {
+    /// Whether this policy is relayable to `target` from its current relay depth (§7.11: the
+    /// relaying custodian checks `relayable` and the relay depth before anything else).
+    pub fn relayable_to(&self, target: &RelayTarget) -> bool {
+        self.relay
+            .as_ref()
+            .is_some_and(|relay| relay.targets.contains(target) && self.depth < relay.maximum_depth)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsePolicy {
     pub handle: SecretHandleId,

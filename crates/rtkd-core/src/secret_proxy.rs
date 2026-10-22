@@ -1,13 +1,16 @@
 //! Custodian-owned proxy transport. Only credential-free requests, passports and scrubbed
 //! results cross the supervisor channel; the loopback listener retains its network namespace.
+//! The confined tool's output socket is handed to the custodian's session with the listener, so
+//! its stdout and stderr reach the endpoint only scrubbed (§7.11 scrubbing, §17.5).
 use crate::{Error, Result};
 use rtk_crypto::VerifyingKey;
 use rtk_custodian::{
-    Custodian,
+    Custodian, UseLedgerEntry,
     protocol::{UseAnswer, UseCall},
-    sidecar::{EgressProxy, HttpUse, ProxyInfo, ProxyPermit, authorization_channel},
+    sidecar::{EgressProxy, ProxyInfo, ProxyPermit, authorization_channel},
 };
 use rtk_ipc::{ClientToken, TokenRegistry, UnixPeerListener};
+use rtk_proto::Signed;
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, net::TcpListener, path::Path, sync::Arc, time::Duration};
@@ -22,13 +25,37 @@ pub(crate) struct ProxyRequest {
     pub cell_key: VerifyingKey,
     pub expires: Timestamp,
 }
+/// A tool request awaiting the gate's decision. The request itself stays in custody (§17.5):
+/// the gate learns its origin and the digest of the use's content, which it signs into the
+/// passport and journals, and for a typed use the parameters the tool asked for.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ProxyUse {
-    pub request: HttpUse,
+    /// The clause the request is for: the session's own, or the operation a typed use names.
+    pub use_name: String,
+    pub origin: String,
+    pub content_digest: Option<[u8; 32]>,
+    pub parameters: Option<rtk_custodian::adapter::ParamMap>,
     pub credential_required: bool,
+}
+/// The tool's stdout and stderr as its session scrubbed them, and the use-ledger records of the
+/// value's echoes: in what the tool sent, and in the output itself.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ScrubbedOutput {
+    #[serde(with = "serde_bytes")]
+    pub output: Vec<u8>,
+    pub echoes: Vec<Signed<UseLedgerEntry>>,
+}
+/// What the custodian's session tells the gate: a request needing its one decision, or, once
+/// the tool's output ended, that output scrubbed (or why it is withheld). The session then ends.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ProxyEvent {
+    Use(ProxyUse),
+    Output(Box<std::result::Result<ScrubbedOutput, Outcome>>),
 }
 #[derive(Serialize, Deserialize)]
 enum Decision {
+    /// Run a sequenced use's checks for this exact pending request, performing nothing.
+    Preflight(Box<UseCall>),
     Permit(Box<UseCall>),
     Refuse(Outcome),
 }
@@ -67,7 +94,14 @@ pub(crate) struct ProxyConnection {
     stream: Arc<Mutex<UnixStream>>,
 }
 impl ProxyConnection {
-    pub async fn connect(socket: &Path, token: ClientToken, listener: TcpListener) -> Result<Self> {
+    /// Open the session with the confined tool's proxy listener and its output socket; the gate
+    /// keeps neither, and reads the tool's output only from the session, scrubbed.
+    pub async fn connect(
+        socket: &Path,
+        token: ClientToken,
+        listener: TcpListener,
+        output: std::os::unix::net::UnixStream,
+    ) -> Result<Self> {
         let mut stream = UnixStream::connect(socket).await?;
         if rtk_ipc::peer_credentials(&stream)?.uid != nix::unistd::geteuid().as_raw() {
             return Err(Error::denied("proxy peer"));
@@ -83,6 +117,8 @@ impl ProxyConnection {
             std_stream.set_nonblocking(false)?;
             std_stream.set_write_timeout(Some(WAIT))?;
             crate::descriptor::send(&std_stream, &listener)?;
+            crate::descriptor::send_output(&std_stream, &output)?;
+            drop((listener, output));
             std_stream.set_nonblocking(true)?;
             Ok::<_, Error>(std_stream)
         })
@@ -96,13 +132,21 @@ impl ProxyConnection {
             stream: Arc::new(Mutex::new(stream)),
         })
     }
-    pub async fn pending(&self) -> Result<ProxyUse> {
+    pub async fn next_event(&self) -> Result<ProxyEvent> {
         read(&mut *self.stream.lock().await).await
     }
     pub async fn authorize(&self, call: UseCall) -> Result<UseAnswer> {
         let mut stream = self.stream.lock().await;
         write(&mut stream, &Decision::Permit(Box::new(call))).await?;
         read(&mut stream).await
+    }
+    /// A sequenced use's reserve preflight for the pending request, whose content only the
+    /// custodian's session holds: `None` when this use's winner is already held in custody.
+    pub async fn preflight(&self, call: UseCall) -> Result<Option<UseAnswer>> {
+        let mut stream = self.stream.lock().await;
+        write(&mut stream, &Decision::Preflight(Box::new(call))).await?;
+        let answer: std::result::Result<Option<UseAnswer>, Outcome> = read(&mut stream).await?;
+        answer.map_err(|outcome| Error::refused(outcome, "sequenced use preflight"))
     }
     pub async fn refuse(&self, outcome: Outcome) -> Result<()> {
         write(&mut *self.stream.lock().await, &Decision::Refuse(outcome)).await
@@ -142,17 +186,19 @@ impl ProxyServer {
             self.tokens.verify_authorization(header)?;
             drop(token);
             let std_stream = stream.into_std()?;
-            let (std_stream, listener) = tokio::task::spawn_blocking(move || {
+            let (std_stream, listener, output) = tokio::task::spawn_blocking(move || {
                 std_stream.set_nonblocking(false)?;
                 std_stream.set_read_timeout(Some(WAIT))?;
                 let listener = crate::descriptor::receive(&std_stream)?;
+                let output = crate::descriptor::receive_output(&std_stream)?;
                 std_stream.set_nonblocking(true)?;
-                Ok::<_, Error>((std_stream, listener))
+                Ok::<_, Error>((std_stream, listener, output))
             })
             .await
             .map_err(|_| Error::refused(Outcome::Failed, "proxy descriptor task"))??;
             let mut stream = UnixStream::from_std(std_stream)?;
             let (send, mut requests) = authorization_channel();
+            let custodian = self.custodian.clone();
             let proxy = EgressProxy::new(
                 self.custodian,
                 tokio::net::TcpListener::from_std(listener)?,
@@ -179,28 +225,71 @@ impl ProxyServer {
                 &std::result::Result::<ProxyInfo, Outcome>::Ok(proxy.info().clone()),
             )
             .await?;
+            // Only this session reads the tool's stdout and stderr; they leave it scrubbed.
+            let collector = proxy.output_collector();
+            let output = UnixStream::from_std(output)?;
+            let collecting = collector.collect(output);
+            tokio::pin!(collecting);
             let serve = proxy.serve(std::future::pending());
             tokio::pin!(serve);
             loop {
                 let pending = tokio::select! {
                     result = &mut serve => { result.map_err(super::custody::domain)?; break; },
+                    collected = &mut collecting => {
+                        let event = ProxyEvent::Output(Box::new(
+                            collected
+                                .map(|collected| ScrubbedOutput {
+                                    output: collected.output,
+                                    echoes: collected.echoes,
+                                })
+                                .map_err(|error| error.outcome),
+                        ));
+                        write(&mut stream, &event).await?;
+                        break;
+                    },
                     pending = requests.recv() => match pending { Some(pending) => pending, None => break },
                 };
                 write(
                     &mut stream,
-                    &ProxyUse {
-                        request: pending.request,
+                    &ProxyEvent::Use(ProxyUse {
+                        use_name: pending.use_name.clone(),
+                        origin: pending.origin.clone(),
+                        content_digest: pending.content_digest,
+                        parameters: pending.parameters.clone(),
                         credential_required: pending.credential_required,
-                    },
+                    }),
                 )
                 .await?;
-                match read(&mut stream).await? {
-                    Decision::Refuse(outcome) => {
+                // Preflights for this request run here, where its content is; then its one
+                // decision follows.
+                let decision = loop {
+                    match read(&mut stream).await? {
+                        Decision::Preflight(mut call) => {
+                            let answer = if pending.credential_required
+                                && call.passport.statement.use_name == pending.use_name
+                                && call.content.is_none()
+                            {
+                                call.content = pending.content.clone().map(Into::into);
+                                custodian
+                                    .preflight_reserve(*call)
+                                    .await
+                                    .map_err(|error| error.outcome)
+                            } else {
+                                Err(Outcome::HeaderMismatch)
+                            };
+                            write(&mut stream, &answer).await?;
+                        }
+                        Decision::Refuse(outcome) => break Err(outcome),
+                        Decision::Permit(call) => break Ok(call),
+                    }
+                };
+                match decision {
+                    Err(outcome) => {
                         let _ = pending
                             .authorize
                             .send(Err(rtk_custodian::Error::from(outcome)));
                     }
-                    Decision::Permit(call) => {
+                    Ok(call) => {
                         let _ = pending.authorize.send(Ok(ProxyPermit::Credential(call)));
                         let answer = tokio::time::timeout(WAIT, pending.completed)
                             .await

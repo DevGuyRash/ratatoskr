@@ -1,7 +1,6 @@
 //! Handle-only launch contracts for §7.11. These are plans, not authorization receipts. The
 //! custodian must validate policy, ceremony, passport and journaling before attaching its gate.
 use crate::{Error, Result, sandbox::SandboxRequest};
-use rand_core::CryptoRngCore;
 use rtk_types::{MraClass, SecretHandleId, UseClass};
 
 #[derive(Debug)]
@@ -14,14 +13,15 @@ pub struct PassThroughPlan {
     pub requires_creator_ceremony: bool,
 }
 impl PassThroughPlan {
-    /// The tool gets a fresh per-run placeholder. This does not bypass D4: the custodian must
-    /// authorize a ceremony reveal, reject high-value/F2 secrets, pin the origin, audit and scrub.
+    /// Validate the mount before any process starts. The variable's per-run placeholder is the
+    /// custodian's: its egress proxy mints one for each run, substitutes only that one and
+    /// scrubs it. This does not bypass D4: the custodian must authorize a ceremony reveal,
+    /// reject high-value/F2 secrets, pin the origin, audit and scrub.
     pub fn new(
         handle: SecretHandleId,
         origin: &str,
         variable: &str,
-        mut sandbox: SandboxRequest,
-        rng: &mut dyn CryptoRngCore,
+        sandbox: SandboxRequest,
     ) -> Result<Self> {
         let origin =
             url::Url::parse(origin).map_err(|_| Error::malformed("pass-through origin"))?;
@@ -35,24 +35,7 @@ impl PassThroughPlan {
         {
             return Err(Error::denied("exact HTTPS origin required"));
         }
-        if variable.is_empty()
-            || variable.len() > 128
-            || !variable
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || variable.as_bytes()[0].is_ascii_digit()
-        {
-            return Err(Error::malformed("placeholder environment name"));
-        }
-        let mut random = [0; 32];
-        rng.try_fill_bytes(&mut random)
-            .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "placeholder entropy"))?;
-        use std::fmt::Write;
-        let mut placeholder = String::from("rtk-placeholder-");
-        for b in random {
-            let _ = write!(placeholder, "{b:02x}");
-        }
-        sandbox.environment.insert(variable.into(), placeholder);
+        check_variable(variable)?;
         sandbox.validate()?;
         Ok(Self {
             handle,
@@ -63,6 +46,19 @@ impl PassThroughPlan {
             requires_creator_ceremony: true,
         })
     }
+}
+/// A mount's environment variable name: a portable shell identifier.
+pub fn check_variable(variable: &str) -> Result<()> {
+    if variable.is_empty()
+        || variable.len() > 128
+        || !variable
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || variable.as_bytes()[0].is_ascii_digit()
+    {
+        return Err(Error::malformed("placeholder environment name"));
+    }
+    Ok(())
 }
 /// A Linux X2 namespace sandbox is not a T-CELL hardware-virtualized L cell. This build has
 /// no hypervisor backend and must refuse before accepting a launch plan or value delivery.

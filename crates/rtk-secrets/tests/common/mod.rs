@@ -105,6 +105,7 @@ pub fn adapter<'a>() -> AdapterAdmission<'a> {
         compares_every_call: true,
         issuer_expiring_credentials: false,
         whole_value_candidate: false,
+        closed_release: false,
     }
 }
 pub static OBSERVED: std::sync::LazyLock<CapabilityEvidence> =
@@ -133,6 +134,7 @@ pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission<'a>) -> UseCon
         veiled_cell_available: true,
         count_slice: SliceId([1; 16]),
         register: None,
+        count_epoch: 0,
         leak_slice: SliceId([1; 16]),
         release: ReleaseId([1; 16]),
         gate_minted_lifetime: defaults::GATE_MINTED_AUTHORITY_LIFETIME,

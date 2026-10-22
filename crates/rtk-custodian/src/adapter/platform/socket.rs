@@ -2,16 +2,83 @@ use super::*;
 use rtk_net::{Limits, SendProgress, WebSocket, WebSocketMessage};
 use serde_json::{Value, json};
 
+/// One queued event: the frame as it was received, then the event a use returns, or why the
+/// session ended.
+type Queued = (Vec<u8>, Result<Vec<u8>>);
+
+/// What a session read that no queued event carries (control frames, ping and pong payloads),
+/// each frame as it arrived, while its uses keep what they receive for a Tier L release's check
+/// (§7.11 Tier L). The next use of the session takes it all, whatever that use returns.
+#[derive(Default)]
+struct Unqueued {
+    frames: Vec<Vec<u8>>,
+    bytes: usize,
+}
+type Held = Arc<std::sync::Mutex<Unqueued>>;
+
+/// The most a session holds outside its queued events before a use takes it: four of its
+/// largest messages. Past it the session fails, and the use that takes the failure takes what
+/// it held.
+const MAX_UNQUEUED: usize = 4 * 256 * 1024;
+
+/// Hold `frame` for the session's next use, when its uses keep what they receive.
+fn hold(held: Option<&Held>, frame: Vec<u8>) -> Result<()> {
+    let Some(held) = held else {
+        return Ok(());
+    };
+    let mut held = held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    held.bytes = held.bytes.saturating_add(frame.len());
+    held.frames.push(frame);
+    if held.bytes > MAX_UNQUEUED {
+        return Err(Outcome::Overloaded.into());
+    }
+    Ok(())
+}
+
+/// Keep everything `held` holds, as it arrived, with the use that takes it (§7.11 Tier L).
+fn keep_held(held: Option<&Held>, received: &crate::usepath::Received) {
+    if let Some(held) = held {
+        let taken = std::mem::take(
+            &mut *held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for frame in &taken.frames {
+            received.keep(frame);
+        }
+    }
+}
+
 pub(super) struct Session {
-    events: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    events: tokio::sync::mpsc::Receiver<Queued>,
     acknowledgments: tokio::sync::mpsc::Sender<String>,
-    pending: Option<(String, Vec<u8>)>,
-    delivered: Option<(Cursor, Vec<u8>)>,
+    /// A Slack event awaiting acknowledgment: its envelope, event and frame.
+    pending: Option<(String, Vec<u8>, Vec<u8>)>,
+    /// The last Discord event delivered: its cursor, event and frame.
+    delivered: Option<(Cursor, Vec<u8>, Vec<u8>)>,
+    /// What the session read and holds for its next use, when its uses keep what they receive.
+    held: Option<Held>,
     tasks: tokio::task::JoinSet<()>,
 }
 impl Session {
     pub(super) async fn shutdown(&mut self) {
         self.tasks.shutdown().await;
+    }
+    /// Keep everything the session holds, as it arrived, with this use (§7.11 Tier L).
+    fn keep_held(&self, received: &crate::usepath::Received) {
+        keep_held(self.held.as_ref(), received);
+    }
+    /// End a session that fails its use: stop its driver, so that nothing more is held, and keep
+    /// with the use everything the session read and never handed over (§7.11 Tier L), the held
+    /// frames and the frames of the events and failure it queued.
+    async fn end(mut self, received: &crate::usepath::Received) {
+        self.shutdown().await;
+        self.keep_held(received);
+        while let Ok((frame, _)) = self.events.try_recv() {
+            received.keep(&frame);
+        }
     }
 }
 impl Drop for Session {
@@ -32,25 +99,93 @@ async fn send(socket: &mut WebSocket, value: &Value) -> Result<()> {
         .await?;
     Ok(())
 }
-async fn receive(socket: &mut WebSocket) -> Result<Value> {
+/// The next data frame as it was received, and what it says. Ping and pong payloads read on the
+/// way, and the payload of a close frame that ends the session, are held for the session's next
+/// use.
+async fn receive(socket: &mut WebSocket, held: Option<&Held>) -> Result<(Vec<u8>, Result<Value>)> {
     for _ in 0..16 {
-        match socket.receive().await? {
-            Some(WebSocketMessage::Text(s)) => {
-                return serde_json::from_str(&s).map_err(|_| fixed_error());
-            }
-            Some(WebSocketMessage::Binary(s)) => {
-                return serde_json::from_slice(&s).map_err(|_| fixed_error());
-            }
+        let frame = match socket.receive().await? {
+            Some(WebSocketMessage::Text(s)) => s.as_bytes().to_vec(),
+            Some(WebSocketMessage::Binary(s)) => s.to_vec(),
             Some(WebSocketMessage::Ping(bytes)) => {
+                hold(held, bytes.to_vec())?;
                 socket
                     .send(WebSocketMessage::Pong(bytes), SendProgress::default())
-                    .await?
+                    .await?;
+                continue;
             }
-            Some(WebSocketMessage::Pong(_)) => {}
-            _ => return Err(fixed_error()),
-        }
+            Some(WebSocketMessage::Pong(bytes)) => {
+                hold(held, bytes.to_vec())?;
+                continue;
+            }
+            Some(WebSocketMessage::Close(close)) => {
+                if let Some(close) = close {
+                    let mut payload = u16::from(close.code).to_be_bytes().to_vec();
+                    payload.extend_from_slice(close.reason.as_bytes());
+                    hold(held, payload)?;
+                }
+                return Err(fixed_error());
+            }
+            Some(WebSocketMessage::Frame(_)) | None => return Err(fixed_error()),
+        };
+        let parsed = serde_json::from_slice(&frame).map_err(|_| fixed_error());
+        return Ok((frame, parsed));
     }
     Err(fixed_error())
+}
+/// Discord's opening: read the gateway's hello, identify (or resume) with the token and start
+/// the heartbeat it asks for.
+async fn open_discord(
+    socket: &mut WebSocket,
+    value: &SecretValue,
+    resume: Option<&Cursor>,
+    received: &crate::usepath::Received,
+    held: Option<&Held>,
+) -> Result<tokio::time::Interval> {
+    let (frame, hello) = receive(socket, held).await?;
+    received.keep(&frame);
+    let hello = hello?;
+    if hello.get("op").and_then(Value::as_u64) != Some(10) {
+        return Err(fixed_error());
+    }
+    let ms = hello
+        .pointer("/d/heartbeat_interval")
+        .and_then(Value::as_u64)
+        .filter(|ms| (100..=120_000).contains(ms))
+        .ok_or_else(fixed_error)?;
+    let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
+    // Serialize the borrowed token straight into a zeroizing frame; do not first
+    // clone it into a serde_json::Value or a second ordinary String.
+    // JSON can expand each token byte to six bytes. Reserve the complete bounded
+    // frame so reallocations cannot free a token-bearing intermediate allocation.
+    let capacity = token
+        .len()
+        .checked_mul(6)
+        .and_then(|n| n.checked_add(2048))
+        .ok_or_else(outside)?;
+    let mut identify = Zeroizing::new(Vec::with_capacity(capacity));
+    identify.extend_from_slice(if resume.is_some() {
+        b"{\"op\":6,\"d\":{\"token\":"
+    } else {
+        b"{\"op\":2,\"d\":{\"token\":"
+    });
+    serde_json::to_writer(&mut *identify, token).map_err(|_| fixed_error())?;
+    if let Some(cursor) = resume {
+        identify.extend_from_slice(b",\"session_id\":");
+        serde_json::to_writer(&mut *identify, &cursor.session).map_err(|_| fixed_error())?;
+        identify.extend_from_slice(format!(",\"seq\":{}}}}}", cursor.sequence).as_bytes());
+    } else {
+        identify.extend_from_slice(b",\"intents\":37377,\"properties\":{\"os\":\"linux\",\"browser\":\"ratatoskr\",\"device\":\"ratatoskr\"}}}");
+    }
+    let text = std::str::from_utf8(&identify).map_err(|_| fixed_error())?;
+    // tungstenite owns a non-zeroizing frame copy (documented adapter limitation).
+    socket
+        .send(WebSocketMessage::Text(text.into()), SendProgress::default())
+        .await?;
+    drop(identify);
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(ms));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Ok(interval)
 }
 const NO_EVENT: &[u8] = br#"{"event":null,"acknowledge":null,"cursor":null}"#;
 impl Custodian {
@@ -59,6 +194,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
         session: Option<super::Session>,
     ) -> Result<(super::Session, Vec<u8>)> {
         let Request::Socket {
@@ -69,14 +205,18 @@ impl Custodian {
             return Err(outside());
         };
         let session = match session {
+            // A session opened for uses that kept nothing, or one a Discord resume rewinds,
+            // is replaced; what it held is kept with this use.
             Some(super::Session::Socket(s))
-                if plan.platform == "discord"
-                    && s.delivered.as_ref().is_some_and(|(last, _)| {
-                        resume.as_ref().is_some_and(|cursor| {
-                            cursor.session != last.session || cursor.sequence < last.sequence
-                        })
-                    }) =>
+                if s.held.is_some() != received.keeps()
+                    || plan.platform == "discord"
+                        && s.delivered.as_ref().is_some_and(|(last, _, _)| {
+                            resume.as_ref().is_some_and(|cursor| {
+                                cursor.session != last.session || cursor.sequence < last.sequence
+                            })
+                        }) =>
             {
+                s.keep_held(received);
                 drop(s);
                 None
             }
@@ -84,34 +224,49 @@ impl Custodian {
         };
         let mut session = match session {
             Some(super::Session::Socket(s)) => s,
-            _ => self.socket_open(plan, dest, value, resume.as_ref()).await?,
+            _ => {
+                self.socket_open(plan, dest, value, received, resume.as_ref())
+                    .await?
+            }
         };
         if plan.platform == "discord"
             && resume.is_none()
-            && let Some((_, body)) = &session.delivered
+            && let Some((_, body, frame)) = &session.delivered
         {
+            received.keep(frame);
+            session.keep_held(received);
             let body = body.clone();
             return Ok((super::Session::Socket(session), body));
         }
-        if let Some((id, body)) = &session.pending {
+        if let Some((id, body, frame)) = &session.pending {
             if acknowledge.as_ref() != Some(id) {
+                received.keep(frame);
+                session.keep_held(received);
                 let body = body.clone();
                 return Ok((super::Session::Socket(session), body));
             }
-            session
-                .acknowledgments
-                .try_send(id.clone())
-                .map_err(|_| fixed_error())?;
+            if session.acknowledgments.try_send(id.clone()).is_err() {
+                // The session ended before the acknowledgment: what it read since, and why it
+                // ended, go with the failure (§7.11 Tier L).
+                session.end(received).await;
+                return Err(fixed_error());
+            }
             session.pending = None;
         }
-        let body =
-            match tokio::time::timeout(std::time::Duration::from_secs(15), session.events.recv())
-                .await
-            {
-                Ok(Some(body)) => body?,
-                Ok(None) => return Err(fixed_error()),
-                Err(_) => NO_EVENT.to_vec(),
-            };
+        let next =
+            tokio::time::timeout(std::time::Duration::from_secs(15), session.events.recv()).await;
+        // What the session held while this use waited is kept with it, whatever it returns, and
+        // so is the frame of the event or failure it takes, before the event is read (§7.11
+        // Tier L).
+        session.keep_held(received);
+        let (frame, body) = match next {
+            Ok(Some((frame, body))) => {
+                received.keep(&frame);
+                (frame, body?)
+            }
+            Ok(None) => return Err(fixed_error()),
+            Err(_) => (Vec::new(), NO_EVENT.to_vec()),
+        };
         if body.as_slice() == NO_EVENT {
             return Ok((super::Session::Socket(session), body));
         }
@@ -121,13 +276,13 @@ impl Custodian {
                 .get("acknowledge")
                 .and_then(Value::as_str)
                 .ok_or_else(fixed_error)?;
-            session.pending = Some((id.into(), body.clone()));
+            session.pending = Some((id.into(), body.clone(), frame));
         } else {
             let json: Value = serde_json::from_slice(&body).map_err(|_| fixed_error())?;
             let cursor =
                 serde_json::from_value(json.get("cursor").cloned().ok_or_else(fixed_error)?)
                     .map_err(|_| fixed_error())?;
-            session.delivered = Some((cursor, body.clone()));
+            session.delivered = Some((cursor, body.clone(), frame));
         }
         Ok((super::Session::Socket(session), body))
     }
@@ -136,6 +291,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
         resume: Option<&Cursor>,
     ) -> Result<Session> {
         let gateway = rtk_net::Destination::parse(&plan.gateway)?;
@@ -148,6 +304,7 @@ impl Custodian {
                     plan,
                     dest,
                     value,
+                    received,
                     "POST",
                     "/api/apps.connections.open",
                     "application/x-www-form-urlencoded",
@@ -188,58 +345,25 @@ impl Custodian {
                 SendProgress::default(),
             )
             .await?;
+        let held = received.keeps().then(Held::default);
         let mut heartbeat = None;
         if plan.platform == "discord" {
-            let hello = receive(&mut socket).await?;
-            if hello.get("op").and_then(Value::as_u64) != Some(10) {
-                return Err(fixed_error());
+            match open_discord(&mut socket, value, resume, received, held.as_ref()).await {
+                Ok(interval) => heartbeat = Some(interval),
+                Err(error) => {
+                    // What the gateway sent before the opening failed goes with the failure
+                    // (§7.11 Tier L).
+                    keep_held(held.as_ref(), received);
+                    return Err(error);
+                }
             }
-            let ms = hello
-                .pointer("/d/heartbeat_interval")
-                .and_then(Value::as_u64)
-                .filter(|ms| (100..=120_000).contains(ms))
-                .ok_or_else(fixed_error)?;
-            let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
-            // Serialize the borrowed token straight into a zeroizing frame; do not first
-            // clone it into a serde_json::Value or a second ordinary String.
-            // JSON can expand each token byte to six bytes. Reserve the complete bounded
-            // frame so reallocations cannot free a token-bearing intermediate allocation.
-            let capacity = token
-                .len()
-                .checked_mul(6)
-                .and_then(|n| n.checked_add(2048))
-                .ok_or_else(outside)?;
-            let mut identify = Zeroizing::new(Vec::with_capacity(capacity));
-            identify.extend_from_slice(if resume.is_some() {
-                b"{\"op\":6,\"d\":{\"token\":"
-            } else {
-                b"{\"op\":2,\"d\":{\"token\":"
-            });
-            serde_json::to_writer(&mut *identify, token).map_err(|_| fixed_error())?;
-            if let Some(cursor) = resume {
-                identify.extend_from_slice(b",\"session_id\":");
-                serde_json::to_writer(&mut *identify, &cursor.session)
-                    .map_err(|_| fixed_error())?;
-                identify.extend_from_slice(format!(",\"seq\":{}}}}}", cursor.sequence).as_bytes());
-            } else {
-                identify.extend_from_slice(b",\"intents\":37377,\"properties\":{\"os\":\"linux\",\"browser\":\"ratatoskr\",\"device\":\"ratatoskr\"}}}");
-            }
-            let text = std::str::from_utf8(&identify).map_err(|_| fixed_error())?;
-            // tungstenite owns a non-zeroizing frame copy (documented adapter limitation).
-            socket
-                .send(WebSocketMessage::Text(text.into()), SendProgress::default())
-                .await?;
-            drop(identify);
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(ms));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            heartbeat = Some(interval);
         }
         let resume_cursor = resume.cloned();
         let (events_tx, events) = tokio::sync::mpsc::channel(4);
         let (acknowledgments, acknowledgments_rx) = tokio::sync::mpsc::channel(4);
         let mut tasks = tokio::task::JoinSet::new();
         let slack = plan.platform == "slack";
-        let scrubber = crate::scrub::Scrubber::new(value.expose());
+        let driver_held = held.clone();
         tasks.spawn(async move {
             let connected = Connected {
                 socket,
@@ -247,10 +371,21 @@ impl Custodian {
                 heartbeat,
                 awaiting_heartbeat: false,
             };
-            if let Err(error) =
-                drive(connected, slack, &events_tx, acknowledgments_rx, scrubber).await
+            // The frame being read when the session failed goes with the failure. When the
+            // queue is full, the failure cannot go, and the session holds the frame instead.
+            let mut frame = Vec::new();
+            if let Err(error) = drive(
+                connected,
+                slack,
+                &events_tx,
+                acknowledgments_rx,
+                &mut frame,
+                driver_held.as_ref(),
+            )
+            .await
+                && let Err(full) = events_tx.try_send((frame, Err(error)))
             {
-                let _ = events_tx.try_send(Err(error));
+                let _ = hold(driver_held.as_ref(), full.into_inner().0);
             }
         });
         Ok(Session {
@@ -258,6 +393,7 @@ impl Custodian {
             acknowledgments,
             pending: None,
             delivered: None,
+            held,
             tasks,
         })
     }
@@ -265,12 +401,16 @@ impl Custodian {
 
 // The session owns this task. Heartbeats continue while its client seals an event or uploads
 // an attachment. Full queues close the session; the caller resumes from its committed cursor.
+// An event is scrubbed, or kept for a Tier L release's check, when a use returns it; a frame
+// that queues no event is held for the session's next use (`held`) while its uses keep what
+// they receive.
 async fn drive(
     mut state: Connected,
     slack: bool,
-    events: &tokio::sync::mpsc::Sender<Result<Vec<u8>>>,
+    events: &tokio::sync::mpsc::Sender<Queued>,
     mut acks: tokio::sync::mpsc::Receiver<String>,
-    scrubber: crate::scrub::Scrubber,
+    frame: &mut Vec<u8>,
+    held: Option<&Held>,
 ) -> Result<()> {
     let mut outstanding = std::collections::BTreeSet::new();
     loop {
@@ -281,7 +421,11 @@ async fn drive(
                 send(&mut state.socket,&json!({"envelope_id":id})).await?;
                 continue;
             }
-            event=receive(&mut state.socket) => event?,
+            event=receive(&mut state.socket, held) => {
+                let (received, parsed) = event?;
+                *frame = received;
+                parsed?
+            }
             _=async {match &mut state.heartbeat {Some(tick)=>{tick.tick().await;},None=>std::future::pending::<()>().await}} => {
                 if state.awaiting_heartbeat {return Err(fixed_error());}
                 send(&mut state.socket,&json!({"op":1,"d":state.cursor.as_ref().map(|c|c.sequence)})).await?;
@@ -291,7 +435,10 @@ async fn drive(
         };
         let body = if slack {
             match json.get("type").and_then(Value::as_str) {
-                Some("hello") => continue,
+                Some("hello") => {
+                    hold(held, std::mem::take(frame))?;
+                    continue;
+                }
                 Some("events_api" | "slash_commands" | "interactive") => {}
                 _ => return Err(fixed_error()),
             }
@@ -309,9 +456,11 @@ async fn drive(
             match json.get("op").and_then(Value::as_u64) {
                 Some(11) => {
                     state.awaiting_heartbeat = false;
+                    hold(held, std::mem::take(frame))?;
                     continue;
                 }
                 Some(1) => {
+                    hold(held, std::mem::take(frame))?;
                     send(
                         &mut state.socket,
                         &json!({"op":1,"d":state.cursor.as_ref().map(|c|c.sequence)}),
@@ -347,6 +496,7 @@ async fn drive(
                         return Err(fixed_error());
                     }
                     if !matches!(kind, "MESSAGE_CREATE" | "INTERACTION_CREATE") {
+                        hold(held, std::mem::take(frame))?;
                         continue;
                     }
                     serde_json::to_vec(
@@ -357,9 +507,10 @@ async fn drive(
                 _ => return Err(fixed_error()),
             }
         };
-        let (body, _) = scrubber.scrub(&body, b"[redacted]");
-        events
-            .try_send(Ok(body))
-            .map_err(|_| Error::from(Outcome::Overloaded))?;
+        if let Err(full) = events.try_send((std::mem::take(frame), Ok(body))) {
+            // The full queue refuses the event: its frame goes with the failure.
+            *frame = full.into_inner().0;
+            return Err(Outcome::Overloaded.into());
+        }
     }
 }

@@ -94,7 +94,15 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
             features.replace(',', "-"),
             std::env::consts::EXE_SUFFIX
         ));
-        std::fs::copy(&path, &saved).expect("save feature-specific executable");
+        // Publish atomically: a process still running an earlier copy keeps its file, and the
+        // new copy replaces only the name ("Text file busy" otherwise).
+        let staged = layout.profile_dir.join(format!(
+            ".{bin}-{}-{}.staged",
+            features.replace(',', "-"),
+            std::process::id()
+        ));
+        std::fs::copy(&path, &staged).expect("stage feature-specific executable");
+        std::fs::rename(&staged, &saved).expect("save feature-specific executable");
         saved
     };
     drop(lock);

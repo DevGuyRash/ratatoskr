@@ -157,6 +157,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
         method: &str,
         path: &str,
         content_type: &str,
@@ -253,6 +254,8 @@ impl Custodian {
                     Error::unknown("platform request may have arrived")
                 }
             })?;
+        // Kept as it arrived, before any reading of it decides anything (§7.11 Tier L).
+        received.keep_reply(&response.headers, &response.body);
         let status = response.status.as_u16();
         if plan.platform == "slack"
             && matches!(
@@ -274,6 +277,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
         match &plan.request {
             Request::PostMedia { target, text, urls } => {
@@ -282,6 +286,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "POST",
                         "/v2/messages",
                         "application/json",
@@ -305,6 +310,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "POST",
                         &format!(
                             "/2010-04-01/Accounts/{}/Messages.json",
@@ -322,6 +328,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "GET",
                         &format!("/getFile?file_id={}", segment(file_id)),
                         "application/json",
@@ -344,6 +351,7 @@ impl Custodian {
                     plan,
                     dest,
                     value,
+                    received,
                     "GET",
                     &format!("/file/{path}"),
                     "application/octet-stream",
@@ -369,8 +377,17 @@ impl Custodian {
                     ),
                     _ => return Err(outside()),
                 };
-                self.platform_http(plan, dest, value, "GET", &path, "application/json", vec![])
-                    .await
+                self.platform_http(
+                    plan,
+                    dest,
+                    value,
+                    received,
+                    "GET",
+                    &path,
+                    "application/json",
+                    vec![],
+                )
+                .await
             }
             Request::Delete { target, post } => {
                 let (method, path, body) = match plan.platform.as_str() {
@@ -425,14 +442,24 @@ impl Custodian {
                     ),
                     _ => return Err(Outcome::CapabilityAbsent.into()),
                 };
-                self.platform_http(plan, dest, value, method, &path, "application/json", body)
-                    .await
+                self.platform_http(
+                    plan,
+                    dest,
+                    value,
+                    received,
+                    method,
+                    &path,
+                    "application/json",
+                    body,
+                )
+                .await
             }
             Request::TwilioMessage { sid } => {
                 self.platform_http(
                     plan,
                     dest,
                     value,
+                    received,
                     "GET",
                     &format!(
                         "/2010-04-01/Accounts/{}/Messages/{}.json",
@@ -475,6 +502,7 @@ impl Custodian {
                     plan,
                     &download_dest,
                     value,
+                    received,
                     "GET",
                     path,
                     "application/octet-stream",
@@ -483,7 +511,9 @@ impl Custodian {
                 .await
             }
             Request::Upload { target, file } => {
-                let uploaded = self.upload_file(plan, dest, value, target, file).await?;
+                let uploaded = self
+                    .upload_file(plan, dest, value, received, target, file)
+                    .await?;
                 Ok((200, Zeroizing::new(json_bytes(&uploaded)?)))
             }
             Request::Post {
@@ -504,6 +534,7 @@ impl Custodian {
                             plan,
                             dest,
                             value,
+                            received,
                             "POST",
                             &format!("/api/v10/channels/{}/messages", segment(target)),
                             &content_type,
@@ -516,7 +547,7 @@ impl Custodian {
                     // Any failed later step follows a potentially visible upload. E3 owns the
                     // ambiguity; this adapter never retries a partial multi-call publication.
                     uploads.push(
-                        self.upload_file(plan, dest, value, target, file)
+                        self.upload_file(plan, dest, value, received, target, file)
                             .await
                             .map_err(|_| Error::unknown("platform transfer incomplete"))?,
                     );
@@ -606,6 +637,7 @@ impl Custodian {
                                 plan,
                                 dest,
                                 value,
+                                received,
                                 "PUT",
                                 &format!(
                                     "/_matrix/client/v3/rooms/{}/send/m.room.message/{}-file-{i}",
@@ -644,6 +676,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         if plan.platform == "matrix" {
                             "PUT"
                         } else {
@@ -668,6 +701,7 @@ impl Custodian {
         plan: &PlatformPlan,
         dest: &Destination,
         value: &SecretValue,
+        received: &crate::usepath::Received,
         target: &str,
         file: &File,
     ) -> Result<Value> {
@@ -678,6 +712,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "POST",
                         &format!("/_matrix/media/v3/upload?filename={}", segment(&file.name)),
                         &file.media_type,
@@ -707,6 +742,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "POST",
                         "/sendDocument",
                         &content_type,
@@ -730,6 +766,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "POST",
                         "/api/files.getUploadURLExternal",
                         "application/x-www-form-urlencoded",
@@ -766,6 +803,7 @@ impl Custodian {
                         SendProgress::default(),
                     )
                     .await?;
+                received.keep_reply(&response.headers, &response.body);
                 if !response.status.is_success() {
                     return Err(Error::unknown("file upload ambiguous"));
                 }
@@ -778,6 +816,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "POST",
                         "/api/files.completeUploadExternal",
                         "application/json",
@@ -803,7 +842,16 @@ impl Custodian {
                     &json!({"message":"Add bridge attachment","content":data_encoding::BASE64.encode(&file.bytes)}),
                 )?;
                 let (status, bytes) = self
-                    .platform_http(plan, dest, value, "PUT", &path, "application/json", body)
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "PUT",
+                        &path,
+                        "application/json",
+                        body,
+                    )
                     .await?;
                 let reply = object(status, &bytes)?;
                 Ok(
@@ -819,6 +867,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "POST",
                         &format!("/v3/conversations/{}/attachments", segment(target)),
                         "application/json",
@@ -836,7 +885,16 @@ impl Custodian {
             "sms" => {
                 let (content_type, body) = multipart(std::slice::from_ref(file), None)?;
                 let (status, bytes) = self
-                    .platform_http(plan, dest, value, "POST", "/v2/media", &content_type, body)
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "POST",
+                        "/v2/media",
+                        &content_type,
+                        body,
+                    )
                     .await?;
                 let response = object(status, &bytes)?;
                 Ok(json!({"url":field(&response,"/data/url")?,"id":field(&response,"/data/id")?}))
@@ -849,6 +907,7 @@ impl Custodian {
                         plan,
                         dest,
                         value,
+                        received,
                         "POST",
                         &format!("/api/v10/channels/{}/messages", segment(target)),
                         &content_type,

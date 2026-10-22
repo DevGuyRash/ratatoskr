@@ -446,9 +446,42 @@ impl WonReservation {
     }
 }
 
-/// Bind a register slot to the complete signed passport request, not a caller's CAS head.
+/// Bind E1 to its exact passport; bind E2/E3 to the immutable effect command, so a fresh
+/// passport for the same journaled effect (its retry, or the use after its reservation) names
+/// the same register command and cannot consume another use count.
 pub fn use_count_command(request: &rtk_proto::UseRequest) -> Result<[u8; 32]> {
-    rtk_proto::tagged_digest("ratatoskr.secret.count-use", request)
+    let digest = match request.effect {
+        rtk_proto::UseEffect::Internal => {
+            rtk_proto::tagged_digest("ratatoskr.secret.count-use", request)
+        }
+        rtk_proto::UseEffect::Journaled { class, ext_key, .. } => rtk_proto::tagged_digest(
+            "ratatoskr.secret.count-effect/1",
+            &(
+                request.handle,
+                &request.use_name,
+                &request.parameters,
+                request.space,
+                request.request_id,
+                class,
+                ext_key,
+                &request.clause,
+            ),
+        ),
+    };
+    digest.map_err(|_| Error::malformed("count request"))
+}
+
+/// [`use_count_command`] at a custodian's restoration `epoch`: 0 until it detects a restoration,
+/// then its key store's counter at the latest one (§7.11 `sequenced`: the register, not the
+/// custodian's state, is the authority). A winner proved before a restoration may already have
+/// been used, its consumption lost with the restored state; no command of a later epoch matches
+/// it, so every execution after the restoration spends new allowance.
+pub fn epoch_count_command(request: &rtk_proto::UseRequest, epoch: u64) -> Result<[u8; 32]> {
+    let command = use_count_command(request)?;
+    if epoch == 0 {
+        return Ok(command);
+    }
+    rtk_proto::tagged_digest("ratatoskr.secret.count-epoch/1", &(epoch, command))
         .map_err(|_| Error::malformed("count request"))
 }
 
