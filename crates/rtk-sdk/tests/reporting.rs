@@ -205,6 +205,15 @@ async fn reporting<P, J>(
     // and the key of the effect. None fails the request for good, and none is kept as a result
     // of it: the report is made once the storage reads.
     let canary = b"verifiable reported content";
+    let damage_attempt = || {
+        let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+        DamagedBody::record_changed(&alice, "attempt", key, |bytes| {
+            let field = rtk_codec::to_vec("args_commitment").unwrap();
+            let at = bytes.windows(field.len()).position(|w| w == field).unwrap() + field.len();
+            // A fixed-array byte is encoded directly, so changing it keeps the record decodable.
+            bytes[at] ^= 1;
+        })
+    };
     let damages: Vec<(&str, Damage<'_>)> = vec![
         (
             "a source that does not decode",
@@ -234,6 +243,10 @@ async fn reporting<P, J>(
             "an effect key that is gone",
             Box::new(|| DamagedBody::effect_key_missing(&alice, space, request)),
         ),
+        (
+            "a stored signed attempt whose commitment is damaged",
+            Box::new(damage_attempt),
+        ),
     ];
     let unsent = damages.len();
     for (what, damage) in damages {
@@ -248,6 +261,11 @@ async fn reporting<P, J>(
             "{what}: {error:?}"
         );
     }
+    // The same signed baseline is used on resume, before the adapter is called.
+    let damage = damage_attempt();
+    let error = runner.run(&a, space, request, &system).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damage.lift();
     // The copies Alice keeps of the arguments and of the effect key are the ones her request
     // message carries: a copy that differs was damaged, which is no more a refusal of the report
     // than a copy that is gone. It is met before the attempt, which is not made at all.

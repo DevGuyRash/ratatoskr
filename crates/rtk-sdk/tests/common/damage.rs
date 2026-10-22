@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! Damage to the endpoint's own storage, for the tests that show a fault of the endpoint is not a
+//! Damage to the endpoint's own storage (PRD P8, §10.1), for the tests that show a fault of the endpoint is not a
 //! verdict. Included by the tests that use it; the shared fixtures are also built into test
 //! crates that have no database driver.
 
@@ -158,7 +158,28 @@ impl DamagedBody {
     pub fn space_record_missing(member: &Member, space: rtk_types::SpaceId) -> Self {
         Self::taken_out(member, "space", space.as_bytes().to_vec())
     }
-    fn taken_out(member: &Member, kind: &'static str, key: Vec<u8>) -> Self {
+    /// A stored record whose value still decodes but no longer has its original integrity.
+    pub fn record_changed(
+        member: &Member,
+        kind: &'static str,
+        key: Vec<u8>,
+        alter: impl FnOnce(&mut Vec<u8>),
+    ) -> Self {
+        let damage = Self::taken_out(member, kind, key);
+        let (value, secret) = damage.record.as_ref().unwrap();
+        let mut changed = value.clone();
+        alter(&mut changed);
+        assert_ne!(&changed, value);
+        damage
+            .database
+            .execute(
+                "INSERT INTO sdk_records(kind, key, value, secret) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![kind, damage.key, changed, secret],
+            )
+            .unwrap();
+        damage
+    }
+    pub fn taken_out(member: &Member, kind: &'static str, key: Vec<u8>) -> Self {
         let database = rusqlite::Connection::open(&member.db).unwrap();
         database.busy_timeout(Duration::from_secs(5)).unwrap();
         let row: (Vec<u8>, Option<Vec<u8>>) = database
@@ -186,7 +207,8 @@ impl DamagedBody {
     pub fn lift(self) {
         match self.record {
             Some((value, secret)) => self.database.execute(
-                "INSERT INTO sdk_records(kind, key, value, secret) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO sdk_records(kind, key, value, secret) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value, secret=excluded.secret",
                 rusqlite::params![self.kind, self.key, value, secret],
             ),
             None => self.database.execute(

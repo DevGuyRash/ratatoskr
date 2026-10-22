@@ -424,6 +424,26 @@ fn log_key(space: SpaceId, request: RequestId) -> Vec<u8> {
     crate::request::key(space, request)
 }
 
+/// Read the endpoint's own attempt log, checking the signed attempt before its fields become
+/// the baseline for a verdict about a presented permit, arguments or target (PRD P8, §10.3).
+fn read_log(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<AttemptLog>> {
+    let log: Option<AttemptLog> = ctx.tx.get(kind::ATTEMPT, key)?;
+    if let Some(record) = log.as_ref().and_then(|log| log.record.as_ref()) {
+        let key =
+            crate::evidence::historical_key(ctx, record.statement.executor).map_err(|error| {
+                if crate::receive::item_error(&error) {
+                    crate::store::corrupt("attempt signer")
+                } else {
+                    error
+                }
+            })?;
+        record
+            .verify(&key)
+            .map_err(|_| crate::store::corrupt("attempt record"))?;
+    }
+    Ok(log)
+}
+
 /// SDK-owned adapters verify the durable call state as well as the argument commitment;
 /// calling their public trait method directly cannot manufacture a journaled authorization.
 pub(crate) fn verify_local_permit(
@@ -436,10 +456,7 @@ pub(crate) fn verify_local_permit(
     crate::recovery_evidence::require_ready(ctx)?;
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let key = log_key(permit.space, permit.request);
-    let log: AttemptLog = ctx
-        .tx
-        .get(kind::ATTEMPT, &key)?
-        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+    let log = read_log(ctx, &key)?.ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
     let record = log
         .record
         .as_ref()
@@ -515,7 +532,7 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     let key = log_key(log.space, log.request);
     // The log being saved was read from this row, which nothing removes: one that is gone is a
     // fault of this endpoint's storage, not a fence another executor took.
-    let old: AttemptLog = tx.require(kind::ATTEMPT, &key, "attempt log")?;
+    let old = read_log(ctx, &key)?.ok_or_else(|| crate::store::missing("attempt log"))?;
     if old.revision != log.revision {
         return Err(Outcome::CasConflict.into());
     }
@@ -644,7 +661,7 @@ impl EffectRunner {
                 }
                 let lease_expires = claim.at.saturating_add(CLAIM_LEASE);
                 let key = log_key(space, request);
-                let mut log = match ctx.tx.get::<AttemptLog>(kind::ATTEMPT, &key)? {
+                let mut log = match read_log(ctx, &key)? {
                     Some(mut log) => {
                         log.claim_generation = generation;
                         log.lease_expires = lease_expires;
@@ -694,7 +711,7 @@ impl EffectRunner {
     /// that cannot be read is a fault of this endpoint's own storage, not an absent one.
     async fn held_log(&self, space: SpaceId, request: RequestId) -> Result<Option<AttemptLog>> {
         self.endpoint
-            .run(move |ctx| ctx.tx.get(kind::ATTEMPT, &log_key(space, request)))
+            .run(move |ctx| read_log(ctx, &log_key(space, request)))
             .await
     }
 
@@ -1856,7 +1873,8 @@ impl<S: ExternalSystem> Run<'_, S> {
             .endpoint()
             .run(move |ctx| {
                 let key = log_key(space, request);
-                let mut stored: AttemptLog = ctx.tx.require(kind::ATTEMPT, &key, "attempt log")?;
+                let mut stored =
+                    read_log(ctx, &key)?.ok_or_else(|| crate::store::missing("attempt log"))?;
                 let current = stored.record.as_ref().map(|r| r.statement.attempt_id);
                 if stored.revision != log.revision
                     || current != Some(attempt)
