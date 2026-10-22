@@ -8283,7 +8283,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.get/2"
+    "schema": "cli.json.secret.get/3"
   },
   "secret.list": {
     "operation": "secret.list",
@@ -8298,7 +8298,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.list/2"
+    "schema": "cli.json.secret.list/3"
   },
   "secret.policy": {
     "operation": "secret.policy",
@@ -8321,7 +8321,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/7"
+    "schema": "cli.json.secret.put/8"
   },
   "secret.relay": {
     "operation": "secret.relay",
@@ -8331,7 +8331,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.relay/7"
+    "schema": "cli.json.secret.relay/8"
   },
   "secret.reserve": {
     "operation": "secret.reserve",

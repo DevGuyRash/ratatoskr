@@ -1509,6 +1509,285 @@ async fn a_typed_bound_use_signs_in_custody_postgres() {
     typed_bound_use(common::Backend::Postgres).await;
 }
 
+/// A creator policy allowing one typed JWT signing use of a signing key, to an executable.
+#[cfg(target_os = "linux")]
+fn jwt_signing(metadata: &mut serde_json::Value) {
+    metadata["kind"] = "signing-key".into();
+    metadata["policy"]["acknowledgments"] = serde_json::json!([
+        "acknowledged: reveal-equivalent",
+        "acknowledged: same-host-custody"
+    ]);
+    metadata["policy"]["contained_uses"] = serde_json::json!([]);
+    metadata["policy"]["bound_uses"] = serde_json::json!([{
+        "adapter": "jwt",
+        "operation": "sign_jwt",
+        "parameters": {
+            "iss": {"kind": "enumeration", "values": ["https://issuer.test"]},
+            "aud": {"kind": "enumeration", "values": ["api.test"]},
+            "kid": {"kind": "enumeration", "values": ["k1"]},
+            "sub": {"kind": "text", "max_bytes": 256},
+            "scope": {"kind": "text", "max_bytes": 512},
+            "lifetime_s": {"kind": "integer", "min": 1, "max": 600}
+        },
+        "charged": false,
+        "twin": null,
+        "destination": {"kind": "executable", "digest": "05".repeat(32), "arguments": []},
+        "rate": {"uses": 10, "per": 60_000}
+    }]);
+}
+
+/// One `rtk run` whose confined tool asks the custodian to sign a JWT with `handle`: the
+/// signed input and the signature the tool received.
+#[cfg(target_os = "linux")]
+async fn sign_jwt(
+    fixture: &secret::Fixture,
+    handle: rtk_types::SecretHandleId,
+) -> (String, ed25519_dalek::Signature) {
+    let body = serde_json::json!({
+        "use": "bound:jwt:sign_jwt",
+        "parameters": {"iss": "https://issuer.test", "aud": "api.test", "kid": "k1",
+                       "sub": "agent-2", "scope": "read", "lifetime_s": 60}
+    })
+    .to_string();
+    let mount = format!("JWT_GATE={handle}@jwt");
+    let (_, response) = fixture
+        .daemon
+        .cli(
+            &[
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                "curl --fail --silent --show-error --data \"$1\" \"$JWT_GATE\"",
+                "tool",
+                &body,
+            ],
+            None,
+        )
+        .await;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("typed use of {handle}: {response}"));
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    let projection: serde_json::Value = serde_json::from_str(result.output.trim())
+        .unwrap_or_else(|_| panic!("the tool sees the adapter's projection: {}", result.output));
+    let token = projection["token"].as_str().unwrap();
+    let parts: Vec<_> = token.split('.').collect();
+    assert_eq!(parts.len(), 3, "{token}");
+    let signature = ed25519_dalek::Signature::from_slice(
+        &data_encoding::BASE64URL_NOPAD
+            .decode(parts[2].as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    (format!("{}.{}", parts[0], parts[1]), signature)
+}
+
+/// The public key `secret.get` shows for a generated signing key.
+#[cfg(target_os = "linux")]
+async fn public_key(
+    fixture: &secret::Fixture,
+    handle: rtk_types::SecretHandleId,
+) -> ed25519_dalek::VerifyingKey {
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert!(
+        view.handle
+            .decode()
+            .unwrap()
+            .labels()
+            .iter()
+            .any(|label| label.contains("creation path generate")),
+        "the handle records how the value was created"
+    );
+    let public: [u8; 32] = data_encoding::HEXLOWER
+        .decode(
+            view.public_key
+                .expect("the generated key's public part")
+                .as_bytes(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&public).unwrap()
+}
+
+/// §7.11 "generate": the custodian creates an Ed25519 signing key once the creator's confirming
+/// device has activated its policy; nothing but the public key leaves custody. A typed JWT use
+/// signs with the key, and the signature verifies under the exported public key. A generator
+/// that cannot create the secret's kind is refused before anything is proposed.
+#[cfg(target_os = "linux")]
+async fn generated_key(backend: common::Backend) {
+    use ed25519_dalek::Verifier;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    // A token generator cannot create a signing key: nothing is proposed.
+    let golden: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    let mut metadata = golden["secret.put"]["metadata"].clone();
+    metadata["space"] = serde_json::json!(fixture.up.solo.space);
+    metadata["recipients"] = serde_json::json!([fixture.up.principal]);
+    metadata["origin"] = "generate".into();
+    metadata["value_len"] = 0.into();
+    jwt_signing(&mut metadata);
+    let refused = fixture
+        .daemon
+        .call::<ops::SecretPut>(&SecretPutRequest {
+            metadata: serde_json::from_value(metadata).unwrap(),
+            generate: Some(SecretGenerateInput::Token { bytes: 32 }),
+            rotates: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            refused.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::PolicyDenied,
+                proposal_id: None,
+                ..
+            }
+        ),
+        "a token generated for a signing key: {:?}",
+        refused.reply
+    );
+    let (handle, proposal) = fixture
+        .generate(
+            serde_json::json!({"kind": "ed25519-signing-key"}),
+            None,
+            jwt_signing,
+        )
+        .await;
+    // Until its activation the key does not exist: there is no such handle.
+    let missing = fixture
+        .daemon
+        .call::<ops::SecretGet>(&SecretRequest { handle })
+        .await;
+    assert!(
+        matches!(
+            missing.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::NotFound,
+                ..
+            }
+        ),
+        "before activation: {:?}",
+        missing.reply
+    );
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let public = public_key(&fixture, handle).await;
+    let (signed, signature) = sign_jwt(&fixture, handle).await;
+    public
+        .verify(signed.as_bytes(), &signature)
+        .expect("signed in custody with the generated key");
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_generated_key_signs_in_custody_and_exports_only_its_public_part_sqlite() {
+    generated_key(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_generated_key_signs_in_custody_and_exports_only_its_public_part_postgres() {
+    generated_key(common::Backend::Postgres).await;
+}
+
+/// §7.11 "rotate": a new value under the same handle ID, with the next policy generation;
+/// custodians use the newest generation they hold. While the rotation waits for its activation
+/// the active generation keeps signing; once activated, the same handle signs with the new key
+/// and shows the new public part, and nothing signs with the old key again. Only the creator's
+/// active secret rotates.
+#[cfg(target_os = "linux")]
+async fn rotated_key(backend: common::Backend) {
+    use ed25519_dalek::Verifier;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let key = serde_json::json!({"kind": "ed25519-signing-key"});
+    let (handle, proposal) = fixture.generate(key.clone(), None, jwt_signing).await;
+    // A secret that is not active yet has nothing to rotate.
+    let golden: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    let mut metadata = golden["secret.put"]["metadata"].clone();
+    metadata["space"] = serde_json::json!(fixture.up.solo.space);
+    metadata["recipients"] = serde_json::json!([fixture.up.principal]);
+    metadata["origin"] = "generate".into();
+    metadata["value_len"] = 0.into();
+    jwt_signing(&mut metadata);
+    let early = fixture
+        .daemon
+        .call::<ops::SecretPut>(&SecretPutRequest {
+            metadata: serde_json::from_value(metadata).unwrap(),
+            generate: Some(SecretGenerateInput::Ed25519SigningKey {}),
+            rotates: Some(handle),
+        })
+        .await;
+    assert!(
+        matches!(
+            early.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::PolicyDenied,
+                proposal_id: None,
+                ..
+            }
+        ),
+        "a rotation of an inactive secret: {:?}",
+        early.reply
+    );
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let first = public_key(&fixture, handle).await;
+    let (signed, signature) = sign_jwt(&fixture, handle).await;
+    first.verify(signed.as_bytes(), &signature).unwrap();
+    let (rotated, rotation) = fixture.generate(key, Some(handle), jwt_signing).await;
+    assert_eq!(rotated, handle, "a rotation keeps the handle ID");
+    let (rotated_policy, _) =
+        rtkd_core::ops::secret::activation_decision(&rotation.decision).unwrap();
+    assert_eq!(rotated_policy.generation, rtk_types::Generation(2));
+    // The active generation stays in use until the rotation is activated.
+    let (signed, signature) = sign_jwt(&fixture, handle).await;
+    first
+        .verify(signed.as_bytes(), &signature)
+        .expect("the active generation signs while the rotation waits");
+    assert_eq!(public_key(&fixture, handle).await, first);
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&rotation).await)
+            .await,
+    );
+    let second = public_key(&fixture, handle).await;
+    assert_ne!(second, first, "the rotation generated a new key");
+    let (signed, signature) = sign_jwt(&fixture, handle).await;
+    second
+        .verify(signed.as_bytes(), &signature)
+        .expect("the newest generation signs");
+    assert!(
+        first.verify(signed.as_bytes(), &signature).is_err(),
+        "the old key never signs again"
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_sqlite() {
+    rotated_key(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_postgres() {
+    rotated_key(common::Backend::Postgres).await;
+}
+
 /// The adapters the typed-use tests mount: one build serves both.
 #[cfg(target_os = "linux")]
 const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference"];

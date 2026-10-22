@@ -700,11 +700,11 @@ catalogue! {
     StateWrite: "state.write", 2, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
     StateHistory: "state.history", 2, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 2, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
-    SecretPut: "secret.put", 7, SecretPutRequest => SecretIngestPlan, Secret, false, "Prepare metadata-only ingestion; stream the value directly to the custodian.";
-    SecretList: "secret.list", 2, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
-    SecretGet: "secret.get", 2, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
+    SecretPut: "secret.put", 8, SecretPutRequest => SecretIngestPlan, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
+    SecretList: "secret.list", 3, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
+    SecretGet: "secret.get", 3, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 2, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";
-    SecretRelay: "secret.relay", 7, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
+    SecretRelay: "secret.relay", 8, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
     SecretReserve: "secret.reserve", 2, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
     SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";

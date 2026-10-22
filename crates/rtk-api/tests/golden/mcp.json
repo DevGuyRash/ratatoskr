@@ -11451,6 +11451,60 @@
             }
           ]
         },
+        "SecretGenerateInput": {
+          "description": "What `generate` creates inside the custodian (§7.11 \"generate\").",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "An Ed25519 signing key (kind `signing-key` or `ssh-key`); its public key is exported.",
+              "properties": {
+                "kind": {
+                  "const": "ed25519-signing-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A random token of `bytes` random bytes (16 to 64), hex-encoded inside the custodian\n(kind `token`, `password` or `opaque`).",
+              "properties": {
+                "bytes": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "const": "token",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A random 32-byte MAC key (kind `mac-key`).",
+              "properties": {
+                "kind": {
+                  "const": "mac-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -11718,6 +11772,17 @@
           "additionalProperties": false,
           "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
           "properties": {
+            "generate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretGenerateInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With `origin: generate`, what the custodian creates; nothing but its public part ever\nleaves it (§7.11 \"generate\"). No value is uploaded, so `value_len` is 0."
+            },
             "metadata": {
               "$ref": "#/$defs/SecretMetadataInput"
             }
@@ -15900,7 +15965,7 @@
   },
   {
     "name": "secret_put",
-    "description": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
+    "description": "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.",
     "inputSchema": {
       "$defs": {
         "BoundUseInput": {
@@ -16301,6 +16366,60 @@
             }
           ]
         },
+        "SecretGenerateInput": {
+          "description": "What `generate` creates inside the custodian (§7.11 \"generate\").",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "An Ed25519 signing key (kind `signing-key` or `ssh-key`); its public key is exported.",
+              "properties": {
+                "kind": {
+                  "const": "ed25519-signing-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A random token of `bytes` random bytes (16 to 64), hex-encoded inside the custodian\n(kind `token`, `password` or `opaque`).",
+              "properties": {
+                "bytes": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "const": "token",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A random 32-byte MAC key (kind `mac-key`).",
+              "properties": {
+                "kind": {
+                  "const": "mac-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -16568,6 +16687,17 @@
           "additionalProperties": false,
           "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
           "properties": {
+            "generate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretGenerateInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With `origin: generate`, what the custodian creates; nothing but its public part ever\nleaves it (§7.11 \"generate\"). No value is uploaded, so `value_len` is 0."
+            },
             "metadata": {
               "$ref": "#/$defs/SecretMetadataInput"
             }
@@ -16691,11 +16821,22 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/7:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
       "properties": {
+        "generate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretGenerateInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "With `origin: generate`, what the custodian creates; nothing but its public part ever\nleaves it (§7.11 \"generate\"). No value is uploaded, so `value_len` is 0."
+        },
         "metadata": {
           "$ref": "#/$defs/SecretMetadataInput"
         }
@@ -16751,7 +16892,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -16810,7 +16951,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -17669,7 +17810,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/7:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",

@@ -5,7 +5,7 @@
 use crate::{Error, Result};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
-use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal, UsePolicy};
+use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
 use rtk_types::{MraClass, Outcome, UseClass};
 use std::{
     io::{Read, Write},
@@ -183,8 +183,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
             "confirming principal or expiry",
         ));
     }
-    let policy: UsePolicy = rtk_codec::from_slice(&proposal.decision)
-        .map_err(|_| Error::malformed("secret confirmation policy"))?;
+    let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
     // The grants are rendered and covered by the confirmed digest; they leave this device
     // only together with the human's confirmation of exactly this rendering.
     let mut grants = Vec::new();

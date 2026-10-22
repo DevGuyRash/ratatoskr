@@ -934,6 +934,16 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
+    // A generated value is created inside the custodian (§7.11 "generate"): nothing is read.
+    if request.generate.is_some() {
+        if request.metadata.value_len != 0 || args.value_file.is_some() {
+            return Err(SurfaceError::Malformed);
+        }
+        return Ok(Invocation::new(
+            OperationId::SecretPut,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        ));
+    }
     let expected_len =
         usize::try_from(request.metadata.value_len).map_err(|_| SurfaceError::Malformed)?;
     let value = read_secret_value_with_capacity(args.value_file.as_deref(), Some(expected_len))?;

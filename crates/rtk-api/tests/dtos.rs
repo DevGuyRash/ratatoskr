@@ -135,6 +135,13 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
     let record = metadata;
     assert_request(Request::SecretPut(SecretPutRequest {
         metadata: record.clone(),
+        generate: None,
+        rotates: None,
+    }));
+    assert_request(Request::SecretPut(SecretPutRequest {
+        metadata: record.clone(),
+        generate: Some(SecretGenerateInput::Token { bytes: 32 }),
+        rotates: None,
     }));
     let mut value = json!({"metadata":record});
     value["value"] = json!("must never reach this endpoint");

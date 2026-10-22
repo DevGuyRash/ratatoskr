@@ -73,6 +73,11 @@ enum Command {
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
     },
+    Generate {
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        spec: rtk_custodian::protocol::GenerateSpec,
+    },
     #[cfg(target_os = "linux")]
     IsolatedCell {
         principal: PrincipalId,
@@ -147,6 +152,29 @@ impl CustodianPeer {
             Answer::Ingest(answer) => Ok(*answer),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian activation")),
             _ => Err(Error::malformed("custodian activation reply")),
+        }
+    }
+    /// `generate` (§7.11): the custodian creates the value under the creator's signed policy
+    /// and answers with the sealed payload and the value's public part, never the value.
+    pub async fn generate(
+        &self,
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        spec: rtk_custodian::protocol::GenerateSpec,
+    ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        match decode(
+            &self
+                .0
+                .call(encode(&Command::Generate {
+                    creator,
+                    request,
+                    spec,
+                })?)
+                .await?,
+        )? {
+            Answer::Ingest(answer) => Ok(*answer),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian generation")),
+            _ => Err(Error::malformed("custodian generation reply")),
         }
     }
     #[cfg(target_os = "linux")]
@@ -505,6 +533,13 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                             .activate(&creator, handle, &confirmation, &device_key, &grants)
                             .await,
                     )),
+                    Ok(Command::Generate {
+                        creator,
+                        request,
+                        spec,
+                    }) => {
+                        Answer::Ingest(Box::new(custodian.generate(&creator, request, spec).await))
+                    }
                     #[cfg(target_os = "linux")]
                     Ok(Command::IsolatedCell {
                         principal,

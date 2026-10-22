@@ -927,7 +927,7 @@ mod implementation {
             .await?;
         let run_id = random_id();
         let result = async {
-            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
+            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: crate::ops::secret::creation_origin(&record)?, relay_signers: Vec::new(), activation: None }, cell).await?;
             let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clauses, key, attestation, parameters, enforcement: report.x.class };
             // D4: each mounted clause's pass-through grant is recorded before any use.
             for clause in &binding.clauses {

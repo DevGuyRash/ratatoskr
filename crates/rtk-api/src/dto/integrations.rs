@@ -99,6 +99,53 @@ pub struct PasteRequest {
 #[serde(deny_unknown_fields)]
 pub struct SecretPutRequest {
     pub metadata: SecretMetadataInput,
+    /// With `origin: generate`, what the custodian creates; nothing but its public part ever
+    /// leaves it (§7.11 "generate"). No value is uploaded, so `value_len` is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate: Option<SecretGenerateInput>,
+    /// Rotate this handle (§7.11 "rotate"): the new value takes the same handle ID under the
+    /// next policy generation, and custodians use the newest generation they hold. Use counts
+    /// start afresh; an imported value keeps the lineage and its spent bits, a generated one
+    /// starts an independent lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub rotates: Option<SecretHandleId>,
+}
+
+/// What `generate` creates inside the custodian (§7.11 "generate").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecretGenerateInput {
+    /// An Ed25519 signing key (kind `signing-key` or `ssh-key`); its public key is exported.
+    Ed25519SigningKey {},
+    /// A random token of `bytes` random bytes (16 to 64), hex-encoded inside the custodian
+    /// (kind `token`, `password` or `opaque`).
+    Token { bytes: u8 },
+    /// A random 32-byte MAC key (kind `mac-key`).
+    MacKey {},
+}
+
+impl<'de> Deserialize<'de> for SecretGenerateInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "SecretGenerateInput",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            Ed25519SigningKey {},
+            Token { bytes: u8 },
+            MacKey {},
+        }
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a tagged object"));
+        }
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// Custodian handoff only. Completed means the plan exists, not that the value has been ingested.
@@ -118,6 +165,10 @@ pub struct SecretView {
         description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
     )]
     pub handle: Rce<SecretHandle>,
+    /// For a generated key, its public part as lowercase hex: the only part of a generated
+    /// value that leaves the custodian (§7.11 "generate").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 /// Invoke one named adapter operation by handle; policy refuses raw cryptographic oracles.
