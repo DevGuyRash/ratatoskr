@@ -436,6 +436,26 @@ async fn local_agent_control(
     path: &str,
     payload: Vec<u8>,
 ) -> Result<Value> {
+    let (status, _, body) =
+        local_post(socket, uid, token, path, "application/json", payload, 1024).await?;
+    if !status.is_success() {
+        return Err(Error::denied("agent token administration"));
+    }
+    serde_json::from_slice(&body).map_err(|_| Error::malformed("agent token response"))
+}
+
+/// One POST over the UID-checked local socket. The reply body is bounded and zeroizing; the flag
+/// says whether the daemon answered with a binary frame rather than a JSON document.
+pub(crate) async fn local_post(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    path: &str,
+    content_type: &'static str,
+    payload: Vec<u8>,
+    limit: usize,
+) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
+    let payload = zeroize::Zeroizing::new(payload);
     tokio::time::timeout(REQUEST_DEADLINE, async {
         let socket = tokio::net::UnixStream::connect(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
@@ -449,32 +469,28 @@ async fn local_agent_control(
             .uri(path)
             .header(header::HOST, "localhost")
             .header(header::AUTHORIZATION, token.as_str())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(payload))
-            .map_err(|_| Error::malformed("agent token request"))?;
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(payload.to_vec()))
+            .map_err(|_| Error::malformed("local API request"))?;
         let exchange = async {
             let response = sender.send_request(request).await.map_err(|_| {
-                Error::refused(
-                    Outcome::OutcomeUnknown { reason: None },
-                    "agent token response",
-                )
+                Error::refused(Outcome::OutcomeUnknown { reason: None }, "local API reply")
             })?;
-            if !response.status().is_success() {
-                return Err(Error::denied("agent token administration"));
-            }
-            let bytes = zeroize::Zeroizing::new(
-                to_bytes(Body::new(response.into_body()), 1024)
-                    .await
-                    .map_err(|_| Error::malformed("agent token response"))?
-                    .to_vec(),
-            );
-            serde_json::from_slice(&bytes).map_err(|_| Error::malformed("agent token response"))
+            let status = response.status();
+            let binary = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|value| value == "application/octet-stream");
+            let bytes = to_bytes(Body::new(response.into_body()), limit)
+                .await
+                .map_err(|_| Error::malformed("local API reply bounds"))?;
+            Ok((status, binary, zeroize::Zeroizing::new(bytes.to_vec())))
         };
         tokio::pin!(exchange, driver);
         tokio::select! { biased; value = &mut exchange => value, _ = &mut driver => exchange.await }
     })
     .await
-    .map_err(|_| Error::refused(Outcome::TimedOut, "agent token deadline"))?
+    .map_err(|_| Error::refused(Outcome::TimedOut, "local API deadline"))?
 }
 
 impl crate::ops::DispatchContext {
@@ -529,6 +545,20 @@ pub type SignedAuthorityFeeds = rtk_proto::Signed<rtk_sdk::AuthorityFeeds>;
 // loosening requires fresh inputs. A protective retention hold can execute without this feed.
 
 pub trait ApiExecutor: Send + Sync + 'static {
+    /// The identity authority service's private frame (`/v1/authority`). The transport has
+    /// authenticated the caller before the body is read; the frame may carry a bearer secret.
+    fn authority_call(
+        &self,
+        _caller: ApiCaller,
+        _frame: zeroize::Zeroizing<Vec<u8>>,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<Vec<u8>>>> + Send {
+        async {
+            Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "authority role is not configured",
+            ))
+        }
+    }
     fn apply_authority_feeds(
         &self,
         _caller: ApiCaller,
@@ -696,6 +726,7 @@ async fn connection<
         .route("/v1/agents", post(mint_agent::<E>))
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
         .route("/v1/authority-feeds", post(authority_feeds::<E>))
+        .route("/v1/authority", post(authority_call::<E>))
         .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>))
         .route("/v1/operations/{operation}", post(operation::<E>))
         .with_state(state);
@@ -1124,6 +1155,41 @@ async fn authority_feeds<E: ApiExecutor>(
         .await
     {
         Ok(()) => json_response(serde_json::json!({ "status": "completed" })),
+        Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
+    }
+}
+
+/// The authority service takes binary frames that can carry enrollment bearers and OPAQUE
+/// messages, so it is served only to the UID-checked socket and never to browser code.
+async fn authority_call<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let (caller, _) = match authorize(&state, request.headers()) {
+        Ok(caller) => caller,
+        Err(status) => return status.into_response(),
+    };
+    if state.guard.is_some() || caller.frontend.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let frame = match tokio::time::timeout(
+        REQUEST_DEADLINE,
+        to_bytes(request.into_body(), rtk_ipc::MAX_FRAME_SIZE),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => zeroize::Zeroizing::new(bytes.to_vec()),
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match state.shared.executor.authority_call(caller, frame).await {
+        Ok(reply) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            reply.to_vec(),
+        )
+            .into_response(),
         Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
     }
 }
