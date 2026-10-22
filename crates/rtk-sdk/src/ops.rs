@@ -227,11 +227,13 @@ fn record_mention_result(
     if message.space != space || held.reference() != message || held.sender != me {
         return Ok(());
     }
-    let Some(plaintext) = receive::message_body(tx, message.space, message.seq)? else {
+    // A message burned, or never held with its content, has no mentions to report on; a body
+    // this endpoint lost is a fault of its storage, and the report comes again.
+    let Ok(body) = receive::verdict(receive::held_body(tx, &held))? else {
         return Ok(());
     };
     let mut mentioned = false;
-    for mention in &crate::store::stored_body(&plaintext)?.mentions {
+    for mention in &body.mentions {
         mentioned |= crate::mention::members(tx, space, &mention.target)?.contains(&reporter);
     }
     if !mentioned {
@@ -835,7 +837,7 @@ fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
         let Some(plaintext) = receive::message_body(tx, target.space, target.seq)? else {
             return Ok(None);
         };
-        current = SealedBody::from_plaintext(&plaintext)?.reply_to;
+        current = crate::store::stored_body(&plaintext)?.reply_to;
     }
     Ok(Some(depth))
 }
@@ -927,9 +929,7 @@ impl Endpoint {
             compose.reply_to = Some(target);
             compose.reply_depth = u32::try_from(depth).unwrap_or(u32::MAX);
             if let Some(excerpt) = excerpt {
-                let body = receive::message_body(ctx.tx, target.space, target.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let body = SealedBody::from_plaintext(&body)?;
+                let body = receive::held_body(ctx.tx, &held)?;
                 let excerpt = match &body.payload {
                     // A secret envelope is never quoted: only its handle.
                     Payload::Secret(secret) => Excerpt::SecretHandle(secret.handle.id()),
@@ -965,11 +965,9 @@ impl Endpoint {
             .run(move |ctx| {
                 let held = receive::message(ctx.tx, target.space, target.seq)?
                     .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
-                let plaintext = receive::message_body(ctx.tx, target.space, target.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
                 // The chain's depth at the target: its claimed depth, and where every ancestor
                 // is held the derived one (the chain of held messages less the root).
-                let claimed = u64::from(SealedBody::from_plaintext(&plaintext)?.reply_depth);
+                let claimed = u64::from(receive::held_body(ctx.tx, &held)?.reply_depth);
                 let derived = derived_depth(ctx.tx, target)?;
                 rtk_wake::check_auto_reply_depth(
                     claimed,
@@ -1196,15 +1194,13 @@ impl Endpoint {
     ) -> Result<Vec<(PrincipalId, MentionResult)>> {
         self.run_changed(move |ctx| {
             let me = ctx.principal()?;
-            receive::message(ctx.tx, message.space, message.seq)?
+            let held = receive::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.sender == me)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
                 return Ok(Err(outcome));
             }
-            let body = receive::message_body(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            let body = SealedBody::from_plaintext(&body)?;
+            let body = receive::held_body(ctx.tx, &held)?;
             let mut results = Vec::new();
             for mention in &body.mentions {
                 for target in crate::mention::members(ctx.tx, message.space, &mention.target)? {
@@ -1970,9 +1966,7 @@ impl Endpoint {
                         {
                             return Err(SdkError::Outcome(outcome));
                         }
-                        let plaintext = receive::message_body(ctx.tx, target.space, target.seq)?
-                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                        let body = SealedBody::from_plaintext(&plaintext)?;
+                        let body = receive::held_body(ctx.tx, &held)?;
                         if !matches!(
                             body.payload,
                             Payload::Control(ControlPayload::Domain { ref name, .. })
@@ -2617,9 +2611,7 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     }
     if target.kind == LocatorKind::Thread {
         // A thread's locator names its announcement.
-        let body = receive::message_body(ctx.tx, target.space, target.seq)?
-            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-        let thread = match SealedBody::from_plaintext(&body)?.payload {
+        let thread = match receive::held_body(ctx.tx, &held)?.payload {
             Payload::Control(ControlPayload::Domain { name, body })
                 if name == space::THREAD_CONTROL || name == space::RETAINED_THREAD_CONTROL =>
             {
@@ -2674,9 +2666,7 @@ fn latest_version(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Option
 pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState> {
     let held = receive::message(ctx.tx, reply.space, reply.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let plaintext = receive::message_body(ctx.tx, reply.space, reply.seq)?
-        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    let body = SealedBody::from_plaintext(&plaintext)?;
+    let body = receive::held_body(ctx.tx, &held)?;
     let target = body.reply_to.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     if target.space != reply.space {
         return Ok(ReplyState::TargetMismatch);
@@ -2714,7 +2704,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
     }
     let target_body = match &target_held {
         Some(_) => receive::message_body(ctx.tx, target.space, target.seq)?
-            .map(|p| SealedBody::from_plaintext(&p))
+            .map(|p| crate::store::stored_body(&p))
             .transpose()?,
         None => None,
     };

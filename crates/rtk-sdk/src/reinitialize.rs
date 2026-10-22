@@ -227,9 +227,10 @@ impl Endpoint {
             };
             let space = crate::space::create_reinitialized(ctx, plan.template, lineage)?;
             for source in plan.carry {
-                let bytes = crate::receive::message_body(ctx.tx, source.space, source.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+                let held = crate::receive::message(ctx.tx, source.space, source.seq)?
+                    .filter(|held| held.reference() == source)
+                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+                let body = crate::receive::held_body(ctx.tx, &held)?;
                 // Historical payloads are data, never applied as operations. Secret objects
                 // and attachment/effect keys are not carried into the new cryptographic group.
                 if matches!(body.payload, Payload::Secret(_)) {
@@ -273,11 +274,13 @@ impl Endpoint {
                     ctx.tx.delete("recovered-history", &key)?;
                     continue;
                 }
+                // The row is there, so its payload is this endpoint's own record of it: a burn
+                // deletes the two together.
                 let bytes = ctx
                     .tx
                     .get_secret("recovered-history", &key)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                out.push((source, rtk_codec::from_slice(&bytes)?));
+                    .ok_or_else(|| crate::store::missing("recovered history"))?;
+                out.push((source, crate::store::stored("recovered history", &bytes)?));
             }
             Ok(out)
         })

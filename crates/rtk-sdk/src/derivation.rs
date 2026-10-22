@@ -420,8 +420,7 @@ fn prepare(
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let bytes = crate::receive::message_body(ctx.tx, source, reference.seq)?
-            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+        let bytes = crate::receive::held_plaintext(ctx.tx, &held)?;
         total = total
             .checked_add(bytes.len())
             .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
@@ -727,9 +726,9 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, reference)? {
                 return Ok(Err(outcome));
             }
-            let bytes = crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            let body = SealedBody::from_plaintext(&bytes)?;
+            let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = crate::receive::held_body(ctx.tx, &held)?;
             let Payload::External(value) = body.payload else {
                 return Ok(Err(Outcome::NotFound));
             };

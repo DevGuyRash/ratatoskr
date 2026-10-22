@@ -1,7 +1,7 @@
 //! Known-principal introductions and the isolated contact airlock (§12.9).
 use crate::endpoint::Ctx;
 use crate::store::{kind, seq_key};
-use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
+use crate::{Compose, Endpoint, OutboxId, Result};
 use rtk_proto::{Audience, IntroductionPayload, Payload};
 use rtk_types::{MessageRef, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -92,13 +92,8 @@ impl Endpoint {
                     let record = crate::space::load(ctx.tx, item.message.space)?;
                     if record.policy.holds(ctx.principal()?, "read") {
                         // Read the note only from the protected message body; the index has no prose.
-                        let bytes = crate::receive::message_body(
-                            ctx.tx,
-                            item.message.space,
-                            item.message.seq,
-                        )?
-                        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                        let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+                        let held = crate::receive::held(ctx.tx, item.message)?;
+                        let body = crate::receive::held_body(ctx.tx, &held)?;
                         if let Payload::Introduction(bytes) = body.payload {
                             item.note = rtk_codec::from_slice::<IntroductionPayload>(&bytes)?.note;
                             items.push(item);

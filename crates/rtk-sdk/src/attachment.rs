@@ -118,9 +118,7 @@ fn attachment(
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    let bytes = crate::receive::message_body(ctx.tx, message.space, message.seq)?
-        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-    let mut body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+    let mut body = crate::receive::held_body(ctx.tx, &held)?;
     if index >= body.attachments.len() {
         return Err(Outcome::NotFound.into());
     }

@@ -2,7 +2,7 @@ mod common;
 #[path = "common/damage.rs"]
 mod damage;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
-use damage::{DamagedBody, DamagedCall};
+use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, Payload, PrincipalKind};
 use rtk_sdk::{
@@ -199,15 +199,47 @@ async fn reporting<P, J>(
         .claim(&a, space, request, Generation(1))
         .await
         .unwrap();
-    // A source whose stored copy does not decode is a fault of Alice's own storage, not a refusal
-    // of the report: the request is not failed for good, and the report is made once the copy
-    // reads.
-    let during = DamagedCall {
-        inner: &system,
-        damage: Box::new(|| DamagedBody::undecodable(&alice, source)),
-    };
-    let error = runner.run(&a, space, request, &during).await.unwrap_err();
-    assert_eq!(error.outcome(), Outcome::TargetUnavailable, "{error:?}");
+    // What Alice's own storage fails to return, or returns wrong, while the report is made is a
+    // fault of Alice's storage, not a refusal of the report: a source that does not decode, one
+    // that is gone, one that decodes but no longer opens the commitment it was validated under,
+    // and the key of the effect. None fails the request for good, and none is kept as a result
+    // of it: the report is made once the storage reads.
+    let canary = b"verifiable reported content";
+    let damages: Vec<(&str, Damage<'_>)> = vec![
+        (
+            "a source that does not decode",
+            Box::new(|| DamagedBody::undecodable(&alice, source)),
+        ),
+        (
+            "a source that is gone",
+            Box::new(|| DamagedBody::missing(&alice, source)),
+        ),
+        (
+            "a source that does not open its commitment",
+            Box::new(|| {
+                DamagedBody::new(&alice, source, |bytes| {
+                    let at = bytes
+                        .windows(canary.len())
+                        .position(|w| w == canary)
+                        .unwrap();
+                    bytes[at] = b'V';
+                })
+            }),
+        ),
+    ];
+    let unsent = damages.len();
+    for (what, damage) in damages {
+        let during = DamagedCall {
+            inner: &system,
+            damage,
+        };
+        let error = runner.run(&a, space, request, &during).await.unwrap_err();
+        assert_eq!(
+            error.outcome(),
+            Outcome::TargetUnavailable,
+            "{what}: {error:?}"
+        );
+    }
     let EffectOutcome::Done { response, .. } =
         runner.run(&a, space, request, &system).await.unwrap()
     else {
@@ -229,10 +261,10 @@ async fn reporting<P, J>(
         alice.endpoint.preserved_report(source).await.unwrap(),
         packet
     );
-    // The attempt that was not sent left its intent on the ledger with no outcome; the attempt
+    // Each attempt that was not sent left its intent on the ledger with no outcome; the attempt
     // that was made left its outcome.
     let evidence = alice.endpoint.disclosures(space, None, 10).await.unwrap();
-    assert_eq!(evidence.len(), 2);
+    assert_eq!(evidence.len(), unsent + 1);
     let made: Vec<_> = evidence.iter().filter(|e| e.outcome.is_some()).collect();
     assert_eq!(made.len(), 1);
     assert!(made[0].intent.statement.host_operated);

@@ -422,10 +422,14 @@ pub(crate) fn roster(tx: &Tx<'_>, now: rtk_types::Timestamp) -> Result<DeviceRos
     Ok(roster)
 }
 
-/// Whether this endpoint recorded that the content of `message` is gone: a global burn notice, a
-/// recipient copy that was deleted, or an inbox entry settled as burned or as a view consumed.
-fn content_gone(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
-    if facts::burn_notice(tx, message.space, message.seq)?.is_some() {
+/// Whether this endpoint recorded that the content of `message` is gone: its record settled as
+/// burned, a global burn notice, a recipient copy that was deleted, or an inbox entry settled as
+/// burned or as a view consumed.
+pub(crate) fn content_gone(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    if receive::message(tx, message.space, message.seq)?
+        .is_some_and(|held| held.status == MessageStatus::Burned)
+        || facts::burn_notice(tx, message.space, message.seq)?.is_some()
+    {
         return Ok(true);
     }
     let copy: Option<RecipientCopy> = tx.get(kind::COPY, &seq_key(message.space, message.seq))?;
@@ -458,16 +462,13 @@ pub(crate) fn revalidated(
         MessageStatus::HistoryOnly => return Ok(Err(Outcome::BundleStale)),
         _ => return Ok(Err(Outcome::NotVisible)),
     }
-    let Some(plaintext) = receive::message_body(ctx.tx, message.space, message.seq)? else {
-        // A copy that is gone because it was burned or consumed says so in what this endpoint
-        // recorded. Without that record the body is missing from storage that holds the message
-        // as valid: a fault of this endpoint, which says nothing about the message, and which
-        // its storage may put right.
-        return if content_gone(ctx.tx, message)? {
-            Ok(Err(Outcome::TargetBurned))
-        } else {
-            Err(crate::store::missing("held message body"))
-        };
+    // A copy that is gone because it was burned or consumed says so in what this endpoint
+    // recorded. Without that record the body is missing from storage that holds the message as
+    // valid: a fault of this endpoint, which says nothing about the message, and which its
+    // storage may put right.
+    let plaintext = match receive::verdict(receive::held_plaintext(ctx.tx, &held))? {
+        Ok(plaintext) => plaintext,
+        Err(outcome) => return Ok(Err(outcome)),
     };
     let damaged = || crate::store::undecodable("held message");
     // Every validated or own message is stored with its sender's certificate.
@@ -1211,10 +1212,10 @@ impl Endpoint {
             ) {
                 return Ok(Err(Outcome::NotVisible));
             }
-            let Some(plaintext) = receive::message_body(ctx.tx, message.space, message.seq)? else {
-                return Ok(Err(Outcome::NotVisible));
+            let body = match receive::verdict(receive::held_body(ctx.tx, &held))? {
+                Ok(body) => body,
+                Err(outcome) => return Ok(Err(outcome)),
             };
-            let body = SealedBody::from_plaintext(&plaintext)?;
             if held.header.statement.burn_class.is_per_principal() {
                 return Ok(Err(Outcome::NotVisible));
             }

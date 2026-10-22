@@ -14,7 +14,7 @@
 use rtk_codec::Limits;
 use rtk_mls::{KvError, MlsKv};
 use rtk_store::{EndpointStore, StoreError};
-use rtk_types::{Seq, SpaceId};
+use rtk_types::{Outcome, Seq, SpaceId};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -174,8 +174,46 @@ pub(crate) fn missing(what: &str) -> SdkError {
     SdkError::Store(StoreError::Invalid(format!("stored {what} is missing")))
 }
 
+/// A record this endpoint kept that no longer passes the check it passed when the endpoint stored
+/// it (a commitment, a length, a key that must match another). Like [`undecodable`], a fault of
+/// its own storage and no verdict about a message or an authority: nothing received from another
+/// party is wrong, and a retry reads the same bytes.
+pub(crate) fn corrupt(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!(
+        "stored {what} fails its integrity check"
+    )))
+}
+
+/// A record of this endpoint's own that the step in hand relies on, read back: `found`, or why it
+/// is not there. Storage that does not return what this endpoint kept has failed ([`missing`]),
+/// and says nothing about the message or the authority the step is deciding on. Only a record
+/// the endpoint made of removing it on purpose, which `erased` looks for, makes the absence the
+/// burn that [`Outcome::TargetBurned`] reports.
+///
+/// Every read of this endpoint's own persisted state that a step needs goes through this (or
+/// through [`Tx::require`], where nothing can have been erased), and not through `ok_or` with an
+/// outcome: an outcome built here would be recorded as the verdict it names, and be kept by the
+/// request or message it was reached for after the storage reads again.
+pub(crate) fn kept<T>(
+    found: Option<T>,
+    what: &str,
+    erased: impl FnOnce() -> Result<bool>,
+) -> Result<T> {
+    match found {
+        Some(value) => Ok(value),
+        None if erased()? => Err(SdkError::Outcome(Outcome::TargetBurned)),
+        None => Err(missing(what)),
+    }
+}
+
+/// The `N` bytes of a stored key or seed: a length it was not stored with is a fault of this
+/// endpoint's own storage ([`undecodable`]).
+pub(crate) fn exact<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N]> {
+    bytes.try_into().map_err(|_| undecodable(what))
+}
+
 /// Decode the stored record of `kind`.
-fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
+pub(crate) fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
     decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))
 }
 
@@ -254,6 +292,17 @@ impl Tx<'_> {
             )
             .optional()?;
         value.map(|bytes| stored(kind, &bytes)).transpose()
+    }
+
+    /// The record of `kind` under `key` that a step of this endpoint relies on, where nothing it
+    /// recorded can have removed it: see [`kept`].
+    pub(crate) fn require<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        key: &[u8],
+        what: &str,
+    ) -> Result<T> {
+        self.get(kind, key)?.ok_or_else(|| missing(what))
     }
 
     /// The secret column of the record of `kind` under `key`.

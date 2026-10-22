@@ -151,6 +151,14 @@ async fn backups<P, J>(
     };
     let error = runner.run(&a, space, request, &during).await.unwrap_err();
     assert_eq!(error.outcome(), Outcome::TargetUnavailable, "{error:?}");
+    // So is a message of the history that the backup keeps, and that the storage does not
+    // return: the backup is not made without it, as if the message had been left out.
+    let during = DamagedCall {
+        inner: &system.inner,
+        damage: Box::new(|| DamagedBody::missing(&alice, retained)),
+    };
+    let error = runner.run(&a, space, request, &during).await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::TargetUnavailable, "{error:?}");
     let EffectOutcome::Done { response, .. } =
         runner.run(&a, space, request, &system).await.unwrap()
     else {

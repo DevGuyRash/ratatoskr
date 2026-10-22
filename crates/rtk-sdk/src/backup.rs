@@ -348,7 +348,9 @@ impl ExternalSystem for BackupSystem {
                         {
                             None
                         } else {
-                            crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
+                            // A body this endpoint kept and cannot return fails the backup; it
+                            // is not left out of it, as if the message had been excluded.
+                            Some(crate::receive::held_plaintext(ctx.tx, &held)?)
                         }
                     } else {
                         None

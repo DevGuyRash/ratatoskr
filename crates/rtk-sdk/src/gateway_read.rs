@@ -435,9 +435,7 @@ fn content(
     if held.header.statement.burn_class.is_per_principal() {
         return Ok(Err(Outcome::NotVisible));
     }
-    let bytes = crate::receive::message_body(ctx.tx, message.space, message.seq)?
-        .ok_or(Outcome::NotVisible)?;
-    let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+    let body = crate::receive::held_body(ctx.tx, &held)?;
     if matches!(body.payload, Payload::Secret(_) | Payload::Control(_)) {
         return Ok(Err(Outcome::NotVisible));
     }

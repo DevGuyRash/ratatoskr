@@ -99,12 +99,77 @@ pub(crate) fn message(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Me
     tx.get(kind::MESSAGE, &seq_key(space, seq))
 }
 
+/// The record of a message that another record of this endpoint's own (a request it holds, an
+/// entry of its inbox) names as held. Where that record is missing the storage failed: a fault of
+/// this endpoint, not the `not-found` that answers a message a caller names without this
+/// endpoint ever holding it ([`message`]).
+pub(crate) fn held(tx: &Tx<'_>, message: MessageRef) -> Result<MessageRecord> {
+    tx.require(
+        kind::MESSAGE,
+        &seq_key(message.space, message.seq),
+        "message record",
+    )
+}
+
+/// The plaintext column of a message, as stored. A reader that needs the body goes through the
+/// ones below, which tell an absent body that was burned from one that was lost. The two that read
+/// it raw can do without it and say so: the walk up a reply chain whose ancestors are not held
+/// yields no depth bound, and a reply's rendering reports its target as unavailable.
 pub(crate) fn message_body(
     tx: &Tx<'_>,
     space: SpaceId,
     seq: Seq,
 ) -> Result<Option<Zeroizing<Vec<u8>>>> {
     tx.get_secret(kind::MESSAGE, &seq_key(space, seq))
+}
+
+/// The plaintext of a message, by what its record says of it. A record that holds the content
+/// (`has_content`) says the body is there, so storage that does not return it has failed: a fault
+/// of this endpoint that says nothing about the message, unless this endpoint recorded that the
+/// content is gone ([`crate::dispatch::content_gone`]), which is the burn. A record settled as
+/// burned says so itself; any other kept a header only, and has no body to read.
+pub(crate) fn held_plaintext(tx: &Tx<'_>, held: &MessageRecord) -> Result<Zeroizing<Vec<u8>>> {
+    let message = held.reference();
+    match held.status {
+        MessageStatus::Validated | MessageStatus::Own | MessageStatus::HistoryOnly => {
+            crate::store::kept(
+                message_body(tx, message.space, message.seq)?,
+                "message body",
+                || crate::dispatch::content_gone(tx, message),
+            )
+        }
+        MessageStatus::Burned => Err(SdkError::Outcome(Outcome::TargetBurned)),
+        _ => Err(SdkError::Outcome(Outcome::NotVisible)),
+    }
+}
+
+/// The sealed body of a message this endpoint holds, as it stored it: it decoded when the
+/// endpoint composed or opened it, so what no longer decodes is a fault of its own storage.
+pub(crate) fn held_body(tx: &Tx<'_>, held: &MessageRecord) -> Result<SealedBody> {
+    crate::store::stored_body(&held_plaintext(tx, held)?)
+}
+
+/// [`held_body`], checked again against the commitment of the header that was verified when the
+/// message was stored. A body that no longer opens its commitment was damaged in storage: a fault
+/// of this endpoint, not a signature that is wrong.
+pub(crate) fn held_opened(
+    tx: &Tx<'_>,
+    held: &MessageRecord,
+) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
+    let bytes = held_plaintext(tx, held)?;
+    let body = crate::store::stored_body(&bytes)?;
+    let header = &held.header.statement;
+    fn damaged<E>(_: E) -> SdkError {
+        crate::store::corrupt("message body")
+    }
+    rtk_crypto::verify_opening(
+        &header.content_commitment,
+        &body.franking_key,
+        &header.commitment_input().map_err(damaged)?,
+        &body.encode().map_err(damaged)?,
+    )
+    .map_err(damaged)?;
+    Ok((bytes, body))
 }
 
 pub(crate) fn device_receipt(
@@ -364,12 +429,13 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
         }
         if let Some(target) = body.reply_to {
             let held = message(ctx.tx, target.space, target.seq)?;
-            let plaintext = message_body(ctx.tx, target.space, target.seq)?;
-            // The endpoint stored this plaintext after it had decoded it.
-            let target_body = plaintext
-                .as_ref()
-                .map(|p| crate::store::stored_body(p))
-                .transpose()?;
+            // A target whose content burned has no body to check the quote against, and its
+            // excerpt is not shown. One that this endpoint holds and cannot read is a fault of
+            // its storage: the quote is not taken as valid for want of a body.
+            let target_body = match &held {
+                Some(held) if held.has_content() => verdict(held_body(ctx.tx, held))?.ok(),
+                _ => None,
+            };
             if let (Some(held), Some(target_body)) = (&held, &target_body) {
                 if held.reference() != target {
                     return Err(Outcome::TargetMismatch.into());
@@ -1723,9 +1789,7 @@ impl Endpoint {
             let held = self::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.has_content())
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let plaintext = self::message_body(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let body = SealedBody::from_plaintext(&plaintext)?;
+            let body = held_body(ctx.tx, &held)?;
             let payload = match &body.payload {
                 Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
                     handle: secret.handle.clone(),

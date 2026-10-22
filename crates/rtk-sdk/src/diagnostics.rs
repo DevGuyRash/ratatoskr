@@ -541,18 +541,17 @@ impl Endpoint {
                     {
                         continue;
                     }
-                    let Some(body) = crate::receive::message_body(
-                        ctx.tx,
-                        record.space,
-                        held.annotation.statement.seq,
-                    )?
+                    // A control whose content was burned is not observed; one this endpoint lost is
+                    // a fault of its storage, which the observation does not hide.
+                    let Ok(body) =
+                        crate::receive::verdict(crate::receive::held_body(ctx.tx, &held))?
                     else {
                         continue;
                     };
                     if let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                         name: observed,
                         body,
-                    }) = rtk_proto::SealedBody::from_plaintext(&body)?.payload
+                    }) = body.payload
                         && observed == name
                     {
                         result.push((

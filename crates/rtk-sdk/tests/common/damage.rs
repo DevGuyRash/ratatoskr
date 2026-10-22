@@ -99,12 +99,15 @@ impl DamagedBody {
     }
 }
 
+/// The damage a call meets, done again for each call.
+pub type Damage<'a> = Box<dyn Fn() -> DamagedBody + Send + Sync + 'a>;
+
 /// An external system whose every call meets damage to the endpoint's own storage: the damage is
 /// done as the call starts and lifted as it returns, as a medium that fails for a moment. The
 /// checks that run before the call, and the recording after it, see a healthy medium.
 pub struct DamagedCall<'a, S> {
     pub inner: &'a S,
-    pub damage: Box<dyn Fn() -> DamagedBody + Send + Sync + 'a>,
+    pub damage: Damage<'a>,
 }
 impl<S: rtk_sdk::ExternalSystem> rtk_sdk::ExternalSystem for DamagedCall<'_, S> {
     fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
