@@ -113,7 +113,9 @@ fn key(seed: u64, class: KeyClass) -> SigningKey {
 }
 
 fn sample() -> Sample {
-    let vectors = include_str!("../../rtk-proto/tests/golden/vectors.txt");
+    // Pin the header these legacy commits actually carried. The protocol crate's current
+    // header vector can change its sample inputs without changing these retained records.
+    let vectors = include_str!("golden/compat-signed-header.txt");
     let header = vectors
         .lines()
         .find_map(|line| line.strip_prefix("signed-header "))
