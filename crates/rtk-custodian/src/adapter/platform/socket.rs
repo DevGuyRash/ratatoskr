@@ -90,7 +90,8 @@ async fn send(socket: &mut WebSocket, value: &Value) -> Result<()> {
     Ok(())
 }
 /// The next data frame as it was received, and what it says. Ping and pong payloads read on the
-/// way are held for the session's next use.
+/// way, and the payload of a close frame that ends the session, are held for the session's next
+/// use.
 async fn receive(socket: &mut WebSocket, held: Option<&Held>) -> Result<(Vec<u8>, Result<Value>)> {
     for _ in 0..16 {
         let frame = match socket.receive().await? {
@@ -107,7 +108,15 @@ async fn receive(socket: &mut WebSocket, held: Option<&Held>) -> Result<(Vec<u8>
                 hold(held, bytes.to_vec())?;
                 continue;
             }
-            _ => return Err(fixed_error()),
+            Some(WebSocketMessage::Close(close)) => {
+                if let Some(close) = close {
+                    let mut payload = u16::from(close.code).to_be_bytes().to_vec();
+                    payload.extend_from_slice(close.reason.as_bytes());
+                    hold(held, payload)?;
+                }
+                return Err(fixed_error());
+            }
+            Some(WebSocketMessage::Frame(_)) | None => return Err(fixed_error()),
         };
         let parsed = serde_json::from_slice(&frame).map_err(|_| fixed_error());
         return Ok((frame, parsed));

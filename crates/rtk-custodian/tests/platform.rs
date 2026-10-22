@@ -2281,6 +2281,53 @@ async fn a_tier_l_socket_ping_before_a_failed_hello_is_checked() {
     within_a_hang_guard(server, uses).await;
 }
 
+/// A `platform` gateway closes its socket, giving the value as its reason, and the one use of
+/// the session is checked with that reason: the handle comes back as a whole.
+async fn a_close_reason_is_checked(platform: &str) {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::{
+        Message,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    };
+    let gateway = Gateway::start(platform).await;
+    let done_reading = tokio::sync::Notify::new();
+    let server = async {
+        let mut ws = gateway.accept(false).await;
+        if platform == "slack" {
+            ws.send(ws_text(json!({"type": "hello"}))).await.unwrap();
+        }
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: Gateway::VALUE.into(),
+        })))
+        .await
+        .unwrap();
+        done_reading.notified().await;
+    };
+    let uses = async {
+        let answer = gateway.use_socket(&Gateway::receive()).await;
+        gateway
+            .assert_checked(answer, platform, usize::from(platform == "slack"))
+            .await;
+        done_reading.notify_one();
+    };
+    within_a_hang_guard(server, uses).await;
+}
+
+/// R9-1, a close frame while a socket opens: the reason Discord's gateway gives for closing
+/// before its hello is checked with the use whose opening fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_close_reason_before_the_hello_is_checked() {
+    a_close_reason_is_checked("discord").await;
+}
+
+/// R9-1, a close frame that ends a session: the reason Slack's gateway gives for closing, after
+/// its hello, is checked with the use that takes the session's failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_l_socket_close_reason_ending_a_session_is_checked() {
+    a_close_reason_is_checked("slack").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn github_attachments_use_the_creator_pinned_file_origin() {
     let env = Env::new();
