@@ -627,6 +627,7 @@ impl EffectRunner {
                 if held.history_only {
                     return Err(Outcome::BundleStale.into());
                 }
+                crate::receive::held(ctx.tx, held.message())?;
                 crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
                 let record = space::load(ctx.tx, space)?;
                 crate::dispatch::revalidated(ctx, &record, held.message())?

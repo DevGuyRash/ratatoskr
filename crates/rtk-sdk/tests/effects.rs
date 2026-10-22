@@ -2613,6 +2613,18 @@ where
     p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
     p.bob.endpoint.complete_resync().await.unwrap();
     let bytes = reopened.outbound_arguments(p.space, request).await.unwrap();
+    let message = p.alice.endpoint.sent_ref(id).await.unwrap();
+    let damage = damage::DamagedBody::record_missing(&p.bob, message);
+    let error = reopened
+        .outbound_arguments(p.space, request)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    assert_eq!(
+        reopened.outbound_arguments(p.space, request).await.unwrap(),
+        bytes
+    );
     let (restored, payload) = rtk_sdk::OutboundEvent::decode_arguments(&bytes).unwrap();
     assert_eq!(restored, event);
     assert_eq!(payload.as_slice(), b"fixed notice");
