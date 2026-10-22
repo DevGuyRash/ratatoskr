@@ -902,6 +902,40 @@ async fn legacy_acceptance_refuses_bystanders_at_every_receiver() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_acceptance_retains_its_sequenced_time_limit() {
+    let team = Team::new(7950).await;
+    let request = team.submit().await;
+    team.complete(request).await;
+    team.coordinate_as(
+        &team.alice,
+        &team.a,
+        Coordinate::AcceptanceAuthority {
+            request,
+            authority: team.carol.principal,
+        },
+    )
+    .await;
+    let key = rtk_crypto::KeyStore::signing_key(&*team.carol.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let signed = rtk_proto::Signed::sign(
+        rtk_delivery::AcceptanceStatement {
+            request,
+            generation: Generation(1),
+            authority: team.carol.principal,
+            evidence: vec![AcceptanceEvidence::ArtifactHash([95; 32])],
+            at: team.pki.now().saturating_add(DurationMs::from_millis(500)),
+        },
+        &key,
+    )
+    .unwrap();
+    team.sequence_forged_control("rtk-sdk.acceptance", rtk_codec::to_vec(&signed).unwrap())
+        .await
+        .close()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admin_executor_cannot_accept_work_without_the_requesters_nomination() {
     let team = Team::new(7770).await;
     let request = team.submit_as(&team.bob, &team.b).await;
@@ -2038,6 +2072,15 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_behind_the_sequencer_can_preview_and_accept_a_closed_request() {
+    acceptance_clock_skew(-500).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_ahead_of_the_sequencer_keeps_the_lifecycle_acceptance_allowance() {
+    acceptance_clock_skew(500).await;
+}
+
+async fn acceptance_clock_skew(offset_millis: i64) {
     let mut team = Team::new(7780).await;
     let recorded = team.alice.endpoint.device_state().await.unwrap().statement;
     team.a.close().await;
@@ -2077,7 +2120,7 @@ async fn a_clock_behind_the_sequencer_can_preview_and_accept_a_closed_request() 
         .unwrap();
     team.a = BrokerClient::start(team.alice.endpoint.clone(), team.broker.connector());
     team.a.connected(WAIT).await.unwrap();
-    // Keep credentials valid on both clocks while the signer trails a known sequenced fact.
+    // Both clocks retain valid credentials within the existing five-minute allowance.
     team.clock.advance(DurationMs::from_secs(1));
     local_clock.advance(DurationMs::from_secs(1));
     let request = team.submit().await;
@@ -2107,7 +2150,11 @@ async fn a_clock_behind_the_sequencer_can_preview_and_accept_a_closed_request() 
     team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
         .await;
     local_clock.set(rtk_types::Timestamp::from_millis(
-        team.pki.now().as_millis() - 500,
+        team.pki
+            .now()
+            .as_millis()
+            .checked_add_signed(offset_millis)
+            .unwrap(),
     ));
     assert_eq!(
         team.alice

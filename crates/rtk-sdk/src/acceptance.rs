@@ -170,6 +170,11 @@ pub(crate) fn receive(
     let signed: Signed<AcceptanceStatement> = rtk_codec::from_slice(bytes)?;
     let carrier = crate::receive::message(ctx.tx, carrier.space, carrier.seq)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    if signed.statement.authority != sender
+        || signed.statement.at > carrier.annotation.statement.delivered_at
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     record(
         ctx,
         carrier.header.statement.space,
@@ -189,9 +194,6 @@ pub(crate) fn record(
     signed: Signed<AcceptanceStatement>,
     at: Timestamp,
 ) -> Result<()> {
-    if signed.statement.authority != sender || signed.statement.at > at {
-        return Err(Outcome::PolicyDenied.into());
-    }
     let request = signed.statement.request;
     let held = crate::request::require(ctx.tx, space, request)?;
     crate::request_lifecycle::authorize(
