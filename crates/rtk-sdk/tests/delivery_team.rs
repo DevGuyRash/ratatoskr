@@ -1645,3 +1645,209 @@ async fn ambiguity_report_after_recovery_prevents_refund_and_survives_restore() 
     team.a = BrokerClient::start(team.alice.endpoint.clone(), team.broker.connector());
     team.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_redrive_restores_the_dead_letter_and_can_be_retried() {
+    let mut team = Team::new(7810).await;
+    team.bob
+        .endpoint
+        .handling_policy(rtk_delivery::RetryPolicy::webhook(4, 2).unwrap())
+        .await
+        .unwrap();
+    let request = team.submit().await;
+    let runner = EffectRunner::new(team.bob.endpoint.clone());
+    runner
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_some());
+        team.bob
+            .endpoint
+            .report_handling(team.space, request, Generation(1), Some(Outcome::Failed))
+            .await
+            .unwrap();
+        team.clock.advance(DurationMs::from_secs(5));
+    }
+    eventually(&team.alice.endpoint, || async {
+        team.alice
+            .endpoint
+            .request_snapshot(team.space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            == RequestState::OperationallyClosed
+    })
+    .await;
+    let quarantined_at = team
+        .bob
+        .endpoint
+        .request_delivery(team.space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .quarantine()
+        .unwrap()
+        .quarantined_at;
+    team.b.close().await;
+    let redrive = team
+        .bob
+        .endpoint
+        .redrive_request(team.space, request)
+        .await
+        .unwrap();
+    team.clock
+        .advance(rtk_sdk::CLAIM_LEASE.saturating_add(DurationMs::from_secs(1)));
+    team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
+    team.b.connected(WAIT).await.unwrap();
+    assert_eq!(
+        team.b
+            .wait_accepted(redrive, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    let row = team
+        .bob
+        .endpoint
+        .request_delivery(team.space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.state(), row.failed_attempts()),
+        (rtk_delivery::DeliveryState::DeadLettered, 2)
+    );
+    assert_eq!(row.dead_letter().unwrap().dead_lettered_at, quarantined_at);
+    team.bob
+        .endpoint
+        .apply_feeds(team.pki.feeds(2))
+        .await
+        .unwrap();
+    runner
+        .claim(&team.b, team.space, request, Generation(2))
+        .await
+        .unwrap();
+    let redrive = team
+        .bob
+        .endpoint
+        .redrive_request(team.space, request)
+        .await
+        .unwrap();
+    team.through(team.b.wait_accepted(redrive, WAIT).await.unwrap())
+        .await;
+    let dispatched = team.bob.endpoint.next_dispatch().await.unwrap().unwrap();
+    assert_eq!(dispatched.message, row.item().message);
+    team.bob
+        .endpoint
+        .report_handling(team.space, request, Generation(2), None)
+        .await
+        .unwrap();
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_handling_and_closure_rows_do_not_block_recovery_or_dispatch() {
+    let mut team = Team::new(7820).await;
+    team.bob
+        .endpoint
+        .handling_policy(rtk_delivery::RetryPolicy::webhook(4, 2).unwrap())
+        .await
+        .unwrap();
+    let bad = team.submit().await;
+    let recovering = team.submit().await;
+    let later = team.submit().await;
+    let bad = team
+        .alice
+        .endpoint
+        .request_trace_message(bad)
+        .await
+        .unwrap();
+    let later = team
+        .alice
+        .endpoint
+        .request_trace_message(later)
+        .await
+        .unwrap();
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, recovering, Generation(1))
+        .await
+        .unwrap();
+    team.bob
+        .endpoint
+        .begin_handling(team.space, recovering)
+        .await
+        .unwrap();
+    team.bob
+        .endpoint
+        .report_handling(team.space, recovering, Generation(1), Some(Outcome::Failed))
+        .await
+        .unwrap();
+    team.clock.advance(DurationMs::from_secs(5));
+    team.bob
+        .endpoint
+        .begin_handling(team.space, recovering)
+        .await
+        .unwrap();
+    team.b.close().await;
+    let db = rusqlite::Connection::open(&team.bob.db).unwrap();
+    let key = [team.space.as_bytes().as_slice(), &bad.seq.0.to_be_bytes()].concat();
+    for kind in ["delivery-handling", "handling-close-pending"] {
+        db.execute(
+            "INSERT OR REPLACE INTO sdk_records(kind,key,value) VALUES(?1,?2,?3)",
+            rusqlite::params![kind, key, vec![255u8]],
+        )
+        .unwrap();
+    }
+    // Decodable rows with missing referenced data are isolated too.
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES('handling-close-pending',?1,?2)",
+        rusqlite::params![
+            vec![0u8],
+            rtk_codec::to_vec(&(team.space, RequestId::from_bytes([82; 16]), Outcome::Failed))
+                .unwrap()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    team.bob.reopen(&team.pki).await;
+    let row = team
+        .bob
+        .endpoint
+        .request_delivery(team.space, recovering)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.state(), row.failed_attempts()),
+        (rtk_delivery::DeliveryState::Quarantined, 2)
+    );
+    team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
+    team.b.connected(WAIT).await.unwrap();
+    eventually(&team.alice.endpoint, || async {
+        team.alice
+            .endpoint
+            .request_snapshot(team.space, recovering)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            == RequestState::OperationallyClosed
+    })
+    .await;
+    assert_eq!(
+        team.bob
+            .endpoint
+            .next_dispatch()
+            .await
+            .unwrap()
+            .unwrap()
+            .message,
+        later
+    );
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    team.close().await;
+}

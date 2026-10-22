@@ -42,11 +42,22 @@ fn save(ctx: &Ctx<'_>, queue: &DeliveryQueue, message: MessageRef) -> Result<()>
 }
 
 pub(crate) fn ready(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
-    if ctx.tx.exists(
-        "handling-redrive-pending",
-        &crate::store::seq_key(message.space, message.seq),
-    )? {
-        return Ok(false);
+    let key = crate::store::seq_key(message.space, message.seq);
+    if let Some(outbox) = ctx
+        .tx
+        .get::<crate::OutboxId>("handling-redrive-pending", &key)?
+    {
+        match crate::outbox::load(ctx.tx, outbox)?.map(|entry| entry.state) {
+            Some(crate::outbox::EntryState::Failed(reason)) => {
+                // A definite refusal never reopened the request. Restore its DLQ row,
+                // retaining the original holding window and failure count (§10.1).
+                let mut queue = queue(ctx, message)?;
+                queue.dead_letter(message, reason, ctx.now)?;
+                save(ctx, &queue, message)?;
+                ctx.tx.delete("handling-redrive-pending", &key)?;
+            }
+            _ => return Ok(false),
+        }
     }
     let mut queue = queue(ctx, message)?;
     if queue.entry(message).is_none() {
@@ -121,34 +132,45 @@ pub(crate) fn dispatch_failed(
         entry.started,
         ctx.rng,
     )?;
+    let mut queue = match queue(ctx, message) {
+        Ok(queue) => Some(queue),
+        Err(error) => {
+            // The handling row may itself be the corrupt stored copy. Preserve it while
+            // bounding dispatch failures, without making later messages wait for repair.
+            tracing::warn!(outcome = %error.outcome(), "failed dispatch has an unreadable handling row");
+            None
+        }
+    };
     let state = match decision {
         RetryDecision::RetryAt(at) => {
             entry.due = at.max(ctx.now.saturating_add(DurationMs::from_millis(1)));
-            let mut queue = queue(ctx, message)?;
-            if queue.entry(message).is_some_and(|e| {
-                matches!(
-                    e.state(),
-                    DeliveryState::Scheduled | DeliveryState::RetryPending
-                )
-            }) {
+            if let Some(queue) = &mut queue
+                && queue.entry(message).is_some_and(|e| {
+                    matches!(
+                        e.state(),
+                        DeliveryState::Scheduled | DeliveryState::RetryPending
+                    )
+                })
+            {
                 if queue.defer(message, entry.due, ctx.now).is_err() {
                     queue.dead_letter(message, reason, ctx.now)?;
                 }
-                save(ctx, &queue, message)?;
+                save(ctx, queue, message)?;
             }
             crate::InboxState::Pending
         }
         _ => {
             entry.quarantined = true;
-            let mut queue = queue(ctx, message)?;
-            if queue.entry(message).is_some_and(|e| {
-                matches!(
-                    e.state(),
-                    DeliveryState::Scheduled | DeliveryState::RetryPending
-                )
-            }) {
+            if let Some(queue) = &mut queue
+                && queue.entry(message).is_some_and(|e| {
+                    matches!(
+                        e.state(),
+                        DeliveryState::Scheduled | DeliveryState::RetryPending
+                    )
+                })
+            {
                 queue.dead_letter(message, reason, ctx.now)?;
-                save(ctx, &queue, message)?;
+                save(ctx, queue, message)?;
             }
             crate::InboxState::Held(Outcome::Failed)
         }
@@ -246,35 +268,45 @@ pub(crate) fn begin(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
     Ok(true)
 }
 pub(crate) fn flush_closures(ctx: &mut Ctx<'_>) -> Result<()> {
-    for (key, (space, request, reason)) in ctx
-        .tx
-        .scan::<(SpaceId, RequestId, Outcome)>("handling-close-pending", &[])?
-    {
-        let held = crate::request::require(ctx.tx, space, request)?;
-        if crate::request_lifecycle::load(ctx, &held)?.state()
-            != rtk_delivery::RequestState::Submitted
-        {
-            ctx.tx.delete("handling-close-pending", &key)?;
-            continue;
-        }
-        let Some(claim) = held.claim.filter(|claim| claim.device == ctx.inner.device) else {
-            continue;
-        };
+    let keys = {
+        let mut statement = ctx.tx.raw().prepare(
+            "SELECT key FROM sdk_records WHERE kind='handling-close-pending' ORDER BY key",
+        )?;
+        statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for key in keys {
         ctx.tx.raw().execute_batch("SAVEPOINT handling_close")?;
-        let result = crate::request_lifecycle::queue(
-            ctx,
-            space,
-            crate::request_lifecycle::Change::DeadLetter {
-                request,
-                generation: claim.generation,
-                reason,
-            },
-        );
-        match result {
-            Ok(_) => {
-                ctx.tx.raw().execute_batch("RELEASE handling_close")?;
-                ctx.tx.delete("handling-close-pending", &key)?;
+        let result = (|| -> Result<()> {
+            let Some((space, request, reason)) = ctx
+                .tx
+                .get::<(SpaceId, RequestId, Outcome)>("handling-close-pending", &key)?
+            else {
+                return Ok(());
+            };
+            let held = crate::request::require(ctx.tx, space, request)?;
+            if crate::request_lifecycle::load(ctx, &held)?.state()
+                != rtk_delivery::RequestState::Submitted
+            {
+                return ctx.tx.delete("handling-close-pending", &key);
             }
+            let Some(claim) = held.claim.filter(|claim| claim.device == ctx.inner.device) else {
+                return Ok(());
+            };
+            crate::request_lifecycle::queue(
+                ctx,
+                space,
+                crate::request_lifecycle::Change::DeadLetter {
+                    request,
+                    generation: claim.generation,
+                    reason,
+                },
+            )?;
+            ctx.tx.delete("handling-close-pending", &key)
+        })();
+        match result {
+            Ok(()) => ctx.tx.raw().execute_batch("RELEASE handling_close")?,
             Err(error) => {
                 ctx.tx
                     .raw()
@@ -287,40 +319,65 @@ pub(crate) fn flush_closures(ctx: &mut Ctx<'_>) -> Result<()> {
 }
 
 pub(crate) fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
-    for (_, entry) in ctx.tx.scan::<DeliveryEntry>(ROW, &[])? {
-        if entry.state() != DeliveryState::Handling {
-            continue;
-        }
-        let message = entry.item().message;
-        let mut queue = queue(ctx, message)?;
-        let unknown = if let Some(request) = entry.item().request {
-            !crate::effect::unresolved_attempts(ctx, message.space, request)?.is_empty()
-        } else {
-            false
-        };
-        let reason = if unknown {
-            Outcome::OutcomeUnknown { reason: None }
-        } else {
-            Outcome::Failed
-        };
-        let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
-        if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
-            inbox.state = if matches!(decision, RetryDecision::RetryAt(_)) {
-                crate::InboxState::Pending
-            } else {
-                crate::InboxState::Held(Outcome::Failed)
+    let keys = {
+        let mut statement = ctx
+            .tx
+            .raw()
+            .prepare("SELECT key FROM sdk_records WHERE kind='delivery-handling' ORDER BY key")?;
+        statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for key in keys {
+        ctx.tx.raw().execute_batch("SAVEPOINT handling_recover")?;
+        let result = (|| -> Result<()> {
+            let Some(entry) = ctx.tx.get::<DeliveryEntry>(ROW, &key)? else {
+                return Ok(());
             };
-            crate::dispatch::store_entry(ctx.tx, &inbox)?;
-        }
-        save(ctx, &queue, message)?;
-        if !matches!(decision, RetryDecision::RetryAt(_))
-            && let Some(request) = entry.item().request
-        {
-            ctx.tx.put(
-                "handling-close-pending",
-                &crate::store::seq_key(message.space, message.seq),
-                &(message.space, request, reason),
-            )?;
+            if entry.state() != DeliveryState::Handling {
+                return Ok(());
+            }
+            let message = entry.item().message;
+            let mut queue = queue(ctx, message)?;
+            let unknown = if let Some(request) = entry.item().request {
+                !crate::effect::unresolved_attempts(ctx, message.space, request)?.is_empty()
+            } else {
+                false
+            };
+            let reason = if unknown {
+                Outcome::OutcomeUnknown { reason: None }
+            } else {
+                Outcome::Failed
+            };
+            let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
+            if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
+                inbox.state = if matches!(decision, RetryDecision::RetryAt(_)) {
+                    crate::InboxState::Pending
+                } else {
+                    crate::InboxState::Held(Outcome::Failed)
+                };
+                crate::dispatch::store_entry(ctx.tx, &inbox)?;
+            }
+            save(ctx, &queue, message)?;
+            if !matches!(decision, RetryDecision::RetryAt(_))
+                && let Some(request) = entry.item().request
+            {
+                ctx.tx.put(
+                    "handling-close-pending",
+                    &crate::store::seq_key(message.space, message.seq),
+                    &(message.space, request, reason),
+                )?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => ctx.tx.raw().execute_batch("RELEASE handling_recover")?,
+            Err(error) => {
+                ctx.tx
+                    .raw()
+                    .execute_batch("ROLLBACK TO handling_recover; RELEASE handling_recover")?;
+                tracing::warn!(outcome = %error.outcome(), "stored handling row remains held");
+            }
         }
     }
     flush_closures(ctx)
@@ -435,6 +492,7 @@ impl Endpoint {
             // A different endpoint's Scheduled row is still refused by queue.redrive.
             ctx.principal()?;
             let message = held.message();
+            ready(ctx, message)?;
             let mut queue = queue(ctx, message)?;
             if queue
                 .entry(message)
@@ -459,7 +517,7 @@ impl Endpoint {
             ctx.tx.put(
                 "handling-redrive-pending",
                 &crate::store::seq_key(space, message.seq),
-                &(),
+                &outbox,
             )?;
             ctx.tx
                 .delete(DISPATCH_FAILURE, &crate::store::seq_key(space, message.seq))?;
