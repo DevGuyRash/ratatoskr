@@ -138,13 +138,18 @@ pub(crate) fn apply(
     }
     let mut secret = None;
     if let Some(envelope) = d.shares.get(&ctx.inner.device) {
-        // The share is sealed to the receiver key this device published, so the key store has it:
-        // one that does not is a fault of this endpoint, and the distribution waits for it.
-        let receiver = ctx
-            .inner
-            .keystore
-            .agreement_key(&key_name(space))?
-            .ok_or_else(|| crate::store::missing("admission receiver key"))?;
+        // A peer can address a share to any holder, including one that never published a
+        // receiver. Only our recorded publication makes a missing private key a local fault.
+        let receiver = match ctx.inner.keystore.agreement_key(&key_name(space))? {
+            Some(receiver) => receiver,
+            None if ctx
+                .tx
+                .exists(RECEIVER, &receiver_key(space, ctx.inner.device))? =>
+            {
+                return Err(crate::store::missing("admission receiver key"));
+            }
+            None => return Err(Outcome::PolicyInputStale.into()),
+        };
         let seed = rtk_crypto::hpke_open(
             &receiver,
             b"ratatoskr.admission-key",
