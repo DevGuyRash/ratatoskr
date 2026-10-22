@@ -19,6 +19,7 @@ async fn backups<P, J>(
     broker: &common::TestBroker<P, J>,
     fault: bool,
     clock: Option<&rtk_env::ManualClock>,
+    lookup_clock: Option<&AdvanceAfterRead>,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -273,12 +274,26 @@ async fn backups<P, J>(
         );
     }
     a.close().await;
+    if let Some(clock) = lookup_clock {
+        // P8, §7.9: the lookup's decision uses one captured time. Expiry immediately after
+        // that read cannot turn this transaction's retained artifact into an unknown key.
+        let permit = system.permit.lock().unwrap().unwrap();
+        clock.advance_to.store(
+            plan.expires.as_millis(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let rtk_sdk::LookupAnswer::Found(found) = system.lookup(&permit).await else {
+            panic!("the artifact was live at the lookup's captured time")
+        };
+        assert_eq!(found, response);
+        assert_eq!(system.lookup(&permit).await, rtk_sdk::LookupAnswer::Burned);
+    }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backups_on_sqlite() {
     let pki = common::system_pki();
     let _serial = FAILPOINTS.lock().await;
-    backups(&pki, &pki.sqlite_broker(), false, None).await;
+    backups(&pki, &pki.sqlite_broker(), false, None, None).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backups_on_postgresql() {
@@ -287,7 +302,7 @@ async fn backups_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    backups(&pki, &broker, false, None).await;
+    backups(&pki, &broker, false, None, None).await;
 }
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -338,7 +353,7 @@ impl rtk_sdk::ExternalSystem for UncertainBackup {
 async fn a_backup_with_a_lost_commit_reply_is_recovered_by_lookup() {
     let _serial = FAILPOINTS.lock().await;
     let pki = common::system_pki();
-    backups(&pki, &pki.sqlite_broker(), true, None).await;
+    backups(&pki, &pki.sqlite_broker(), true, None, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -347,5 +362,34 @@ async fn expired_backup_is_purged_from_idempotency_and_execution_history() {
     let _serial = FAILPOINTS.lock().await;
     let clock = rtk_env::ManualClock::new(rtk_env::SystemClock.now());
     let pki = Pki::new(std::sync::Arc::new(clock.clone()));
-    backups(&pki, &pki.sqlite_broker(), false, Some(&clock)).await;
+    backups(&pki, &pki.sqlite_broker(), false, Some(&clock), None).await;
+}
+
+/// The injected time for the PRD P8/§7.9 boundary test: advance just after its next read.
+struct AdvanceAfterRead {
+    time: rtk_env::ManualClock,
+    advance_to: std::sync::atomic::AtomicU64,
+}
+
+impl rtk_env::Clock for AdvanceAfterRead {
+    fn now(&self) -> rtk_types::Timestamp {
+        let captured = self.time.now();
+        let next = self.advance_to.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if next != 0 {
+            self.time.set(rtk_types::Timestamp::from_millis(next));
+        }
+        captured
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_lookup_uses_one_time_for_expiry_and_artifact_read() {
+    use rtk_env::Clock;
+    let _serial = FAILPOINTS.lock().await;
+    let clock = std::sync::Arc::new(AdvanceAfterRead {
+        time: rtk_env::ManualClock::new(rtk_env::SystemClock.now()),
+        advance_to: std::sync::atomic::AtomicU64::new(0),
+    });
+    let pki = Pki::new(clock.clone());
+    backups(&pki, &pki.sqlite_broker(), false, None, Some(&clock)).await;
 }

@@ -428,18 +428,27 @@ impl ExternalSystem for BackupSystem {
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
-        // The immutable plan is the backup's declared retention (§7.9). Expiry is evidence
-        // that its cache was purged; an absent row before that deadline proves no burn.
-        if self.plan.expires <= self.endpoint.now() {
-            return LookupAnswer::Burned;
-        }
         let key = permit.ext_key;
-        match self.endpoint.run(move |ctx| cached(ctx, &key.0)).await {
-            Ok(Some(body)) => LookupAnswer::Found(ExternalResponse {
-                status: Some(200),
-                body,
-            }),
-            Ok(None) => LookupAnswer::NotFound,
+        let expires = self.plan.expires;
+        match self
+            .endpoint
+            .run(move |ctx| {
+                // The immutable plan is the backup's declared retention (§7.9). Decide expiry
+                // with the same time as cache cleanup and lookup, including when this job waits.
+                if expires <= ctx.now {
+                    return Ok(LookupAnswer::Burned);
+                }
+                Ok(match cached(ctx, &key.0)? {
+                    Some(body) => LookupAnswer::Found(ExternalResponse {
+                        status: Some(200),
+                        body,
+                    }),
+                    None => LookupAnswer::NotFound,
+                })
+            })
+            .await
+        {
+            Ok(answer) => answer,
             Err(_) => LookupAnswer::Unknown,
         }
     }
