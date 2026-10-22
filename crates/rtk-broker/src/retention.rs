@@ -19,12 +19,16 @@ where
     // acquire a lease, advance a fence or publish a new witnessed head (§8.1, §19).
     for scope in shared.journals.authority.scopes().await? {
         let Scope::Space(space) = scope else { continue };
-        if let Some(at) = stored_deadline(shared, space).await? {
-            shared
-                .retention_deadlines
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(space, at);
+        match stored_deadline(shared, space).await {
+            Ok(Some(at)) => {
+                shared
+                    .retention_deadlines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(space, at);
+            }
+            Ok(None) => {}
+            Err(error) => retry(shared, space, &error),
         }
     }
     let worker = shared.clone();
@@ -154,7 +158,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let outcome = rtk_types::HasOutcome::outcome(error);
-    tracing::warn!(%outcome, "retention maintenance refused");
+    tracing::warn!(%space, %outcome, "retention maintenance refused");
     // A deposed sequencer leaves maintenance to its successor; transient load/store
     // failures retain a deadline instead of losing the only dormant-space wakeup.
     if outcome != Outcome::Fenced {

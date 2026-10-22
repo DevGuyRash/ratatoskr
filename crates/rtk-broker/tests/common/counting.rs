@@ -18,20 +18,26 @@ pub struct Counting<S> {
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
+    scopes_before_failure: Arc<Mutex<Option<usize>>>,
 }
 
 impl<S> Counting<S> {
-    fn new(inner: S) -> Self {
+    pub fn new(inner: S) -> Self {
         Self {
             inner,
             reads: Arc::default(),
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
+            scopes_before_failure: Arc::default(),
         }
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
         std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
+    pub fn fail_scopes_after(&self, successes: usize) {
+        *self.scopes_before_failure.lock().unwrap() = Some(successes);
     }
 
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
@@ -196,8 +202,17 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
 }
 
 impl<S: JournalStore> JournalStore for Counting<S> {
-    fn scopes(&self) -> impl Future<Output = StoreResult<Vec<Scope>>> + Send {
-        self.inner.scopes()
+    async fn scopes(&self) -> StoreResult<Vec<Scope>> {
+        {
+            let mut remaining = self.scopes_before_failure.lock().unwrap();
+            if let Some(remaining) = remaining.as_mut() {
+                if *remaining == 0 {
+                    return Err(StoreError::Refused(Outcome::JournalUnavailable));
+                }
+                *remaining -= 1;
+            }
+        }
+        self.inner.scopes().await
     }
 
     fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send {
