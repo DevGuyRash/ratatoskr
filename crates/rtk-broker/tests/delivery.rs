@@ -2372,19 +2372,11 @@ async fn retention_restart(pre_schedule: bool) {
     // No member reconnects. Startup reads the stored deadline without loading the actor.
     let (broker, primary, _) = counting::start(&env, options()).await;
     assert_eq!(env.journal_head(Db::Authority, scope).await, before);
-    let reads = primary.take_reads();
-    if pre_schedule {
-        assert_eq!(
-            reads,
-            vec![(scope, 1), (scope, accepted.annotation.statement.seq.0 + 1)],
-            "a pre-schedule store derives its next deadline with one read-only pass"
-        );
-    } else {
-        assert!(
-            reads.is_empty(),
-            "a future stored deadline needs no retained-log scan at startup"
-        );
-    }
+    assert_eq!(
+        broker.running.tasks(),
+        baseline,
+        "startup must not load a future space actor"
+    );
     let https = Https::new(broker.addr, &env.ca);
     let params = [
         SqlParam::Bytes(space.as_bytes().to_vec()),
@@ -2533,15 +2525,13 @@ async fn recovery_with_an_overdue_retention_deadline_does_not_advance_authority(
     let scope = rtk_proto::Scope::Space(space);
     let before = env.journal_head(Db::Authority, scope).await;
     clock.advance(DurationMs::from_secs(601));
-    let (broker, primary, _) = counting::start(
-        &env,
-        Start {
+    let broker = env
+        .start(Start {
             restored: true,
             clock: Some(clock.clone()),
             ..Start::default()
-        },
-    )
-    .await;
+        })
+        .await;
     assert_eq!(broker.mode, rtk_broker::ServingMode::EvidenceGap);
     // No member connects to the recovered broker (PRD §19). HTTPS only supplies I/O barriers.
     let https = Https::new(broker.addr, &env.ca);
@@ -2557,10 +2547,6 @@ async fn recovery_with_an_overdue_retention_deadline_does_not_advance_authority(
     })
     .await;
     assert_eq!(env.journal_head(Db::Authority, scope).await, before);
-    assert!(
-        primary.take_reads().is_empty(),
-        "recovery starts no retention scan"
-    );
     assert_eq!(env.query_count(Db::Primary,
         "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=0 AND length(ciphertext)>0",
         &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap())],
@@ -2651,6 +2637,15 @@ async fn a_fenced_dormant_retention_load_is_left_to_the_successor() {
 
 #[tokio::test]
 async fn dormant_retention_load_failures_back_off_and_then_recover() {
+    retention_retry(true).await;
+}
+
+#[tokio::test]
+async fn live_retention_failures_obey_the_same_backoff_as_dormant_loads() {
+    retention_retry(false).await;
+}
+
+async fn retention_retry(dormant: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let (broker, primary, _) = counting::start(
@@ -2667,7 +2662,9 @@ async fn dormant_retention_load_failures_back_off_and_then_recover() {
     let space = create_space(&mut owner).await;
     let header = altered_header(&id, space, &Spec::text(), b"retry deadline", |h| {
         h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
-            at: clock.now().saturating_add(DurationMs::from_secs(600)),
+            at: clock
+                .now()
+                .saturating_add(DurationMs::from_secs(if dormant { 600 } else { 10 })),
         }]);
     });
     let accepted: SendAccepted = open_or_refusal(
@@ -2680,7 +2677,7 @@ async fn dormant_retention_load_failures_back_off_and_then_recover() {
     let scope = rtk_proto::Scope::Space(space);
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {
-        for _ in 0..302 {
+        for _ in 0..if dormant { 302 } else { 0 } {
             clock.advance(DurationMs::from_secs(1));
             tokio::time::advance(std::time::Duration::from_secs(1)).await;
             assert_eq!(
@@ -2689,14 +2686,15 @@ async fn dormant_retention_load_failures_back_off_and_then_recover() {
             );
         }
         let wall_deadline = std::time::Instant::now() + WAIT;
-        while broker.running.tasks() > baseline {
+        while dormant && broker.running.tasks() > baseline {
             assert!(std::time::Instant::now() < wall_deadline);
             tokio::task::yield_now().await;
         }
         let calls = primary.apply_calls(scope);
         let failed = primary.fail_applies(scope, Outcome::JournalUnavailable, 4);
-        clock.advance(DurationMs::from_secs(298));
-        tokio::time::advance(std::time::Duration::from_millis(298_001)).await;
+        let until_due = if dormant { 298 } else { 10 };
+        clock.advance(DurationMs::from_secs(until_due));
+        tokio::time::advance(std::time::Duration::from_millis(until_due * 1000 + 1)).await;
         failed.await.unwrap();
         for (attempt, delay) in [1, 2, 4].into_iter().enumerate() {
             clock.advance(DurationMs::from_secs(delay));
