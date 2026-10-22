@@ -7,9 +7,9 @@
 use super::opaque::OpaqueOperation;
 use crate::{Error, Result};
 use rtk_authority::{
-    CodeSelection, DeviceCodePoll, EnrollmentResult, ExternalBindingEvidence, ExternalStatus,
-    HumanEnrollment, IssueTicket, MonitorRegistration, OperatorCommand, OrgConfiguration,
-    ParentTicketRequest, ProvisionApprovalKey, Revoke,
+    AuthorityFeed, AuthorityFeedRequest, CodeSelection, DeviceCodePoll, EnrollmentResult,
+    ExternalBindingEvidence, ExternalStatus, HumanEnrollment, IssueTicket, MonitorRegistration,
+    OperatorCommand, OrgConfiguration, ParentTicketRequest, ProvisionApprovalKey, Revoke,
 };
 use rtk_identity::{EnrollmentProof, EnrollmentTicket, EnrollmentTicketId};
 use rtk_proto::{
@@ -69,7 +69,13 @@ pub enum AuthorityRequest {
     },
     PollDeviceCode(Signed<DeviceCodePoll>),
     Revoke(Signed<OperatorCommand<Revoke>>),
+    /// A configured broker reads authority events and public notifications from a cursor.
+    Feed(Signed<AuthorityFeedRequest>),
     Lookup(rtk_kt::LookupIdentifier),
+    /// The latest signed KT checkpoint, for witnesses and monitors.
+    Checkpoint,
+    /// The proof that the log is an append-only extension of `head`.
+    Consistency(rtk_kt::LogHead),
     /// Register a principal's external-key binding with the status monitor.
     MonitorBinding {
         command: Signed<OperatorCommand<MonitorRegistration>>,
@@ -105,7 +111,10 @@ pub enum AuthorityResponse {
     DeviceCodeResult(Option<Box<EnrollmentResult>>),
     Proposal(Box<Proposal>),
     Revoked(Box<AuthorityEvent>),
+    Feed(Box<AuthorityFeed>),
     Lookup(Box<rtk_kt::LookupResult>),
+    Checkpoint(Option<Box<rtk_kt::CheckpointNote>>),
+    Consistency(Vec<u8>),
     ExternalStatus(Box<ExternalStatus>),
     KeyBindings(Vec<(RoleBinding, bool, Option<Timestamp>)>),
     OpaqueMessage {

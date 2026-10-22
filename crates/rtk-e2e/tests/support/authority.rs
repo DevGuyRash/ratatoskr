@@ -34,6 +34,8 @@ pub fn binary() -> PathBuf {
 pub struct Org {
     pub state: tempfile::TempDir,
     pub operator: SigningKey,
+    /// A broker key the org lets read its private replication feed.
+    pub feed_reader: SigningKey,
     pub org: OrgId,
     pub configuration: AuthorityRoleConfiguration,
     pub rng: SeededRng,
@@ -56,6 +58,7 @@ impl Org {
         let mut rng = SeededRng::from_u64(1257);
         let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
         let operator = SigningKey::generate(&mut rng, KeyClass::Controller);
+        let feed_reader = SigningKey::generate(&mut rng, KeyClass::Broker);
         let org = OrgId::from_bytes([81; 16]);
         let now = SystemClock.now();
         let configuration = AuthorityRoleConfiguration {
@@ -66,7 +69,7 @@ impl Org {
                     org,
                     namespace: NAMESPACE.into(),
                     operators: vec![operator.verifying_key()],
-                    feed_readers: vec![],
+                    feed_readers: vec![feed_reader.verifying_key()],
                     security_owners: vec![PrincipalId::from_bytes([82; 16])],
                     org_recovery_controller: SigningKey::generate(&mut rng, KeyClass::Controller)
                         .verifying_key(),
@@ -92,6 +95,7 @@ impl Org {
         let org = Self {
             state,
             operator,
+            feed_reader,
             org,
             configuration,
             rng,
@@ -643,7 +647,7 @@ impl Postgres {
         cluster.restart("primary").await;
         let authority = directory.join("postgres-ca.pem");
         std::fs::write(&authority, ca.cert_pem()).unwrap();
-        let mut database = || {
+        let database = || {
             let name = cluster.create_database();
             let port = cluster.primary().port();
             let authority = authority.clone();

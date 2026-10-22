@@ -955,3 +955,103 @@ async fn the_authority_keeps_its_state_in_postgres_across_restarts() {
     assert!(second.generation > first.generation && second.position > first.position);
     daemon.stop().await;
 }
+
+/// The authority's latest KT checkpoint, signed by the log key the org certified.
+async fn checkpoint(
+    daemon: &Daemon,
+    log: &rtk_kt::TransparencyPublicKey,
+) -> rtk_kt::CheckpointNote {
+    let (AuthorityResponse::Checkpoint(Some(note)), None) =
+        daemon.call(AuthorityRequest::Checkpoint).await.unwrap()
+    else {
+        panic!("a KT checkpoint")
+    };
+    note.verify_log_signature(log).unwrap();
+    *note
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_facts_reach_kt_and_authority_events_reach_the_feed_once() {
+    use rtk_authority::{AuthorityFeedRequest, Revoke};
+    use rtk_proto::{RevocationId, RevocationTarget};
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, enrolled) = org.enroll_human(&daemon, 2).await;
+    let log = org.configuration.organization.statement.kt_log.clone();
+    let first = checkpoint(&daemon, &log).await;
+    let (_, second_enrollment) = org.enroll_human(&daemon, 3).await;
+    let second = checkpoint(&daemon, &log).await;
+    // The log only grows: what was published stays published.
+    assert!(second.head().size > first.head().size);
+    let (AuthorityResponse::Consistency(proof), None) = daemon
+        .call(AuthorityRequest::Consistency(first.head().clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("a consistency proof")
+    };
+    rtk_kt::verify_consistency(first.head(), second.head(), &proof).unwrap();
+    assert_eq!(
+        org.kt_devices(&daemon, human.principal).await,
+        vec![enrolled.certificate.statement.clone()]
+    );
+
+    // The revocation is acknowledged only once journaled, and appears in the feed exactly once.
+    let revocation = org.command(Revoke {
+        id: RevocationId::from_bytes([23; 16]),
+        target: RevocationTarget::Principal(human.principal),
+        compromised_since: None,
+    });
+    let (AuthorityResponse::Revoked(event), None) = daemon
+        .call(AuthorityRequest::Revoke(revocation))
+        .await
+        .unwrap()
+    else {
+        panic!("a revocation event")
+    };
+    let read = |reader: &rtk_crypto::SigningKey| {
+        AuthorityRequest::Feed(
+            Signed::sign(
+                AuthorityFeedRequest {
+                    reader: reader.verifying_key(),
+                    from: 1,
+                    max: 128,
+                    expiry: SystemClock.now().saturating_add(DurationMs::from_secs(30)),
+                },
+                reader,
+            )
+            .unwrap(),
+        )
+    };
+    let AuthorityResponse::Feed(feed) = daemon.call(read(&org.feed_reader)).await.unwrap().0 else {
+        panic!("a feed page")
+    };
+    assert_eq!(
+        feed.events
+            .iter()
+            .filter(|(_, seen)| *seen == *event)
+            .count(),
+        1
+    );
+    assert!(
+        feed.notifications
+            .iter()
+            .any(|(_, notice)| matches!(notice, rtk_authority::AuthorityNotification::Enrolled(result)
+                if result.credential.statement.principal_id == second_enrollment.credential.statement.principal_id))
+    );
+    // Only a broker the org configured reads it.
+    let outsider = rtk_crypto::SigningKey::generate(&mut org.rng, rtk_crypto::KeyClass::Broker);
+    assert_eq!(
+        daemon.call(read(&outsider)).await.err().unwrap().outcome(),
+        Outcome::PolicyDenied
+    );
+    // The revoked principal's identity stays published, and the feed survives a restart.
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    let AuthorityResponse::Feed(again) = daemon.call(read(&org.feed_reader)).await.unwrap().0
+    else {
+        panic!("a feed page after restart")
+    };
+    assert_eq!(again.events, feed.events);
+    daemon.stop().await;
+}

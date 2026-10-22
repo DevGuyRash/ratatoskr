@@ -500,9 +500,12 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
             Response::DeviceCodeResult(service.poll_device_code(poll).await?.map(Box::new))
         }
         Request::Revoke(command) => Response::Revoked(Box::new(service.revoke(command).await?)),
+        Request::Feed(request) => Response::Feed(Box::new(service.authority_feed(request).await?)),
         Request::Lookup(identifier) => {
             Response::Lookup(Box::new(service.kt_lookup(identifier).await?))
         }
+        Request::Checkpoint => Response::Checkpoint(service.kt_checkpoint().await?.map(Box::new)),
+        Request::Consistency(head) => Response::Consistency(service.kt_consistency(head).await?),
         Request::MonitorBinding { command, evidence } => {
             service.register_monitor(command, *evidence).await?;
             Response::Done
