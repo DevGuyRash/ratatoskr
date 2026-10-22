@@ -1885,12 +1885,14 @@ async fn legacy_burn_page(env: Env) {
         }
     };
     let broker = env.start(Start::default()).await;
-    // Startup may advance the writer fence while publishing the already journaled legacy
-    // notice. Serving a member projection must leave that resulting head untouched.
+    assert_eq!(env.journal_head(Db::Authority, event.scope()).await, original);
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    // A member read loads the actor and repairs the legacy notice under its new fence.
+    // The projections below must leave that resulting authority head untouched.
+    owner.call(&rtk_proto::CursorRead { space, after: Seq(0), max: 1 }).await;
     let before_serving = env.journal_head(Db::Authority, event.scope()).await;
     assert_eq!(before_serving.position, original.position);
     assert_eq!(before_serving.hash, original.hash);
-    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let query = rtk_broker::burn_feed::Query {
         space,
         after: 0,
@@ -2324,8 +2326,13 @@ async fn retention_deadlines_survive_restart_and_a_transient_actor_load_failure(
     let scope = rtk_proto::Scope::Space(space);
     let before = env.journal_head(Db::Authority, scope).await;
     broker.stop().await;
-    // No member reconnects. Startup must recover the pending deadline from existing rows.
+    // No member reconnects. Startup reads the stored deadline without loading the actor.
     let (broker, primary, _) = counting::start(&env, options()).await;
+    assert_eq!(env.journal_head(Db::Authority, scope).await, before);
+    assert!(
+        primary.take_reads().is_empty(),
+        "a future stored deadline needs no retained-log scan at startup"
+    );
     let https = Https::new(broker.addr, &env.ca);
     let params = [
         SqlParam::Bytes(space.as_bytes().to_vec()),

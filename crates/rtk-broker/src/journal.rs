@@ -1238,6 +1238,13 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 store_encode(&(*generation, retention))?,
             )
             .await?;
+            // A changed envelope invalidates the derived schedule, including on replay.
+            tx.put_sequenced(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+                store_encode(&Some(Timestamp::UNIX_EPOCH))?,
+            )
+            .await?;
         }
 
         if let Some(card) = data.card {

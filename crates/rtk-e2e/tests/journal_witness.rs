@@ -516,9 +516,11 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     migrated.running.checkpoint_journals().await.unwrap();
     migrated.stop().await;
     assert!(log_path.exists());
-    // Startup can publish new fence generations. Migration must preserve every prior
-    // indexed leaf exactly, while allowing those legitimate extensions (PRD §19, C3).
-    assert!(leaves() >= i64::try_from(rows.len()).unwrap());
+    assert_eq!(
+        leaves(),
+        i64::try_from(rows.len()).unwrap(),
+        "a restart without a due deadline must not add witnessed leaves"
+    );
     let migrated_log = rusqlite::Connection::open(&log_path).unwrap();
     for (origin, position, leaf) in &rows {
         let actual: Vec<u8> = migrated_log

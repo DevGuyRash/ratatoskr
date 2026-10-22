@@ -479,7 +479,12 @@ where
             }
             None => None,
         };
-        crate::space::start_retention(&shared).await;
+        if let Err(error) = crate::space::start_retention(&shared).await {
+            shared.cancel.cancel();
+            shared.tracker.close();
+            shared.tracker.wait().await;
+            return Err(error);
+        }
         tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
         Ok(Broker {
             shared,

@@ -617,6 +617,20 @@ where
             (SpaceState::default(), Roster::default())
         };
         let limits = shared.limits;
+        let retention_next = shared
+            .journals
+            .primary
+            .read_register(space, crate::retention_policy::deadline_key())
+            .await?
+            .map(|bytes| decode::<Option<Timestamp>>(&bytes))
+            .transpose()?
+            .unwrap_or(Some(Timestamp::UNIX_EPOCH));
+        let retention_policy = shared
+            .journals
+            .authority_state(Scope::Space(space), crate::retention_policy::key())
+            .await?
+            .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+            .transpose()?;
         let (fanout, fanout_rx) = mpsc::channel(limits.space_queue_limit.saturating_add(16));
         let drained = Arc::new(AtomicUsize::new(0));
         shared.tracker.spawn(fanout_task(
@@ -648,8 +662,8 @@ where
             cycles: WakeCycleDetector::default(),
             deposed: false,
             burns: Arc::default(),
-            retention_next: Some(Timestamp::from_millis(0)),
-            retention_policy: None,
+            retention_next,
+            retention_policy,
             shared,
         };
         if actor.exists() && actor.shared.journals.mode() != crate::journal::ServingMode::FailClosed
@@ -1352,6 +1366,22 @@ where
             .await?;
         txn.put(StateTable::Registers, space_state_key(), encode(&state)?)
             .await?;
+        if txn
+            .get(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+            )
+            .await?
+            .is_none()
+        {
+            txn.put(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+                encode(&Option::<Timestamp>::None)?,
+            )
+            .await?;
+            self.retention_next = None;
+        }
         txn.commit().await?;
         self.state = state;
         self.roster = roster;
@@ -1384,7 +1414,7 @@ where
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
         let now = self.now();
-        self.schedule_retention(&header, now)?;
+        let retention_next = self.retention_deadline(&header, now)?;
         let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
@@ -1504,6 +1534,14 @@ where
         next.next_seq = Seq(acceptance.seq.0 + 1);
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;
+        if retention_next != self.retention_next {
+            txn.put(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+                encode(&retention_next)?,
+            )
+            .await?;
+        }
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
         self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
             .await?;
@@ -1514,6 +1552,7 @@ where
         rtk_env::failpoint!("broker.after_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         self.state = next;
+        self.retention_next = retention_next;
         // The audit driver replays this durable header (or its burn proof) by stable
         // source identity. Its separate storage cannot turn an accepted send into a failure.
         self.backlog.push_back(StoredAcceptance {

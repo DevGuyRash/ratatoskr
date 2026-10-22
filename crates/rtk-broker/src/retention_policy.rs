@@ -15,3 +15,8 @@ impl Statement for Change {
 pub(crate) fn key() -> rtk_proto::DedupKey {
     crate::wire::state_key("retention-envelope", b"")
 }
+
+/// The next time-based deletion, derived under the space's sequencer fence (PRD §8.1).
+pub(crate) fn deadline_key() -> rtk_proto::DedupKey {
+    crate::wire::state_key("retention-next", b"")
+}
