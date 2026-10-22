@@ -2308,6 +2308,15 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
 
 #[tokio::test]
 async fn retention_deadlines_survive_restart_and_a_transient_actor_load_failure() {
+    retention_restart(false).await;
+}
+
+#[tokio::test]
+async fn pre_schedule_retention_deadlines_are_recovered_without_actor_writes() {
+    retention_restart(true).await;
+}
+
+async fn retention_restart(pre_schedule: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let options = || Start {
@@ -2334,13 +2343,48 @@ async fn retention_deadlines_survive_restart_and_a_transient_actor_load_failure(
     let scope = rtk_proto::Scope::Space(space);
     let before = env.journal_head(Db::Authority, scope).await;
     broker.stop().await;
+    if pre_schedule {
+        // A pre-schedule store retains the message but has no derived deadline register.
+        let deadline = rtk_codec::to_vec(&Some(
+            clock.now().saturating_add(DurationMs::from_secs(900)),
+        ))
+        .unwrap();
+        let params = [
+            SqlParam::Bytes(space.as_bytes().to_vec()),
+            SqlParam::Bytes(deadline),
+        ];
+        assert_eq!(
+            env.query_count(
+                Db::Primary,
+                "SELECT count(*) FROM registers WHERE space_id=$1 AND value=$2",
+                &params
+            )
+            .await,
+            1
+        );
+        env.execute(
+            Db::Primary,
+            "DELETE FROM registers WHERE space_id=$1 AND value=$2",
+            &params,
+        )
+        .await;
+    }
     // No member reconnects. Startup reads the stored deadline without loading the actor.
     let (broker, primary, _) = counting::start(&env, options()).await;
     assert_eq!(env.journal_head(Db::Authority, scope).await, before);
-    assert!(
-        primary.take_reads().is_empty(),
-        "a future stored deadline needs no retained-log scan at startup"
-    );
+    let reads = primary.take_reads();
+    if pre_schedule {
+        assert_eq!(
+            reads,
+            vec![(scope, 1), (scope, accepted.annotation.statement.seq.0 + 1)],
+            "a pre-schedule store derives its next deadline with one read-only pass"
+        );
+    } else {
+        assert!(
+            reads.is_empty(),
+            "a future stored deadline needs no retained-log scan at startup"
+        );
+    }
     let https = Https::new(broker.addr, &env.ca);
     let params = [
         SqlParam::Bytes(space.as_bytes().to_vec()),
