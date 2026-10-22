@@ -23,7 +23,9 @@ use rtk_types::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
-    let pki = common::system_pki();
+    // Keep the source and raw derivatives at one sequenced time so the one-hour
+    // retention class does not restart a source's lifetime (PRD §8.8).
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 11, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 12, PrincipalKind::Human).await;
@@ -96,7 +98,8 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         wake_targets: BTreeSet::new(),
         budget_claim: None,
         burn_class: HeaderBurnClass::default(),
-        retention_class: RetentionClass::default(),
+        retention_class: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)))
+            .unwrap(),
         effect_class: None,
         idempotency_key: IdempotencyKey([9; 16]),
         content_commitment: rtk_crypto::ContentCommitment([0; 32]),
