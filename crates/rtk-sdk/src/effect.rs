@@ -131,6 +131,8 @@ pub enum LookupAnswer {
     Found(ExternalResponse),
     /// The key is unknown to the system.
     NotFound,
+    /// A retained artifact expired or was erased, supported by the system's retention evidence.
+    Burned,
     /// The lookup itself failed.
     Unknown,
 }
@@ -2138,6 +2140,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             LookupAnswer::Unknown => Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                 log.evidence_gap,
             ))),
+            LookupAnswer::Burned => Err(Outcome::TargetBurned.into()),
         }
     }
 
@@ -2158,8 +2161,10 @@ impl<S: ExternalSystem> Run<'_, S> {
             let permit = self.permit(&log, machine.external_key(&self.effect_key))?;
             match self.system.lookup(&permit).await {
                 LookupAnswer::Found(response) => response,
-                LookupAnswer::NotFound => return Err(Outcome::TargetBurned.into()),
-                LookupAnswer::Unknown => return Err(Outcome::TargetUnavailable.into()),
+                LookupAnswer::Burned => return Err(Outcome::TargetBurned.into()),
+                LookupAnswer::NotFound | LookupAnswer::Unknown => {
+                    return Err(Outcome::TargetUnavailable.into());
+                }
             }
         } else {
             receipt.clone()

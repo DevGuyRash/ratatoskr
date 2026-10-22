@@ -78,8 +78,11 @@ fn decode(
     key: Zeroizing<Vec<u8>>,
     now: Timestamp,
 ) -> Result<RestoredBackup> {
-    if envelope.expires() <= now || envelope.ciphertext.len() > 16 * 1024 * 1024 {
+    if envelope.expires() <= now {
         return Err(Outcome::TargetBurned.into());
+    }
+    if envelope.ciphertext.len() > 16 * 1024 * 1024 {
+        return Err(Outcome::Malformed.into());
     }
     let key = AeadKey::from_bytes(Zeroizing::new(
         key.as_slice()
@@ -239,7 +242,7 @@ fn cached(ctx: &crate::endpoint::Ctx<'_>, key: &[u8]) -> Result<Option<Vec<u8>>>
     let Some(bytes) = ctx.tx.get::<Vec<u8>>(DONE, key)? else {
         return Ok(None);
     };
-    let envelope: BackupEnvelope = rtk_codec::from_slice(&bytes)?;
+    let envelope: BackupEnvelope = crate::store::stored("backup envelope", &bytes)?;
     if envelope.plan.expires <= ctx.now {
         ctx.tx.delete(DONE, key)?;
         return Ok(None);
@@ -425,6 +428,11 @@ impl ExternalSystem for BackupSystem {
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+        // The immutable plan is the backup's declared retention (§7.9). Expiry is evidence
+        // that its cache was purged; an absent row before that deadline proves no burn.
+        if self.plan.expires <= self.endpoint.now() {
+            return LookupAnswer::Burned;
+        }
         let key = permit.ext_key;
         match self.endpoint.run(move |ctx| cached(ctx, &key.0)).await {
             Ok(Some(body)) => LookupAnswer::Found(ExternalResponse {

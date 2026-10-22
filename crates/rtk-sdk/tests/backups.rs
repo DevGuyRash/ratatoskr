@@ -177,7 +177,36 @@ async fn backups<P, J>(
             "an uncertain local export is recovered by its original external key"
         );
     }
+    // PRD P8: a completed, unexpired local artifact that storage loses has no burn evidence.
+    // The effect stays completed, and the same artifact is returned once storage reads again.
+    let permit = system.permit.lock().unwrap().unwrap();
+    let damage = DamagedBody::taken_out(&alice, "backup-effect", permit.ext_key.0.to_vec());
+    assert_eq!(
+        system.lookup(&permit).await,
+        rtk_sdk::LookupAnswer::NotFound
+    );
+    let error = runner.run(&a, space, request, &system).await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::TargetUnavailable, "{error:?}");
+    damage.lift();
+    let EffectOutcome::Done {
+        response: recovered,
+        ..
+    } = runner.run(&a, space, request, &system).await.unwrap()
+    else {
+        panic!("restored artifact should remain completed")
+    };
+    assert_eq!(recovered, response);
     let envelope: BackupEnvelope = rtk_codec::from_slice(&response.body).unwrap();
+    // PRD P8: an oversized unexpired input is malformed, with no claim that it burned.
+    let mut oversized = envelope.clone();
+    oversized.ciphertext.resize(16 * 1024 * 1024 + 1, 0);
+    let error = alice
+        .endpoint
+        .open_backup_with_prf(oversized, AeadKey::from_bytes(Zeroizing::new([29; 32])))
+        .await
+        .err()
+        .expect("oversized backup must be refused");
+    assert_eq!(error.outcome(), Outcome::Malformed);
     let restored = alice
         .endpoint
         .open_backup(envelope.clone(), recovery)
@@ -226,9 +255,14 @@ async fn backups<P, J>(
         clock.set(plan.expires);
         // Ordinary endpoint activity purges the expired cache even without asking for it.
         alice.endpoint.space_info(space).await.unwrap();
+        assert_eq!(system.lookup(&permit).await, rtk_sdk::LookupAnswer::Burned);
         assert_eq!(
-            system.lookup(&permit).await,
-            rtk_sdk::LookupAnswer::NotFound
+            runner
+                .run(&a, space, request, &system)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
         );
         assert!(
             !alice
