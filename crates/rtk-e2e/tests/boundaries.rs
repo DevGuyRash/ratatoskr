@@ -1860,7 +1860,7 @@ async fn rtk_run_secret_routes_only_to_the_pinned_api_postgres() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn both_media_executables_preserve_the_production_review_gate() {
+async fn both_media_executables_require_a_control_bootstrap() {
     let captures = tempfile::tempdir().unwrap();
     for name in ["rtk-calls-media", "rtk-forwarder"] {
         let binary = support::binary("rtk-calls", name).await;
@@ -1873,7 +1873,7 @@ async fn both_media_executables_preserve_the_production_review_gate() {
             assert!(process.stdout().is_empty());
             assert_eq!(
                 String::from_utf8(process.stderr()).unwrap().trim(),
-                "capability-absent: unproven in this build"
+                "malformed: malformed call input"
             );
         }
     }

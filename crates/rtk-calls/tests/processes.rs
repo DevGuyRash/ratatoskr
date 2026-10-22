@@ -29,7 +29,7 @@ impl ChildProcess {
         let uid = std::fs::metadata(directory.path()).unwrap().uid();
         let child = Process::new(binary)
             .env("RTK_FAILPOINTS", failpoints)
-            .args(["--media-test", path.to_str().unwrap(), &uid.to_string()])
+            .args(["--control", path.to_str().unwrap(), &uid.to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -87,6 +87,36 @@ impl Drop for ChildProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn forwarder_refuses_recording_before_any_sink_is_created() {
+    let fixture = CallFixture::new();
+    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), 618).await;
+    assert!(matches!(
+        forwarder
+            .control(Control::StartForwarder {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                call: fixture.call
+            })
+            .await,
+        Response::Ready { .. }
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let sink = directory.path().join("must-not-exist");
+    assert!(matches!(
+        forwarder
+            .control(Control::StartRecording {
+                directory: sink.clone()
+            })
+            .await,
+        Response::Refused {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    assert!(!sink.exists());
+    forwarder.stop().await;
 }
 
 async fn connect_media(
@@ -238,7 +268,6 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
     let change = fixture
         .call
         .set_speaking_mode(
-            rtk_calls::BuildGate::for_test(),
             rtk_calls::machine::Authority {
                 device: sender,
                 start: true,
@@ -273,7 +302,6 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
         fixture
             .call
             .join(
-                rtk_calls::BuildGate::for_test(),
                 rtk_calls::machine::Authority {
                     device: fixture.devices[i].certificate.device,
                     start: true,
@@ -323,6 +351,186 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
     })
     .await
     .unwrap();
+    for child in &mut media {
+        child.stop().await;
+    }
+    forwarder.stop().await;
+}
+
+/// A forwarder and two connected media processes for the recording tests.
+async fn connected_pair(fixture: &mut CallFixture, seed: u64) -> (ChildProcess, Vec<ChildProcess>) {
+    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), seed).await;
+    let address = match forwarder
+        .control(Control::StartForwarder {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            call: fixture.call.clone(),
+        })
+        .await
+    {
+        Response::Ready { local, .. } => local,
+        _ => panic!("forwarder ready"),
+    };
+    let mut media = Vec::new();
+    for i in 0..2 {
+        media.push(connect_media(fixture, &mut forwarder, address, i, seed + 1 + i as u64).await);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if media[0].stats().await.connected && media[1].stats().await.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (forwarder, media)
+}
+
+/// §6.14 recording happens only at a member's media process. It writes the plaintext of
+/// every stream, its own included, to a private directory; the forwarder cannot.
+#[tokio::test(flavor = "current_thread")]
+async fn media_process_records_every_stream_privately() {
+    use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
+    use std::os::unix::fs::PermissionsExt;
+    const RECORD: usize = 8 + SAMPLES_PER_FRAME * 2;
+    let mut fixture = CallFixture::new();
+    let (mut forwarder, mut media) = connected_pair(&mut fixture, 700).await;
+    let directory = tempfile::tempdir().unwrap();
+    let sink = directory.path().join("recording");
+    assert!(matches!(
+        media[1]
+            .control(Control::StartRecording {
+                directory: sink.clone()
+            })
+            .await,
+        Response::Ack
+    ));
+    assert!(matches!(
+        media[1]
+            .control(Control::StartRecording {
+                directory: directory.path().join("second")
+            })
+            .await,
+        Response::Refused {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    let signal: Vec<i16> = (0..SAMPLES_PER_FRAME)
+        .map(|i| (10_000.0 * (std::f64::consts::TAU * i as f64 / 240.0).sin()) as i16)
+        .collect();
+    for _ in 0..40 {
+        assert!(matches!(
+            media[0]
+                .request(Command::Audio(PcmFrame::new(signal.clone()).unwrap()))
+                .await,
+            Response::Ack
+        ));
+    }
+    let frames = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Response::Recording { frames } = media[1].control(Control::RecordingStatus).await
+            else {
+                panic!("recording status");
+            };
+            if frames >= 60 {
+                break frames;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(frames >= 60);
+    assert_eq!(
+        std::fs::metadata(&sink).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let read = |index: usize| {
+        let path = sink.join(format!("{}.pcm", fixture.devices[index].certificate.device));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::read(path).unwrap()
+    };
+    let (heard, own) = (read(0), read(1));
+    assert_eq!((heard.len() % RECORD, own.len() % RECORD), (0, 0));
+    // Each record is the RTP timestamp, then the 960 samples as little-endian PCM16.
+    let samples = |record: &[u8; RECORD]| -> Vec<i16> {
+        record[8..]
+            .chunks(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    };
+    let loud = heard
+        .as_chunks::<RECORD>()
+        .0
+        .iter()
+        .filter(|record| {
+            let energy: f64 = samples(record).iter().map(|s| f64::from(*s).powi(2)).sum();
+            energy / SAMPLES_PER_FRAME as f64 > 1_000_000.0
+        })
+        .count();
+    assert!(loud >= 20, "{loud} audible records from the remote sender");
+    let silent = own.as_chunks::<RECORD>().0;
+    assert!(!silent.is_empty() && silent.iter().all(|r| samples(r).iter().all(|s| *s == 0)));
+    for child in &mut media {
+        child.stop().await;
+    }
+    forwarder.stop().await;
+}
+
+/// A failed sink is reported as held and never interrupts live playback.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_recording_sink_is_held_without_stopping_playback() {
+    use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = CallFixture::new();
+    let (mut forwarder, mut media) = connected_pair(&mut fixture, 800).await;
+    let directory = tempfile::tempdir().unwrap();
+    let sink = directory.path().join("recording");
+    assert!(matches!(
+        media[1]
+            .control(Control::StartRecording {
+                directory: sink.clone()
+            })
+            .await,
+        Response::Ack
+    ));
+    // Per-sender files are created lazily, so a read-only directory fails the first write.
+    std::fs::set_permissions(&sink, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::File::create(sink.join("probe")).is_ok() {
+        // Directory permissions do not bind this user (root): nothing to observe.
+        forwarder.stop().await;
+        return;
+    }
+    let signal = vec![9_000; SAMPLES_PER_FRAME];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut audible = false;
+        let mut held = false;
+        while !(audible && held) {
+            media[0]
+                .request(Command::Audio(PcmFrame::new(signal.clone()).unwrap()))
+                .await;
+            if let Response::Refused { outcome, .. } =
+                media[1].control(Control::RecordingStatus).await
+            {
+                assert_eq!(outcome, rtk_types::Outcome::Failed);
+                held = true;
+            }
+            if let Response::Audio(frames) = media[1].control(Control::ReadAudio).await {
+                audible |= frames
+                    .iter()
+                    .any(|f| f.pcm.samples().iter().any(|s| s.abs() > 500));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::set_permissions(&sink, std::fs::Permissions::from_mode(0o700)).unwrap();
     for child in &mut media {
         child.stop().await;
     }
@@ -517,7 +725,7 @@ proptest::proptest! {
 /// amplified cost of active audio in the sender's departure phase on the call grid.
 #[tokio::test(flavor = "current_thread")]
 async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
-    use rtk_calls::{BuildGate, media::Forwarder};
+    use rtk_calls::media::Forwarder;
     use std::time::Instant;
     use tokio::{
         net::UdpSocket,
@@ -551,8 +759,7 @@ async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
         panic!("media ready");
     };
     let origin = Instant::now();
-    let mut forwarder =
-        Forwarder::new(BuildGate::for_test(), &fixture.call, address, origin).unwrap();
+    let mut forwarder = Forwarder::new(&fixture.call, address, origin).unwrap();
     let (answer, out) = forwarder
         .join(
             &fixture.call,

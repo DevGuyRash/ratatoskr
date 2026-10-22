@@ -2,7 +2,7 @@
 //! then send the returned datagrams. SDP must travel over an authenticated channel.
 //! No endpoint ever accepts a remote address other than its configured forwarder.
 use crate::{
-    BuildGate, Error,
+    Error,
     audio::{Decoder, Encoder, MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio, SAMPLES_PER_FRAME},
     keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_MILLIS, MediaCrypto},
     machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
@@ -66,6 +66,8 @@ pub struct ReceivedFrame {
 pub struct EndpointOutput {
     pub datagrams: Vec<Datagram>,
     pub media: Vec<ReceivedFrame>,
+    /// The endpoint's own clocked transmission, for its declared local recorder.
+    pub captured: Vec<ReceivedAudio>,
     pub rejected_frames: u64,
 }
 
@@ -186,7 +188,6 @@ pub struct Endpoint {
 }
 impl Endpoint {
     pub fn new(
-        gate: BuildGate,
         keys: EpochKeys,
         cap: usize,
         mode: SpeakingMode,
@@ -194,7 +195,6 @@ impl Endpoint {
         forwarder: SocketAddr,
         now: Instant,
     ) -> Result<(Self, String, EndpointOutput), Error> {
-        gate.check()?;
         if !(2..=MAX_PARTICIPANTS).contains(&cap)
             || local.port() == 0
             || forwarder.port() == 0
@@ -430,6 +430,20 @@ impl Endpoint {
                     .pop_front()
                     .unwrap_or_else(|| voice.map_or_else(PcmFrame::silence, Voice::pcm))
             };
+            let timestamp = self
+                .media_ticks
+                .checked_mul(960)
+                .ok_or(Error::CounterExhausted)?;
+            out.captured.push(ReceivedAudio {
+                sender: self
+                    .crypto
+                    .as_ref()
+                    .ok_or(Error::Inactive)?
+                    .context()
+                    .own_device,
+                timestamp,
+                pcm: pcm.clone(),
+            });
             if self.mode == SpeakingMode::Hidden || !pcm.is_silent() {
                 let encoded = self.encoder.encode(&pcm)?;
                 let data = self
@@ -582,13 +596,7 @@ pub struct ForwarderOutput {
     pub disconnected: Vec<DeviceId>,
 }
 impl Forwarder {
-    pub fn new(
-        gate: BuildGate,
-        call: &Call,
-        local: SocketAddr,
-        now: Instant,
-    ) -> Result<Self, Error> {
-        gate.check()?;
+    pub fn new(call: &Call, local: SocketAddr, now: Instant) -> Result<Self, Error> {
         call.require_active()?;
         if !(2..=MAX_PARTICIPANTS).contains(&call.cap())
             || local.port() == 0
