@@ -742,9 +742,20 @@ struct DamagedBody {
 impl DamagedBody {
     /// The body of a message in the history.
     fn new(member: &Member, message: MessageRef, alter: impl FnOnce(&mut Vec<u8>)) -> Self {
+        Self::of(member, "message", Self::message_key(message), |kept| {
+            let mut damaged = kept.to_vec();
+            alter(&mut damaged);
+            Some(damaged)
+        })
+    }
+    /// The body of a message in the history, which the database no longer holds.
+    fn missing(member: &Member, message: MessageRef) -> Self {
+        Self::of(member, "message", Self::message_key(message), |_| None)
+    }
+    fn message_key(message: MessageRef) -> Vec<u8> {
         let mut key = message.space.as_bytes().to_vec();
         key.extend_from_slice(&message.seq.0.to_be_bytes());
-        Self::of(member, "message", key, alter)
+        key
     }
     /// The body of the one message still waiting in the outbox.
     fn pending(member: &Member, alter: impl FnOnce(&mut Vec<u8>)) -> Self {
@@ -757,13 +768,18 @@ impl DamagedBody {
             )
             .unwrap();
         drop(database);
-        Self::of(member, "outbox", key, alter)
+        Self::of(member, "outbox", key, |kept| {
+            let mut damaged = kept.to_vec();
+            alter(&mut damaged);
+            Some(damaged)
+        })
     }
+    /// Keeps the body, and puts `damage(kept)` in its place; none leaves the column empty.
     fn of(
         member: &Member,
         kind: &'static str,
         key: Vec<u8>,
-        alter: impl FnOnce(&mut Vec<u8>),
+        damage: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
     ) -> Self {
         let database = rusqlite::Connection::open(&member.db).unwrap();
         database.busy_timeout(Duration::from_secs(5)).unwrap();
@@ -774,9 +790,12 @@ impl DamagedBody {
                 |row| row.get(0),
             )
             .unwrap();
-        let mut damaged = kept.clone();
-        alter(&mut damaged);
-        assert_ne!(damaged, kept, "a body to damage");
+        let damaged = damage(&kept);
+        assert_ne!(
+            damaged.as_deref(),
+            Some(kept.as_slice()),
+            "a body to damage"
+        );
         database
             .execute(
                 "UPDATE sdk_records SET secret=?3 WHERE kind=?1 AND key=?2",
@@ -1015,6 +1034,51 @@ async fn a_stored_body_that_no_longer_opens_does_not_deny_the_message() {
 
     // The stored bytes stop decoding.
     let damage = DamagedBody::new(&bob, message, |bytes| *bytes = vec![0xff, 0xff]);
+    assert!(
+        bob.endpoint.dispatch(message).await.is_err(),
+        "the dispatch reports the endpoint's fault"
+    );
+    let entry = bob.endpoint.inbox_entry(message).await.unwrap().unwrap();
+    assert_eq!(entry.state, InboxState::Pending);
+    assert_eq!(denials_queued(&bob), 0, "nothing goes to the sender");
+    damage.lift();
+
+    assert_eq!(text_of(&bob, message).await, text);
+    assert_eq!(denials_queued(&bob), 0);
+    a.close().await;
+}
+
+/// The same holds when the stored body is missing. A burn leaves its record (the message turns
+/// burned, and the entry settles), so a valid copy whose body storage does not return is no burn:
+/// dispatch does not settle the message as burned before delivery, which it would stay after the
+/// body came back, and does not tell its sender anything. The message stays pending, and
+/// dispatches once the body reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_body_that_is_missing_does_not_burn_the_message() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(129).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let text = "dispatched when the stored copy is back";
+    let id = alice
+        .endpoint
+        .send_text(space, thread, text.into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, cursor).await.remove(0);
+    bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert_eq!(denials_queued(&bob), 0);
+
+    let damage = DamagedBody::missing(&bob, message);
     assert!(
         bob.endpoint.dispatch(message).await.is_err(),
         "the dispatch reports the endpoint's fault"

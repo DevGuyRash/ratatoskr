@@ -167,6 +167,13 @@ pub(crate) fn undecodable(what: &str) -> SdkError {
     )))
 }
 
+/// A record this endpoint kept that its storage no longer returns, with nothing recorded to say
+/// it was removed on purpose. Like [`undecodable`], a fault of its own storage and no verdict
+/// about a message.
+pub(crate) fn missing(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!("stored {what} is missing")))
+}
+
 /// Decode the stored record of `kind`.
 fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
     decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))

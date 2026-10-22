@@ -422,6 +422,22 @@ pub(crate) fn roster(tx: &Tx<'_>, now: rtk_types::Timestamp) -> Result<DeviceRos
     Ok(roster)
 }
 
+/// Whether this endpoint recorded that the content of `message` is gone: a global burn notice, a
+/// recipient copy that was deleted, or an inbox entry settled as burned or as a view consumed.
+fn content_gone(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    if facts::burn_notice(tx, message.space, message.seq)?.is_some() {
+        return Ok(true);
+    }
+    let copy: Option<RecipientCopy> = tx.get(kind::COPY, &seq_key(message.space, message.seq))?;
+    if copy.is_some_and(|copy| copy.is_deleted()) {
+        return Ok(true);
+    }
+    Ok(matches!(
+        inbox_entry(tx, message)?.map(|entry| entry.state),
+        Some(InboxState::BurnedBeforeDelivery | InboxState::ViewConsumedUnconfirmed)
+    ))
+}
+
 /// Rebuild steps 1–5 from the held copy (§6.4): the annotation and header signatures and the
 /// header binding are verified again, then admission, honesty, request authority and consent.
 /// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
@@ -443,7 +459,15 @@ pub(crate) fn revalidated(
         _ => return Ok(Err(Outcome::NotVisible)),
     }
     let Some(plaintext) = receive::message_body(ctx.tx, message.space, message.seq)? else {
-        return Ok(Err(Outcome::TargetBurned));
+        // A copy that is gone because it was burned or consumed says so in what this endpoint
+        // recorded. Without that record the body is missing from storage that holds the message
+        // as valid: a fault of this endpoint, which says nothing about the message, and which
+        // its storage may put right.
+        return if content_gone(ctx.tx, message)? {
+            Ok(Err(Outcome::TargetBurned))
+        } else {
+            Err(crate::store::missing("held message body"))
+        };
     };
     let damaged = || crate::store::undecodable("held message");
     // Every validated or own message is stored with its sender's certificate.
