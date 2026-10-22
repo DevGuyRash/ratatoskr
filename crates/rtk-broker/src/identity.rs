@@ -269,7 +269,10 @@ async fn co_member<P, J>(
     caller: &Caller,
     space: rtk_types::SpaceId,
     principal: rtk_types::PrincipalId,
-) -> BrokerResult<Vec<Signed<crate::identity_admission::AdmissionReceipt>>>
+) -> BrokerResult<(
+    Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
+    bool,
+)>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -296,17 +299,22 @@ where
     if !member || roster.devices_of(principal).next().is_none() {
         return Err(BrokerError::not_found());
     }
-    let mut evidence = Vec::new();
-    if let Some(bytes) = tx
-        .get_sequenced(
-            StateTable::Registers,
-            crate::identity_admission::key(principal),
-        )
-        .await?
-    {
-        evidence.push(decode(&bytes)?);
-    }
-    Ok(evidence)
+    let evidence = roster
+        .members
+        .values()
+        .filter(|entry| entry.principal == principal)
+        .filter_map(|entry| match &entry.journal_admission {
+            Some(crate::wire::JournalAdmission::Admitted(receipt)) => Some((**receipt).clone()),
+            _ => None,
+        })
+        .take(EVIDENCE)
+        .collect();
+    let proof_required = roster
+        .members
+        .values()
+        .filter(|entry| entry.principal == principal)
+        .all(|entry| entry.journal_admission.is_some());
+    Ok((evidence, proof_required))
 }
 
 /// Whether this broker homes `principal`, and so holds its identity journal (§18.1). A broker
@@ -418,9 +426,26 @@ where
         match (&read.authority, read.space) {
             (Some(access), _) => authority_access(shared, access, read.principal).await?,
             (None, Some(space)) => {
-                let evidence = co_member(shared, caller, space, read.principal).await?;
+                let (evidence, proof_required) =
+                    co_member(shared, caller, space, read.principal).await?;
                 if !journal_homed_here(shared, read.principal).await? {
                     return from_home(shared, &read, space, caller.principal, evidence).await;
+                }
+                if proof_required {
+                    let key = shared.keys.verifying_key();
+                    let principal = read.principal;
+                    let valid = crate::space::run_compute(shared, move || {
+                        Ok(evidence.iter().any(|receipt| {
+                            crate::identity_admission::permits(
+                                receipt, &key, &key, principal, space,
+                            )
+                            .is_ok()
+                        }))
+                    })
+                    .await?;
+                    if !valid {
+                        return Err(BrokerError::not_found());
+                    }
                 }
             }
             (None, None) => return Err(BrokerError::not_found()),

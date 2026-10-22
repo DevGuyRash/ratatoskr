@@ -1307,6 +1307,7 @@ where
                     joined_at: Seq(0),
                     rotated_from: None,
                     consent: None,
+                    journal_admission: None,
                 },
             );
             state.roster_version = state.roster_version.saturating_add(1);
@@ -2283,14 +2284,15 @@ where
                 return Err(BrokerError::refused(Outcome::NotAdmitted));
             }
             let org = value.org;
-            // Only a remote home needs this historical proof. A local journal read is
-            // authorized from this very roster; requiring an additional local KT cache
-            // entry would block admission even though endpoints hold verified KT evidence.
+            // A remote home authenticates its device before admission. A local home with
+            // no KT entry may keep ordinary membership from endpoints' verified evidence,
+            // but grants no journal read: the new leaf requires proof and must upgrade.
             if self
                 .shared
                 .federation
                 .as_ref()
                 .is_some_and(|federation| federation.home_of(org).is_some())
+                || self.shared.kt.entry(value.principal).is_some()
             {
                 validations.push(
                     self.validate_identity_permission(org, certificate.clone(), permission.clone())
@@ -2309,7 +2311,7 @@ where
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let mut tx = self.begin(lease).await?;
-        self.sync(&mut tx).await?;
+        let mut state = self.sync(&mut tx).await?;
         let entry = self.member(&caller)?;
         let joined_at = entry.joined_at;
         if permission.statement.space != self.space || permission.statement.consent.is_some() {
@@ -2331,13 +2333,22 @@ where
             },
             self.shared.keys.signing(),
         )?;
-        tx.put(
-            StateTable::Registers,
-            crate::identity_admission::key(caller.principal),
-            encode(&receipt)?,
-        )
-        .await?;
+        let mut roster = self.roster.clone();
+        let entry = roster
+            .members
+            .get_mut(&caller.device)
+            .ok_or_else(BrokerError::not_found)?;
+        entry.journal_admission = Some(crate::wire::JournalAdmission::Admitted(Box::new(
+            receipt.clone(),
+        )));
+        state.roster_version = state.roster_version.saturating_add(1);
+        tx.put(StateTable::Registers, roster_key(), encode(&roster)?)
+            .await?;
+        tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
+            .await?;
         tx.commit().await?;
+        self.roster = roster;
+        self.state = state;
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
 
@@ -2540,6 +2551,7 @@ where
                         joined_at: acceptance.seq,
                         rotated_from: None,
                         consent: consents.next(),
+                        journal_admission: Some(crate::wire::JournalAdmission::Pending),
                     },
                 );
             }
@@ -2559,7 +2571,7 @@ where
         next.epoch = roster.epoch;
         next.roster_version = next.roster_version.saturating_add(1);
         for validation in validations {
-            let principal = validation.statement.certificate.statement.principal;
+            let device = validation.statement.certificate.statement.device;
             let receipt = Signed::sign(
                 crate::identity_admission::AdmissionReceipt {
                     validation,
@@ -2569,22 +2581,9 @@ where
                 },
                 shared.keys.signing(),
             )?;
-            txn.put(
-                StateTable::Registers,
-                crate::identity_admission::key(principal),
-                encode(&receipt)?,
-            )
-            .await?;
-        }
-        for device in &removed {
-            if let Some(entry) = self.roster.members.get(device)
-                && roster.devices_of(entry.principal).next().is_none()
-            {
-                txn.delete(
-                    StateTable::Registers,
-                    crate::identity_admission::key(entry.principal),
-                )
-                .await?;
+            if let Some(entry) = roster.members.get_mut(&device) {
+                entry.journal_admission =
+                    Some(crate::wire::JournalAdmission::Admitted(Box::new(receipt)));
             }
         }
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)

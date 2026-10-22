@@ -332,8 +332,8 @@ pub enum PeerMessage {
     /// Historical device validation for an audience-bound permission, before admission.
     ValidateAdmission {
         id: u64,
-        certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
-        permission: rtk_proto::Signed<crate::identity_admission::JournalPermission>,
+        certificate: Box<rtk_proto::Signed<rtk_proto::DeviceCertificate>>,
+        permission: Box<rtk_proto::Signed<crate::identity_admission::JournalPermission>>,
     },
     /// The home broker's historical validation or uniform refusal.
     AdmissionValidated {
@@ -1068,8 +1068,8 @@ impl Federation {
         match self
             .ask(peer, |id| PeerMessage::ValidateAdmission {
                 id,
-                certificate,
-                permission,
+                certificate: Box::new(certificate),
+                permission: Box::new(permission),
             })
             .await
         {
@@ -2164,7 +2164,7 @@ where
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 let validation =
-                    crate::identity_admission::validate(&shared, peer, certificate, permission)
+                    crate::identity_admission::validate(&shared, peer, *certificate, *permission)
                         .await
                         .ok()
                         .map(Box::new);

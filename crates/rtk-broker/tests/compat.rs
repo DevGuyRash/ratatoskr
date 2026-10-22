@@ -294,6 +294,58 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
         })
     );
     vectors.push(("roster-consent", bytes));
+    let mut pending = roster.clone();
+    pending
+        .members
+        .get_mut(&s.device)
+        .unwrap()
+        .journal_admission = Some(rtk_broker::wire::JournalAdmission::Pending);
+    let bytes = rtk_codec::to_vec(&pending).unwrap();
+    assert_eq!(decode::<Roster>(&bytes).unwrap(), pending);
+    vectors.push(("roster-journal-pending", bytes));
+    let broker_key = key(8200, KeyClass::Broker);
+    let permission = Signed::sign(
+        rtk_broker::identity_admission::JournalPermission {
+            principal: s.principal,
+            org: s.org,
+            device: s.device,
+            space: consent(&s).statement.space,
+            sequencer: rtk_proto::BrokerId::from_key(&broker_key.verifying_key()),
+            expires: s.at.saturating_add(rtk_types::DurationMs::from_hours(1)),
+            consent: Some(consent(&s)),
+        },
+        &s.device_key,
+    )
+    .unwrap();
+    let validation = Signed::sign(
+        rtk_broker::identity_admission::ValidatedAdmission {
+            certificate: s.certificate.clone(),
+            permission,
+        },
+        &broker_key,
+    )
+    .unwrap();
+    let receipt = Signed::sign(
+        rtk_broker::identity_admission::AdmissionReceipt {
+            validation,
+            generation: rtk_types::Generation(1),
+            joined_at: Seq(1),
+            accepted_at: s.at,
+        },
+        &broker_key,
+    )
+    .unwrap();
+    let mut admitted = roster.clone();
+    admitted
+        .members
+        .get_mut(&s.device)
+        .unwrap()
+        .journal_admission = Some(rtk_broker::wire::JournalAdmission::Admitted(Box::new(
+        receipt,
+    )));
+    let bytes = rtk_codec::to_vec(&admitted).unwrap();
+    assert_eq!(decode::<Roster>(&bytes).unwrap(), admitted);
+    vectors.push(("roster-journal-admitted", bytes));
 
     // A membership commit sent before rotations, framed as the commit operation.
     let commit = LegacyMembershipCommit {

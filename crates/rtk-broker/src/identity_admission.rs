@@ -62,11 +62,6 @@ impl Statement for AdmissionReceipt {
     }
 }
 
-/// Store one receipt per current member principal; its last removal deletes it atomically.
-pub(crate) fn key(principal: PrincipalId) -> rtk_proto::DedupKey {
-    crate::wire::state_key("identity-admission", principal.as_bytes())
-}
-
 /// The signed consent is live for the actual inviter and one of the Welcome's addressed
 /// KeyPackages at the sequencer's admission point (§4.3).
 pub(crate) fn check_join(

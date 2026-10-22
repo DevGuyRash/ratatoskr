@@ -52,6 +52,8 @@ on_both! {
     rotation_preserves_journal_access_before_the_first_member_read => journal_access_after_rotation;
     a_real_admission_outlives_its_join_consents_expiry => journal_access_after_consent_expiry;
     captured_admission_artifacts_grant_no_access_to_an_unrelated_peer => captured_admission;
+    a_local_legacy_wire_add_cannot_turn_a_captured_invitation_into_journal_access => local_captured_invitation;
+    an_unproved_leaf_cannot_keep_another_devices_journal_entitlement => local_unproved_leaf;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
@@ -1458,6 +1460,17 @@ async fn member_journal_reads(env: Env) {
     // upgrade again instead of inheriting the ended membership's receipt.
     let other = env.org.device_of(alice_id.principal);
     add_members(&mut bob, at_b, 1, &[&other]).await;
+    pair.a.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+        kt_entry_of(
+            alice_id.principal,
+            &alice_id.credential,
+            &[&alice_id.certificate, &other.certificate],
+        ),
+    );
+    let mut other_client = Client::connect(pair.a.addr, &env.ca, &other).await;
+    upgrade_journal(&mut other_client, &other, at_b, pair.b_site.id()).await;
+    other_client.close().await;
     open_or_refusal::<SendAccepted>(
         &bob.call(&commit(
             &bob_id,
@@ -1887,6 +1900,104 @@ async fn admission_boundaries(env: Env) {
     pair.stop().await;
 }
 
+/// PRD §4.3, §4.6, §18.2: dropping the captured audience-bound permission and using
+/// old wire fields cannot give a new local roster entry journal authority by default.
+async fn local_captured_invitation(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let inviter_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let own = journaled(&env, &mut alice, &alice_id).await;
+    let mut inviter = Client::connect(broker.addr, &env.ca, &inviter_id).await;
+    let space = create_space(&mut inviter).await;
+    let foreign =
+        BrokerId::from_key(&SigningKey::generate(&mut OsRng, KeyClass::Broker).verifying_key());
+    let mut captured = permitted_commit(&inviter_id, &alice_id, space, 0, foreign);
+    captured.permissions.clear();
+    open_or_refusal::<SendAccepted>(&inviter.call(&captured).await).unwrap();
+    assert_eq!(
+        refused(
+            &inviter
+                .call(&through(&alice_id, space, Some(env.org.id)))
+                .await
+        ),
+        Outcome::NotFound,
+        "a new local admission from captured invitation metadata is not an entitlement"
+    );
+    // Alice herself explicitly upgrades the admitted leaf for this sequencer.
+    upgrade_journal(&mut alice, &alice_id, space, broker.id).await;
+    assert_eq!(
+        open_or_refusal::<IdentityLog>(
+            &inviter
+                .call(&through(&alice_id, space, Some(env.org.id)))
+                .await
+        ),
+        Ok(own)
+    );
+    alice.close().await;
+    inviter.close().await;
+    broker.stop().await;
+}
+
+/// PRD §4.6, §18.2: an admitted but unproved leaf cannot retain an old leaf's journal
+/// entitlement when that old leaf leaves. Its own home authentication is required.
+async fn local_unproved_leaf(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let inviter_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let own = journaled(&env, &mut alice, &alice_id).await;
+    alice.close().await;
+    let mut inviter = Client::connect(broker.addr, &env.ca, &inviter_id).await;
+    let space = create_space(&mut inviter).await;
+    open_or_refusal::<SendAccepted>(
+        &inviter
+            .call(&permitted_commit(
+                &inviter_id,
+                &alice_id,
+                space,
+                0,
+                broker.id,
+            ))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        open_or_refusal::<IdentityLog>(
+            &inviter
+                .call(&through(&alice_id, space, Some(env.org.id)))
+                .await
+        ),
+        Ok(own)
+    );
+    let unlisted = env.org.device_of(alice_id.principal);
+    add_members(&mut inviter, space, 1, &[&unlisted]).await;
+    open_or_refusal::<SendAccepted>(
+        &inviter
+            .call(&commit(
+                &inviter_id,
+                space,
+                2,
+                Generation(1),
+                &[],
+                &[alice_id.device],
+            ))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(
+            &inviter
+                .call(&through(&alice_id, space, Some(env.org.id)))
+                .await
+        ),
+        Outcome::NotFound,
+        "the unlisted leaf cannot inherit the removed leaf's home validation"
+    );
+    inviter.close().await;
+    broker.stop().await;
+}
+
 /// PRD §4.5, §4.6: the first journal read after a normal rotation uses the immutable
 /// original admission, not the signature checked against the replacement certificate.
 async fn journal_access_after_rotation(env: Env) {
@@ -2064,19 +2175,18 @@ async fn captured_admission(env: Env) {
                 page,
                 refused,
             } = fake.recv(WAIT).await.unwrap()
+                && answered == id
             {
-                if answered == id {
-                    assert!(page.is_none());
-                    assert_eq!(refused, Some(Outcome::NotFound));
-                    break;
-                }
+                assert!(page.is_none());
+                assert_eq!(refused, Some(Outcome::NotFound));
+                break;
             }
         }
     }
     fake.send(&PeerMessage::ValidateAdmission {
         id: 804,
-        certificate: alice_id.certificate.clone(),
-        permission: commit.permissions[0].clone(),
+        certificate: Box::new(alice_id.certificate.clone()),
+        permission: Box::new(commit.permissions[0].clone()),
     })
     .await;
     loop {
@@ -2137,8 +2247,8 @@ async fn captured_admission(env: Env) {
         let id = 805 + variant;
         fake.send(&PeerMessage::ValidateAdmission {
             id,
-            certificate,
-            permission: Signed::sign(permission, signer).unwrap(),
+            certificate: Box::new(certificate),
+            permission: Box::new(Signed::sign(permission, signer).unwrap()),
         })
         .await;
         loop {
@@ -2158,8 +2268,8 @@ async fn captured_admission(env: Env) {
     }
     fake.send(&PeerMessage::ValidateAdmission {
         id: 811,
-        certificate: alice_id.certificate.clone(),
-        permission: Signed::sign(base, &alice_id.key).unwrap(),
+        certificate: Box::new(alice_id.certificate.clone()),
+        permission: Box::new(Signed::sign(base, &alice_id.key).unwrap()),
     })
     .await;
     loop {

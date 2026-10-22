@@ -1337,6 +1337,17 @@ impl Signer<'_> {
     }
 }
 
+/// The journal entitlement of a newly admitted leaf (§4.6, §18.2). Keeping its receipt
+/// with the roster preserves the original admission across rotation and roster recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JournalAdmission {
+    /// Ordinary membership is known, but journal access still needs home authentication.
+    Pending,
+    /// Home-authenticated, completed admission at the named sequencer.
+    Admitted(Box<Signed<crate::identity_admission::AdmissionReceipt>>),
+}
+
 /// A member device's place in a space: its principal, its key, and the position it joined at
 /// (`0` for the space's creator, the adding commit's position for every other device).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1358,6 +1369,10 @@ pub struct RosterEntry {
     /// consents were kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consent: Option<Signed<JoinConsent>>,
+    /// `None` preserves earlier local membership authorization. New additions always
+    /// have a status, so omitting wire metadata never grants journal authority by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_admission: Option<JournalAdmission>,
 }
 
 impl<'de> Deserialize<'de> for RosterEntry {
@@ -1372,6 +1387,8 @@ impl<'de> Deserialize<'de> for RosterEntry {
             rotated_from: compat::Newer<Option<rtk_crypto::VerifyingKey>>,
             #[serde(default)]
             consent: compat::Newer<Option<Signed<JoinConsent>>>,
+            #[serde(default)]
+            journal_admission: compat::Newer<Option<JournalAdmission>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(RosterEntry {
@@ -1380,6 +1397,7 @@ impl<'de> Deserialize<'de> for RosterEntry {
             joined_at: fields.joined_at,
             rotated_from: fields.rotated_from.0,
             consent: fields.consent.0,
+            journal_admission: fields.journal_admission.0,
         })
     }
 }
