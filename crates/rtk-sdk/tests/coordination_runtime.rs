@@ -1,5 +1,7 @@
 //! Persistent request coordination and budgets through SDK public interfaces (PRD §6.6, §10.1 and §14.3–14.9).
 mod common;
+#[path = "common/retry.rs"]
+mod retry;
 use common::{Member, WAIT, system_pki};
 use rtk_delivery::{
     BudgetCommand as C, BudgetId, BudgetMode, CostInput, CredentialControl, PriceTable,
@@ -641,7 +643,7 @@ async fn poison_handling_is_fenced_does_not_block_other_work_and_burn_prevents_r
         .unwrap();
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
-    common::set_retry_policy(&member, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
+    retry::set_retry_policy(&member, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
     let request = submit(&member, &client, space, None).await;
     member
         .endpoint

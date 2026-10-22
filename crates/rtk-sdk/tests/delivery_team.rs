@@ -1,5 +1,7 @@
 //! Multi-principal lifecycle authority and automatic delivery recovery (PRD §4.6, §6.5–§6.6, §10.1, §14.3–§14.4).
 mod common;
+#[path = "common/retry.rs"]
+mod retry;
 
 use common::{Member, Pki, SqliteBroker, WAIT, eventually, introduce, join};
 use rtk_delivery::{
@@ -918,7 +920,7 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
     team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
     team.b.connected(WAIT).await.unwrap();
     const POISON_AFTER: u32 = 3;
-    common::set_retry_policy(
+    retry::set_retry_policy(
         &team.bob,
         rtk_delivery::RetryPolicy::webhook(4, POISON_AFTER).unwrap(),
     );
@@ -982,7 +984,7 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
 async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executor() {
     let mut team = Team::new(7730).await;
     let space = team.space;
-    common::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
+    retry::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
     let request = team.submit().await;
     let message = team
         .alice
@@ -1165,7 +1167,7 @@ async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executo
 async fn a_bad_stored_copy_is_quarantined_without_blocking_a_later_message() {
     let team = Team::new(7740).await;
     let space = team.space;
-    common::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
+    retry::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
     let bad = team.submit().await;
     let good = team.submit().await;
     let bad = team
@@ -1226,7 +1228,7 @@ async fn a_bad_stored_copy_is_quarantined_without_blocking_a_later_message() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
     let team = Team::new(7750).await;
-    common::set_retry_policy(
+    retry::set_retry_policy(
         &team.alice,
         rtk_delivery::RetryPolicy::webhook(4, 2).unwrap(),
     );
@@ -1725,7 +1727,7 @@ async fn ambiguity_report_after_recovery_prevents_refund_and_survives_restore() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_redrive_restores_the_dead_letter_and_can_be_retried() {
     let mut team = Team::new(7810).await;
-    common::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
+    retry::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
     let request = team.submit().await;
     let runner = EffectRunner::new(team.bob.endpoint.clone());
     runner
@@ -1824,7 +1826,7 @@ async fn a_refused_redrive_restores_the_dead_letter_and_can_be_retried() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupt_handling_and_closure_rows_do_not_block_recovery_or_dispatch() {
     let mut team = Team::new(7820).await;
-    common::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
+    retry::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
     let bad = team.submit().await;
     let recovering = team.submit().await;
     let later = team.submit().await;
@@ -2161,7 +2163,7 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn successful_dispatch_clears_previous_dispatch_failures() {
     let team = Team::new(7860).await;
-    common::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
+    retry::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 2).unwrap());
     let request = team.submit().await;
     let message = team
         .alice

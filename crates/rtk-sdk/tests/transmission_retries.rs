@@ -1,5 +1,7 @@
 //! PRD §10.1: the real client retains bounded send attempts across reconnects and restart.
 mod common;
+#[path = "common/retry.rs"]
+mod retry;
 use common::{Member, Pki, WAIT, eventually};
 use rtk_env::ManualClock;
 use rtk_proto::{Payload, PrincipalKind, SendAccepted};
@@ -23,7 +25,7 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let mut member = Member::enroll(&pki, 8901, PrincipalKind::Human).await;
-    common::set_retry_policy(&member, policy(4, DurationMs::from_mins(1)));
+    retry::set_retry_policy(&member, policy(4, DurationMs::from_mins(1)));
     let source = member
         .endpoint
         .create_space(
@@ -175,7 +177,7 @@ async fn elapsed_retry_horizon_does_not_admit_another_transmission() {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let mut member = Member::enroll(&pki, 8902, PrincipalKind::Human).await;
-    common::set_retry_policy(&member, policy(100, DurationMs::from_secs(1)));
+    retry::set_retry_policy(&member, policy(100, DurationMs::from_secs(1)));
     let space = member
         .endpoint
         .create_space(
@@ -225,7 +227,7 @@ async fn explicit_overload_refusals_do_not_consume_the_ambiguous_attempt_cap() {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let member = Member::enroll(&pki, 8903, PrincipalKind::Human).await;
-    common::set_retry_policy(&member, policy(2, DurationMs::from_hours(1)));
+    retry::set_retry_policy(&member, policy(2, DurationMs::from_hours(1)));
     let space = member
         .endpoint
         .create_space(
@@ -268,7 +270,7 @@ async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let member = Member::enroll(&pki, 8904, PrincipalKind::Human).await;
-    common::set_retry_policy(&member, policy(100, DurationMs::from_secs(1)));
+    retry::set_retry_policy(&member, policy(100, DurationMs::from_secs(1)));
     let space = member
         .endpoint
         .create_space(
@@ -329,7 +331,7 @@ async fn redrive_window_starts_at_exhaustion_and_cannot_be_renewed() {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let member = Member::enroll(&pki, 8905, PrincipalKind::Human).await;
-    common::set_retry_policy(&member, policy(100, DurationMs::from_days(1)));
+    retry::set_retry_policy(&member, policy(100, DurationMs::from_days(1)));
     let space = member
         .endpoint
         .create_space(
