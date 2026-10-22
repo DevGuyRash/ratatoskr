@@ -343,7 +343,7 @@ impl crate::Endpoint {
     }
 }
 fn persist(ctx: &Ctx<'_>, disclosure: GatewayDisclosure) -> Result<()> {
-    crate::effect::record_disclosure(ctx.tx, &disclosure.intent)?;
+    crate::effect::record_disclosure(ctx, &disclosure.intent)?;
     let key = [
         disclosure.intent.statement.space.as_bytes().as_slice(),
         disclosure.intent.statement.ledger_id.as_bytes(),

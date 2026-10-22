@@ -856,6 +856,14 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         {
             equivocation(ctx, &held.annotation, item.annotation())?;
         }
+        if let Sequenced::BrokerNotice(notice) = item
+            && ctx.tx.exists(
+                "native-broker-notice",
+                &seq_key(statement.space, statement.seq),
+            )?
+        {
+            crate::native_broker::apply_notice(ctx, *notice)?;
+        }
         return Ok(Taken::Already);
     }
     if statement.seq.0 - record.cursor.0 > MAX_AHEAD {

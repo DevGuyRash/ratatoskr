@@ -356,3 +356,342 @@ async fn attribution_lookup_checks_the_stored_signature() {
         Some(honest)
     );
 }
+
+fn notice(
+    pki: &Pki,
+    space: SpaceId,
+    seq: rtk_types::Seq,
+    payload: rtk_broker::wire::Notice,
+) -> rtk_broker::wire::NoticeDeliver {
+    rtk_broker::wire::NoticeDeliver::new(
+        Signed::sign(
+            rtk_proto::DeliveryAnnotation {
+                space,
+                seq,
+                generation: rtk_types::Generation(1),
+                delivered_at: pki.now(),
+                wake_granted: rtk_types::WakeLevel::None,
+                header_digest: payload.digest().unwrap(),
+                epoch: 0,
+                franking_tag: rtk_crypto::FrankingTag([0; 32]),
+            },
+            &pki.broker,
+        )
+        .unwrap(),
+        payload,
+        None,
+    )
+}
+
+fn alter_notice(bytes: &mut Vec<u8>, signature: bool) {
+    let mut notice: rtk_broker::wire::NoticeDeliver = rtk_codec::from_slice(bytes).unwrap();
+    if signature {
+        let mut sig = notice.annotation.signature.to_bytes();
+        sig[0] ^= 1;
+        notice.annotation.signature = rtk_crypto::Signature::from_bytes(&sig);
+    } else {
+        match &mut notice.notice {
+            rtk_broker::wire::Notice::BudgetSettled { ledger, .. } => ledger.push('!'),
+            rtk_broker::wire::Notice::JoinRequest { sealed, .. } => sealed.push(0),
+            _ => panic!("notice fixture"),
+        }
+    }
+    *bytes = rtk_codec::to_vec(&notice).unwrap();
+    let _: rtk_broker::wire::NoticeDeliver = rtk_codec::from_slice(bytes).unwrap();
+}
+
+async fn notice_repeat(signature: bool) {
+    let (pki, _broker, member, space) = holder(8110 + u64::from(signature)).await;
+    let cursor = member.endpoint.space_info(space).await.unwrap().cursor;
+    let original = notice(
+        &pki,
+        space,
+        rtk_types::Seq(cursor.0 + 1),
+        rtk_broker::wire::Notice::BudgetSettled {
+            request: rtk_types::RequestId::from_bytes([68; 16]),
+            ledger: "tokens".into(),
+            settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+        },
+    );
+    member
+        .endpoint
+        .apply_initial_broker_notice(original)
+        .await
+        .unwrap();
+    let (key, bytes) = row(&member, "native-broker-notice");
+    let honest = rtk_codec::from_slice(&bytes).unwrap();
+    let damage = DamagedBody::record_changed(&member, "native-broker-notice", key, |b| {
+        alter_notice(b, signature)
+    });
+    storage(
+        member
+            .endpoint
+            .apply_initial_broker_notice(honest)
+            .await
+            .unwrap_err(),
+    );
+    damage.lift();
+    member
+        .endpoint
+        .apply_initial_broker_notice(rtk_codec::from_slice(&bytes).unwrap())
+        .await
+        .unwrap();
+    assert!(member.endpoint.space_info(space).await.unwrap().cursor.0 > 0);
+}
+
+#[tokio::test]
+async fn broker_notice_repeat_checks_the_stored_signature() {
+    notice_repeat(true).await;
+}
+
+#[tokio::test]
+async fn broker_notice_repeat_checks_the_stored_payload_digest() {
+    notice_repeat(false).await;
+}
+
+async fn pending_notice(
+    pki: &Pki,
+    member: &Member,
+    space: SpaceId,
+    requester: &Member,
+    byte: u8,
+) -> rtk_broker::wire::NoticeDeliver {
+    let request = rtk_types::RequestId::from_bytes([byte; 16]);
+    let sealed = requester
+        .endpoint
+        .prepare_join_request_with_key(
+            space,
+            request,
+            member.endpoint.admission_public_key(space).await.unwrap(),
+            "pending admission".into(),
+        )
+        .await
+        .unwrap();
+    let cursor = member.endpoint.space_info(space).await.unwrap().cursor;
+    notice(
+        pki,
+        space,
+        rtk_types::Seq(cursor.0 + 1),
+        rtk_broker::wire::Notice::JoinRequest {
+            requester: requester.principal,
+            request,
+            sealed,
+        },
+    )
+}
+
+#[tokio::test]
+async fn pending_notice_comparison_checks_the_stored_signature() {
+    for signature in [true, false] {
+        let (pki, _broker, member, space) = holder(8112).await;
+        let requester = Member::enroll(&pki, 8113, PrincipalKind::Human).await;
+        let first = pending_notice(&pki, &member, space, &requester, 1).await;
+        member
+            .endpoint
+            .apply_initial_broker_notice(first.clone())
+            .await
+            .unwrap();
+        let next = pending_notice(&pki, &member, space, &requester, 2).await;
+        let key = damage::DamagedBody::message_key(first.annotation.statement.message_ref());
+        let damage = DamagedBody::record_changed(&member, "native-broker-notice", key, |b| {
+            alter_notice(b, signature)
+        });
+        storage(
+            member
+                .endpoint
+                .apply_initial_broker_notice(next.clone())
+                .await
+                .unwrap_err(),
+        );
+        damage.lift();
+        member
+            .endpoint
+            .apply_initial_broker_notice(next)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pending_notice_retry_checks_the_stored_signature() {
+    for signature in [true, false] {
+        let (pki, _broker, member, space) = holder(8114).await;
+        let requester = Member::enroll(&pki, 8115, PrincipalKind::Human).await;
+        let pending = pending_notice(&pki, &member, space, &requester, 1).await;
+        member
+            .endpoint
+            .apply_initial_broker_notice(pending.clone())
+            .await
+            .unwrap();
+        let key = damage::DamagedBody::message_key(pending.annotation.statement.message_ref());
+        let damage = DamagedBody::record_changed(&member, "native-broker-notice", key, |b| {
+            alter_notice(b, signature)
+        });
+        storage(member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap_err());
+        damage.lift();
+        member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    }
+}
+
+async fn disclosure(
+    pki: &Pki,
+    member: &Member,
+    broker: &SqliteBroker,
+    space: SpaceId,
+) -> Signed<rtk_proto::DisclosureIntent> {
+    let signed = Signed::sign(
+        rtk_proto::DisclosureIntent {
+            ledger_id: rtk_proto::LedgerId::from_bytes([53; 16]),
+            attempt_id: rtk_types::AttemptId::from_bytes([54; 16]),
+            space,
+            object: rtk_proto::DisclosedObject::Space,
+            path: rtk_proto::DisclosurePath::Projection,
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            host_operated: false,
+            actor: member.device,
+            time: pki.now(),
+            expiry: None,
+        },
+        &member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let delivery = repeat(
+        member,
+        broker,
+        space,
+        "rtk-sdk.disclosure",
+        rtk_codec::to_vec(&signed).unwrap(),
+    )
+    .await;
+    applies(member, delivery).await;
+    signed
+}
+
+#[tokio::test]
+async fn disclosure_repeat_checks_the_stored_signature() {
+    let (_pki, broker, member, space) = holder(8116).await;
+    let intent = disclosure(&_pki, &member, &broker, space).await;
+    let delivery = repeat(
+        &member,
+        &broker,
+        space,
+        "rtk-sdk.disclosure",
+        rtk_codec::to_vec(&intent).unwrap(),
+    )
+    .await;
+    let (key, _) = row(&member, "disclosure-intent");
+    let damage = DamagedBody::record_changed(
+        &member,
+        "disclosure-intent",
+        key,
+        altered::<rtk_proto::DisclosureIntent>,
+    );
+    storage(
+        member
+            .endpoint
+            .process_delivery(delivery.clone())
+            .await
+            .unwrap_err(),
+    );
+    damage.lift();
+    applies(&member, delivery).await;
+}
+
+#[tokio::test]
+async fn disclosure_listing_checks_the_stored_signature() {
+    let (_pki, broker, member, space) = holder(8117).await;
+    let intent = disclosure(&_pki, &member, &broker, space).await;
+    let (key, _) = row(&member, "disclosure-intent");
+    let damage = DamagedBody::record_changed(
+        &member,
+        "disclosure-intent",
+        key,
+        altered::<rtk_proto::DisclosureIntent>,
+    );
+    storage(
+        member
+            .endpoint
+            .disclosures(space, None, 10)
+            .await
+            .unwrap_err(),
+    );
+    damage.lift();
+    assert_eq!(
+        member.endpoint.disclosures(space, None, 10).await.unwrap()[0].intent,
+        intent
+    );
+}
+
+fn outcome(
+    pki: &Pki,
+    member: &Member,
+    intent: &Signed<rtk_proto::DisclosureIntent>,
+) -> Signed<rtk_proto::OutcomeRecord> {
+    let outcome = Signed::sign(
+        rtk_proto::OutcomeRecord {
+            attempt_id: intent.statement.attempt_id,
+            effect_id: rtk_types::EffectId::from_bytes([55; 32]),
+            request_id: rtk_types::RequestId::from_bytes([56; 16]),
+            claim_generation: rtk_types::Generation(1),
+            executor: member.device,
+            time: pki.now(),
+            status: rtk_proto::OutcomeStatus::Done,
+            details_seq: Some(rtk_types::Seq(1)),
+            disclosure_state: Some(rtk_proto::DisclosureState::Acknowledged),
+        },
+        &member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    outcome.statement.validate().unwrap();
+    let key = [
+        intent.statement.space.as_bytes().as_slice(),
+        intent.statement.attempt_id.as_bytes(),
+    ]
+    .concat();
+    rusqlite::Connection::open(&member.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO sdk_records(kind,key,value) VALUES ('recovered-outcome',?1,?2)",
+            rusqlite::params![key, rtk_codec::to_vec(&outcome).unwrap()],
+        )
+        .unwrap();
+    outcome
+}
+
+#[tokio::test]
+async fn disclosure_listing_checks_the_stored_outcome_signature() {
+    let (pki, broker, member, space) = holder(8118).await;
+    let intent = disclosure(&pki, &member, &broker, space).await;
+    let honest = outcome(&pki, &member, &intent);
+    assert_eq!(
+        member.endpoint.disclosures(space, None, 10).await.unwrap()[0].outcome,
+        Some(honest.clone())
+    );
+    let (key, _) = row(&member, "recovered-outcome");
+    let damage = DamagedBody::record_changed(
+        &member,
+        "recovered-outcome",
+        key,
+        altered::<rtk_proto::OutcomeRecord>,
+    );
+    storage(
+        member
+            .endpoint
+            .disclosures(space, None, 10)
+            .await
+            .unwrap_err(),
+    );
+    damage.lift();
+    assert_eq!(
+        member.endpoint.disclosures(space, None, 10).await.unwrap()[0].outcome,
+        Some(honest)
+    );
+}

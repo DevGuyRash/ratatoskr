@@ -256,7 +256,7 @@ pub(crate) fn seed_fork(
                 },
                 ctx.inner.keys.signing(),
             )?;
-            crate::effect::record_disclosure(ctx.tx, &intent)?;
+            crate::effect::record_disclosure(ctx, &intent)?;
             let main = crate::space::load(ctx.tx, source)?.main_thread;
             Some(crate::outbox::queue(
                 ctx,

@@ -318,7 +318,7 @@ fn apply_event(
             }
             if let Some(intent) = event.disclosure() {
                 intent.verify(&historical_key(ctx, record.statement.executor)?)?;
-                crate::effect::record_disclosure(ctx.tx, intent)?;
+                crate::effect::record_disclosure(ctx, intent)?;
             }
             crate::effect::record_attempt(ctx, ATTEMPT, record)?;
             ctx.tx.put(

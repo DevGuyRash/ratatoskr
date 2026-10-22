@@ -1802,7 +1802,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 persist_log(ctx, &mut saved)?;
                 crate::approval::consume(ctx.tx, &approvals, space, request)?;
                 if let Some(intent) = &saved.disclosure {
-                    record_disclosure(ctx.tx, intent)?;
+                    record_disclosure(ctx, intent)?;
                 }
                 Ok(saved.revision)
             })
@@ -2259,18 +2259,23 @@ fn same_disclosure(
         _ => false,
     }
 }
-pub(crate) fn record_disclosure(
-    tx: &crate::store::Tx<'_>,
-    signed: &Signed<DisclosureIntent>,
-) -> Result<()> {
+pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>) -> Result<()> {
     let d = &signed.statement;
     let key = [d.space.as_bytes().to_vec(), d.ledger_id.as_bytes().to_vec()].concat();
-    if let Some(old) = tx.get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?
-        && old != *signed
+    if let Some(old) = ctx
+        .tx
+        .get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?
     {
-        return Err(Outcome::PolicyDenied.into());
+        old.verify(
+            &crate::evidence::historical_key(ctx, old.statement.actor)
+                .map_err(|_| crate::store::corrupt("disclosure signer"))?,
+        )
+        .map_err(|_| crate::store::corrupt("disclosure intent"))?;
+        if old != *signed {
+            return Err(Outcome::PolicyDenied.into());
+        }
     }
-    tx.put("disclosure-intent", &key, signed)
+    ctx.tx.put("disclosure-intent", &key, signed)
 }
 /// Endpoint-declared evidence is never presented as a broker observation. A missing or
 /// unknown outcome is a possible exposure; the intent is retained across burn and retries.
@@ -2300,11 +2305,24 @@ impl Endpoint {
                 after.as_deref(),
                 limit,
             )? {
+                intent
+                    .verify(
+                        &crate::evidence::historical_key(ctx, intent.statement.actor)
+                            .map_err(|_| crate::store::corrupt("disclosure signer"))?,
+                    )
+                    .map_err(|_| crate::store::corrupt("disclosure intent"))?;
                 let key = crate::evidence::outcome_key(space, intent.statement.attempt_id);
-                result.push(DisclosureEvidence {
-                    outcome: ctx.tx.get(crate::evidence::OUTCOME, &key)?,
-                    intent,
-                });
+                let outcome: Option<Signed<OutcomeRecord>> =
+                    ctx.tx.get(crate::evidence::OUTCOME, &key)?;
+                if let Some(outcome) = &outcome {
+                    outcome
+                        .verify(
+                            &crate::evidence::historical_key(ctx, outcome.statement.executor)
+                                .map_err(|_| crate::store::corrupt("disclosure outcome signer"))?,
+                        )
+                        .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
+                }
+                result.push(DisclosureEvidence { outcome, intent });
             }
             Ok(result)
         })
@@ -2328,7 +2346,7 @@ pub(crate) fn receive_disclosure(
         sender,
         intent.statement.actor,
     )?)?;
-    record_disclosure(ctx.tx, &intent)
+    record_disclosure(ctx, &intent)
 }
 
 #[cfg(test)]
