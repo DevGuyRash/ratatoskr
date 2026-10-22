@@ -936,10 +936,10 @@
     "schema": "cli.json.space.create/4"
   },
   "space.fork": {
-    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
-    "request": "681a102fc4356ba07a377271a56b889f2c646c2033c207e211483346d7b0cef2",
-    "response": "3161bdce96625f54ec020b0abc80d19ebbae75142e3244fc65d9081627e47de6",
-    "schema": "cli.json.space.fork/4"
+    "outcomes": "10ef0337328f9d54b9d6ee0b4b819af8a222153a8485e5b3971b29bd027960a2",
+    "request": "bae9052be875bd125bef424106be5261a297d768060c4421aed07b945ec70293",
+    "response": "d7227a9e40b28a41b8264307f0129afef948acc99d7a3bca41f21c8b64345888",
+    "schema": "cli.json.space.fork/5"
   },
   "space.get": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",

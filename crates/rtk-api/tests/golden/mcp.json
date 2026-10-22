@@ -3375,7 +3375,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/4:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",

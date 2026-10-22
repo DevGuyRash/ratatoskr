@@ -8415,7 +8415,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.fork/4"
+    "schema": "cli.json.space.fork/5"
   },
   "space.get": {
     "operation": "space.get",
