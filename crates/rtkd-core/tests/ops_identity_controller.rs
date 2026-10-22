@@ -4515,6 +4515,78 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
     daemon.broker.shutdown().await;
 }
 
+/// §4.5, §4.11, F1: a renewal one key signs comes into force after its objection window, and
+/// whether the binding was still live for it is decided where the principal's journal holds it,
+/// not when a device catches up. The native keys bind E until day 4; on day 0 the working key
+/// alone renews it to day 30, which opens a window ending on day 3, before the old expiry. The
+/// daemon's next maintenance runs on day 5, after that expiry: E runs to day 30, KT publishes
+/// that, and so it stays after the daemon reopens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_caught_up_after_the_old_expiry_holds_where_the_journal_put_it() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let e = external_controller(341);
+    let from = daemon.runtime.endpoint().now();
+    let (day4, day30) = (
+        from.saturating_add(DurationMs::from_days(4)),
+        from.saturating_add(DurationMs::from_days(30)),
+    );
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &e,
+                &daemon.working,
+                &[&daemon.working, &daemon.recovery],
+                &[],
+                from,
+                day4,
+            ),
+        )
+        .await,
+    );
+    let renewal = binding_request(
+        principal,
+        &e,
+        &daemon.working,
+        &[&daemon.working],
+        &[],
+        from,
+        day30,
+    );
+    proposed(
+        confirm_binding(&a, &daemon, &renewal).await,
+        Outcome::DurablyQueued,
+    );
+    maintain_clocked(&daemon).await;
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&e), false, day4)]
+    );
+    daemon.clock.advance(DurationMs::from_days(5));
+    daemon.endorse_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&e), false, day30)]
+    );
+    assert_eq!(published(&daemon, &e).await, Some((false, Some(day30))));
+    a.close().await;
+
+    let daemon = daemon.restart().await;
+    assert_eq!(
+        bindings_of(&daemon).await,
+        vec![(external_material(&e), false, day30)]
+    );
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
 /// A stored role-binding record of the SDK, read in its current shape and written in the shape
 /// stored before journal points were kept (§19): without where the journal holds its
 /// authorization, its grant, its renewals or its revocations. Spelled out here independently of
