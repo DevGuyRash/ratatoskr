@@ -1,7 +1,7 @@
 //! Records and frames written before a field was added keep decoding byte for byte
-//! (architecture §4.2, §19): a space roster stored before device-key rotations, a membership
-//! commit sent before them, identity-journal submissions and reads sent before an identity
-//! authority's access, an identity-journal page sent before pages were signed, and a KT
+//! (architecture §4.2, §19): a space roster stored before device-key rotations and join-consents,
+//! a membership commit sent before them, identity-journal submissions and reads sent before an
+//! identity authority's access, an identity-journal page sent before pages were signed, and a KT
 //! publication signed before journal positions. The earlier shapes
 //! are spelled out here independently of the current types; `tests/golden/compat.txt` pins the
 //! bytes of both shapes (`RTK_BLESS_GOLDEN=1` rewrites it).
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use rtk_broker::wire::{
     AuthorityAccess, IdentityAuthorityAccess, IdentityLog, IdentityLogEntry, IdentityLogProgress,
-    IdentityLogRead, IdentitySequenced, IdentitySubmit, KeyRotation, KtPublication,
+    IdentityLogRead, IdentitySequenced, IdentitySubmit, JoinEvidence, KeyRotation, KtPublication,
     MembershipCommit, Roster, RosterEntry,
 };
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
@@ -196,6 +196,20 @@ fn access(s: &Sample) -> AuthorityAccess {
     }
 }
 
+/// The join-consent the sample device signed for a space.
+fn consent(s: &Sample) -> Signed<rtk_proto::JoinConsent> {
+    Signed::sign(
+        rtk_proto::JoinConsent {
+            space: rtk_types::SpaceId::from_bytes([5; 16]),
+            key_package_ref: rtk_proto::KeyPackageRef([6; 32]),
+            inviter_principal: PrincipalId::from_bytes([7; 16]),
+            expiry: s.at,
+        },
+        &s.device_key,
+    )
+    .unwrap()
+}
+
 fn rotation(s: &Sample) -> KeyRotation {
     let next = key(14, KeyClass::Device);
     KeyRotation {
@@ -266,6 +280,20 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     let bytes = rtk_codec::to_vec(&rotated).unwrap();
     assert_eq!(decode::<Roster>(&bytes).unwrap(), rotated);
     vectors.push(("roster-rotated", bytes));
+    // An entry keeps the join-consent its device signed for the space.
+    let mut consented = roster.clone();
+    consented.members.get_mut(&s.device).unwrap().consent = Some(consent(&s));
+    let bytes = rtk_codec::to_vec(&consented).unwrap();
+    let decoded = decode::<Roster>(&bytes).unwrap();
+    assert_eq!(decoded, consented);
+    assert_eq!(
+        decoded.members[&s.device].evidence(),
+        Some(JoinEvidence {
+            certificate: s.certificate.clone(),
+            consent: consent(&s),
+        })
+    );
+    vectors.push(("roster-consent", bytes));
 
     // A membership commit sent before rotations, framed as the commit operation.
     let commit = LegacyMembershipCommit {
@@ -288,17 +316,26 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
             removes: vec![DeviceId::from_bytes([4; 16])],
             welcome: vec![5, 6],
             rotation: None,
+            consents: Vec::new(),
         }
     );
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), legacy);
     vectors.push(("legacy-membership-commit", legacy));
     let rotating = MembershipCommit {
         rotation: Some(Box::new(rotation(&s))),
-        ..decoded
+        ..decoded.clone()
     };
     let bytes = rtk_codec::to_vec(&rotating).unwrap();
     assert_eq!(decode::<MembershipCommit>(&bytes).unwrap(), rotating);
     vectors.push(("membership-commit-rotation", bytes));
+    // A commit carries the join-consent of the device it adds.
+    let consenting = MembershipCommit {
+        consents: vec![consent(&s)],
+        ..decoded
+    };
+    let bytes = rtk_codec::to_vec(&consenting).unwrap();
+    assert_eq!(decode::<MembershipCommit>(&bytes).unwrap(), consenting);
+    vectors.push(("membership-commit-consents", bytes));
 
     // Identity-journal submissions and reads sent before an identity authority's access.
     let submit = LegacyIdentitySubmit { event: event(&s) };

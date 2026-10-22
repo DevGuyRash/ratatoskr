@@ -29,8 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rtk_crypto::{BrokerFrankingKey, ContentCommitment, FrankingContext, SigningKey, broker_tag};
 use rtk_proto::{
     Audience, BrokerId, BurnNotice, BurnRequest, DeliveryAnnotation, DeviceCertificate, FrameBody,
-    Issuer, Receipt, ReceiptKind, ReceiptSubject, RevocationId, RevocationTarget, Signed,
-    SignedAnnotation, SignedHeader, caps, tagged_digest,
+    Issuer, JoinConsent, Receipt, ReceiptKind, ReceiptSubject, RevocationId, RevocationTarget,
+    Signed, SignedAnnotation, SignedHeader, caps, tagged_digest,
 };
 use rtk_types::{
     DeviceId, Generation, HeaderDigest, MessageRef, OrgId, Outcome, PrincipalId, Seq, SpaceId,
@@ -228,6 +228,13 @@ pub struct MembershipCommit {
     /// leaf (§4.5). A commit without one keeps the shape written before rotations existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation: Option<Box<KeyRotation>>,
+    /// The join-consent each added device signed for this space before any commit or Welcome
+    /// existed (§4.3), in the order of `adds`. The space's roster keeps each with its device:
+    /// it is the evidence of the device's admission that a peer homing the device's principal
+    /// needs before it serves that principal's identity journal to the space's members (§4.6,
+    /// §18.1). A commit without them keeps the shape written before consents were carried.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub consents: Vec<Signed<JoinConsent>>,
 }
 
 impl<'de> Deserialize<'de> for MembershipCommit {
@@ -245,6 +252,8 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             welcome: Vec<u8>,
             #[serde(default)]
             rotation: compat::Newer<Option<Box<KeyRotation>>>,
+            #[serde(default)]
+            consents: compat::Newer<Vec<Signed<JoinConsent>>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(MembershipCommit {
@@ -255,8 +264,21 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             removes: fields.removes,
             welcome: fields.welcome,
             rotation: fields.rotation.0,
+            consents: fields.consents.0,
         })
     }
+}
+
+/// What admitted a device to a space, as the space's sequencer holds it: the device's
+/// certificate and the join-consent it signed for the space (§4.3). A sequencer gives it to the
+/// peer homing the device's principal with a member's read of that principal's identity journal
+/// (§4.6, §18.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinEvidence {
+    /// The device's certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The join-consent it signed for the space.
+    pub consent: Signed<JoinConsent>,
 }
 
 /// A device's rotation of its own key in a commit (§4.5): the rotation its previous key signed,
@@ -1306,6 +1328,11 @@ pub struct RosterEntry {
     /// entry without one keeps the shape stored before rotations existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotated_from: Option<rtk_crypto::VerifyingKey>,
+    /// The join-consent the device signed for the space, when the commit that added it carried
+    /// one ([`MembershipCommit::consents`]). An entry without one keeps the shape stored before
+    /// consents were kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent: Option<Signed<JoinConsent>>,
 }
 
 impl<'de> Deserialize<'de> for RosterEntry {
@@ -1318,6 +1345,8 @@ impl<'de> Deserialize<'de> for RosterEntry {
             joined_at: Seq,
             #[serde(default)]
             rotated_from: compat::Newer<Option<rtk_crypto::VerifyingKey>>,
+            #[serde(default)]
+            consent: compat::Newer<Option<Signed<JoinConsent>>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(RosterEntry {
@@ -1325,6 +1354,7 @@ impl<'de> Deserialize<'de> for RosterEntry {
             certificate: fields.certificate,
             joined_at: fields.joined_at,
             rotated_from: fields.rotated_from.0,
+            consent: fields.consent.0,
         })
     }
 }
@@ -1333,6 +1363,14 @@ impl RosterEntry {
     /// The device's key.
     pub fn key(&self) -> rtk_crypto::VerifyingKey {
         self.certificate.statement.device_key
+    }
+
+    /// What admitted the device, when its adding commit carried its join-consent.
+    pub fn evidence(&self) -> Option<JoinEvidence> {
+        Some(JoinEvidence {
+            certificate: self.certificate.clone(),
+            consent: self.consent.clone()?,
+        })
     }
 }
 

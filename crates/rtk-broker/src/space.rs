@@ -1291,6 +1291,7 @@ where
                     certificate: caller.certificate.clone(),
                     joined_at: Seq(0),
                     rotated_from: None,
+                    consent: None,
                 },
             );
             state.roster_version = state.roster_version.saturating_add(1);
@@ -2352,6 +2353,7 @@ where
             }
         };
         let rotated = commit.rotation.map(|rotated| rotated.certificate);
+        let mut consents = commit.consents.into_iter();
         let record = LogRecord::Commit(CommitRecord {
             header: commit.header,
             mls: commit.mls,
@@ -2369,6 +2371,7 @@ where
         }
         let mut roster = self.roster.clone();
         if let LogRecord::Commit(c) = &record {
+            // Each added device keeps its join-consent, given in the order of the adds.
             for cert in &c.adds {
                 roster.members.insert(
                     cert.statement.device,
@@ -2377,6 +2380,7 @@ where
                         certificate: cert.clone(),
                         joined_at: acceptance.seq,
                         rotated_from: None,
+                        consent: consents.next(),
                     },
                 );
             }

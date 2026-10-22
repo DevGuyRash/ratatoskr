@@ -17,8 +17,8 @@ use common::*;
 use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
-    IdentitySubmit, KtPublication, KtPublish, KtPublished, ParentProof, PeerDirectoryRead,
-    PeerDirectoryResult, RevokeSubmit,
+    IdentitySubmit, JoinEvidence, KtPublication, KtPublish, KtPublished, ParentProof,
+    PeerDirectoryRead, PeerDirectoryResult, RevokeSubmit,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
@@ -26,7 +26,7 @@ use rtk_proto::{
     RevocationId, RevocationTarget, Scope, SendAccepted, SessionId, SessionResume, Signed,
     SignedControllerStatement,
 };
-use rtk_types::{EffectClass, OrgId, Outcome, Seq, SpaceId};
+use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
 
 on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
@@ -46,7 +46,8 @@ on_both! {
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
     a_member_homed_at_a_peer_reads_a_principals_journal_at_the_spaces_sequencer => member_journal_reads;
     a_member_reads_a_journal_homed_at_neither_its_broker_nor_the_spaces_sequencer => member_journal_reads_across_three_brokers;
-    a_peer_reads_a_homed_journal_only_through_a_space_the_principal_reached_through_it => journal_reads_need_a_reached_space;
+    a_peer_reads_a_homed_journal_only_for_a_space_its_device_consented_to_join => journal_reads_need_a_consent_to_the_space;
+    a_member_reads_the_journal_of_a_principal_lost_before_it_used_the_space => member_reads_before_first_use;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
@@ -1369,7 +1370,7 @@ async fn member_journal_reads(env: Env) {
 /// which homes Alice; A's receipts reach Bob, and the peer directory B signs names A's key for
 /// Alice's org. Carol, homed at the sequencer, reads it the same way, and Dave, homed at B
 /// outside the space, reads nothing. Alice has no device connected, and A restarted after her
-/// device reached the space through C: A keeps what it saw of her traffic.
+/// admission.
 async fn member_journal_reads_across_three_brokers(env: Env) {
     let ca = PeerCa::new();
     let b_org = Org::new(false);
@@ -1473,15 +1474,19 @@ async fn member_journal_reads_across_three_brokers(env: Env) {
     c.stop().await;
 }
 
-/// A pinned, current peer reads the journal of a principal a broker homes only through a space
-/// one of the principal's devices reached through that peer, as its home broker saw (§18.2,
-/// §18.7): before trusting the peer's word for the space's roster, the home broker needs that
-/// evidence. F, a scripted peer of an unrelated org, asks A for Alice's journal through a space
-/// it invented, for a reader that does not exist, and gets the uniform not-found. Alice's device
-/// then resumes a space F sequences, through A, and F gets her page, its progress signed by A;
-/// through the invented space, or for Erin, homed at A, who never reached F's space, it still
+/// A pinned, current peer reads the journal of a principal a broker homes only for a space a
+/// device of the principal consented to join (§4.3, §18.2): before trusting the peer's word for
+/// the space's roster, the home broker needs the join-consent a device of the principal signed
+/// for that space, with a key the principal's KT entry there lists. F, a scripted peer of an
+/// unrelated org, asks A for Alice's journal through a space it invented, for a reader that does
+/// not exist, and gets the uniform not-found; so it does with Alice's own consent to another
+/// space, with a consent to the invented space from a device of Alice's that her KT entry does
+/// not list, with a consent another key signed under her listed certificate, and for Erin, homed
+/// at A, with Alice's consent. With Alice's consent to the space F sequences, F gets her page,
+/// its progress signed by A, although no device of hers ever reached F. A remembers that F
+/// showed it: F's next read through that space needs no evidence, while the invented space still
 /// gets not-found.
-async fn journal_reads_need_a_reached_space(env: Env) {
+async fn journal_reads_need_a_consent_to_the_space(env: Env) {
     let f_org = Org::new(false);
     let (_a_site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
     let alice_id = env.org.identity();
@@ -1490,14 +1495,26 @@ async fn journal_reads_need_a_reached_space(env: Env) {
     let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
     let own = journaled(&env, &mut alice, &alice_id).await;
     journaled(&env, &mut erin, &erin_id).await;
+    alice.close().await;
+    erin.close().await;
     let invented = SpaceId::from_bytes(random16());
+    let joined = SpaceId::from_bytes(random16());
     let nobody = f_org.identity().principal;
+    let inviter = f_org.identity().principal;
+    // `device`'s consent to `space`, presented with `certificate`.
+    let evidence = |certificate: &Identity, device: &Identity, space| JoinEvidence {
+        certificate: certificate.certificate.clone(),
+        consent: join_consent(device, space, inviter),
+    };
+    // A device of Alice's, self-certified, that her KT entry at A does not list.
+    let unlisted = env.org.device_of(alice_id.principal);
     async fn ask(
         fake: &mut FakePeer,
         id: u64,
         principal: rtk_types::PrincipalId,
         space: SpaceId,
         reader: rtk_types::PrincipalId,
+        evidence: Vec<JoinEvidence>,
     ) -> PeerMessage {
         fake.send(&PeerMessage::JournalRead {
             id,
@@ -1505,6 +1522,7 @@ async fn journal_reads_need_a_reached_space(env: Env) {
             after: 0,
             space,
             reader,
+            evidence,
         })
         .await;
         loop {
@@ -1521,72 +1539,126 @@ async fn journal_reads_need_a_reached_space(env: Env) {
         page: None,
         refused: Some(Outcome::NotFound),
     };
-    assert_eq!(
-        ask(&mut fake, 1, alice_id.principal, invented, nobody).await,
-        not_found(1)
-    );
+    let alice = alice_id.principal;
+    let refusals = [
+        (alice, invented, vec![]),
+        (
+            alice,
+            invented,
+            vec![evidence(&alice_id, &alice_id, joined)],
+        ),
+        (
+            alice,
+            invented,
+            vec![evidence(&unlisted, &unlisted, invented)],
+        ),
+        (
+            alice,
+            invented,
+            vec![evidence(&alice_id, &unlisted, invented)],
+        ),
+        (
+            erin_id.principal,
+            joined,
+            vec![evidence(&alice_id, &alice_id, joined)],
+        ),
+    ];
+    for (id, (principal, space, evidence)) in (1..).zip(refusals) {
+        assert_eq!(
+            ask(&mut fake, id, principal, space, nobody, evidence).await,
+            not_found(id),
+            "read {id} is refused"
+        );
+    }
 
-    // Alice's device resumes a space F sequences; A forwards it to F, which accepts it.
-    let reached = SpaceId::from_bytes(random16());
-    let resume = SessionResume {
-        cursors: vec![Cursor {
-            space: reached,
-            after: Seq(0),
-        }],
-    };
-    let (reply, ()) = tokio::join!(alice.call(&resume), async {
-        loop {
-            match fake.recv(WAIT).await.expect("A asks F") {
-                PeerMessage::Locate { id, .. } => {
-                    fake.send(&PeerMessage::Located {
-                        id,
-                        relays: Some(0),
-                    })
-                    .await;
-                }
-                PeerMessage::Request { id, frame, .. } => {
-                    let accepted = Frame::wrap(
-                        frame.corr,
-                        &Accepted {
-                            seq: None,
-                            data: None,
-                        },
-                    )
-                    .unwrap();
-                    fake.send(&PeerMessage::Response {
-                        id,
-                        frames: vec![accepted],
-                    })
-                    .await;
-                    return;
-                }
-                _ => {}
+    // Alice's consent to the space F sequences: F gets her page, then again without evidence.
+    for (id, evidence) in [
+        (10, vec![evidence(&alice_id, &alice_id, joined)]),
+        (11, vec![]),
+    ] {
+        match ask(&mut fake, id, alice, joined, nobody, evidence).await {
+            PeerMessage::Journal {
+                page: Some(page),
+                refused: None,
+                ..
+            } => {
+                assert_eq!(*page, own);
+                page.progress.unwrap().verify(&a.key).unwrap();
             }
+            other => panic!("expected Alice's page: {other:?}"),
         }
-    });
-    open_or_refusal::<Accepted>(&reply).unwrap();
-    match ask(&mut fake, 2, alice_id.principal, reached, nobody).await {
-        PeerMessage::Journal {
-            id: 2,
-            page: Some(page),
-            refused: None,
-        } => {
-            assert_eq!(*page, own);
-            page.progress.unwrap().verify(&a.key).unwrap();
-        }
-        other => panic!("expected Alice's page: {other:?}"),
     }
     assert_eq!(
-        ask(&mut fake, 3, alice_id.principal, invented, nobody).await,
-        not_found(3)
+        ask(&mut fake, 12, alice, invented, nobody, vec![]).await,
+        not_found(12)
     );
-    assert_eq!(
-        ask(&mut fake, 4, erin_id.principal, reached, nobody).await,
-        not_found(4)
-    );
-    alice.close().await;
-    erin.close().await;
     a.stop().await;
+}
+
+/// A member reads the journal of a principal that was admitted to the space and lost every
+/// device before it ever used it (§4.6 total loss, §4.3, §18.1): Bob, homed at B, creates a space
+/// at B and admits Alice, homed at A, with the join-consent her device signed for it, which a
+/// commit carries for each device it adds; a consent another key signed, one for another space,
+/// or one too many is refused. Alice's device never reaches the space, and no device of hers is
+/// connected. Bob's read goes to B, which holds the roster and gives A what admitted her device;
+/// A serves her journal. After A restarts on a primary store older than that read, restored
+/// from its journals, Bob reads it again: A needs nothing it saw before.
+async fn member_reads_before_first_use(env: Env) {
+    let mut pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let org = Some(env.org.id);
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let own = journaled(&env, &mut alice, &alice_id).await;
+    alice.close().await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let space = create_space(&mut bob).await;
+    let other = SpaceId::from_bytes(random16());
+    for (consents, outcome) in [
+        (
+            vec![join_consent(&bob_id, space, bob_id.principal)],
+            Outcome::SignatureInvalid,
+        ),
+        (
+            vec![join_consent(&alice_id, other, bob_id.principal)],
+            Outcome::SignatureInvalid,
+        ),
+        (
+            vec![
+                join_consent(&alice_id, space, bob_id.principal),
+                join_consent(&alice_id, space, bob_id.principal),
+            ],
+            Outcome::Malformed,
+        ),
+    ] {
+        let mut wrong = commit(&bob_id, space, 0, Generation(1), &[&alice_id], &[]);
+        wrong.consents = consents;
+        assert_eq!(refused(&bob.call(&wrong).await), outcome);
+    }
+    add_members(&mut bob, space, 0, &[&alice_id]).await;
+    let a_key = directory_key(&mut bob, &pair.b.key, env.org.id).await;
+    let read: IdentityLog =
+        open_or_refusal(&bob.call(&through(&alice_id, space, org)).await).unwrap();
+    assert_eq!(read, own);
+    read.entries[0].receipt.verify(&a_key).unwrap();
+
+    pair.a.stop().await;
+    pair.a_site.stores.primary = Stores::named(&env, "consent-backup").await.primary;
+    pair.a = pair
+        .a_site
+        .start(
+            &env,
+            vec![pair.b_site.as_peer(&pair.ca)],
+            Pair::options(&env, &pair.b_org),
+        )
+        .await;
+    wait_peered(&pair.a, pair.b_site.id()).await;
+    wait_peered(&pair.b, pair.a_site.id()).await;
+    let read: IdentityLog =
+        open_or_refusal(&bob.call(&through(&alice_id, space, org)).await).unwrap();
+    assert_eq!(read, own);
+    bob.close().await;
+    pair.stop().await;
 }
 
 /// `bob@b.example` asked of A resolves through B's KT (FED-18.1-HANDLE-RESOLVE): the answer

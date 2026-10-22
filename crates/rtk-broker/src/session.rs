@@ -1679,6 +1679,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::COMMIT) => {
             let commit: wire::MembershipCommit = frame.open()?;
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
+            check_consents(shared, &commit).await?;
             crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
             let space = handle(shared, commit.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Commit {
@@ -2190,12 +2191,8 @@ where
     }
 }
 
-/// The peer through which this broker reaches `space`'s sequencer, when this broker does not
-/// sequence it and a peer reaches it (never for a proxied session: a forwarding broker relays
-/// below sessions).
 /// Forward `frame` of `session`'s device for `space` to `peer`, the next broker toward the
-/// space's sequencer, and, when the peer answers without refusing it, remember that the device's
-/// principal reached the space through the peer (`identity::note_remote_space`).
+/// space's sequencer.
 async fn forward<P, J>(
     shared: &Arc<Shared<P, J>>,
     peer: rtk_proto::BrokerId,
@@ -2212,18 +2209,14 @@ where
         .federation
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
-    let answer = federation
+    federation
         .forward(peer, space, session, frame, probationary)
-        .await?;
-    if answer.iter().all(|frame| frame.open::<Refused>().is_err())
-        && let Err(error) =
-            crate::identity::note_remote_space(shared, session.caller.principal, space, peer).await
-    {
-        tracing::warn!(outcome = %HasOutcome::outcome(&error), "a homed principal's remote space was not remembered");
-    }
-    Ok(answer)
+        .await
 }
 
+/// The peer through which this broker reaches `space`'s sequencer, when this broker does not
+/// sequence it and a peer reaches it (never for a proxied session: a forwarding broker relays
+/// below sessions).
 async fn remote_space<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
@@ -2448,6 +2441,39 @@ where
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     }
     Ok(envelope)
+}
+
+/// The join-consents a commit carries (§4.3): none, or one for each device it adds, in the
+/// order of its adds, each signed with that device's key for the commit's space (checked on the
+/// compute pool). Anything else is refused, so a roster keeps only consents its devices signed
+/// for the space.
+async fn check_consents<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    commit: &wire::MembershipCommit,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if commit.consents.is_empty() {
+        return Ok(());
+    }
+    if commit.consents.len() != commit.adds.len() {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    let space = commit.header.statement.space;
+    let pairs: Vec<_> = (commit.adds.iter().map(|cert| cert.statement.device_key))
+        .zip(commit.consents.iter().cloned())
+        .collect();
+    run_compute(shared, move || {
+        for (key, consent) in &pairs {
+            if consent.verify(key)?.space != space {
+                return Err(BrokerError::refused(Outcome::SignatureInvalid));
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Read a space by cursor (§5): allowed even when the broker is fail-closed (§19).

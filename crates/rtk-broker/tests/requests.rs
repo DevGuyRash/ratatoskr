@@ -1026,6 +1026,7 @@ async fn delivery_service(env: Env) {
         removes: Vec::new(),
         welcome: Vec::new(),
         rotation: None,
+        consents: Vec::new(),
     };
     assert_eq!(
         refused(&alice.call(&framed_as_app).await),

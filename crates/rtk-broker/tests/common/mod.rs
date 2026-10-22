@@ -2008,7 +2008,26 @@ pub fn altered_header(
     Signed::sign(statement, &id.key).unwrap()
 }
 
-/// A commit at `epoch` adding `adds` and removing `removes`.
+/// The join-consent `invitee`'s device signs for `space` before `inviter` adds it (§4.3).
+pub fn join_consent(
+    invitee: &Identity,
+    space: SpaceId,
+    inviter: PrincipalId,
+) -> Signed<rtk_proto::JoinConsent> {
+    Signed::sign(
+        rtk_proto::JoinConsent {
+            space,
+            key_package_ref: rtk_proto::KeyPackageRef([7; 32]),
+            inviter_principal: inviter,
+            expiry: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+        },
+        &invitee.key,
+    )
+    .unwrap()
+}
+
+/// A commit at `epoch` adding `adds`, each with the join-consent its device signed for the
+/// space, and removing `removes`.
 pub fn commit(
     id: &Identity,
     space: SpaceId,
@@ -2037,6 +2056,10 @@ pub fn commit(
             mls_welcome()
         },
         rotation: None,
+        consents: adds
+            .iter()
+            .map(|invitee| join_consent(invitee, space, id.principal))
+            .collect(),
     }
 }
 

@@ -40,10 +40,13 @@
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
 //! - **Identity journals.** A member reads the identity journal of a principal of its space at
 //!   the space's sequencer (§4.6). When a peer homes the principal, the sequencer asks that peer,
-//!   pinned for the principal's org, for the page over the link. The peer serves a principal it
-//!   homes only through a space one of the principal's devices reached through the asking peer,
-//!   as it saw when it forwarded their requests; then it takes the sequencer's word that its
-//!   roster holds both, and signs the receipts and the page's progress itself.
+//!   pinned for the principal's org, for the page over the link, with what admitted the
+//!   principal's devices to the space as its roster holds it: each device's certificate and the
+//!   join-consent the device signed for the space. The peer serves a principal it homes only for
+//!   a space a device of the principal consented to join, signed with a key the principal's KT
+//!   entry there lists, and remembers that the asking peer showed it; then it takes the
+//!   sequencer's word that its roster holds the reader, and signs the receipts and the page's
+//!   progress itself.
 //!
 //! Every queue here is bounded: a link's lanes, the work a link runs at once (a request past it
 //! is answered `overloaded`), the pending-request table (requests time out), the located-space
@@ -95,9 +98,6 @@ const SEEN: usize = 8_192;
 const ROUTES: usize = 65_536;
 /// Devices whose requests one broker relays at once.
 const RELAYS: usize = 65_536;
-/// The spaces remembered without a store read, as `(principal, space, peer)`, before the memory
-/// starts again (each is also stored).
-const NOTED: usize = 65_536;
 /// The largest encoded link message.
 const MAX_MESSAGE: usize = 8 << 20;
 /// Requests, locate queries and lookups one link runs at once.
@@ -316,8 +316,8 @@ pub enum PeerMessage {
     },
     /// A page of the identity journal of a principal the receiver homes, for a member of
     /// `space` (§4.6, §18.1): the sender sequences `space`, and its roster holds `reader` and
-    /// a device of the principal. The receiver answers only when a device of the principal
-    /// reached `space` through the sender.
+    /// the principal's devices `evidence` names. The receiver answers only for a space a device
+    /// of the principal consented to join.
     JournalRead {
         /// The query.
         id: u64,
@@ -329,6 +329,8 @@ pub enum PeerMessage {
         space: SpaceId,
         /// The member.
         reader: rtk_types::PrincipalId,
+        /// What admitted the principal's devices to `space`, as the sender's roster holds it.
+        evidence: Vec<crate::wire::JoinEvidence>,
     },
     /// The answer to a journal read: the page with the receiver's receipts, or the outcome it
     /// is refused with (nothing at all when the receiver does not home the principal).
@@ -469,9 +471,6 @@ pub(crate) struct Federation {
     creating: tokio::sync::Mutex<()>,
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
-    /// The spaces a homed principal's devices reached through a peer that are stored already
-    /// (`crate::identity::note_remote_space`).
-    noted: Mutex<std::collections::HashSet<(rtk_types::PrincipalId, SpaceId, BrokerId)>>,
     seen: Mutex<Seen>,
 }
 
@@ -591,32 +590,8 @@ impl Federation {
             proxied: Mutex::new(HashMap::new()),
             creating: tokio::sync::Mutex::new(()),
             forwarded: Mutex::new(HashMap::new()),
-            noted: Mutex::new(std::collections::HashSet::new()),
             seen: Mutex::new(Seen::default()),
         })
-    }
-
-    /// Whether this broker stored already that a device of `principal` reached `space` through
-    /// `peer`.
-    pub(crate) fn noted(
-        &self,
-        principal: rtk_types::PrincipalId,
-        space: SpaceId,
-        peer: BrokerId,
-    ) -> bool {
-        self.noted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(principal, space, peer))
-    }
-
-    /// Remember that it is stored.
-    pub(crate) fn note(&self, principal: rtk_types::PrincipalId, space: SpaceId, peer: BrokerId) {
-        let mut noted = self.noted.lock().unwrap_or_else(|e| e.into_inner());
-        if noted.len() >= NOTED {
-            noted.clear();
-        }
-        noted.insert((principal, space, peer));
     }
 
     /// Whether `peer` is pinned to speak for `org` (it homes the org's principals, or relays
@@ -1025,9 +1000,9 @@ impl Federation {
     }
 
     /// Ask `peer`, which homes `principal`, for a page of its identity journal after `after`,
-    /// for `reader`, a member of `space` this broker sequences: the page, the outcome `peer`
-    /// refuses it with, or `target-unavailable` when there is no answer or it does not home the
-    /// principal.
+    /// for `reader`, a member of `space` this broker sequences, with what admitted the
+    /// principal's devices to the space (`evidence`): the page, the outcome `peer` refuses it
+    /// with, or `target-unavailable` when there is no answer or it does not home the principal.
     pub(crate) async fn journal_read(
         &self,
         peer: BrokerId,
@@ -1035,6 +1010,7 @@ impl Federation {
         after: u64,
         space: SpaceId,
         reader: rtk_types::PrincipalId,
+        evidence: Vec<crate::wire::JoinEvidence>,
     ) -> BrokerResult<crate::wire::IdentityLog> {
         let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
         self.require_trust(peer).map_err(|_| unavailable())?;
@@ -1045,6 +1021,7 @@ impl Federation {
                 after,
                 space,
                 reader,
+                evidence,
             })
             .await
         {
@@ -2121,10 +2098,11 @@ where
             after,
             space,
             reader,
+            evidence,
         } => {
             // A page of a principal homed here, for a member of a space the asking peer
-            // sequences: once a device of the principal reached the space through the peer, the
-            // peer's roster decides membership (§18.1, §18.2).
+            // sequences: once the peer showed that a device of the principal consented to join
+            // the space, the peer's roster decides membership (§18.1, §18.2).
             let Ok(permit) = budget.clone().try_acquire_owned() else {
                 return true;
             };
@@ -2133,7 +2111,10 @@ where
             shared.clone().tracker.spawn(async move {
                 tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
                 let (page, refused) =
-                    match crate::identity::homed_page(&shared, principal, after, space, peer).await
+                    match crate::identity::homed_page(
+                        &shared, principal, after, space, peer, evidence,
+                    )
+                    .await
                     {
                         Ok(page) => (page.map(Box::new), None),
                         Err(error) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
