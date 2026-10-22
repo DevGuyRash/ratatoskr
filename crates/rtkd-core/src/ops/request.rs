@@ -1,5 +1,5 @@
 use super::*;
-use rtk_proto::{Audience, ResultStatus};
+use rtk_proto::Audience;
 use rtk_sdk::{EffectRunner, RequestSnapshot, RequestSpec};
 use rtk_types::Generation;
 use std::collections::BTreeSet;
@@ -102,7 +102,7 @@ pub async fn dispatch(
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
                 .map_err(domain)?;
-            let snapshot = endpoint
+            let mut snapshot = endpoint
                 .endpoint()
                 .request_snapshot(input.space, request_id)
                 .await
@@ -113,6 +113,12 @@ pub async fn dispatch(
                         "request projection",
                     )
                 })?;
+            // A send replay keeps its original acceptance response; current deadline uncertainty remains queryable through request.get.
+            if snapshot.state == rtk_delivery::RequestState::Submitted
+                && snapshot.outcome == Some(Outcome::TimedOut)
+            {
+                snapshot.outcome = Some(Outcome::DurablyQueued);
+            }
             crate::api::completed(operation, view(snapshot))
         }
         (OperationId::RequestGet, Request::RequestGet(input)) => {
@@ -186,6 +192,30 @@ pub async fn dispatch(
                 },
             )
         }
+        (OperationId::ClaimRelease, Request::ClaimRelease(input)) => {
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            let claim = snapshot
+                .claim
+                .ok_or_else(|| Error::refused(Outcome::Fenced, "claim"))?;
+            let generation = input.generation.unwrap_or(claim.1);
+            let id = endpoint
+                .endpoint()
+                .release_claim(input.space, snapshot.thread, input.request, generation)
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
+        }
         (OperationId::Result, Request::Result(input)) => {
             let snapshot = endpoint
                 .endpoint()
@@ -230,26 +260,569 @@ pub async fn dispatch(
                 })?;
             crate::api::completed(operation, view(current))
         }
+        (OperationId::BudgetApply, Request::BudgetApply(input)) => {
+            let command = input
+                .command
+                .decode()
+                .map_err(|_| Error::malformed("budget command"))?;
+            let view = endpoint
+                .endpoint()
+                .monetary_budget(command)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget view"))?,
+            )
+        }
+        (OperationId::BudgetGet, Request::BudgetGet(input)) => {
+            let ledger = input
+                .ledger
+                .decode()
+                .map_err(|_| Error::malformed("budget ledger"))?;
+            let view = endpoint
+                .endpoint()
+                .monetary_budget_view(ledger)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget view"))?,
+            )
+        }
+        (OperationId::BudgetBinding, Request::BudgetBinding(input)) => {
+            let ledger = input
+                .ledger
+                .decode()
+                .map_err(|_| Error::malformed("budget ledger"))?;
+            let view = endpoint
+                .endpoint()
+                .model_cost_binding(ledger, input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget binding"))?,
+            )
+        }
+        (OperationId::InterruptReports, Request::InterruptReports(input)) => {
+            let reports = endpoint
+                .endpoint()
+                .interrupt_reports(input.message)
+                .await
+                .map_err(domain)?;
+            let reports = reports
+                .iter()
+                .map(rtk_api::dto::Rce::new)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| Error::malformed("interrupt reports"))?;
+            crate::api::completed(operation, reports)
+        }
+        (OperationId::SafetyApply, Request::SafetyApply(input)) => {
+            let command = input
+                .command
+                .decode()
+                .map_err(|_| Error::malformed("safety command"))?;
+            let id = endpoint
+                .endpoint()
+                .safety_control(input.space, command)
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
+        (OperationId::RequestCancel, Request::RequestCancel(input)) => {
+            let id = endpoint
+                .endpoint()
+                .safety_control(
+                    input.space,
+                    rtk_delivery::SafetyCommand::Cancel {
+                        request: input.request,
+                        cleanup: vec![],
+                        reason: input.reason,
+                    },
+                )
+                .await
+                .map_err(domain)?;
+            endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            crate::api::completed(operation, view(snapshot))
+        }
+        (OperationId::SafetyGet, Request::SafetyGet(input)) => {
+            let view = match (input.request, input.interrupt) {
+                (Some(request), None) => endpoint
+                    .endpoint()
+                    .cancellation(input.space, request)
+                    .await
+                    .map_err(domain)?
+                    .ok_or_else(|| Error::refused(Outcome::NotFound, "cancellation"))?,
+                (None, Some(interrupt)) if interrupt.space == input.space => endpoint
+                    .endpoint()
+                    .cooperative_interrupt(interrupt)
+                    .await
+                    .map_err(domain)?,
+                _ => return Err(Error::malformed("name one safety record")),
+            };
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("safety view"))?,
+            )
+        }
+        (OperationId::RequestForceClose, Request::RequestForceClose(input)) => {
+            let client = endpoint.sequencer().await?;
+            let report = endpoint
+                .endpoint()
+                .force_close_request(&client, input.space, input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&report)
+                    .map_err(|_| Error::malformed("force-close report"))?,
+            )
+        }
+        (OperationId::RequestForceCloseGet, Request::RequestForceCloseGet(input)) => {
+            let report = endpoint
+                .endpoint()
+                .force_close_report(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&report)
+                    .map_err(|_| Error::malformed("force-close report"))?,
+            )
+        }
+        (OperationId::RequestConstraintsAdd, Request::RequestConstraintsAdd(input)) => {
+            let constraints = input
+                .additional
+                .decode()
+                .map_err(|_| Error::malformed("constraints"))?;
+            let id = endpoint
+                .endpoint()
+                .add_request_constraints(input.space, input.request, constraints.as_set().clone())
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
+        (OperationId::RequestConstraintsGet, Request::RequestConstraintsGet(input)) => {
+            let constraints = endpoint
+                .endpoint()
+                .inherited_constraints(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&constraints)
+                    .map_err(|_| Error::malformed("constraints"))?,
+            )
+        }
+        (OperationId::MessageLineage, Request::MessageLineage(input)) => {
+            let lineage = endpoint
+                .endpoint()
+                .body(input.message)
+                .await
+                .map_err(domain)?
+                .lineage;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&lineage)
+                    .map_err(|_| Error::malformed("message lineage"))?,
+            )
+        }
+        (OperationId::MessageDerived, Request::MessageDerived(input)) => {
+            let mut compose = rtk_sdk::Compose::new(
+                input.space,
+                input.thread,
+                rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                    text: input.text,
+                    supersedes: None,
+                }),
+            );
+            compose.derived_from.extend(input.sources);
+            let id = endpoint.endpoint().send(compose).await.map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
+        (OperationId::Summarize, Request::Summarize(input)) => {
+            let id = endpoint
+                .endpoint()
+                .summarize(input.space, input.thread, input.sources, input.text)
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
+        (OperationId::DerivativeConsentPublish, Request::DerivativeConsentPublish(input)) => {
+            let id = match endpoint
+                .endpoint()
+                .publish_derivative_consent(input.space, input.value)
+                .await
+            {
+                Ok(id) => id,
+                Err(error) if error.outcome() == Outcome::CeremonyRequired => {
+                    // Publishing a projection carries no controller authority (§12.9).
+                    // The separate relaxation operation takes the signed controller statement.
+                    return crate::api::reported(
+                        operation,
+                        Outcome::PolicyDenied,
+                        None,
+                        Some(
+                            "Projection publication cannot relax consent; use consent.derivative-relax with a controller statement",
+                        ),
+                    );
+                }
+                Err(error) => return Err(domain(error)),
+            };
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
+        (OperationId::Floor, Request::Floor(input)) => {
+            let action = input
+                .action
+                .decode()
+                .map_err(|_| Error::malformed("floor action"))?;
+            let client = endpoint.sequencer().await?;
+            let result = endpoint
+                .endpoint()
+                .floor(&client, input.space, action)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&result).map_err(|_| Error::malformed("floor status"))?,
+            )
+        }
+        (OperationId::CoordinationApply, Request::CoordinationApply(input)) => {
+            let command = input
+                .command
+                .decode()
+                .map_err(|_| Error::malformed("coordination command"))?;
+            let client = endpoint.sequencer().await?;
+            if matches!(
+                &command,
+                rtk_delivery::CoordinationCommand::BeginStep { .. }
+            ) {
+                // Step execution checks the capability against a live signed revocation feed,
+                // including on a newly bootstrapped endpoint whose request was only accepted.
+                client.refresh_authority().await.map_err(domain)?;
+            }
+            let id = endpoint
+                .endpoint()
+                .coordinate(input.space, command)
+                .await
+                .map_err(domain)?;
+            let accepted = client
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq: accepted,
+                },
+            )
+        }
+        (OperationId::CoordinationGet, Request::CoordinationGet(input)) => {
+            let view = endpoint
+                .endpoint()
+                .coordination(input.space, input.id)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("coordination view"))?,
+            )
+        }
+        (OperationId::WaitFor, Request::WaitFor(input)) => {
+            let ready = endpoint
+                .endpoint()
+                .wait_for(input.message, input.dependencies, input.deadline)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, ready)
+        }
+        (OperationId::HandlingBegin, Request::HandlingBegin(input)) => {
+            endpoint
+                .sequencer()
+                .await?
+                .refresh_authority()
+                .await
+                .map_err(domain)?;
+            endpoint
+                .endpoint()
+                .begin_handling(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::HandlingReport, Request::HandlingReport(input)) => {
+            let row = endpoint
+                .endpoint()
+                .report_handling(input.space, input.request, input.generation, input.failure)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Rce::new(&row).map_err(|_| Error::malformed("handling view"))?,
+            )
+        }
+        (OperationId::HandlingGet, Request::HandlingGet(input)) => {
+            let row = endpoint
+                .endpoint()
+                .request_delivery(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            let row = row.ok_or_else(|| Error::refused(Outcome::NotFound, "handling row"))?;
+            let row =
+                rtk_api::dto::Rce::new(&row).map_err(|_| Error::malformed("handling view"))?;
+            crate::api::completed(operation, row)
+        }
+        (OperationId::OutboxRedrive, Request::OutboxRedrive(input)) => {
+            endpoint
+                .endpoint()
+                .redrive_submission(input.space, input.idempotency_key)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::RequestRedrive, Request::RequestRedrive(input)) => {
+            endpoint
+                .sequencer()
+                .await?
+                .refresh_authority()
+                .await
+                .map_err(domain)?;
+            let outbox = endpoint
+                .endpoint()
+                .redrive_request(input.space, input.request)
+                .await
+                .map_err(domain)?;
+            endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            crate::api::completed(operation, view(snapshot))
+        }
+        (OperationId::Accept, Request::Accept(input)) => {
+            let evidence = input
+                .evidence
+                .into_iter()
+                .map(|evidence| {
+                    Ok(match evidence {
+                        rtk_api::dto::EvidenceRef::Message(m) => {
+                            rtk_delivery::AcceptanceEvidence::Message(m)
+                        }
+                        rtk_api::dto::EvidenceRef::ArtifactHash(h) => {
+                            rtk_delivery::AcceptanceEvidence::ArtifactHash(h)
+                        }
+                        rtk_api::dto::EvidenceRef::Locator(l) => {
+                            rtk_delivery::AcceptanceEvidence::Locator(
+                                l.decode()
+                                    .map_err(|_| Error::malformed("acceptance locator"))?,
+                            )
+                        }
+                        rtk_api::dto::EvidenceRef::TestOutput(m) => {
+                            rtk_delivery::AcceptanceEvidence::TestOutput(m)
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let outbox = endpoint
+                .endpoint()
+                .accept_request(input.space, input.request, evidence)
+                .await
+                .map_err(domain)?;
+            endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            crate::api::completed(operation, view(snapshot))
+        }
+        (OperationId::RequestDispute, Request::RequestDispute(input))
+        | (OperationId::RequestResolve, Request::RequestResolve(input)) => {
+            let outbox = endpoint
+                .endpoint()
+                .dispute_request_with_evidence(
+                    input.space,
+                    input.request,
+                    input.reason,
+                    input
+                        .evidence
+                        .into_iter()
+                        .map(|evidence| {
+                            Ok(match evidence {
+                                rtk_api::dto::EvidenceRef::Message(m) => {
+                                    rtk_delivery::AcceptanceEvidence::Message(m)
+                                }
+                                rtk_api::dto::EvidenceRef::ArtifactHash(h) => {
+                                    rtk_delivery::AcceptanceEvidence::ArtifactHash(h)
+                                }
+                                rtk_api::dto::EvidenceRef::Locator(l) => {
+                                    rtk_delivery::AcceptanceEvidence::Locator(
+                                        l.decode()
+                                            .map_err(|_| Error::malformed("dispute locator"))?,
+                                    )
+                                }
+                                rtk_api::dto::EvidenceRef::TestOutput(m) => {
+                                    rtk_delivery::AcceptanceEvidence::TestOutput(m)
+                                }
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    operation == OperationId::RequestResolve,
+                )
+                .await
+                .map_err(domain)?;
+            endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(outbox, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            let snapshot = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            crate::api::completed(operation, view(snapshot))
+        }
+        (OperationId::Reconcile, Request::Reconcile(input)) => {
+            let mut found = None;
+            for space in endpoint.endpoint().spaces().await.map_err(domain)? {
+                if endpoint
+                    .endpoint()
+                    .request_snapshot(space, input.request)
+                    .await
+                    .map_err(domain)?
+                    .is_some()
+                    && found.replace(space).is_some()
+                {
+                    return Err(Error::refused(
+                        Outcome::CasConflict,
+                        "ambiguous request ID across spaces",
+                    ));
+                }
+            }
+            let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            let client = endpoint.sequencer().await?;
+            client.synchronize_evidence(space).await.map_err(domain)?;
+            let runner = EffectRunner::new(endpoint.endpoint().clone());
+            if let Some(attempt) = input.attempt
+                && runner
+                    .attempt_records(space, input.request)
+                    .await
+                    .map_err(domain)?
+                    .iter()
+                    .max_by_key(|record| record.statement.time)
+                    .is_none_or(|record| record.statement.attempt_id != attempt)
+            {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "attempt does not belong to request",
+                ));
+            }
+            runner
+                .reconcile(&client, space, input.request, input.resolution)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
         _ => unavailable(operation, "request operation is not assembled"),
     }
 }
 
 fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
-    let (state, outcome, result, accepted) = match snapshot.result {
-        None => (rtk_api::dto::RequestStateView::Submitted, None, None, false),
-        Some((ResultStatus::Completed, message)) => (
-            rtk_api::dto::RequestStateView::OperationallyClosed,
-            None,
-            Some(message),
-            false,
-        ),
-        Some((ResultStatus::Failed(outcome), message)) => (
-            rtk_api::dto::RequestStateView::OperationallyClosed,
-            Some(outcome),
-            Some(message),
-            false,
-        ),
-    };
+    let state = snapshot.state.into();
+    let accepted = snapshot.accepted;
+    let result = snapshot.result.map(|(_, message)| message);
+    let outcome = snapshot
+        .outcome
+        .filter(|outcome| *outcome != Outcome::DurablyQueued);
     rtk_api::dto::RequestView {
         space: snapshot.space,
         request: snapshot.request,

@@ -1016,7 +1016,15 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
         .await,
         Outcome::DurablyQueued,
     );
-    until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    // The queued decision reaches requester and inviter through independent async paths.
+    until(async || {
+        for viewer in [&a, &c] {
+            if !matches!(viewer.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted)) {
+                return false;
+            }
+        }
+        true
+    }).await;
     for viewer in [&a, &c] {
         let result = api::completed(
             viewer
@@ -1075,7 +1083,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     // owns the exchange after the dispatch contexts and sessions below are released.
     let mut f = f;
     f.members.clear();
-    for dir in &f.dirs {
+    for (member_index, dir) in f.dirs.iter().enumerate() {
         // BrokerClient's task set aborts on drop. Wait for those task destructors to release
         // the exclusive keystore lock before testing startup; never bypass the lock.
         tokio::time::timeout(support::WAIT, async {
@@ -1104,7 +1112,10 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
                 .await
                 .unwrap(),
         );
-        runtime.start_remote_broker(&f.address).await.unwrap();
+        runtime
+            .start_remote_broker(&f.address)
+            .await
+            .unwrap_or_else(|error| panic!("reopen member {member_index}: {error:?}"));
         support::synchronize(
             runtime.endpoint(),
             &f.broker_signer,

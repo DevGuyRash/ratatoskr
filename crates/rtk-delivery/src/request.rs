@@ -8,6 +8,8 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub const ACCEPTANCE_DEADLINE: DurationMs = rtk_types::defaults::ACCEPTANCE_DEADLINE;
+/// Tolerate bounded signer clock skew; lifecycle deadlines still use sequenced time (§6.5).
+pub const ACCEPTANCE_CLOCK_SKEW: DurationMs = DurationMs::from_mins(5);
 pub const DISPUTE_WINDOW: DurationMs = rtk_types::defaults::DISPUTE_WINDOW;
 #[derive(Clone, Copy, Debug)]
 pub struct RequestAdmission {
@@ -35,7 +37,7 @@ pub fn validate_request_admission(a: RequestAdmission) -> Result<EffectClassific
     }
     Ok(a.classification)
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestState {
     Submitted,
     OperationallyClosed,
@@ -44,7 +46,7 @@ pub enum RequestState {
     Disputed,
     DisputeClosed,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CloseReason {
     Completed,
     Cancelled,
@@ -77,7 +79,7 @@ pub enum LifecycleEvent {
     ResolveDispute { at: Timestamp },
     Tick { now: Timestamp },
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestLifecycle {
     request_id: RequestId,
     generation: Generation,
@@ -118,8 +120,16 @@ impl RequestLifecycle {
     pub const fn state(&self) -> RequestState {
         self.state
     }
+    pub const fn accepted(&self) -> bool {
+        self.acceptance.is_some()
+    }
     pub const fn id(&self) -> RequestId {
         self.request_id
+    }
+    /// Latest applied event/tick. Drivers may clamp a local preview to this observed time;
+    /// sequenced transitions still use the sequencer's original timestamp (§6.5).
+    pub const fn observed_at(&self) -> Timestamp {
+        self.last_at
     }
     pub const fn deadline(&self) -> Timestamp {
         self.deadline
@@ -213,8 +223,10 @@ impl RequestLifecycle {
             || a.authority != principal
             || !eligible.contains(&principal)
             || a.evidence.is_empty()
-            || a.at > now
-            || self.closed_at.is_none_or(|at| a.at < at)
+            || a.at > now.saturating_add(ACCEPTANCE_CLOCK_SKEW)
+            || self
+                .closed_at
+                .is_none_or(|at| a.at.saturating_add(ACCEPTANCE_CLOCK_SKEW) < at)
         {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -246,6 +258,31 @@ impl RequestLifecycle {
         }
         self.outcome = Some(outcome);
         Ok(())
+    }
+    /// Deliberate, reauthorized DLQ handling restarts this lifecycle within its original deadline (§10.1).
+    pub fn redrive(&mut self, now: Timestamp) -> Result<()> {
+        if now >= self.deadline {
+            return Err(Outcome::TimedOut.into());
+        }
+        if self.close_reason != Some(CloseReason::DeadLettered)
+            || self.acceptance.is_some()
+            || self.state == RequestState::Disputed
+            || self.state == RequestState::DisputeClosed
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.generation = self.generation.next().ok_or(Outcome::Fenced)?;
+        self.state = RequestState::Submitted;
+        self.close_reason = None;
+        self.closed_at = None;
+        self.acceptance_deadline = None;
+        self.dispute_deadline = None;
+        self.outcome = Some(Outcome::DurablyQueued);
+        self.last_at = now;
+        Ok(())
+    }
+    pub const fn generation(&self) -> Generation {
+        self.generation
     }
     pub fn terminal(&self) -> bool {
         self.state == RequestState::DisputeClosed

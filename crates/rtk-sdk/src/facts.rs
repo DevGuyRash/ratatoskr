@@ -217,6 +217,27 @@ impl PrincipalFacts {
         Ok(set)
     }
 
+    /// Replay the authenticated history through the time of a sequenced statement (§4.3, §6.5).
+    fn device_set_at(mut self, now: Timestamp) -> Result<DeviceSet> {
+        // A catch-up statement can precede later admissions or removals already recorded here.
+        // Replay the prefix through the identity crate, which owns device-set verification.
+        self.chain
+            .retain(|entry| entry.certificate.statement.issued_at <= now);
+        self.removals
+            .retain(|entry| entry.removal.statement.removed_at <= now);
+        self.recovery_changes
+            .retain(|entry| entry.rotation.statement.rotated_at <= now);
+        if self
+            .recovery_binding
+            .as_ref()
+            .is_some_and(|binding| binding.statement.bound_at > now)
+        {
+            self.recovery_binding = None;
+            self.recovery_key = None;
+        }
+        self.device_set(now)
+    }
+
     /// The chain entry that certifies `device`.
     pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
         self.chain
@@ -470,7 +491,7 @@ pub(crate) fn check_certificate(
         return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
     };
     let set = facts
-        .device_set(now)
+        .device_set_at(now)
         .map_err(|_| rtk_mls::Error::Credential)?;
     match set.device(cert.device) {
         Some(device)
@@ -484,7 +505,7 @@ pub(crate) fn check_certificate(
     }
 }
 
-/// The verifying key of an active device, from the recorded chain.
+/// The verifying key of a device active at `now`, from the authenticated history (§4.3, §6.5).
 pub(crate) fn device_key(
     tx: &Tx<'_>,
     now: Timestamp,
@@ -492,7 +513,7 @@ pub(crate) fn device_key(
     device: DeviceId,
 ) -> Result<VerifyingKey> {
     let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let set = facts.device_set(now)?;
+    let set = facts.device_set_at(now)?;
     set.device(device)
         .filter(|device| device.is_active())
         .map(|device| device.current_key())

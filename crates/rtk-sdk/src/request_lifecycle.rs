@@ -1,0 +1,381 @@
+//! Durable, sequenced request acceptance and disputes (PRD §6.5, §10.1 and §14.2).
+//! The sealed control is authenticated by the sender chain; acceptance additionally retains its domain-separated signature. Replays apply once with the message transaction.
+use std::collections::BTreeSet;
+
+use rtk_delivery::{AcceptanceEvidence, AcceptanceStatement, LifecycleEvent, RequestLifecycle};
+use rtk_proto::{ControlPayload, Payload, Signed};
+use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::Result;
+use crate::endpoint::{Ctx, Endpoint};
+use crate::outbox::{self, Compose, OutboxId};
+
+pub(crate) const CONTROL: &str = "rtk-sdk.request-lifecycle";
+const LIFECYCLE: &str = "request-lifecycle";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Change {
+    Accept(Signed<AcceptanceStatement>),
+    DisputeEvidence {
+        request: RequestId,
+        reason: String,
+        evidence: Vec<AcceptanceEvidence>,
+        resolve: bool,
+    },
+    Redrive {
+        request: RequestId,
+        generation: Generation,
+    },
+    DeadLetter {
+        request: RequestId,
+        generation: Generation,
+        reason: Outcome,
+    },
+}
+impl Change {
+    fn request(&self) -> RequestId {
+        match self {
+            Self::Accept(a) => a.statement.request,
+            Self::DisputeEvidence { request, .. }
+            | Self::DeadLetter { request, .. }
+            | Self::Redrive { request, .. } => *request,
+        }
+    }
+}
+
+pub(crate) fn load(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<RequestLifecycle> {
+    ensure(ctx.tx, held)
+}
+
+/// Backfill requests held across an upgrade from their sequenced request/result (§6.5, §19).
+pub(crate) fn ensure(
+    tx: &crate::store::Tx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<RequestLifecycle> {
+    let key = crate::request::key(held.space, held.request_id());
+    if let Some(lifecycle) = tx.get(LIFECYCLE, &key)? {
+        return Ok(lifecycle);
+    }
+    let at = held.annotation.statement.delivered_at;
+    let mut lifecycle = RequestLifecycle::submit(
+        held.request_id(),
+        Generation(1),
+        at,
+        held.deadline
+            .max(at.saturating_add(rtk_types::DurationMs::from_millis(1))),
+    )?;
+    if held.deadline <= at {
+        lifecycle.record_outcome(Outcome::TimedOut)?;
+    }
+    if let Some((status, result)) = &held.result {
+        let closed_at = crate::receive::message(tx, result.space, result.seq)?
+            .filter(|message| message.reference() == *result)
+            .ok_or(Outcome::PolicyInputStale)?
+            .annotation
+            .statement
+            .delivered_at;
+        lifecycle.apply(
+            LifecycleEvent::OperationalClose {
+                reason: rtk_delivery::CloseReason::Completed,
+                at: closed_at,
+            },
+            Ok(()),
+        )?;
+        lifecycle.record_outcome(match status {
+            rtk_proto::ResultStatus::Completed => Outcome::DurablyQueued,
+            rtk_proto::ResultStatus::Failed(outcome) => outcome.clone(),
+        })?;
+    }
+    tx.put(LIFECYCLE, &key, &lifecycle)?;
+    Ok(lifecycle)
+}
+
+pub(crate) fn store(ctx: &Ctx<'_>, space: SpaceId, lifecycle: &RequestLifecycle) -> Result<()> {
+    ctx.tx.put(
+        LIFECYCLE,
+        &crate::request::key(space, lifecycle.id()),
+        lifecycle,
+    )
+}
+pub(crate) fn submit(
+    tx: &crate::store::Tx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<()> {
+    let at = held.annotation.statement.delivered_at;
+    let lifecycle = RequestLifecycle::submit(
+        held.request_id(),
+        Generation(1),
+        at,
+        held.deadline
+            .max(at.saturating_add(rtk_types::DurationMs::from_millis(1))),
+    )?;
+    tx.put(
+        LIFECYCLE,
+        &crate::request::key(held.space, held.request_id()),
+        &lifecycle,
+    )
+}
+
+fn authorize(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    sender: PrincipalId,
+    device: DeviceId,
+    change: &Change,
+    at: Timestamp,
+) -> Result<()> {
+    if held.history_only {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if let Change::DeadLetter { generation, .. } | Change::Redrive { generation, .. } = change {
+        if held.claim.is_none_or(|claim| {
+            claim.principal != sender
+                || claim.device != device
+                || claim.generation != *generation
+                || claim.at.saturating_add(crate::CLAIM_LEASE) <= at
+        }) {
+            return Err(Outcome::Fenced.into());
+        }
+    } else if held.requester != sender
+        && ctx.tx.get::<PrincipalId>(
+            "request-acceptance-authority",
+            &crate::request::key(held.space, held.request_id()),
+        )? != Some(sender)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+fn apply(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: DeviceId,
+    change: Change,
+    at: Timestamp,
+) -> Result<()> {
+    let held = crate::request::require(ctx.tx, space, change.request())?;
+    if held.history_only {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    authorize(ctx, &held, sender, device, &change, at)?;
+    let mut lifecycle = load(ctx, &held)?;
+    match change {
+        Change::Redrive { .. } => {
+            if lifecycle.state() != rtk_delivery::RequestState::Submitted {
+                lifecycle.redrive(at)?;
+            }
+            ctx.tx.delete(
+                "handling-redrive-pending",
+                &crate::store::seq_key(held.message().space, held.message().seq),
+            )?;
+        }
+        Change::Accept(statement) => {
+            let key = crate::facts::device_key(ctx.tx, at, sender, device)?;
+            lifecycle.accept(statement, &key, sender, &BTreeSet::from([sender]), at)?;
+        }
+        Change::DeadLetter { reason, .. } => {
+            lifecycle.apply(
+                LifecycleEvent::OperationalClose {
+                    reason: rtk_delivery::CloseReason::DeadLettered,
+                    at,
+                },
+                Ok(()),
+            )?;
+            lifecycle.record_outcome(reason)?;
+        }
+        Change::DisputeEvidence {
+            reason,
+            evidence,
+            resolve,
+            ..
+        } => {
+            if reason.trim().is_empty() || reason.len() > 4096 || evidence.len() > 1024 {
+                return Err(Outcome::Malformed.into());
+            }
+            lifecycle.apply(
+                if resolve {
+                    LifecycleEvent::ResolveDispute { at }
+                } else {
+                    LifecycleEvent::Dispute { at }
+                },
+                Ok(()),
+            )?;
+            ctx.tx.put(
+                if resolve {
+                    "request-resolution-evidence"
+                } else {
+                    "request-dispute-evidence"
+                },
+                &crate::request::key(space, held.request_id()),
+                &(sender, reason, evidence, at),
+            )?;
+        }
+    }
+    store(ctx, space, &lifecycle)
+}
+
+pub(crate) fn receive(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: DeviceId,
+    bytes: &[u8],
+    at: Timestamp,
+) -> Result<()> {
+    apply(
+        ctx,
+        space,
+        sender,
+        device,
+        rtk_codec::from_slice(bytes)?,
+        at,
+    )
+}
+
+impl Endpoint {
+    /// Accept only a completed request, with signed evidence, as requester or named authority (§6.5).
+    pub async fn accept_request(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        evidence: Vec<AcceptanceEvidence>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let generation = load(ctx, &held)?.generation();
+            let change = Change::Accept(Signed::sign(
+                AcceptanceStatement {
+                    request,
+                    generation,
+                    authority: ctx.principal()?,
+                    evidence,
+                    at: ctx.now,
+                },
+                ctx.inner.keys.signing(),
+            )?);
+            queue(ctx, space, change)
+        })
+        .await
+    }
+    /// Raise or resolve a dispute; neither transition asserts that the work was correct (§6.5).
+    pub async fn dispute_request(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        reason: String,
+        resolve: bool,
+    ) -> Result<OutboxId> {
+        self.dispute_request_with_evidence(space, request, reason, Vec::new(), resolve)
+            .await
+    }
+    /// Retain dispute and resolution evidence with the authenticated sequenced statement (§6.5).
+    pub async fn dispute_request_with_evidence(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        reason: String,
+        evidence: Vec<AcceptanceEvidence>,
+        resolve: bool,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            queue(
+                ctx,
+                space,
+                Change::DisputeEvidence {
+                    request,
+                    reason,
+                    evidence,
+                    resolve,
+                },
+            )
+        })
+        .await
+    }
+    pub async fn request_dispute_evidence(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        resolve: bool,
+    ) -> Result<Vec<AcceptanceEvidence>> {
+        self.run(move |ctx| {
+            let row: Option<(PrincipalId, String, Vec<AcceptanceEvidence>, Timestamp)> =
+                ctx.tx.get(
+                    if resolve {
+                        "request-resolution-evidence"
+                    } else {
+                        "request-dispute-evidence"
+                    },
+                    &crate::request::key(space, request),
+                )?;
+            Ok(row.map(|(_, _, evidence, _)| evidence).unwrap_or_default())
+        })
+        .await
+    }
+}
+pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result<OutboxId> {
+    // Validate against the same machine without changing the projection until sequencing.
+    let held = crate::request::require(ctx.tx, space, change.request())?;
+    let principal = ctx.principal()?;
+    authorize(ctx, &held, principal, ctx.inner.device, &change, ctx.now)?;
+    let mut lifecycle = load(ctx, &held)?;
+    let preview_at = ctx.now.max(lifecycle.observed_at());
+    match &change {
+        Change::Redrive { .. } => {
+            if lifecycle.state() != rtk_delivery::RequestState::Submitted {
+                lifecycle.redrive(preview_at)?;
+            }
+        }
+        Change::Accept(a) => lifecycle.accept(
+            a.clone(),
+            &ctx.inner.keys.signing().verifying_key(),
+            principal,
+            &BTreeSet::from([principal]),
+            preview_at,
+        )?,
+        Change::DeadLetter { reason, .. } => {
+            lifecycle.apply(
+                LifecycleEvent::OperationalClose {
+                    reason: rtk_delivery::CloseReason::DeadLettered,
+                    at: preview_at,
+                },
+                Ok(()),
+            )?;
+            lifecycle.record_outcome(reason.clone())?;
+        }
+        Change::DisputeEvidence {
+            reason,
+            evidence,
+            resolve,
+            ..
+        } => {
+            if reason.trim().is_empty() || reason.len() > 4096 || evidence.len() > 1024 {
+                return Err(Outcome::Malformed.into());
+            }
+            lifecycle.apply(
+                if *resolve {
+                    LifecycleEvent::ResolveDispute { at: preview_at }
+                } else {
+                    LifecycleEvent::Dispute { at: preview_at }
+                },
+                Ok(()),
+            )?;
+        }
+    }
+    outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            held.header.statement.thread,
+            Payload::Control(ControlPayload::Domain {
+                name: CONTROL.into(),
+                body: rtk_codec::to_vec(&change)?,
+            }),
+        ),
+    )
+}

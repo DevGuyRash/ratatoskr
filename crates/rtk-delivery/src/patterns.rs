@@ -5,16 +5,16 @@ use rtk_types::{
     Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, PrincipalId,
     RetentionClass, SpaceId, Timestamp,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FloorState {
     Requested,
     Granted(PrincipalId),
     Yielded,
     RevokedOnTimeout,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloorControl {
     state: FloorState,
     deadline: Option<Timestamp>,
@@ -77,19 +77,37 @@ impl FloorControl {
         self.state == FloorState::Granted(sender) && self.deadline.is_some_and(|at| now < at)
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// Authenticated broker actions for the rotating send grant (§6.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FloorAction {
+    Enable,
+    Disable,
+    Request,
+    Grant {
+        holder: PrincipalId,
+        deadline: Timestamp,
+    },
+    Yield,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FloorStatus {
+    pub floor: Option<FloorControl>,
+    pub generation: rtk_types::Generation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RevealPhase {
     Committing,
     Revealing,
     Closed,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commitment {
     pub digest: [u8; 32],
     pub opening: Option<Vec<u8>>,
     pub withheld: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommitRevealRound {
     participants: BTreeSet<PrincipalId>,
     commitments: BTreeMap<PrincipalId, Commitment>,
@@ -227,7 +245,7 @@ pub struct DerivationInput {
     pub burn: core::result::Result<(), Outcome>,
     pub declassify: core::result::Result<(), Outcome>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivativeCopy {
     pub target_retention: RetentionClass,
     pub source_space: SpaceId,
@@ -344,4 +362,9 @@ pub fn wait_for(now: Timestamp, deadline: Timestamp, state: Dependency) -> Resul
         Dependency::Pending if now >= deadline => Err(Outcome::DependencyMissing.into()),
         Dependency::Pending => Ok(false),
     }
+}
+
+impl rtk_proto::FrameBody for FloorStatus {
+    const CAP: &'static str = rtk_proto::caps::SIGNATURE_BINDING;
+    const OP: &'static str = "floor.status";
 }

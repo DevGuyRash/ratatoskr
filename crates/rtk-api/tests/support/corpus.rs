@@ -3,7 +3,121 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub fn responses() -> BTreeMap<String, Value> {
-    serde_json::from_str(include_str!("../golden/responses.json")).unwrap()
+    let mut rows: BTreeMap<String, Value> =
+        serde_json::from_str(include_str!("../golden/responses.json")).unwrap();
+    let committed = json!({"generation":1,"seq":7});
+    for (name, result) in [
+        ("summarize", committed.clone()),
+        ("consent.publish-derivatives", committed.clone()),
+        (
+            "floor",
+            json!(
+                Rce::new(&rtk_delivery::FloorStatus {
+                    floor: None,
+                    generation: rtk_types::Generation(1)
+                })
+                .unwrap()
+            ),
+        ),
+        ("coordination.apply", committed.clone()),
+        (
+            "coordination.get",
+            json!(
+                Rce::new(&rtk_delivery::CoordinationView::Round {
+                    round: rtk_delivery::CommitRevealRound::new(
+                        [rtk_types::PrincipalId::from_bytes([0; 16])].into(),
+                        rtk_types::Timestamp::from_millis(1000),
+                        rtk_types::Timestamp::from_millis(2000),
+                    )
+                    .unwrap(),
+                    withheld: Default::default(),
+                })
+                .unwrap()
+            ),
+        ),
+        ("wait-for", json!(true)),
+        ("outbox.redrive", committed.clone()),
+        ("handling.begin", committed),
+        (
+            "handling.report",
+            json!(Rce::new(&example_delivery()).unwrap()),
+        ),
+        (
+            "handling.get",
+            json!(Rce::new(&example_delivery()).unwrap()),
+        ),
+    ] {
+        let spec = rtk_api::operation(name).unwrap();
+        rows.insert(name.into(), json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
+    }
+    let safety = rtk_delivery::SafetyView::Cancellation(rtk_delivery::Cancellation::new(
+        rtk_types::RequestId::from_bytes([0; 16]),
+        vec![],
+    ));
+    let force_close = rtk_delivery::ForceCloseRecord {
+        request: rtk_types::RequestId::from_bytes([0; 16]),
+        outstanding_cleanup: vec![],
+        completed_late: Default::default(),
+        unknown_attempts: Default::default(),
+        at: rtk_types::Timestamp::from_millis(1),
+    };
+    let budget = rtk_delivery::BudgetView {
+        ledger: rtk_delivery::BudgetId([1; 16]),
+        reserved: 0,
+        settled: 0,
+        disputed: 0,
+        headroom: 100,
+        advisory: false,
+        self_reported_unverified: 0,
+        finite_overshoot_bound: Some(0),
+        bound_requires_correct_prices_and_provider_output_limit: true,
+        reservations: vec![],
+    };
+    let binding = rtk_delivery::ModelCostBinding {
+        ledger: budget.ledger,
+        space: example_message().space,
+        request: rtk_types::RequestId::from_bytes([0; 16]),
+        content: [0; 32],
+        input: rtk_delivery::CostInput {
+            max_input: None,
+            max_output: None,
+            provider_output_cap: false,
+            tool_cost: None,
+        },
+        prices: None,
+        reservation: None,
+    };
+    for (name, result) in [
+        ("safety.apply", json!({"generation":1,"seq":7})),
+        ("safety.get", json!(Rce::new(&safety).unwrap())),
+        (
+            "request.force-close",
+            json!(Rce::new(&force_close).unwrap()),
+        ),
+        (
+            "request.force-close-get",
+            json!(Rce::new(&force_close).unwrap()),
+        ),
+        ("request.constraints-add", json!({"generation":1,"seq":7})),
+        (
+            "request.constraints-get",
+            json!(Rce::new(&rtk_policy::InheritedConstraints::default()).unwrap()),
+        ),
+        (
+            "message.lineage",
+            json!(Rce::new(&rtk_proto::MessageLineage::default()).unwrap()),
+        ),
+        ("message.derived", json!({"generation":1,"seq":7})),
+        ("budget.apply", json!(Rce::new(&budget).unwrap())),
+        ("budget.get", json!(Rce::new(&budget).unwrap())),
+        ("budget.binding", json!(Rce::new(&binding).unwrap())),
+    ] {
+        let spec = rtk_api::operation(name).unwrap();
+        rows.insert(name.into(),json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
+    }
+    let spec = rtk_api::operation("interrupt.reports").unwrap();
+    rows.insert("interrupt.reports".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":[]}}));
+    rows
 }
 
 pub fn requests() -> BTreeMap<String, Value> {
@@ -18,5 +132,113 @@ pub fn requests() -> BTreeMap<String, Value> {
         })
         .unwrap()
     );
+    for (name, value) in [
+        (
+            "consent.publish-derivatives",
+            json!({"space":example_message().space,"value":"within-space"}),
+        ),
+        (
+            "summarize",
+            json!({"space":example_message().space,"thread":rtk_types::ThreadId::from_bytes([0;16]),"sources":[example_message()],"text":"digest"}),
+        ),
+        (
+            "floor",
+            json!({"space":example_message().space,"action":Rce::new(&rtk_delivery::FloorAction::Enable).unwrap()}),
+        ),
+        (
+            "coordination.apply",
+            json!({"space":example_message().space,"command":Rce::new(&rtk_delivery::CoordinationCommand::RegisterHistory { register:"plan".into(), history:rtk_delivery::RegisterHistory::All }).unwrap()}),
+        ),
+        (
+            "coordination.get",
+            json!({"space":example_message().space,"id":rtk_types::RequestId::from_bytes([0;16])}),
+        ),
+        (
+            "wait-for",
+            json!({"message":example_message(),"dependencies":[example_message()],"deadline":5000}),
+        ),
+        (
+            "handling.begin",
+            json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16])}),
+        ),
+        (
+            "handling.report",
+            json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16]),"generation":1,"failure":"failed"}),
+        ),
+        (
+            "handling.get",
+            json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16])}),
+        ),
+    ] {
+        requests.insert(name.into(), value);
+    }
+    let reference =
+        json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16])});
+    let budget = Rce::new(&rtk_delivery::BudgetId([1; 16])).unwrap();
+    for (name, value) in [
+        (
+            "safety.apply",
+            json!({"space":example_message().space,"command":Rce::new(&rtk_delivery::SafetyCommand::Cancel {request:rtk_types::RequestId::from_bytes([0;16]),cleanup:vec![],reason:"stop".into()}).unwrap()}),
+        ),
+        (
+            "safety.get",
+            json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16]),"interrupt":null}),
+        ),
+        (
+            "outbox.redrive",
+            json!({"space":example_message().space,"idempotency_key":rtk_types::RequestId::from_bytes([0;16])}),
+        ),
+        ("request.force-close", reference.clone()),
+        ("request.force-close-get", reference.clone()),
+        (
+            "request.constraints-add",
+            json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16]),"additional":Rce::new(&rtk_policy::InheritedConstraints::default()).unwrap()}),
+        ),
+        ("request.constraints-get", reference),
+        ("message.lineage", json!({"message":example_message()})),
+        (
+            "message.derived",
+            json!({"space":example_message().space,"thread":rtk_types::ThreadId::from_bytes([0;16]),"sources":[example_message()],"text":"derived"}),
+        ),
+        (
+            "budget.apply",
+            json!({"command":Rce::new(&rtk_delivery::BudgetCommand::Create {ledger:rtk_delivery::BudgetId([1;16]),mode:rtk_delivery::BudgetMode::Strict,control:rtk_delivery::CredentialControl::Controlled,ceiling:100,concurrency:2}).unwrap()}),
+        ),
+        ("budget.get", json!({"ledger":budget})),
+        (
+            "budget.binding",
+            json!({"ledger":budget,"request":rtk_types::RequestId::from_bytes([0;16])}),
+        ),
+    ] {
+        requests.insert(name.into(), value);
+    }
+    requests.insert(
+        "interrupt.reports".into(),
+        json!({"message":example_message()}),
+    );
     requests
+}
+fn example_message() -> rtk_types::MessageRef {
+    rtk_types::MessageRef {
+        space: rtk_types::SpaceId::from_bytes([0; 16]),
+        seq: rtk_types::Seq(7),
+        header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
+    }
+}
+fn example_delivery() -> rtk_delivery::DeliveryEntry {
+    let mut queue =
+        rtk_delivery::DeliveryQueue::new(rtk_delivery::RetryPolicy::webhook(3, 2).unwrap(), 1)
+            .unwrap();
+    queue
+        .enqueue(
+            rtk_delivery::DeliveryItem {
+                message: example_message(),
+                request: Some(rtk_types::RequestId::from_bytes([0; 16])),
+                effect: rtk_delivery::classify_operation(None).unwrap(),
+                deadline: rtk_types::Timestamp::from_millis(5000),
+            },
+            rtk_types::Timestamp::from_millis(1),
+        )
+        .unwrap();
+    queue.entry(example_message()).unwrap().clone()
 }

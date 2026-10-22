@@ -223,23 +223,32 @@ impl Fixture {
                 .unwrap(),
             );
         }
+        // Before publication this fixture has no authority journal entries. Starting at
+        // genesis lets the native collector advance to its real heads after a restart.
         let feeds = AuthorityFeeds {
             revocation_head: Some((
                 rtk_proto::FeedHead {
-                    position: 1,
-                    hash: [1; 32],
+                    position: 0,
+                    hash: [0; 32],
                 },
                 now,
             )),
             kt_head: Some(rtk_proto::KtTreeHead {
-                tree_size: log.head().size,
-                root_hash: log.head().root,
+                tree_size: 0,
+                root_hash: TransparencyLog::open(
+                    "rtkd/kt",
+                    VrfKey::from_secret(&[0x32; 32]),
+                    MemoryStore::new(),
+                )
+                .unwrap()
+                .head()
+                .root,
             }),
             kt_at: Some(now),
             burn_head: Some((
                 rtk_proto::FeedHead {
-                    position: 1,
-                    hash: [2; 32],
+                    position: 0,
+                    hash: [0; 32],
                 },
                 now,
             )),
@@ -446,6 +455,13 @@ pub async fn synchronize(
     feeds: &AuthorityFeeds,
     evidence_path: &Path,
 ) {
+    // A native startup replay may already have installed real journal heads. Never replace
+    // them with this fixture's pre-publication genesis snapshot (§4.6, §5.1).
+    if endpoint.startup_state() == rtk_sdk::StartupState::Normal
+        && endpoint.require_fresh_authority().await.is_ok()
+    {
+        return;
+    }
     let state = endpoint.device_state().await.unwrap().statement;
     let challenge = endpoint.startup_challenge().await.unwrap();
     endpoint

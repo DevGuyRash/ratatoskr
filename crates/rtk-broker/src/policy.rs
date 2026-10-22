@@ -191,13 +191,31 @@ impl SpacePolicy {
     /// Whether this policy may replace `current` when submitted by `principal`: the next
     /// generation, the administrator right for any change, `list` for every step into or out of
     /// Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11).
-    pub fn check_change(&self, current: &SpacePolicy, principal: PrincipalId) -> BrokerResult<()> {
+    pub fn check_change(
+        &self,
+        current: &SpacePolicy,
+        principal: PrincipalId,
+        floor_action: Option<&rtk_delivery::FloorAction>,
+    ) -> BrokerResult<()> {
         if current.generation.next() != Some(self.generation) {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let held = current.rights_of(principal);
-        if !holds(&held, rights::ADMIN) || self.lock != current.lock {
+        if self.lock != current.lock {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if !holds(&held, rights::ADMIN) {
+            // Request/yield may update only the separately authenticated floor state,
+            // never a role, budget, lock or other administrator-owned policy field.
+            let mut expected = current.clone();
+            expected.generation = self.generation;
+            if !matches!(
+                floor_action,
+                Some(rtk_delivery::FloorAction::Request | rtk_delivery::FloorAction::Yield)
+            ) || self != &expected
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
         }
         // Removing a slice must not erase its outstanding or settled charges.
         if current

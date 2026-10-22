@@ -1,0 +1,437 @@
+//! Endpoint-owned monetary slices, reservations and uncertainty retention (PRD §4.6 and §14.3).
+//! These are local ledger allocations, intended for the credential proxy. Preparing a binding reserves a maximum; it never asserts a provider call happened. Only the proxy's authenticated provider channel may settle actual usage.
+use crate::endpoint::{Ctx, Endpoint};
+use crate::{Result, SdkError};
+use rtk_delivery::{
+    BudgetCommand as Command, BudgetId, BudgetLedger, BudgetView, ModelCostBinding, PriceTable,
+};
+use rtk_types::{AttemptId, HasOutcome, Outcome, RequestId};
+const LEDGER: &str = "monetary-ledger";
+const PRICES: &str = "monetary-prices";
+const BINDING: &str = "monetary-binding";
+const RESERVATION: &str = "monetary-reservation";
+const RETIRED: &str = "monetary-reservation-retired";
+const STARTED: &str = "monetary-provider-started";
+fn load(ctx: &Ctx<'_>, id: BudgetId) -> Result<BudgetLedger> {
+    let mut ledger: BudgetLedger = ctx.tx.get(LEDGER, &id.0)?.ok_or(Outcome::NotFound)?;
+    if ledger.reservations().next().is_some() {
+        // Normalize the earlier monolithic row once, retaining every charge and binding.
+        store(ctx, &mut ledger)?;
+        return Ok(ledger);
+    }
+    let rows = ctx
+        .tx
+        .scan::<rtk_delivery::Reservation>(RESERVATION, &id.0)?
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect();
+    Ok(ledger.restore_reservations(rows)?)
+}
+fn reservation_key(id: BudgetId, attempt: AttemptId) -> Vec<u8> {
+    [id.0.as_slice(), attempt.as_bytes()].concat()
+}
+fn store(ctx: &Ctx<'_>, ledger: &mut BudgetLedger) -> Result<()> {
+    let settled: Vec<_> = ledger
+        .reservations()
+        .filter(|r| r.state == rtk_delivery::ReservationState::Settled)
+        .map(|r| r.id)
+        .collect();
+    for attempt in settled {
+        let row = ledger.retire_settled(attempt)?;
+        let key = reservation_key(ledger.id(), attempt);
+        ctx.tx.put(RETIRED, &key, &row)?;
+        ctx.tx.delete(RESERVATION, &key)?;
+    }
+    for row in ledger.reservations() {
+        let key = reservation_key(ledger.id(), row.id);
+        if ctx
+            .tx
+            .get::<rtk_delivery::Reservation>(RESERVATION, &key)?
+            .as_ref()
+            != Some(row)
+        {
+            ctx.tx.put(RESERVATION, &key, row)?;
+        }
+    }
+    ctx.tx.put(LEDGER, &ledger.id().0, &ledger.storage_header())
+}
+
+fn binding_key(id: BudgetId, request: RequestId) -> Vec<u8> {
+    [id.0.as_slice(), request.as_bytes()].concat()
+}
+// Both an imminent call and a reported ambiguous call invalidate a no-call proof (§4.6, §14.3).
+fn mark_started(ctx: &Ctx<'_>, ledger: BudgetId, request: RequestId) -> Result<()> {
+    let key = binding_key(ledger, request);
+    if !ctx.tx.exists(STARTED, &key)? {
+        ctx.next_generation()?;
+        ctx.tx.put(STARTED, &key, &())?;
+    }
+    Ok(())
+}
+fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
+    let (reserved, settled, disputed) = ledger.totals();
+    let amount = |n: u128| u64::try_from(n).map_err(|_| SdkError::Outcome(Outcome::BudgetDenied));
+    Ok(BudgetView {
+        ledger: ledger.id(),
+        reserved: amount(reserved)?,
+        settled: amount(settled)?,
+        disputed: amount(disputed)?,
+        headroom: ledger.headroom(),
+        advisory: ledger.advisory(),
+        self_reported_unverified: ledger.self_reported_spend(),
+        finite_overshoot_bound: if ledger.advisory() { None } else { Some(0) },
+        bound_requires_correct_prices_and_provider_output_limit: !ledger.advisory(),
+        reservations: ledger.reservations().cloned().collect(),
+    })
+}
+impl Endpoint {
+    /// Persist one monetary ledger decision. The daemon restricts configuration/allocation to its administrative principal.
+    pub async fn monetary_budget(&self, command: Command) -> Result<BudgetView> {
+        self.run_changed(move |ctx| {
+            let id = match command {
+                Command::Create {
+                    ledger,
+                    mode,
+                    control,
+                    ceiling,
+                    concurrency,
+                } => {
+                    if concurrency == 0 || concurrency > 4096 {
+                        return Err(Outcome::BudgetDenied.into());
+                    }
+                    if ctx.tx.exists(LEDGER, &ledger.0)? {
+                        return Err(Outcome::CasConflict.into());
+                    }
+                    ctx.tx.put(
+                        LEDGER,
+                        &ledger.0,
+                        &BudgetLedger::new(ledger, mode, control, ceiling, concurrency),
+                    )?;
+                    ledger
+                }
+                Command::Delegate {
+                    parent,
+                    child,
+                    amount,
+                    concurrency,
+                } => {
+                    if concurrency == 0 || concurrency > 4096 || ctx.tx.exists(LEDGER, &child.0)? {
+                        return Err(Outcome::BudgetDenied.into());
+                    }
+                    let mut ledger = load(ctx, parent)?;
+                    let mut child_ledger = ledger.delegate_slice(child, amount, concurrency)?;
+                    store(ctx, &mut ledger)?;
+                    store(ctx, &mut child_ledger)?;
+                    child
+                }
+                Command::Rebalance {
+                    parent,
+                    child,
+                    amount,
+                } => {
+                    if parent == child {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let mut ledger = load(ctx, parent)?;
+                    let mut child_ledger = load(ctx, child)?;
+                    ledger.rebalance(&mut child_ledger, amount)?;
+                    store(ctx, &mut ledger)?;
+                    store(ctx, &mut child_ledger)?;
+                    child
+                }
+                Command::Prices { ledger, prices } => {
+                    load(ctx, ledger)?;
+                    if let Some(old) = ctx.tx.get::<PriceTable>(PRICES, &ledger.0)?
+                        && prices.version <= old.version
+                    {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    ctx.tx.put(PRICES, &ledger.0, &prices)?;
+                    ledger
+                }
+                Command::Reserve {
+                    ledger: id,
+                    space,
+                    request,
+                    input,
+                } => {
+                    let mut ledger = load(ctx, id)?;
+                    let held = crate::request::require(ctx.tx, space, request)?;
+                    crate::safety::boundary(ctx, space, request)?;
+                    crate::dispatch::retention_gate(ctx, held.message())?
+                        .map_err(SdkError::Outcome)?;
+                    let content = held.header.statement.content_commitment.0;
+                    let record = crate::space::load(ctx.tx, space)?;
+                    if held.requester != ctx.principal()?
+                        && !record.policy.holds(ctx.principal()?, "spend")
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let prices = ctx.tx.get::<PriceTable>(PRICES, &id.0)?;
+                    let key = binding_key(id, request);
+                    if let Some(previous) = ctx.tx.get::<ModelCostBinding>(BINDING, &key)? {
+                        if previous.space != space
+                            || previous.content != content
+                            || previous.input != input
+                        {
+                            return Err(Outcome::CasConflict.into());
+                        }
+                        return view(&ledger);
+                    }
+                    let maximum = rtk_delivery::defensible_maximum(
+                        input,
+                        prices,
+                        if ledger.advisory() {
+                            rtk_delivery::BudgetMode::Advisory
+                        } else {
+                            rtk_delivery::BudgetMode::Strict
+                        },
+                    )?;
+                    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+                    let reservation = maximum
+                        .map(|maximum| {
+                            ledger.reserve(
+                                AttemptId::from_bytes(*request.as_bytes()),
+                                effect,
+                                maximum,
+                                Ok(()),
+                                ctx.now,
+                            )
+                        })
+                        .transpose()?;
+                    ctx.tx.put(
+                        BINDING,
+                        &key,
+                        &ModelCostBinding {
+                            ledger: id,
+                            space,
+                            request,
+                            content,
+                            input,
+                            prices,
+                            reservation,
+                        },
+                    )?;
+                    store(ctx, &mut ledger)?;
+                    id
+                }
+                Command::Ambiguous {
+                    ledger: id,
+                    request,
+                } => {
+                    let mut ledger = load(ctx, id)?;
+                    let attempt = AttemptId::from_bytes(*request.as_bytes());
+                    let state = ledger.reservation(attempt).map(|row| row.state);
+                    if matches!(
+                        state,
+                        Some(
+                            rtk_delivery::ReservationState::Reserved
+                                | rtk_delivery::ReservationState::Disputed
+                        )
+                    ) {
+                        mark_started(ctx, id, request)?;
+                        if state == Some(rtk_delivery::ReservationState::Reserved) {
+                            ledger.settle_ambiguous(attempt)?;
+                        }
+                    }
+                    store(ctx, &mut ledger)?;
+                    id
+                }
+                Command::Cancel {
+                    ledger: id,
+                    request,
+                } => {
+                    let mut ledger = load(ctx, id)?;
+                    let attempt = AttemptId::from_bytes(*request.as_bytes());
+                    let started = ctx.tx.exists(STARTED, &binding_key(id, request))?;
+                    if !started
+                        && (*ctx
+                            .inner
+                            .startup
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            != crate::StartupState::Normal
+                            || ctx
+                                .inner
+                                .regressed
+                                .load(std::sync::atomic::Ordering::Acquire)
+                            || crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some())
+                    {
+                        return Err(Outcome::OutcomeUnknown { reason: None }.into());
+                    }
+                    if let Some(row) = ledger.reservation(attempt) {
+                        match row.state {
+                            rtk_delivery::ReservationState::Reserved => {
+                                ledger.cancel(attempt, !started)?;
+                            }
+                            rtk_delivery::ReservationState::Disputed if !started => {
+                                ledger.reconcile(attempt, 0)?;
+                            }
+                            _ => {}
+                        }
+                    } else if !ctx.tx.exists(RETIRED, &reservation_key(id, attempt))? {
+                        return Err(Outcome::NotFound.into());
+                    }
+                    store(ctx, &mut ledger)?;
+                    id
+                }
+                Command::SelfReport {
+                    ledger: id,
+                    report,
+                    amount,
+                } => {
+                    let mut ledger = match load(ctx, id) {
+                        Ok(ledger) => ledger,
+                        Err(error) if error.outcome() == Outcome::NotFound => BudgetLedger::new(
+                            id,
+                            rtk_delivery::BudgetMode::Advisory,
+                            rtk_delivery::CredentialControl::Uncontrolled,
+                            0,
+                            1,
+                        ),
+                        Err(error) => return Err(error),
+                    };
+                    let key = [
+                        id.0.as_slice(),
+                        ctx.principal()?.as_bytes(),
+                        report.as_bytes(),
+                    ]
+                    .concat();
+                    if let Some(previous) = ctx.tx.get::<u64>("monetary-self-report", &key)? {
+                        if previous != amount {
+                            return Err(Outcome::CasConflict.into());
+                        }
+                        return view(&ledger);
+                    }
+                    ledger.self_report(amount)?;
+                    ctx.tx.put("monetary-self-report", &key, &amount)?;
+                    store(ctx, &mut ledger)?;
+                    id
+                }
+            };
+            view(&load(ctx, id)?)
+        })
+        .await
+    }
+    /// Read current durable amounts and their advisory qualification.
+    pub async fn monetary_budget_view(&self, id: BudgetId) -> Result<BudgetView> {
+        self.run(move |ctx| view(&load(ctx, id)?)).await
+    }
+    /// Immutable binding of reservation, request content, prices in force and provider output limit.
+    pub async fn model_cost_binding(
+        &self,
+        ledger: BudgetId,
+        request: RequestId,
+    ) -> Result<ModelCostBinding> {
+        self.run(move |ctx| {
+            ctx.tx
+                .get(BINDING, &binding_key(ledger, request))?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))
+        })
+        .await
+    }
+    /// A proxy calls this only on usage received directly from the authenticated provider channel. There is deliberately no caller-supplied usage-settlement local API.
+    pub async fn settle_provider_usage(
+        &self,
+        ledger: BudgetId,
+        request: RequestId,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Result<BudgetView> {
+        self.run_changed(move |ctx| {
+            let binding: ModelCostBinding = ctx
+                .tx
+                .get(BINDING, &binding_key(ledger, request))?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let prices = binding
+                .prices
+                .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?;
+            if binding.input.max_input.is_none_or(|max| input_tokens > max)
+                || binding
+                    .input
+                    .max_output
+                    .is_none_or(|max| output_tokens > max)
+            {
+                return Err(Outcome::BudgetDenied.into());
+            }
+            // Price finite authenticated usage with the same cost model used for reservation.
+            let actual = rtk_delivery::defensible_maximum(
+                rtk_delivery::CostInput {
+                    max_input: Some(input_tokens),
+                    max_output: Some(output_tokens),
+                    provider_output_cap: true,
+                    tool_cost: binding.input.tool_cost,
+                },
+                Some(prices),
+                rtk_delivery::BudgetMode::Strict,
+            )?
+            .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?
+            .amount();
+            let mut ledger_state = load(ctx, ledger)?;
+            let attempt = AttemptId::from_bytes(*request.as_bytes());
+            if let Some(previous) = ctx
+                .tx
+                .get::<rtk_delivery::Reservation>(RETIRED, &reservation_key(ledger, attempt))?
+            {
+                return if previous.settled == actual {
+                    view(&ledger_state)
+                } else {
+                    Err(Outcome::CasConflict.into())
+                };
+            }
+            let reservation = ledger_state
+                .reservation(attempt)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            match reservation.state {
+                rtk_delivery::ReservationState::Reserved => {
+                    ledger_state.settle(attempt, actual)?;
+                }
+                rtk_delivery::ReservationState::Disputed => {
+                    ledger_state.reconcile(attempt, actual)?;
+                }
+                rtk_delivery::ReservationState::Settled if reservation.settled == actual => {
+                    return view(&ledger_state);
+                }
+                _ => return Err(Outcome::CasConflict.into()),
+            }
+            store(ctx, &mut ledger_state)?;
+            view(&ledger_state)
+        })
+        .await
+    }
+    /// Persist immediately before the existing effect runner may call the provider (§14.3).
+    /// Recovery charges at the maximum; verified unstarted work can be cancelled explicitly.
+    pub async fn begin_provider_usage(&self, ledger: BudgetId, request: RequestId) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let ledger_state = load(ctx, ledger)?;
+            let attempt = AttemptId::from_bytes(*request.as_bytes());
+            if ledger_state
+                .reservation(attempt)
+                .is_none_or(|r| r.state != rtk_delivery::ReservationState::Reserved)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            mark_started(ctx, ledger, request)
+        })
+        .await
+    }
+    /// After a proxy crash, reservations remain charged at the maximum until direct usage reports reconcile them (§14.3).
+    pub async fn recover_monetary_budgets(&self) -> Result<()> {
+        self.run_changed(move |ctx| {
+            for (_, header) in ctx.tx.scan::<BudgetLedger>(LEDGER, &[])? {
+                let mut ledger = load(ctx, header.id())?;
+                let reserved: Vec<_> = ledger
+                    .reservations()
+                    .filter(|r| r.state == rtk_delivery::ReservationState::Reserved)
+                    .map(|r| r.id)
+                    .collect();
+                for id in reserved {
+                    ledger.settle_ambiguous(id)?;
+                }
+                store(ctx, &mut ledger)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}

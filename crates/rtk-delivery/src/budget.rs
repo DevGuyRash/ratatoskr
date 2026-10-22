@@ -2,35 +2,35 @@
 //! ledger units. The price table fixes those units; no floating-point rounding is implicit.
 use crate::{DeliveryError, Result};
 use rtk_types::{AttemptId, EffectId, Generation, Outcome, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 /// Identifier of a budget ledger (distinct from a disclosure-ledger entry).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BudgetId(pub [u8; 16]);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BudgetMode {
     Strict,
     Advisory,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CredentialControl {
     Controlled,
     Uncontrolled,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriceTable {
     pub version: Generation,
     pub input_price: u64,
     pub output_price: u64,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostInput {
     pub max_input: Option<u64>,
     pub max_output: Option<u64>,
     pub provider_output_cap: bool,
     pub tool_cost: Option<u64>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefensibleCost {
     amount: u64,
     price_version: Generation,
@@ -77,13 +77,13 @@ pub fn defensible_maximum(
         None => Err(Outcome::BudgetUnboundable.into()),
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReservationState {
     Reserved,
     Settled,
     Disputed,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reservation {
     pub id: AttemptId,
     pub operation: EffectId,
@@ -93,7 +93,7 @@ pub struct Reservation {
     pub state: ReservationState,
     pub at: Timestamp,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BudgetLedger {
     id: BudgetId,
     parent: Option<BudgetId>,
@@ -169,6 +169,26 @@ impl BudgetLedger {
         }
         self.compacted_settled = amount;
         Ok(self)
+    }
+    /// The bounded ledger header; reservations are stored as independently keyed rows (§14.3, §15.3).
+    pub fn storage_header(&self) -> Self {
+        let mut header = self.clone();
+        header.reservations.clear();
+        header
+    }
+    /// Retire settled evidence while keeping its immutable charge in the ledger total (§14.3).
+    pub fn retire_settled(&mut self, id: AttemptId) -> Result<Reservation> {
+        let row = self.reservations.get(&id).ok_or(Outcome::NotFound)?;
+        if row.state != ReservationState::Settled {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.compacted_settled = self
+            .compacted_settled
+            .checked_add(row.settled)
+            .ok_or(Outcome::BudgetDenied)?;
+        self.reservations
+            .remove(&id)
+            .ok_or_else(|| Outcome::NotFound.into())
     }
     pub fn reservations(&self) -> impl Iterator<Item = &Reservation> {
         self.reservations.values()

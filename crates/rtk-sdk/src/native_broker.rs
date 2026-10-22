@@ -195,7 +195,11 @@ fn apply_notice_payload(
 ) -> Result<()> {
     let annotation = &notice.annotation.statement;
     match &notice.notice {
-        rtk_broker::wire::Notice::Policy(policy) => {
+        rtk_broker::wire::Notice::RequestForceClosed { report, .. } => {
+            crate::safety::apply_force_close(ctx, annotation.space, report)?;
+        }
+        rtk_broker::wire::Notice::Policy(policy)
+        | rtk_broker::wire::Notice::Floor { policy, .. } => {
             policy
                 .validate(annotation.space)
                 .map_err(|_| SdkError::from(Outcome::Malformed))?;

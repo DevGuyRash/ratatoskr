@@ -30,6 +30,8 @@ on_both! {
     apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
+    operator_force_close_is_journaled_idempotent_and_fences_new_attempts => force_close_requests;
+    floor_changes_are_authorized_and_no_ops_keep_the_generation => floor_changes;
     a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
     an_interrupt_needs_its_own_right => interrupts;
@@ -45,6 +47,23 @@ on_both! {
 
 fn right(name: &str) -> Right {
     Right::new(name).unwrap()
+}
+
+#[test]
+fn original_policy_layout_remains_readable_and_byte_stable() {
+    // The eleven-field layout at ca52d187, with empty role/ledger maps (§19 restore).
+    let bytes: Vec<u8> = include_str!("fixtures/space-policy-ca52d187.hex")
+        .trim()
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let policy: SpacePolicy = rtk_codec::from_slice(&bytes).unwrap();
+    assert_eq!(policy.generation, Generation(1));
+    assert_eq!(policy.max_hops, 8);
+    assert_eq!(rtk_codec::to_vec(&policy).unwrap(), bytes);
 }
 
 /// A space created by `owner` with `policy` and `members` added at epoch 0 (so it is at epoch
@@ -86,6 +105,123 @@ fn with_reader(owner: PrincipalId, reader: PrincipalId) -> SpacePolicy {
         .assignments
         .insert(reader, BTreeSet::from(["reader".to_owned()]));
     policy
+}
+
+async fn floor_changes(env: Env) {
+    use rtk_broker::floor::{FloorAction, FloorChange, FloorStatus};
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let (space, _) = space_with_policy(
+        &mut owner,
+        SpacePolicy::new_private(owner_id.principal),
+        &mut [&mut member],
+    )
+    .await;
+    assert_eq!(
+        refused(
+            &member
+                .call(&FloorChange {
+                    space,
+                    action: FloorAction::Enable
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    let enabled = open_or_refusal::<FloorStatus>(
+        &owner
+            .call(&FloorChange {
+                space,
+                action: FloorAction::Enable,
+            })
+            .await,
+    )
+    .unwrap();
+    let again = open_or_refusal::<FloorStatus>(
+        &owner
+            .call(&FloorChange {
+                space,
+                action: FloorAction::Enable,
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(again, enabled);
+    let requested = open_or_refusal::<FloorStatus>(
+        &member
+            .call(&FloorChange {
+                space,
+                action: FloorAction::Request,
+            })
+            .await,
+    )
+    .unwrap();
+    let again = open_or_refusal::<FloorStatus>(
+        &member
+            .call(&FloorChange {
+                space,
+                action: FloorAction::Request,
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(again, requested);
+    let action = FloorAction::Grant {
+        holder: member_id.principal,
+        deadline: now().saturating_add(DurationMs::from_mins(5)),
+    };
+    assert_eq!(
+        refused(
+            &member
+                .call(&FloorChange {
+                    space,
+                    action: action.clone()
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    let granted = open_or_refusal::<FloorStatus>(
+        &owner
+            .call(&FloorChange {
+                space,
+                action: action.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(&owner.call(&FloorChange { space, action }).await),
+        Outcome::PolicyDenied
+    );
+    let yielded = open_or_refusal::<FloorStatus>(
+        &member
+            .call(&FloorChange {
+                space,
+                action: FloorAction::Yield,
+            })
+            .await,
+    )
+    .unwrap();
+    assert!(yielded.generation > granted.generation);
+    // A floor participant still cannot change administrator-owned policy fields.
+    let mut policy = SpacePolicy::new_private(owner_id.principal);
+    policy.generation = yielded.generation.next().unwrap();
+    policy.max_hops = 1;
+    assert_eq!(
+        refused(
+            &member
+                .call(&rtk_broker::wire::PolicyChange { space, policy })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
 }
 
 async fn send(client: &mut Client, space: SpaceId, spec: &Spec, body: &[u8]) -> rtk_proto::Frame {
@@ -1259,5 +1395,80 @@ async fn expired_consent(env: Env) {
     );
     owner.close().await;
     member.close().await;
+    broker.stop().await;
+}
+
+async fn force_close_requests(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let worker_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut worker = Client::connect(broker.addr, &env.ca, &worker_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut worker]).await;
+    let request = request_and_claim(&mut worker, space, EffectClass::E3).await;
+    let before = worker
+        .call(&attempt(
+            &worker_id,
+            space,
+            request,
+            Generation(1),
+            EffectClass::E3,
+        ))
+        .await;
+    open_or_refusal::<rtk_proto::AttemptAck>(&before).unwrap();
+    let report = rtk_delivery::ForceCloseRecord {
+        request,
+        outstanding_cleanup: vec![],
+        completed_late: Default::default(),
+        unknown_attempts: Default::default(),
+        at: now(),
+    };
+    let command = rtk_broker::request_control::ForceClose {
+        space,
+        record: report,
+    };
+    assert_eq!(refused(&worker.call(&command).await), Outcome::PolicyDenied);
+    let first =
+        open_or_refusal::<rtk_broker::request_control::ForceClosed>(&owner.call(&command).await)
+            .unwrap();
+    assert!(!first.acknowledgement.deduplicated);
+    let second =
+        open_or_refusal::<rtk_broker::request_control::ForceClosed>(&owner.call(&command).await)
+            .unwrap();
+    assert!(second.acknowledgement.deduplicated);
+    assert_eq!(second.record, first.record);
+    assert_eq!(
+        second.acknowledgement.position,
+        first.acknowledgement.position
+    );
+    assert_eq!(
+        refused(
+            &worker
+                .call(&attempt(
+                    &worker_id,
+                    space,
+                    request,
+                    Generation(1),
+                    EffectClass::E3
+                ))
+                .await
+        ),
+        Outcome::Fenced
+    );
+    let reclaim = Spec::claim(request, StateChange::Claim, Generation(2));
+    assert_eq!(
+        refused(
+            &send(
+                &mut worker,
+                space,
+                &reclaim,
+                b"reclaim after operator close"
+            )
+            .await
+        ),
+        Outcome::Fenced
+    );
+    owner.close().await;
+    worker.close().await;
     broker.stop().await;
 }

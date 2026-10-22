@@ -45,6 +45,31 @@ pub(crate) fn consent_config(
     ))
 }
 
+pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<NoticeView>> {
+    let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
+    let mut active = Vec::new();
+    for (key, notice) in all {
+        if notice.cancelled || notice.expiry <= ctx.now {
+            continue;
+        }
+        // Each notice message's retention decision now; a burn removes the notice.
+        if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
+            continue;
+        }
+        let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
+            continue;
+        };
+        active.push(NoticeView {
+            message: notice.message,
+            author: notice.author,
+            text: String::from_utf8_lossy(&text).into_owned(),
+            scope: notice.scope,
+            expiry: notice.expiry,
+        });
+    }
+    Ok(active)
+}
+
 /// A typed request to send (§6.4): `request{op, args, capability_ref, parent_request}`.
 #[derive(Clone, Debug)]
 pub struct RequestSpec {
@@ -79,6 +104,9 @@ pub struct RequestSnapshot {
     pub request: RequestId,
     pub thread: ThreadId,
     pub deadline: Timestamp,
+    pub state: rtk_delivery::RequestState,
+    pub accepted: bool,
+    pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
 }
@@ -248,6 +276,30 @@ struct RegisterLog {
     writes: Vec<(Seq, RegisterWrite, bool)>,
 }
 
+// Original logs included void CAS writes. Migrate once, recording accepted writes
+// before applying present-day burns; later replay must never re-evaluate their CAS (§6.13).
+fn register_log(tx: &Tx<'_>, key: &[u8]) -> Result<RegisterLog> {
+    let mut log: RegisterLog = tx.get(kind::REGISTER, key)?.unwrap_or_default();
+    if tx.get::<bool>("register-log-accepted-v1", key)? != Some(true) {
+        let mut latest = None;
+        log.writes.retain(|(seq, write, _)| {
+            if seq.0 == 0
+                || latest.is_some_and(|last| *seq <= last)
+                || write
+                    .if_seq
+                    .is_some_and(|expected| latest != Some(expected))
+            {
+                return false;
+            }
+            latest = Some(*seq);
+            true
+        });
+        tx.put(kind::REGISTER, key, &log)?;
+        tx.put("register-log-accepted-v1", key, &true)?;
+    }
+    Ok(log)
+}
+
 fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(name.as_bytes());
@@ -258,9 +310,7 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
 /// register falls back to its previous valid write, or unset (§6.13).
 pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: Seq) -> Result<()> {
     let key = register_key(space, name);
-    let Some(mut log) = tx.get::<RegisterLog>(kind::REGISTER, &key)? else {
-        return Ok(());
-    };
+    let mut log = register_log(tx, &key)?;
     for (at, write, burned) in &mut log.writes {
         if *at == seq {
             *burned = true;
@@ -276,7 +326,7 @@ pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: 
 fn register_state(log: &RegisterLog, name: &str) -> Register {
     let mut register = Register::new(name);
     for (seq, write, burned) in &log.writes {
-        if register.apply(*seq, write.clone(), Ok(())).is_ok() && *burned {
+        if register.write(*seq, write.value.clone(), None).is_ok() && *burned {
             let _ = register.burn(*seq);
         }
     }
@@ -305,7 +355,7 @@ pub(crate) fn apply_sequenced(
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
-    crate::derivation::record(ctx, message, sender, &body.payload)?;
+    crate::derivation::record(ctx, message, sender, body)?;
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
@@ -449,6 +499,49 @@ pub(crate) fn apply_sequenced(
                 let rotation = record.policy.holds(sender, "space:admin");
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
             }
+            crate::safety::CONTROL if !history_only => {
+                if let Err(error) = crate::safety::receive(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                    annotation.statement.delivered_at,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::safety::CONSTRAINT_CONTROL if !history_only => {
+                if let Err(error) =
+                    crate::safety::receive_constraints(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::coordination::CONTROL if !history_only => {
+                if let Err(error) = crate::coordination::receive(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                    annotation.statement.delivered_at,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::request_lifecycle::CONTROL if !history_only => {
+                if let Err(error) = crate::request_lifecycle::receive(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                    annotation.statement.delivered_at,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             crate::andon::ANDON_CONTROL if !history_only => {
                 crate::andon::apply(ctx.tx, record, sender, bytes)?;
             }
@@ -521,7 +614,7 @@ pub(crate) fn apply_sequenced(
         }
         Payload::State(write) => {
             let key = register_key(record.space, &write.register);
-            let mut log: RegisterLog = ctx.tx.get(kind::REGISTER, &key)?.unwrap_or_default();
+            let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
             let entitled = record.policy.holds(sender, "send");
             let result = register.apply(
@@ -533,7 +626,38 @@ pub(crate) fn apply_sequenced(
                     Err(Outcome::PolicyDenied)
                 },
             );
-            log.writes.push((message.seq, write.clone(), false));
+            if result.is_ok() {
+                log.writes.push((message.seq, write.clone(), false));
+                let mode: rtk_delivery::RegisterHistory = ctx
+                    .tx
+                    .get(
+                        "register-history-mode",
+                        &rtk_codec::to_vec(&(record.space, &write.register))?,
+                    )?
+                    .unwrap_or(rtk_delivery::RegisterHistory::All);
+                if let rtk_delivery::RegisterHistory::LatestOnly(trigger) = mode {
+                    let mut machine = rtk_delivery::Register::with_history(&write.register, mode)?;
+                    for (seq, prior, burned) in &log.writes {
+                        machine.write(*seq, prior.value.clone(), None)?;
+                        if *burned {
+                            machine.burn(*seq)?;
+                        }
+                    }
+                    for (seq, _) in machine.replacement_burns() {
+                        if ctx
+                            .tx
+                            .exists("register-replacement-burn", &seq_key(record.space, *seq))?
+                        {
+                            continue;
+                        }
+                        ctx.tx.put(
+                            "register-replacement-burn",
+                            &seq_key(record.space, *seq),
+                            &(trigger, annotation.statement.delivered_at, message),
+                        )?;
+                    }
+                }
+            }
             ctx.tx.put(kind::REGISTER, &key, &log)?;
             ctx.tx.put(
                 kind::REGISTER_INDEX,
@@ -564,6 +688,11 @@ pub(crate) fn apply_sequenced(
                     .put(kind::MESSAGE, &seq_key(target.space, target.seq), &held)?;
             }
         }
+        Payload::Interrupt(payload) if !history_only => {
+            if let Err(error) = crate::safety::notify(ctx, message, sender, payload) {
+                return Ok(Some(error.outcome()));
+            }
+        }
         Payload::Request(request) => {
             if let Err(error) =
                 crate::request::record(ctx.tx, annotation, header, sender, request, history_only)
@@ -573,6 +702,10 @@ pub(crate) fn apply_sequenced(
                 tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "refused a conflicting request identity");
                 return Ok(own.then(|| error.outcome()));
             }
+            let held_request =
+                crate::request::require(ctx.tx, record.space, header.statement.request_id)?;
+            crate::safety::record_request(ctx, &held_request)?;
+            crate::handling::enqueue(ctx, &held_request)?;
             if let Some(key) = &body.effect_key
                 && !history_only
             {
@@ -585,7 +718,13 @@ pub(crate) fn apply_sequenced(
             }
         }
         Payload::Result(result) if !history_only => {
-            crate::request::close(ctx.tx, &header.statement, result, message, ctx.now)?;
+            crate::request::close(
+                ctx.tx,
+                &header.statement,
+                result,
+                message,
+                annotation.statement.delivered_at,
+            )?;
         }
         Payload::Approval(approval) if !history_only => {
             crate::approval::record(
@@ -1422,19 +1561,26 @@ impl Endpoint {
         space: SpaceId,
         request: RequestId,
     ) -> Result<Option<RequestSnapshot>> {
-        self.run(move |ctx| {
-            Ok(
-                crate::request::load(ctx.tx, space, request)?.map(|record| RequestSnapshot {
-                    space: record.space,
-                    request: record.request_id(),
-                    thread: record.header.statement.thread,
-                    deadline: record.deadline,
-                    result: record.result,
-                    claim: record
-                        .claim
-                        .map(|claim| (claim.device, claim.generation, claim.at)),
-                }),
-            )
+        self.run_changed(move |ctx| {
+            let Some(record) = crate::request::load(ctx.tx, space, request)? else {
+                return Ok(None);
+            };
+            let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
+            lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
+            crate::safety::retire(ctx, space, &lifecycle)?;
+            Ok(Some(RequestSnapshot {
+                space: record.space,
+                request: record.request_id(),
+                thread: record.header.statement.thread,
+                deadline: record.deadline,
+                state: lifecycle.state(),
+                accepted: lifecycle.accepted(),
+                outcome: lifecycle.outcome_at(ctx.now),
+                result: record.result,
+                claim: record
+                    .claim
+                    .map(|claim| (claim.device, claim.generation, claim.at)),
+            }))
         })
         .await
     }
@@ -1476,7 +1622,7 @@ impl Endpoint {
             // The current write's retention decision now: a write whose trigger elapsed burns
             // here, and the register falls back to the write before it.
             loop {
-                let log: RegisterLog = ctx.tx.get(kind::REGISTER, &key)?.unwrap_or_default();
+                let log = register_log(ctx.tx, &key)?;
                 let Some(current) = register_state(&log, &register).current().cloned() else {
                     return Ok(Ok(None));
                 };
@@ -1793,6 +1939,25 @@ impl Endpoint {
         .await
     }
 
+    /// Release a claim by an authenticated, fenced decline (§6.6, §14.2).
+    pub async fn release_claim(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+    ) -> Result<OutboxId> {
+        self.progress_change(
+            space,
+            thread,
+            request,
+            "declined-by-executor".into(),
+            StateChange::Decline,
+            generation,
+        )
+        .await
+    }
+
     /// Report progress on a claimed request; it renews the claim's lease and never wakes.
     pub async fn progress(
         &self,
@@ -1839,6 +2004,12 @@ impl Endpoint {
             let held = crate::request::require(ctx.tx, space, request)?;
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
+            }
+            let andon = crate::andon::in_force(ctx.tx, space, ctx.principal()?)?;
+            if (change == StateChange::Claim && andon.engaged())
+                || (change == StateChange::Renew && andon.stop_execution)
+            {
+                return Err(Outcome::PolicyDenied.into());
             }
             if change == StateChange::Renew {
                 let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
@@ -2155,31 +2326,8 @@ impl Endpoint {
 
     /// The notices in force in a space: not expired, not cancelled, not burned.
     pub async fn notices(&self, space: SpaceId) -> Result<Vec<NoticeView>> {
-        self.run_changed(move |ctx| {
-            let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
-            let mut active = Vec::new();
-            for (key, notice) in all {
-                if notice.cancelled || notice.expiry <= ctx.now {
-                    continue;
-                }
-                // Each notice message's retention decision now; a burn removes the notice.
-                if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
-                    continue;
-                }
-                let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
-                    continue;
-                };
-                active.push(NoticeView {
-                    message: notice.message,
-                    author: notice.author,
-                    text: String::from_utf8_lossy(&text).into_owned(),
-                    scope: notice.scope,
-                    expiry: notice.expiry,
-                });
-            }
-            Ok(active)
-        })
-        .await
+        self.run_changed(move |ctx| active_notices(ctx, space))
+            .await
     }
 
     /// Delete a message: an author-initiated burn (§6.10, §8.4). The author holds `burn` on its

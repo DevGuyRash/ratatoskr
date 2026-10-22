@@ -68,6 +68,16 @@ pub(crate) enum Command {
         local: bool,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
+    ForceClose {
+        caller: Caller,
+        change: crate::request_control::ForceClose,
+        reply: oneshot::Sender<BrokerResult<crate::request_control::ForceClosed>>,
+    },
+    Floor {
+        caller: Caller,
+        change: crate::floor::FloorChange,
+        reply: oneshot::Sender<BrokerResult<crate::floor::FloorStatus>>,
+    },
     BudgetSettle {
         caller: Caller,
         settle: crate::wire::BudgetSettle,
@@ -408,6 +418,8 @@ where
 
 fn refuse(command: Command, error: BrokerError) {
     match command {
+        Command::ForceClose { reply, .. } => drop(reply.send(Err(error))),
+        Command::Floor { reply, .. } => drop(reply.send(Err(error))),
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
@@ -522,6 +534,7 @@ struct Actor<P, J> {
     state: SpaceState,
     roster: Roster,
     policy: SpacePolicy,
+    floor: Option<rtk_delivery::FloorControl>,
     backlog: VecDeque<StoredAcceptance>,
     drained: Arc<AtomicUsize>,
     consumed: usize,
@@ -592,6 +605,13 @@ where
             roster,
             policy: policy
                 .unwrap_or_else(|| SpacePolicy::new_private(PrincipalId::from_bytes([0; 16]))),
+            floor: shared
+                .journals
+                .authority_state(Scope::Space(space), crate::floor::state_key())
+                .await?
+                .map(|bytes| decode(&bytes))
+                .transpose()?
+                .flatten(),
             backlog: VecDeque::new(),
             drained,
             consumed: 0,
@@ -646,6 +666,13 @@ where
         {
             self.policy = policy;
         }
+        self.floor = shared
+            .journals
+            .authority_state(scope, crate::floor::state_key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .flatten();
         let mut tx = shared
             .journals
             .primary
@@ -773,7 +800,9 @@ where
 
     async fn handle(&mut self, mut command: Command) {
         let caller = match &mut command {
-            Command::BudgetSettle { caller, .. }
+            Command::ForceClose { caller, .. }
+            | Command::Floor { caller, .. }
+            | Command::BudgetSettle { caller, .. }
             | Command::Create { caller, .. }
             | Command::Send { caller, .. }
             | Command::Commit { caller, .. }
@@ -838,6 +867,24 @@ where
                     }
                     Err(error) => Err(error),
                 };
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
+            Command::ForceClose {
+                caller,
+                change,
+                reply,
+            } => {
+                let result = self.force_close(caller, change).await;
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
+            Command::Floor {
+                caller,
+                change,
+                reply,
+            } => {
+                let result = self.change_floor(caller, change).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1132,6 +1179,14 @@ where
                 .await?
         {
             self.policy = decode(&bytes)?;
+            self.floor = self
+                .shared
+                .journals
+                .authority_state(Scope::Space(self.space), crate::floor::state_key())
+                .await?
+                .map(|bytes| decode(&bytes))
+                .transpose()?
+                .flatten();
         }
         self.state = state;
         Ok(state)
@@ -1349,6 +1404,14 @@ where
         }
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        if header.kind != Kind::Reaction
+            && self
+                .floor
+                .as_ref()
+                .is_some_and(|floor| !floor.allows(caller.principal, now))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let role_rights = self.policy.rights_of(caller.principal);
         let registry = &shared.registry;
@@ -2487,11 +2550,214 @@ where
         Ok(())
     }
 
+    async fn force_close(
+        &mut self,
+        caller: Caller,
+        mut change: crate::request_control::ForceClose,
+    ) -> BrokerResult<crate::request_control::ForceClosed> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        if change.record.unknown_attempts.len() > 4096
+            || change.record.outstanding_cleanup.len() > 1024
+        {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        self.member(&caller)?;
+        if !crate::policy::holds(&self.policy.rights_of(caller.principal), rights::ADMIN) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        let key = crate::request_control::key(change.record.request);
+        if let Some(bytes) = txn.get(StateTable::Registers, key).await? {
+            let mut previous: crate::request_control::ForceClosed = decode(&bytes)?;
+            change.record.at = previous.record.at;
+            if change.record != previous.record {
+                return Err(BrokerError::refused(Outcome::CasConflict));
+            }
+            previous.acknowledgement.deduplicated = true;
+            return Ok(previous);
+        }
+        if txn
+            .get(StateTable::Registers, request_key(change.record.request))
+            .await?
+            .is_none()
+        {
+            return Err(BrokerError::not_found());
+        }
+        drop(txn);
+        change.record.at = self.now();
+        let report = change.record.clone();
+        let operator = caller.principal;
+        let device = caller.device;
+        let caller_key = caller.key;
+        let request = report.request;
+        let event = rtk_proto::AuthorityEvent::RequestForceClose {
+            space: self.space,
+            request,
+            operator,
+            device,
+            report: encode(&report)?,
+        };
+        let validate = self.session_validation();
+        let outcome = self
+            .shared
+            .journals
+            .commit_authority_data(
+                lease,
+                &event,
+                key,
+                crate::journal::AuthorityData::default(),
+                move |tx| {
+                    Box::pin(async move {
+                        validate()?;
+                        let policy: SpacePolicy = rtk_store::ApplyTxn::get(tx, policy_key())
+                            .await?
+                            .map(|bytes| rtk_codec::from_slice(&bytes))
+                            .transpose()
+                            .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?
+                            .ok_or(rtk_store::StoreError::Refused(Outcome::PolicyInputStale))?;
+                        let roster: Roster = rtk_store::ApplyTxn::get_sequenced(
+                            tx,
+                            StateTable::Registers,
+                            roster_key(),
+                        )
+                        .await?
+                        .map(|bytes| rtk_codec::from_slice(&bytes))
+                        .transpose()
+                        .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?
+                        .unwrap_or_default();
+                        if !roster.members.get(&device).is_some_and(|entry| {
+                            entry.principal == operator && entry.key() == caller_key
+                        }) || !crate::policy::holds(&policy.rights_of(operator), rights::ADMIN)
+                        {
+                            return Err(rtk_store::StoreError::Refused(Outcome::PolicyDenied));
+                        }
+                        if rtk_store::ApplyTxn::get_sequenced(
+                            tx,
+                            StateTable::Registers,
+                            request_key(request),
+                        )
+                        .await?
+                        .is_none()
+                        {
+                            return Err(rtk_store::StoreError::Refused(Outcome::NotFound));
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .await?;
+        let record = match &outcome {
+            rtk_store::AppendOutcome::Committed(_) => report,
+            rtk_store::AppendOutcome::Deduplicated(entry) => {
+                let (rtk_proto::AuthorityEvent::RequestForceClose { report, .. }, _) =
+                    crate::journal::authority_record(entry.body())?
+                else {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                };
+                let previous: rtk_delivery::ForceCloseRecord = decode(&report)?;
+                change.record.at = previous.at;
+                if change.record != previous {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                previous
+            }
+        };
+        self.publish_notices().await?;
+        Ok(crate::request_control::ForceClosed {
+            space: self.space,
+            record,
+            acknowledgement: ack(&outcome),
+        })
+    }
+
+    async fn change_floor(
+        &mut self,
+        caller: Caller,
+        change: crate::floor::FloorChange,
+    ) -> BrokerResult<crate::floor::FloorStatus> {
+        use crate::floor::FloorAction;
+        self.member_write(&caller).await?;
+        let now = self.now();
+        let mut policy = self.policy.clone();
+        let mut floor_state = self.floor.clone();
+        let admin = crate::policy::holds(&policy.rights_of(caller.principal), rights::ADMIN);
+        match change.action.clone() {
+            FloorAction::Enable if admin => {
+                if floor_state.is_none() {
+                    floor_state = Some(rtk_delivery::FloorControl::new());
+                }
+            }
+            FloorAction::Disable if admin => floor_state = None,
+            FloorAction::Request => {
+                if !crate::policy::holds(&policy.rights_of(caller.principal), rights::SEND) {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                let floor = floor_state
+                    .as_mut()
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
+                floor.request(caller.principal);
+            }
+            FloorAction::Grant { holder, deadline } if admin => {
+                if !self.roster.principals().contains(&holder) {
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                floor_state
+                    .as_mut()
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?
+                    .grant(holder, deadline, now, Ok(()))?;
+            }
+            FloorAction::Yield => {
+                floor_state
+                    .as_mut()
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?
+                    .yield_floor(caller.principal, now)?;
+            }
+            _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+        }
+        if floor_state == self.floor {
+            return Ok(crate::floor::FloorStatus {
+                floor: self.floor.clone(),
+                generation: self.policy.generation,
+            });
+        }
+        policy.generation = policy
+            .generation
+            .next()
+            .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+        let result = crate::floor::FloorStatus {
+            floor: floor_state.clone(),
+            generation: policy.generation,
+        };
+        self.change_policy_authorized(
+            caller,
+            crate::wire::PolicyChange {
+                space: self.space,
+                policy,
+            },
+            Some((change.action, floor_state)),
+        )
+        .await?;
+        Ok(result)
+    }
+
     /// Commit a new policy generation journal-first (§19 category 6) and sequence its notice.
     async fn change_policy(
         &mut self,
         caller: Caller,
         change: PolicyChange,
+    ) -> BrokerResult<AuthorityAck> {
+        self.change_policy_authorized(caller, change, None).await
+    }
+    async fn change_policy_authorized(
+        &mut self,
+        caller: Caller,
+        change: PolicyChange,
+        floor_update: Option<(
+            rtk_delivery::FloorAction,
+            Option<rtk_delivery::FloorControl>,
+        )>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -2500,7 +2766,11 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
-        policy.check_change(&current, caller.principal)?;
+        policy.check_change(
+            &current,
+            caller.principal,
+            floor_update.as_ref().map(|(action, _)| action),
+        )?;
         let listing = policy.visibility == Discoverability::Listed
             && (current.visibility != Discoverability::Listed || policy.card != current.card);
         if listing {
@@ -2525,7 +2795,13 @@ where
         let event = rtk_proto::AuthorityEvent::PolicyGeneration {
             space: self.space,
             generation: policy.generation,
-            policy: encode(&policy)?,
+            policy: match &floor_update {
+                Some((_, floor)) => encode(&crate::floor::PolicyRecord::FloorV1 {
+                    policy: policy.clone(),
+                    floor: floor.clone(),
+                })?,
+                None => encode(&policy)?,
+            },
         };
         let expected = current.generation;
         let budget_slices = policy.budgets.clone();
@@ -2549,6 +2825,9 @@ where
             })
             .await?;
         self.policy = policy;
+        if let Some((_, floor)) = floor_update {
+            self.floor = floor;
+        }
         self.state.policy_generation = self.policy.generation;
         shared.directory.set(
             rtk_proto::CardSubject::Space(self.space),
@@ -3134,6 +3413,7 @@ where
             _ => Vec::new(),
         };
         let validate = self.session_validation();
+        let clock = shared.clock.clone();
         let outcome = shared
             .journals
             .commit_evidence(self.space, lease, &event, move |tx| {
@@ -3159,7 +3439,9 @@ where
                     .map(|bytes| rtk_codec::from_slice(&bytes))
                     .transpose()
                     .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?;
+                    let now = clock.now();
                     let held = record
+                        .filter(|record| record.closed_at.is_none())
                         .and_then(|record| record.claim)
                         .is_some_and(|claim| claim.accepts(executor, generation, now));
                     if held {
@@ -3209,8 +3491,21 @@ where
                 last = entry.position();
                 let (event, data) = crate::journal::authority_record(entry.body())?;
                 let notice = match event {
+                    rtk_proto::AuthorityEvent::RequestForceClose {
+                        operator, report, ..
+                    } => Some(Notice::RequestForceClosed {
+                        operator,
+                        report: decode(&report)?,
+                    }),
                     rtk_proto::AuthorityEvent::PolicyGeneration { policy, .. } => {
-                        Some(Notice::Policy(Box::new(decode(&policy)?)))
+                        let (policy, floor) = crate::floor::decode_policy(&policy)?;
+                        Some(match floor {
+                            Some(floor) => Notice::Floor {
+                                policy: Box::new(policy),
+                                floor,
+                            },
+                            None => Notice::Policy(Box::new(policy)),
+                        })
                     }
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         // A burn applied by a replay is decided too.
@@ -3470,4 +3765,38 @@ where
     Err(BrokerError::Overloaded {
         retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
     })
+}
+
+/// Apply a force-close from the authority journal under the space fence (§14.4, §19). Replay also creates the terminal row when an older primary lacks its message history.
+pub(crate) async fn apply_force_close<T: rtk_store::ApplyTxn>(
+    tx: &mut T,
+    result: &crate::request_control::ForceClosed,
+) -> rtk_store::StoreResult<()> {
+    let key = claim_key(result.record.request);
+    let mut record: ClaimRecord = tx
+        .get_sequenced(StateTable::Registers, key)
+        .await?
+        .map(|bytes| rtk_codec::from_slice(&bytes))
+        .transpose()
+        .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?
+        .unwrap_or_default();
+    record.closed_at.get_or_insert(result.record.at);
+    tx.put_sequenced(
+        StateTable::Registers,
+        key,
+        rtk_codec::to_vec(&record).map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?,
+    )
+    .await?;
+    if let Some(mut claim) = tx.claim(result.record.request).await? {
+        claim
+            .closed_at
+            .get_or_insert(result.record.at.max(claim.claimable_at));
+        tx.put_claim(claim).await?;
+    }
+    tx.put_sequenced(
+        StateTable::Registers,
+        crate::request_control::key(result.record.request),
+        rtk_codec::to_vec(result).map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?,
+    )
+    .await
 }

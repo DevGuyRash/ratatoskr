@@ -150,7 +150,9 @@ pub async fn dispatch_with_caller(
         }
         if matches!(
             operation,
-            OperationId::ConfigSet
+            OperationId::RequestForceClose
+                | OperationId::BudgetApply
+                | OperationId::ConfigSet
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop
@@ -158,7 +160,8 @@ pub async fn dispatch_with_caller(
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
-        ) && context.agents.is_managed().await
+        ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
+            && context.agents.is_managed().await
             && !context.agents.is_owner(caller.token).await
         {
             return Err(Error::refused(
@@ -278,6 +281,15 @@ pub async fn dispatch_with_caller(
                     .publish_space(&client, destination)
                     .await
                     .map_err(domain)?;
+                endpoint
+                    .endpoint()
+                    .complete_fork_attachments(
+                        destination,
+                        rtk_proto::MAX_BUNDLE_LEN as u64,
+                        client.as_ref(),
+                    )
+                    .await
+                    .map_err(domain)?;
                 client.flush();
             }
             let info = endpoint
@@ -337,10 +349,40 @@ pub async fn dispatch_with_caller(
         | SubscriptionRequest | ReputationInspect | ReputationRespond => {
             Box::pin(message::dispatch(operation, request, context)).await
         }
-        RequestSubmit | RequestGet | RequestCancel | RequestDispute | RequestResolve
-        | RequestRedrive | Claim | ClaimRenew | ClaimRelease | Result | Accept | Reconcile => {
-            request::dispatch(operation, request, context).await
-        }
+        BudgetApply
+        | BudgetGet
+        | BudgetBinding
+        | InterruptReports
+        | SafetyApply
+        | SafetyGet
+        | RequestForceClose
+        | RequestForceCloseGet
+        | RequestConstraintsAdd
+        | RequestConstraintsGet
+        | MessageLineage
+        | MessageDerived
+        | Summarize
+        | DerivativeConsentPublish
+        | Floor
+        | CoordinationApply
+        | CoordinationGet
+        | WaitFor
+        | HandlingBegin
+        | HandlingReport
+        | HandlingGet
+        | RequestSubmit
+        | RequestGet
+        | RequestCancel
+        | RequestDispute
+        | RequestResolve
+        | RequestRedrive
+        | OutboxRedrive
+        | Claim
+        | ClaimRenew
+        | ClaimRelease
+        | Result
+        | Accept
+        | Reconcile => request::dispatch(operation, request, context).await,
         SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretReserve
         | SecretPolicy | SecretRevoke | SecretReveal | Run => {
             secret::dispatch(operation, request, context).await

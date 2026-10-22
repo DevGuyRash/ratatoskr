@@ -9,7 +9,7 @@
 //! lineage, carries the `complete` transition at the current claim generation, and comes from
 //! the device holding that claim (PRD §6.7 point 4, §10.4, §14.2).
 
-use rtk_delivery::{CloseReason, LifecycleEvent, RequestLifecycle, RequestState};
+use rtk_delivery::{CloseReason, LifecycleEvent, RequestState};
 use rtk_proto::{
     PublicHeader, RequestPayload, ResultPayload, ResultStatus, SignedAnnotation, SignedHeader,
     StateChange,
@@ -113,6 +113,7 @@ pub(crate) fn record(
         if existing.message() != message {
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
+        crate::request_lifecycle::ensure(tx, &existing)?;
         return Ok(());
     }
     let record = RequestRecord {
@@ -127,6 +128,7 @@ pub(crate) fn record(
         history_only,
     };
     crate::outbound::record(tx, statement.space, statement.request_id, &payload.args)?;
+    crate::request_lifecycle::submit(tx, &record)?;
     tx.put_with_secret(
         kind::REQUEST,
         &key(statement.space, statement.request_id),
@@ -202,6 +204,8 @@ pub(crate) fn check_result(
     let held = load(tx, header.space, payload.request)
         .map_err(|e| rtk_types::HasOutcome::outcome(&e))?
         .ok_or(Outcome::PolicyDenied)?;
+    crate::safety::boundary_for_result(tx, header.space, payload.request)
+        .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
     let claim = held.claim.ok_or(Outcome::Fenced)?;
     if claim.device != header.sender_device || claim.generation != header.claim_generation {
         return Err(Outcome::Fenced);
@@ -227,12 +231,9 @@ pub(crate) fn close(
     if held.result.is_some() {
         return Ok(());
     }
+    let lifecycle_key = key(held.space, held.request_id());
+    let mut lifecycle = crate::request_lifecycle::ensure(tx, &held)?;
     let submitted_at = held.annotation.statement.delivered_at;
-    let deadline = held
-        .deadline
-        .max(submitted_at.saturating_add(rtk_types::DurationMs::from_millis(1)));
-    let mut lifecycle =
-        RequestLifecycle::submit(held.request_id(), Generation(1), submitted_at, deadline)?;
     // The fenced claim check above is the authority for this sequenced lifecycle write.
     let state = lifecycle.apply(
         LifecycleEvent::OperationalClose {
@@ -244,6 +245,11 @@ pub(crate) fn close(
     if state != RequestState::OperationallyClosed {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    lifecycle.record_outcome(match &payload.status {
+        ResultStatus::Completed => Outcome::DurablyQueued,
+        ResultStatus::Failed(outcome) => outcome.clone(),
+    })?;
+    tx.put("request-lifecycle", &lifecycle_key, &lifecycle)?;
     held.result = Some((payload.status.clone(), message));
     store(tx, &held)
 }

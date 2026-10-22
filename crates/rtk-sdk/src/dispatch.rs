@@ -94,6 +94,10 @@ pub struct Dispatched {
     pub reply_meta: Option<crate::ops::ReplyMeta>,
     /// The cleared message: content or, for a secret, its handle only.
     pub message_value: DispatchableMessage,
+    /// Active, currently readable notices supplied with this dispatch for the runtime's briefing (§14.7).
+    pub active_notices: Vec<crate::NoticeView>,
+    /// Accumulated request constraints for the agent's briefing (§14.9).
+    pub inherited_constraints: rtk_policy::InheritedConstraints,
 }
 
 pub(crate) fn inbox_entry(tx: &Tx<'_>, message: MessageRef) -> Result<Option<InboxEntry>> {
@@ -430,6 +434,25 @@ pub(crate) fn revalidate(
     record: &SpaceRecord,
     message: MessageRef,
 ) -> std::result::Result<ValidatedMessage, Outcome> {
+    revalidate_at(ctx, record, message, false)
+}
+pub(crate) fn revalidate_execution(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    message: MessageRef,
+) -> std::result::Result<ValidatedMessage, Outcome> {
+    // Causal waits also bind direct tool/effect calls, which need not fetch another briefing.
+    if !crate::coordination::wait_gate(ctx, message).map_err(|error| error.outcome())? {
+        return Err(Outcome::DependencyMissing);
+    }
+    revalidate_at(ctx, record, message, true)
+}
+fn revalidate_at(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    message: MessageRef,
+    executing: bool,
+) -> std::result::Result<ValidatedMessage, Outcome> {
     let held = receive::message(ctx.tx, message.space, message.seq)
         .map_err(|e| e.outcome())?
         .ok_or(Outcome::NotFound)?;
@@ -459,7 +482,11 @@ pub(crate) fn revalidate(
         &plaintext,
     )
     .map_err(|e| e.outcome())?;
-    receive::validate_opened(ctx, record, opened, &sender)
+    if executing {
+        receive::validate_opened_execution(ctx, record, opened, &sender)
+    } else {
+        receive::validate_opened(ctx, record, opened, &sender)
+    }
 }
 
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
@@ -495,9 +522,34 @@ pub(crate) fn retention_gate(
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
+    let mut effective_burn = held.header.statement.burn_class.clone();
+    if let Some((trigger, replaced_at, replacement)) =
+        ctx.tx
+            .get::<(rtk_types::BurnTrigger, rtk_types::Timestamp, MessageRef)>(
+                "register-replacement-burn",
+                &key,
+            )?
+    {
+        let due = match trigger {
+            rtk_types::BurnTrigger::AtTime { at } => Some(at),
+            rtk_types::BurnTrigger::AfterDuration { after } => {
+                Some(replaced_at.saturating_add(after))
+            }
+            rtk_types::BurnTrigger::AfterAck => ctx.tx.get::<rtk_types::Timestamp>(
+                "register-replacement-ack",
+                &seq_key(replacement.space, replacement.seq),
+            )?,
+            _ => None,
+        };
+        if let Some(at) = due {
+            let mut triggers = effective_burn.triggers.triggers().to_vec();
+            triggers.push(rtk_types::BurnTrigger::AtTime { at });
+            effective_burn.triggers = rtk_types::BurnClass::new(triggers);
+        }
+    }
     let decision = copy.evaluate(
         &crate::space_management::thread_envelope(ctx.tx, &record, held.header.statement.thread)?,
-        &held.header.statement.burn_class,
+        &effective_burn,
         ctx.now,
         TriggerFacts::default(),
     )?;
@@ -567,7 +619,36 @@ enum Gate {
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
 fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Result<Gate> {
+    if !explicit {
+        if !crate::handling::dispatch_ready(ctx, entry.message)? {
+            return Ok(Gate::Settled(InboxState::Pending));
+        }
+        if !crate::handling::ready(ctx, entry.message)? {
+            return Ok(Gate::Settled(
+                crate::handling::terminal_outcome(ctx, entry.message)?
+                    .map(InboxState::Held)
+                    .unwrap_or(InboxState::Pending),
+            ));
+        }
+    }
+    let handling_retry = crate::handling::retrying(ctx, entry.message)?;
+    match crate::coordination::wait_gate(ctx, entry.message) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Gate::Settled(InboxState::Pending)),
+        Err(error) => return Ok(Gate::Settled(InboxState::Held(error.outcome()))),
+    }
     let record = space::load(ctx.tx, entry.message.space)?;
+    if entry.kind == Kind::Request {
+        let held = receive::message(ctx.tx, entry.message.space, entry.message.seq)?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        if !crate::coordination::dispatch_ready(
+            ctx,
+            entry.message.space,
+            held.header.statement.request_id,
+        )? {
+            return Ok(Gate::Settled(InboxState::Pending));
+        }
+    }
     if matches!(
         record.state,
         SpaceState::Contradicted | SpaceState::Leaving | SpaceState::Removed
@@ -712,11 +793,31 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         // A wake-loop participant is quarantined (§11.5): its wakes stop, and the message stays
         // readable without one.
         DispatchDecision::Held { .. } => WakeLevel::None,
+        DispatchDecision::Duplicate
+            if handling_retry
+                && !cycles.is_quarantined(entry.sender)
+                && !cycles.is_quarantined(me) =>
+        {
+            rtk_wake::minimum_dispatch_level(
+                if request.wake_targets().contains(&me) {
+                    request.wake_requested()
+                } else {
+                    WakeLevel::None
+                },
+                Some(annotation.wake_granted),
+                consent_ceiling,
+                LOCAL_WAKE_CEILING,
+                &rights,
+                me,
+                Some(message.seq),
+            )
+        }
         DispatchDecision::Duplicate | DispatchDecision::InboxOnly { .. } => WakeLevel::None,
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
     };
-    if level != WakeLevel::None {
+    if level != WakeLevel::None && !handling_retry {
+        // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
         // delivered without a wake (`wake-downgraded: rate-limit`).
         if !runtime
@@ -841,10 +942,14 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         ),
         None => (None, None),
     };
+    if header.kind == Kind::Request && !explicit && !crate::handling::begin(ctx, message)? {
+        return Ok(Gate::Settled(InboxState::Pending));
+    }
     let gates = GatesPassed::attest(&validated, level);
     let sender_device = header.sender_device;
     let thread = header.thread;
     let value = DispatchableMessage::new(validated, gates, handle, recorded)?;
+    crate::handling::dispatch_succeeded(ctx, message)?;
     Ok(Gate::Dispatch(Box::new(Dispatched {
         message,
         sender: entry.sender,
@@ -853,6 +958,12 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         level: value.level(),
         reply,
         reply_meta,
+        inherited_constraints: if header.kind == Kind::Request {
+            crate::safety::constraints(ctx, message.space, header.request_id)?
+        } else {
+            rtk_policy::InheritedConstraints::default()
+        },
+        active_notices: crate::ops::active_notices(ctx, message.space)?,
         message_value: value,
     })))
 }
@@ -905,6 +1016,7 @@ enum Pass {
 /// the entries of a space whose automation is paused, the whole space at once.
 fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
     crate::recovery_evidence::require_ready(ctx)?;
+    crate::handling::flush_closures(ctx)?;
     let mut gated = 0;
     loop {
         let page: Vec<(Vec<u8>, ())> =
@@ -938,7 +1050,25 @@ fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
                 after = Some(skip);
                 continue;
             }
-            match gate(ctx, &entry, false, 0)? {
+            ctx.tx.raw().execute_batch("SAVEPOINT dispatch_item")?;
+            let result = match gate(ctx, &entry, false, 0) {
+                Ok(gated) => {
+                    ctx.tx.raw().execute_batch("RELEASE dispatch_item")?;
+                    gated
+                }
+                Err(error) => {
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO dispatch_item; RELEASE dispatch_item")?;
+                    tracing::warn!(message = %entry.message.seq.0, outcome = %error.outcome(), "stored dispatch copy failed");
+                    Gate::Settled(crate::handling::dispatch_failed(
+                        ctx,
+                        entry.message,
+                        error.outcome(),
+                    )?)
+                }
+            };
+            match result {
                 Gate::Dispatch(dispatched) => {
                     entry.state = InboxState::Dispatched(dispatched.level);
                     store_entry(ctx.tx, &entry)?;
@@ -1069,7 +1199,7 @@ impl Endpoint {
                     other => other,
                 }));
             }
-            let validated = match revalidate(ctx, &record, executing) {
+            let validated = match revalidate_execution(ctx, &record, executing) {
                 Ok(validated) => validated,
                 Err(outcome) => return Ok(Err(outcome)),
             };
@@ -1097,6 +1227,11 @@ impl Endpoint {
                 executing.space,
                 validated.header().statement.request_id,
             )?;
+            if let Err(error) =
+                crate::coordination::execution_gate(ctx, executing.space, request.request_id())
+            {
+                return Ok(Err(error.outcome()));
+            }
             let approvals = crate::approval::plan(ctx, &record, &request, &op, &args)?;
             if ctx.inner.registry.resolve(&op).effect_class == rtk_types::EffectClass::E1 {
                 crate::approval::consume(
@@ -1159,6 +1294,7 @@ impl Endpoint {
                     }
                 }
             }
+            ctx.tx.put("register-replacement-ack", &key, &ctx.now)?;
             queue_receipt(ctx, receipt)
         })
         .await
@@ -1205,6 +1341,8 @@ impl Endpoint {
 /// The sealed structure of a held message for local surfaces. A secret shows only its handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedBodyView {
+    /// Sender-authenticated derived-from references and trust floor (§14.8).
+    pub lineage: rtk_proto::MessageLineage,
     /// Public attachment metadata; keys remain inside the SDK.
     pub attachments: Vec<crate::AttachmentInfo>,
     /// The payload, with a secret's envelopes and policy removed.
@@ -1239,6 +1377,7 @@ impl SealedBodyView {
             other => other.clone(),
         };
         SealedBodyView {
+            lineage: body.lineage.clone(),
             attachments: body
                 .attachments
                 .iter()

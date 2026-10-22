@@ -1,4 +1,4 @@
-//! The public header and sealed body contract (§6.3, §6.7, §5 padding, §9.4).
+//! The public header and sealed body contract (§6.3, §6.7, §5 padding, §9.4, §14.8).
 
 mod common;
 
@@ -38,8 +38,8 @@ const PRD_HEADER_FIELDS: [&str; 24] = [
     "prev_link",
 ];
 
-/// The PRD's ten sealed body fields (§6.3).
-const PRD_BODY_FIELDS: [&str; 10] = [
+/// The sealed content fields (§6.3) and authenticated lineage (§14.8).
+const PRD_BODY_FIELDS: [&str; 11] = [
     "payload",
     "reply_to",
     "quote",
@@ -50,6 +50,7 @@ const PRD_BODY_FIELDS: [&str; 10] = [
     "franking_key",
     "derivative_policy",
     "effect_key",
+    "lineage",
 ];
 
 fn field_names(value: &serde_json::Value) -> BTreeSet<String> {
@@ -83,7 +84,7 @@ fn the_header_has_exactly_the_prd_fields_and_no_sealed_structure() {
 fn the_sealed_body_has_exactly_the_prd_fields() {
     let body = full_body();
     let plaintext = body.encode().unwrap();
-    assert_eq!(plaintext[0], 10, "ten sealed fields");
+    assert_eq!(plaintext[0], 11, "content and lineage remain sealed");
     // Every field name appears as a length-prefixed key in the encoding.
     for field in PRD_BODY_FIELDS {
         let mut key = Vec::new();

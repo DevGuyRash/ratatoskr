@@ -231,7 +231,7 @@ impl OperationSpec {
         use OperationId::*;
         match self.id {
             MessageRead | AttachmentRead | Inbox | InboxWatch | MessageSearch | LocatorResolve
-            | LinkOpen | LinkRedeem | NoticeList => {
+            | LinkOpen | LinkRedeem | NoticeList | MessageLineage => {
                 result.extend([
                     F::TargetBurned,
                     F::ViewConsumedUnconfirmed,
@@ -278,6 +278,16 @@ impl OperationSpec {
         }
         if self.id == AttachmentRead {
             result.push(F::HeaderMismatch);
+        }
+        if matches!(
+            self.id,
+            SpaceFork | MessageCrossPost | MessageDerived | Summarize
+        ) {
+            // The same source read/burn guards run before preparing any managed copy (§6.6, §8.8).
+            result.extend([F::TargetBurned, F::NotVisible, F::TargetMismatch]);
+        }
+        if self.id == BudgetApply {
+            result.push(F::TargetBurned);
         }
         if self.id == StateWrite {
             result.push(F::EpochStale);
@@ -582,7 +592,7 @@ catalogue! {
     SpaceLeave: "space.leave", 2, SpaceRequest => Committed, Identity, false, "Leave a space, reporting pending removal honestly.";
     SpaceInvite: "space.invite", 2, MemberRequest => ProposalView, Identity, false, "Propose an invitation to a known principal.";
     SpaceRemove: "space.remove", 2, MemberRequest => Committed, Identity, false, "Remove a principal under membership policy.";
-    SpaceFork: "space.fork", 3, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
+    SpaceFork: "space.fork", 4, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
     ThreadCreate: "thread.create", 2, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
     ThreadList: "thread.list", 2, PageRequest => Page<ThreadView>, Read, false, "List visible threads in a space.";
     ThreadFollow: "thread.follow", 2, ThreadRequest => Empty, Write, false, "Follow a thread for local delivery.";
@@ -597,17 +607,39 @@ catalogue! {
     MessageSend: "message.send", 5, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     MessageRead: "message.read", 2, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
     MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
-    MessageCrossPost: "message.cross-post", 2, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
+    MessageCrossPost: "message.cross-post", 3, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
     MessageSearch: "message.search", 2, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
     AttachmentRead: "attachment.read", 3, AttachmentReadRequest => AttachmentChunk, Read, false, "Read an authorized attachment range.";
     Inbox: "inbox", 2, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
     InboxWatch: "inbox.watch", 2, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
     Ack: "ack", 2, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
+    BudgetApply: "budget.apply", 2, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.";
+    BudgetGet: "budget.get", 1, BudgetGetRequest => Rce<rtk_delivery::BudgetView>, Read, false, "Read the durable local ledger and its advisory qualification.";
+    BudgetBinding: "budget.binding", 1, BudgetBindingRequest => Rce<rtk_delivery::ModelCostBinding>, Read, false, "Read the immutable request/content/price/output-cap reservation binding.";
+    InterruptReports: "interrupt.reports", 1, MessageRequest => Vec<Rce<rtk_delivery::InterruptReport>>, Read, false, "Read recipient-authenticated acknowledgement, safe-point and inability reports, with deadline status.";
+    SafetyApply: "safety.apply", 1, SafetyRequest => Committed, Request, false, "Sequence cancellation, cleanup or cooperative interrupt reports.";
+    SafetyGet: "safety.get", 1, SafetyGetRequest => Rce<rtk_delivery::SafetyView>, Read, false, "Read durable cancellation or interrupt state, evaluating its deadline.";
+    RequestForceClose: "request.force-close", 1, RequestRef => Rce<rtk_delivery::ForceCloseRecord>, Request, false, "Force-close under operator authority, recording unfinished cleanup and unknown effects.";
+    RequestForceCloseGet: "request.force-close-get", 1, RequestRef => Rce<rtk_delivery::ForceCloseRecord>, Read, false, "Explain unfinished work retained by a force-close authority event.";
+    RequestConstraintsAdd: "request.constraints-add", 1, ConstraintAddRequest => Committed, Request, false, "Add inherited restrictions without removing any parent constraint.";
+    RequestConstraintsGet: "request.constraints-get", 1, RequestRef => Rce<rtk_policy::InheritedConstraints>, Read, false, "Read the accumulated constraints enforced by the request gate.";
+    MessageLineage: "message.lineage", 2, MessageRequest => Rce<rtk_proto::MessageLineage>, Read, false, "Read authenticated source references and trust floor after ordinary content and burn gates.";
+    MessageDerived: "message.derived", 2, DerivedTextRequest => Committed, Send, false, "Send a derived message with authenticated source taint and inherited retention.";
+    Summarize: "summarize", 2, SummaryRequest => Committed, Send, false, "Seal a member-produced summary with authenticated source lineage and inherited retention.";
+    DerivativeConsentPublish: "consent.publish-derivatives", 1, DerivativeConsentRequest => Committed, Send, false, "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.";
+    Floor: "floor", 1, FloorRequest => Rce<rtk_delivery::FloorStatus>, Request, false, "Request, grant or yield the broker-enforced rotating send right.";
+    CoordinationApply: "coordination.apply", 1, CoordinationRequest => Committed, Request, false, "Sequence a commit-reveal round, workflow or register-history transition.";
+    CoordinationGet: "coordination.get", 1, CoordinationGetRequest => Rce<rtk_delivery::CoordinationView>, Read, false, "Read a durable round or workflow with deadline outcomes.";
+    WaitFor: "wait-for", 1, WaitForRequest => bool, Request, false, "Hold message dispatch until its dependencies arrive or its deadline.";
+    HandlingBegin: "handling.begin", 1, RequestRef => Committed, Request, false, "Begin guarded local request handling.";
+    HandlingReport: "handling.report", 2, HandlingReportRequest => Rce<rtk_delivery::DeliveryEntry>, Request, false, "Report handling success or failure under its claim generation, with bounded retry and poison quarantine.";
+    HandlingGet: "handling.get", 1, RequestRef => Rce<rtk_delivery::DeliveryEntry>, Read, false, "Read durable handling and dead-letter evidence.";
     RequestSubmit: "request.submit", 2, RequestSubmitRequest => RequestView, Request, false, "Submit a typed domain request with a required deadline.";
     RequestGet: "request.get", 2, RequestRef => RequestView, Read, false, "Read operational, acceptance and dispute state.";
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
     RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
     RequestResolve: "request.resolve", 2, DisputeRequest => RequestView, Request, false, "Resolve a dispute under the named authority.";
+    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Redrive an exhausted immutable send with its original idempotency key after reauthorization.";
     RequestRedrive: "request.redrive", 2, RequestRef => RequestView, Request, false, "Deliberately redrive dead-lettered work after reauthorization.";
     Claim: "claim", 2, ClaimRequest => ClaimResult, Request, false, "Claim work with a fenced generation and lease.";
     ClaimRenew: "claim.renew", 2, ClaimRequest => ClaimResult, Request, false, "Renew the current claim without reviving a stale holder.";

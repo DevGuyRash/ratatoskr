@@ -381,6 +381,19 @@ where
         .verify(&alice.endpoint.device_key())
         .unwrap();
     assert!(matches!(&content.payloads[0], Payload::Text(t) if t.text == "selected source"));
+    assert_eq!(
+        content.text().unwrap().as_deref(),
+        Some("selected source\nsource with 63 attachments")
+    );
+    assert_eq!(
+        carol
+            .endpoint
+            .search(destination, "selected source".into(), 10)
+            .await
+            .unwrap(),
+        vec![copy],
+        "copied prose is indexed as readable content, without indexing its binary manifest"
+    );
     assert_ne!(
         content.manifest.statement.attachments[0].ciphertext_hash,
         source_hash
@@ -402,7 +415,53 @@ where
         small_data
     );
     assert!(!blobs.has_plaintext(b"projection attachment canary"));
+    // A recipient can summarize the copy it was admitted to without joining the original
+    // source space. The copy's authenticated foreign lineage remains attached to the digest.
+    assert!(carol.endpoint.space_info(source).await.is_err());
+    let consent = alice
+        .endpoint
+        .publish_derivative_consent(destination, DerivativeValue::WithinSpace)
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(consent, WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(destination).await.unwrap().cursor >= seq
+    })
+    .await;
+    let digest = carol
+        .endpoint
+        .summarize(
+            destination,
+            thread,
+            vec![copy],
+            "digest of the authorized copy".into(),
+        )
+        .await
+        .unwrap();
+    c.wait_accepted(digest, WAIT).await.unwrap();
+    let digest = carol.endpoint.sent_ref(digest).await.unwrap();
+    let digest_body = carol.endpoint.body(digest).await.unwrap();
+    assert!(digest_body.lineage.derived_from.contains(&copy));
+    assert!(digest_body.lineage.derived_from.contains(&message));
+    assert_eq!(
+        digest_body.lineage.trust_floor,
+        rtk_proto::TrustFloor::External
+    );
+    let Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) = digest_body.payload
+    else {
+        panic!("summary control")
+    };
+    let digest_content: rtk_sdk::SummaryContent = rtk_codec::from_slice(&body).unwrap();
+    assert_eq!(
+        digest_content.lineage.derived_from,
+        digest_body.lineage.derived_from
+    );
     carol.endpoint.burn_local(copy).await.unwrap();
+    assert_eq!(
+        carol.endpoint.body(digest).await.unwrap_err().outcome(),
+        Outcome::TargetBurned,
+        "a managed digest inherits the copy's source burn"
+    );
     assert!(carol.endpoint.projection_manifest(copy).await.is_err());
     assert!(
         !carol

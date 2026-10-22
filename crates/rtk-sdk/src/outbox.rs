@@ -108,13 +108,16 @@ pub enum OutboxStatus {
         /// The sequence number the broker assigned.
         seq: Seq,
     },
-    /// A typed refusal that retrying the same send cannot fix.
+    /// Automatic sends stopped with this typed outcome. `outcome-unknown` retains the
+    /// immutable prepared entry and can still be resolved by authenticated acceptance.
     Failed(Outcome),
 }
 
 /// A message to send. Everything sealed (reply, quote, mentions, locators, payload) stays in
 /// the sealed body; the header carries only what the broker enforces or routes on (§6.3).
 pub struct Compose {
+    /// Explicit consumed inputs for authenticated taint/retention propagation (§14.8).
+    pub derived_from: BTreeSet<MessageRef>,
     /// Separately keyed ciphertext uploads prepared for this exact space.
     pub attachments: Vec<crate::PreparedAttachment>,
     /// The space.
@@ -155,6 +158,7 @@ impl Compose {
     /// A plain message of `payload` in `thread`.
     pub fn new(space: SpaceId, thread: ThreadId, payload: Payload) -> Self {
         Compose {
+            derived_from: BTreeSet::new(),
             attachments: Vec::new(),
             space,
             thread,
@@ -284,12 +288,26 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
     ) {
         tx.put(kind::OUTBOX_OPEN, &key, &())
     } else {
+        crate::transmission::clear(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
 }
 
 pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<Vec<u8>>>> {
     tx.get_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))
+}
+
+/// Complete a held fork draft before any header or MLS ciphertext has been prepared (§6.6).
+pub(crate) fn replace_queued_body(tx: &Tx<'_>, entry: &OutboxEntry, bytes: &[u8]) -> Result<()> {
+    if !matches!(entry.state, EntryState::Queued) {
+        return Err(Outcome::CasConflict.into());
+    }
+    tx.put_with_secret(
+        kind::OUTBOX,
+        &entry_key(entry.space, entry.order),
+        entry,
+        Some(bytes),
+    )
 }
 
 /// Drop the body an outbox entry kept for sending: once the message is sequenced its only
@@ -410,10 +428,11 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     }
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
-    let burn_class = compose
+    let mut burn_class = compose
         .burn
         .clone()
         .unwrap_or_else(|| record.policy.default_burn.clone());
+    let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
     crate::space_management::check_send(&record, &burn_class)?;
     rtk_retention::policy::check_send(
         &crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?,
@@ -443,11 +462,25 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     }
     let id = OutboxId(ctx.random());
     let delegated_capability = crate::delegate::record(ctx, &compose, id)?;
+    if matches!(compose.payload, Payload::Request(_)) {
+        let capability = delegated_capability
+            .as_ref()
+            .or_else(|| {
+                compose
+                    .request
+                    .as_ref()
+                    .and_then(|request| request.capability.as_ref())
+            })
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
+        rtk_policy::capability_constraints(&token, record.policy.capability_root)?;
+    }
     let franking = FrankingKey::generate(&mut *ctx.rng);
     let mut request = compose.request;
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
     let kind = compose.payload.kind();
     let mut body = SealedBody::new(compose.payload, franking);
+    body.lineage = lineage;
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
@@ -461,6 +494,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     body.refs = compose.refs;
     body.derivative_policy = compose.derivative_policy;
     body.effect_key = effect_key;
+    crate::derivation::track_summary_draft(ctx, id, &body)?;
     crate::burn::track_pending(ctx.tx, id, &mut body)?;
     let (_, plaintext) = body.to_plaintext(&[])?;
     let (
@@ -852,6 +886,12 @@ fn prepare_entry(
     if !matches!(entry.state, EntryState::Queued) {
         return Ok(true);
     }
+    if ctx.tx.exists(
+        crate::derivation::FORK_ATTACHMENTS,
+        &crate::derivation::fork_attachment_key(space, entry.id),
+    )? {
+        return Ok(false);
+    }
     if record.pending_commit.is_some() {
         return Ok(false);
     }
@@ -1020,6 +1060,11 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
         }
         ctx.tx.raw().execute_batch("RELEASE self_remove")?;
         erase(ctx, space.space)?;
+        if let Some(entry) = first_open(ctx.tx, space.space)?
+            && !crate::transmission::ready(ctx, entry.id)?
+        {
+            continue;
+        }
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
         if !record.is_operational() && record.state != space::SpaceState::Leaving {
@@ -1187,9 +1232,15 @@ impl Endpoint {
     /// Where an outbox entry stands.
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| {
-            Ok(load(ctx.tx, id)?
+            let status = load(ctx.tx, id)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?
-                .status())
+                .status();
+            if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
+                return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
+                    reason: None,
+                }));
+            }
+            Ok(status)
         })
         .await
     }
@@ -1201,6 +1252,9 @@ impl Endpoint {
             match entry.state {
                 EntryState::Accepted { annotation, .. } => Ok(annotation.statement.message_ref()),
                 EntryState::Failed(outcome) => Err(SdkError::Outcome(outcome)),
+                _ if crate::transmission::exhausted(ctx, id)? => {
+                    Err(Outcome::OutcomeUnknown { reason: None }.into())
+                }
                 _ => Err(SdkError::Outcome(Outcome::DurablyQueued)),
             }
         })
@@ -1237,4 +1291,55 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         ctx.tx.put("derived-burn-pending", &id.0, &())?;
     }
     Ok(())
+}
+
+fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
+    let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+    if !matches!(entry.state, EntryState::Prepared { .. }) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    match entry_gate(ctx, &entry)? {
+        SendGate::Open => {}
+        SendGate::Paused(proposal) => return Err(SdkError::CeremonyRequired(proposal)),
+        SendGate::Refused => return Err(Outcome::PolicyDenied.into()),
+    }
+    let record = space::load(ctx.tx, entry.space)?;
+    let bytes = body(ctx.tx, &entry)?.ok_or(Outcome::TargetBurned)?;
+    SealedBody::from_plaintext(&bytes)?;
+    if ctx.tx.exists(kind::OUTBOX_REDACTED, &entry.id.0)?
+        || ctx.tx.exists("derived-burn-pending", &entry.id.0)?
+    {
+        return Err(Outcome::TargetBurned.into());
+    }
+    if let EntryState::Prepared { header, .. } = &entry.state {
+        crate::budget::check(ctx, &record, &header.statement)?;
+        rtk_retention::policy::check_send(
+            &crate::space_management::thread_envelope(ctx.tx, &record, entry.meta.thread)?,
+            &header.statement.burn_class,
+            ctx.now,
+        )?;
+    }
+    crate::transmission::redrive(ctx, entry.id)
+}
+
+impl Endpoint {
+    /// Resolve the caller's original surface idempotency key, including ordinary prose,
+    /// before redriving the same immutable outbox entry (PRD §10.1, §25 C1).
+    pub async fn redrive_submission(
+        &self,
+        space: SpaceId,
+        idempotency_key: RequestId,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let submission: Submission = ctx
+                .tx
+                .get(SUBMISSIONS, &submission_key(ctx, space, idempotency_key))?
+                .ok_or(Outcome::NotFound)?;
+            if load(ctx.tx, submission.outbox)?.is_none_or(|entry| entry.space != space) {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            redrive_entry(ctx, submission.outbox)
+        })
+        .await
+    }
 }

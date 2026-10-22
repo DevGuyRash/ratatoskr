@@ -377,6 +377,23 @@ impl TokenVerification {
     }
 }
 
+/// Read monotone restrictions from a signature-verified token for a passive request projection (PRD §14.9).
+/// This returns no authority decision: expiry, revocation freshness, holder, scope and current policy still require `verify_capability` at every execution boundary (§12.1).
+pub fn capability_constraints(
+    token: &CapabilityToken,
+    root: CapabilityRoot,
+) -> Result<BTreeSet<Constraint>, PolicyError> {
+    let biscuit = token.parse(root)?;
+    let mut authorizer = AuthorizerBuilder::new()
+        .set_limits(limits())
+        .build(&biscuit)
+        .map_err(|_| PolicyError::InvalidToken)?;
+    let holders = token_holders(&mut authorizer, biscuit.block_count())?;
+    Ok(token_claims_with_holders(&mut authorizer, &holders)?
+        .claims
+        .constraints)
+}
+
 /// Verify a token at one action boundary. Time facts are injected into the authorizer; no wall
 /// clock is read by this function. Any proven ancestor or delegate holder may present the token;
 /// all receive the same intersected child authority, never the ancestor's broader rights.

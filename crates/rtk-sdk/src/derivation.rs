@@ -25,6 +25,11 @@ const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 const COPIES: &str = "derived-copies";
 const MANIFEST: &str = "projection-manifest";
+pub(crate) const FORK_ATTACHMENTS: &str = "fork-attachments-pending";
+
+pub(crate) fn fork_attachment_key(space: SpaceId, id: OutboxId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), id.0.as_slice()].concat()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportSelection {
@@ -73,6 +78,59 @@ impl Statement for ProjectionManifest {
 pub struct DerivedContent {
     pub manifest: Signed<ProjectionManifest>,
     pub payloads: Vec<Payload>,
+}
+
+impl DerivedContent {
+    /// Render copied prose for message reads and indexing without treating copied requests
+    /// as executable operations (§6.6). Nested copies are traversed with explicit bounds.
+    pub fn text(&self) -> Result<Option<String>> {
+        let mut pending: Vec<_> = self
+            .payloads
+            .iter()
+            .rev()
+            .cloned()
+            .map(|p| (0, p))
+            .collect();
+        let mut text = Vec::new();
+        let mut bytes = 0usize;
+        let mut visited = 0usize;
+        while let Some((depth, payload)) = pending.pop() {
+            visited += 1;
+            if depth > 64 || visited > 4096 {
+                return Err(Outcome::Overloaded.into());
+            }
+            let value = match payload {
+                Payload::Text(value) => Some(value.text),
+                Payload::Notice(value) => Some(value.text),
+                Payload::Progress(value) => Some(value.note),
+                Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
+                    let derived: Self = rtk_codec::from_slice(&value.content)?;
+                    if derived.payloads.len().saturating_add(pending.len()) > 4096 {
+                        return Err(Outcome::Overloaded.into());
+                    }
+                    pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
+                    None
+                }
+                Payload::External(value) => String::from_utf8(value.content).ok(),
+                Payload::Control(ControlPayload::Domain { name, body })
+                    if name == crate::SUMMARY_CONTROL =>
+                {
+                    Some(rtk_codec::from_slice::<crate::SummaryContent>(&body)?.text)
+                }
+                _ => None,
+            };
+            if let Some(value) = value {
+                bytes = bytes
+                    .checked_add(value.len())
+                    .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
+                if bytes > 4 * 1024 * 1024 {
+                    return Err(Outcome::Overloaded.into());
+                }
+                text.push(value);
+            }
+        }
+        Ok((!text.is_empty()).then(|| text.join("\n")))
+    }
 }
 
 pub(crate) fn apply_consent(
@@ -212,6 +270,63 @@ fn check_selection(plan: &ExportSelection) -> Result<()> {
     Ok(())
 }
 
+/// Apply the owning delivery machine's complete §6.6 weakening test to authenticated inputs.
+/// Planning a new fork and releasing its copies use exactly the same decision.
+pub(crate) fn requires_declassification(
+    ctx: &mut Ctx<'_>,
+    sources: &[MessageRef],
+    destination: &crate::SpacePolicy,
+    destination_space: SpaceId,
+    destination_label: rtk_types::ConfidentialityLabel,
+    audience: &BTreeSet<PrincipalId>,
+) -> Result<bool> {
+    let mut weaker = false;
+    for source in sources {
+        crate::dispatch::retention_gate(ctx, *source)?.map_err(SdkError::Outcome)?;
+        let held = crate::receive::message(ctx.tx, source.space, source.seq)?
+            .filter(|held| held.reference() == *source)
+            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+        let bytes = crate::receive::message_body(ctx.tx, source.space, source.seq)?
+            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+        let body = SealedBody::from_plaintext(&bytes)?;
+        let record = crate::space::load(ctx.tx, source.space)?;
+        let info = crate::space::info(ctx, source.space)?;
+        let plan = rtk_delivery::cross_post_decision(&rtk_delivery::DerivationInput {
+            source_space: source.space,
+            target_space: destination_space,
+            source_label: info.label,
+            target_label: destination_label,
+            source_visibility: record.policy.policy.discoverability,
+            target_visibility: destination.policy.discoverability,
+            source_locked: matches!(
+                record.policy.kind,
+                crate::SpaceKind::Solo | crate::SpaceKind::Direct { .. }
+            ),
+            outside_group: audience
+                .iter()
+                .any(|principal| !info.members.contains(principal)),
+            secret_object: matches!(body.payload, Payload::Secret(_)),
+            target_retention: destination.envelope()?.retention,
+            sources: vec![(
+                *source,
+                rtk_delivery::TaintLineage {
+                    derived_from: body.lineage.derived_from,
+                    trust_floor: body.lineage.trust_floor,
+                    retention: held.header.statement.retention_class,
+                    burn: held.header.statement.burn_class.triggers,
+                },
+            )],
+            // The caller checks authorization, consent and burn before releasing a copy;
+            // this invocation determines whether the complete declassification path is needed.
+            consent: Ok(()),
+            burn: Ok(()),
+            declassify: Ok(()),
+        })?;
+        weaker |= plan.requires_declassification();
+    }
+    Ok(weaker)
+}
+
 pub(crate) fn seed_fork(
     ctx: &mut Ctx<'_>,
     sources: Vec<MessageRef>,
@@ -232,7 +347,8 @@ pub(crate) fn seed_fork(
             audience: BTreeSet::from([ctx.principal()?]),
             projection: true,
         };
-        let (payloads, manifest) = prepare(ctx, &plan, false, true)?;
+        let (payloads, manifest) = prepare(ctx, &plan, true, true)?;
+        let has_attachments = !manifest.attachments.is_empty();
         let carrier = if manifest.declassified {
             let intent = Signed::sign(
                 rtk_proto::DisclosureIntent {
@@ -292,8 +408,15 @@ pub(crate) fn seed_fork(
                 received_at: ctx.now,
             }),
         );
+        compose.derived_from.extend(plan.sources.iter().copied());
         compose.burn = Some(burn);
         let id = crate::outbox::queue(ctx, compose)?;
+        if has_attachments {
+            // The draft cannot be encrypted or sent until its independently keyed blobs
+            // exist in the destination. This hold survives publication and process restart.
+            ctx.tx
+                .put(FORK_ATTACHMENTS, &fork_attachment_key(destination, id), &id)?;
+        }
         if let Some(carrier) = carrier {
             ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
         }
@@ -341,8 +464,15 @@ fn prepare(
     }) {
         return Err(Outcome::PolicyDenied.into());
     }
-    let weaker =
-        crate::space::info(ctx, plan.destination)?.label > crate::space::info(ctx, source)?.label;
+    let destination_label = crate::space::info(ctx, plan.destination)?.label;
+    let weaker = requires_declassification(
+        ctx,
+        &plan.sources,
+        &dest.policy,
+        plan.destination,
+        destination_label,
+        &plan.audience,
+    )?;
     let members = crate::space::roster(ctx, plan.destination)?;
     // A third party's relationship to the source operator needs the operator inventory
     // supplied by the service assembler. Unknown provenance cannot be asserted independent.
@@ -368,6 +498,7 @@ fn prepare(
     let mut payloads = Vec::new();
     let mut total = 0usize;
     let mut attachment_count = 0usize;
+    let mut attachments = Vec::new();
     for reference in &plan.sources {
         if let Err(outcome) = crate::dispatch::retention_gate(ctx, *reference)? {
             return Err(outcome.into());
@@ -415,6 +546,8 @@ fn prepare(
                     })
             })
         };
+        // Exporting into an existing space still needs its destination/audience-scoped
+        // grant, including when labels happen to match (§6.6, §7.9).
         if ((!new_fork || weaker) && !permits("declassify"))
             || (plan.projection && !permits("project"))
         {
@@ -440,6 +573,7 @@ fn prepare(
         if attachment_count > 64 {
             return Err(Outcome::Malformed.into());
         }
+        attachments.extend(body.attachments.iter().map(crate::AttachmentInfo::of));
         author_consent(
             ctx,
             *reference,
@@ -479,7 +613,7 @@ fn prepare(
     };
     rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, ctx.now)?;
     let manifest = ProjectionManifest { selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
-        at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments: Vec::new(), declassified: weaker, host_operated,
+        at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments, declassified: weaker, host_operated,
         limitation: "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into() };
     Ok((payloads, manifest))
 }
@@ -565,6 +699,7 @@ impl ExternalSystem for ExportSystem {
                         received_at: ctx.now,
                     }),
                 );
+                compose.derived_from.extend(plan.sources.iter().copied());
                 compose.attachments = attachments;
                 compose.burn = Some(burn);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
@@ -618,9 +753,16 @@ pub(crate) fn record(
     ctx: &Ctx<'_>,
     reference: MessageRef,
     sender: PrincipalId,
-    payload: &Payload,
+    body: &SealedBody,
 ) -> Result<()> {
-    let Payload::External(value) = payload else {
+    if matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. }) if name == crate::SUMMARY_CONTROL)
+    {
+        for source in &body.lineage.derived_from {
+            record_copy(ctx, *source, reference)?;
+        }
+        return Ok(());
+    }
+    let Payload::External(value) = &body.payload else {
         return Ok(());
     };
     if !value.source.starts_with("ratatoskr:space/") {
@@ -641,12 +783,7 @@ pub(crate) fn record(
         return Err(Outcome::TargetMismatch.into());
     }
     for source in &manifest.selection.sources {
-        if *source == reference {
-            return Err(Outcome::TargetMismatch.into());
-        }
-        let mut key = seq_key(source.space, source.seq);
-        key.extend_from_slice(&seq_key(reference.space, reference.seq));
-        ctx.tx.put(COPIES, &key, &(*source, reference))?;
+        record_copy(ctx, *source, reference)?;
     }
     if let Some(first) = manifest.selection.sources.first() {
         let key = [
@@ -670,7 +807,214 @@ pub(crate) fn record(
     )
 }
 
+fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
+    if source == copy {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    let mut key = seq_key(source.space, source.seq);
+    key.extend_from_slice(&seq_key(copy.space, copy.seq));
+    ctx.tx.put(COPIES, &key, &(source, copy))
+}
+
+/// Hold a queued summary to the same source-burn invalidation as an accepted managed copy (§8.8).
+pub(crate) fn track_summary_draft(ctx: &Ctx<'_>, id: OutboxId, body: &SealedBody) -> Result<()> {
+    if matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. }) if name == crate::SUMMARY_CONTROL)
+    {
+        for source in &body.lineage.derived_from {
+            let mut key = seq_key(source.space, source.seq);
+            key.extend_from_slice(&id.0);
+            ctx.tx.put(SOURCE, &key, &id)?;
+        }
+    }
+    Ok(())
+}
+
 impl Endpoint {
+    /// Finish attachment-bearing fork drafts after publishing the new space (§6.6, §7.9).
+    /// The durable outbox hold prevents sending source keys or incomplete copies. A restart
+    /// retries ciphertext uploads, then rechecks source consent, authority and burn before
+    /// atomically replacing the draft with fresh destination keys and releasing the hold.
+    pub async fn complete_fork_attachments<B: crate::BlobTransport>(
+        &self,
+        destination: SpaceId,
+        max_attachment_bytes: u64,
+        blobs: &B,
+    ) -> Result<()> {
+        let ids = self
+            .run(move |ctx| {
+                ctx.tx
+                    .scan::<OutboxId>(FORK_ATTACHMENTS, destination.as_bytes())
+            })
+            .await?;
+        let mut failure = None;
+        for (key, id) in ids {
+            let held = self
+                .run(move |ctx| {
+                    let retry: Option<(u32, rtk_types::Timestamp, rtk_types::Timestamp, Outcome)> =
+                        ctx.tx.get("fork-copy-retry", &id.0)?;
+                    Ok(retry
+                        .filter(|(_, _, due, _)| *due > ctx.now)
+                        .map(|(_, _, _, reason)| reason))
+                })
+                .await?;
+            if let Some(reason) = held {
+                failure.get_or_insert(reason);
+                continue;
+            }
+            if let Err(error) = self
+                .complete_fork_attachment(destination, id, max_attachment_bytes, blobs)
+                .await
+            {
+                let reason = rtk_types::HasOutcome::outcome(&error);
+                failure.get_or_insert(reason.clone());
+                self.run_changed(move |ctx| {
+                    let (attempts, started, _, _) = ctx
+                        .tx
+                        .get::<(u32, rtk_types::Timestamp, rtk_types::Timestamp, Outcome)>(
+                            "fork-copy-retry",
+                            &id.0,
+                        )?
+                        .unwrap_or((0, ctx.now, ctx.now, reason.clone()));
+                    let attempts = attempts.saturating_add(1);
+                    let retry = rtk_delivery::retry_after(
+                        crate::handling::policy(ctx)?,
+                        attempts,
+                        ctx.now,
+                        started,
+                        ctx.rng,
+                    )?;
+                    match retry {
+                        rtk_delivery::RetryDecision::RetryAt(due) => ctx.tx.put(
+                            "fork-copy-retry",
+                            &id.0,
+                            &(attempts, started, due, reason),
+                        )?,
+                        _ => {
+                            if let Some(mut entry) = crate::outbox::load(ctx.tx, id)? {
+                                crate::outbox::unlink_refused(ctx, &entry)?;
+                                entry.state = crate::outbox::EntryState::Failed(reason.clone());
+                                crate::outbox::store(ctx.tx, &entry)?;
+                            }
+                            ctx.tx.put(
+                                "fork-copy-quarantine",
+                                &id.0,
+                                &(attempts, started, ctx.now, reason),
+                            )?;
+                            ctx.tx.delete(FORK_ATTACHMENTS, &key)?;
+                            ctx.tx.delete("fork-copy-retry", &id.0)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        failure.map_or(Ok(()), |outcome| Err(outcome.into()))
+    }
+
+    async fn complete_fork_attachment<B: crate::BlobTransport>(
+        &self,
+        destination: SpaceId,
+        id: OutboxId,
+        max_attachment_bytes: u64,
+        blobs: &B,
+    ) -> Result<()> {
+        let plan = self
+            .run(move |ctx| {
+                let key = fork_attachment_key(destination, id);
+                let entry = crate::outbox::load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+                if matches!(entry.state, crate::outbox::EntryState::Failed(_)) {
+                    ctx.tx.delete(FORK_ATTACHMENTS, &key)?;
+                    return Ok(None);
+                }
+                if !matches!(entry.state, crate::outbox::EntryState::Queued) {
+                    return Err(Outcome::CasConflict.into());
+                }
+                let bytes = crate::outbox::body(ctx.tx, &entry)?.ok_or(Outcome::TargetBurned)?;
+                let body = SealedBody::from_plaintext(&bytes)?;
+                let Payload::External(value) = body.payload else {
+                    return Err(Outcome::Malformed.into());
+                };
+                let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
+                let plan = content.manifest.statement.selection;
+                if plan.destination != destination || entry.space != destination {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                prepare(ctx, &plan, true, true)?;
+                Ok(Some(plan))
+            })
+            .await?;
+        let Some(plan) = plan else {
+            return Ok(());
+        };
+        let attachments = self
+            .copy_export_attachments(&plan, max_attachment_bytes, blobs)
+            .await?;
+        self.run_changed(move |ctx| {
+            let key = fork_attachment_key(destination, id);
+            if !ctx.tx.exists(FORK_ATTACHMENTS, &key)? {
+                return Ok(());
+            }
+            let entry =
+                crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if let crate::outbox::EntryState::Failed(outcome) = &entry.state {
+                return Err(outcome.clone().into());
+            }
+            if !matches!(entry.state, crate::outbox::EntryState::Queued) {
+                return Err(Outcome::CasConflict.into());
+            }
+            let bytes = crate::outbox::body(ctx.tx, &entry)?
+                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            let mut body = SealedBody::from_plaintext(&bytes)?;
+            send_check(ctx, &body.payload)?;
+            let Payload::External(value) = &mut body.payload else {
+                return Err(Outcome::Malformed.into());
+            };
+            let mut content: DerivedContent = rtk_codec::from_slice(&value.content)?;
+            if content.manifest.statement.selection != plan {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            content.manifest.statement.attachments = attachments.iter().map(|a| a.info()).collect();
+            content.manifest = Signed::sign(content.manifest.statement, ctx.inner.keys.signing())?;
+            value.content = rtk_codec::to_vec(&content)?;
+            body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
+            let (_, bytes) = body.to_plaintext(&[])?;
+            crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
+            ctx.tx.delete("fork-copy-retry", &id.0)?;
+            ctx.tx.delete(FORK_ATTACHMENTS, &key)
+        })
+        .await
+    }
+
+    async fn copy_export_attachments<B: crate::BlobTransport>(
+        &self,
+        selection: &ExportSelection,
+        max_attachment_bytes: u64,
+        blobs: &B,
+    ) -> Result<Vec<crate::PreparedAttachment>> {
+        let mut attachments = Vec::new();
+        for source in &selection.sources {
+            let infos = self.body(*source).await?.attachments;
+            for (index, info) in infos.into_iter().enumerate() {
+                let bytes = self
+                    .read_attachment(*source, index, max_attachment_bytes, blobs)
+                    .await?;
+                attachments.push(
+                    self.prepare_attachment(
+                        selection.destination,
+                        std::io::Cursor::new(bytes),
+                        info.name,
+                        info.media_type,
+                        max_attachment_bytes,
+                        blobs,
+                    )
+                    .await?,
+                );
+            }
+        }
+        Ok(attachments)
+    }
+
     /// Rekey and transfer every selected attachment before assembling the disclosure adapter.
     /// Uploads are ciphertext only; disclosure starts when the journaled effect queues keys.
     pub async fn export_system_with_blobs<B: crate::BlobTransport>(
@@ -692,26 +1036,9 @@ impl Endpoint {
                 ))
             })
             .await?;
-        let mut attachments = Vec::new();
-        for source in &selection.sources {
-            let infos = self.body(*source).await?.attachments;
-            for (index, info) in infos.into_iter().enumerate() {
-                let bytes = self
-                    .read_attachment(*source, index, max_attachment_bytes, blobs)
-                    .await?;
-                let prepared = self
-                    .prepare_attachment(
-                        selection.destination,
-                        std::io::Cursor::new(bytes),
-                        info.name,
-                        info.media_type,
-                        max_attachment_bytes,
-                        blobs,
-                    )
-                    .await?;
-                attachments.push(prepared);
-            }
-        }
+        let attachments = self
+            .copy_export_attachments(&selection, max_attachment_bytes, blobs)
+            .await?;
         Ok(ExportSystem {
             endpoint: self.clone(),
             target: format!("ratatoskr:space/{}", selection.destination),
@@ -864,6 +1191,31 @@ pub(crate) fn author_consent(
     body: &SealedBody,
     kind: rtk_policy::DerivativeKind,
 ) -> Result<()> {
+    author_consent_at(ctx, reference, author, body, kind, false)
+}
+pub(crate) fn author_summary_consent(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    author: PrincipalId,
+    body: &SealedBody,
+) -> Result<()> {
+    author_consent_at(
+        ctx,
+        reference,
+        author,
+        body,
+        rtk_policy::DerivativeKind::Project,
+        true,
+    )
+}
+fn author_consent_at(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    author: PrincipalId,
+    body: &SealedBody,
+    kind: rtk_policy::DerivativeKind,
+    within_space: bool,
+) -> Result<()> {
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -880,17 +1232,32 @@ pub(crate) fn author_consent(
     {
         projections.accept(projection)?;
     }
-    if rtk_policy::evaluate_derivative_export_kind(
-        ctx.now,
-        author,
-        reference.space,
-        &body.derivative_policy,
-        &projections,
-        kind,
-        None,
-        rtk_types::defaults::CONSENT_FRESHNESS,
-    )? != rtk_policy::DerivativeExportDecision::Allowed
-    {
+    let decision = if within_space {
+        let published = projections
+            .fresh(
+                author,
+                reference.space,
+                ctx.now,
+                rtk_types::defaults::CONSENT_FRESHNESS,
+            )
+            .ok_or(SdkError::Outcome(Outcome::PolicyStaleSyncRequired))?;
+        rtk_policy::evaluate_within_space_derivative(
+            body.derivative_policy.project,
+            published.value,
+        )
+    } else {
+        rtk_policy::evaluate_derivative_export_kind(
+            ctx.now,
+            author,
+            reference.space,
+            &body.derivative_policy,
+            &projections,
+            kind,
+            None,
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )?
+    };
+    if decision != rtk_policy::DerivativeExportDecision::Allowed {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
     Ok(())

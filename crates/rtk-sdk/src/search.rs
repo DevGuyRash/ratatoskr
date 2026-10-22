@@ -20,10 +20,32 @@ fn key(term: &[u8; 32], message: MessageRef) -> Vec<u8> {
     key
 }
 pub(crate) fn index(tx: &Tx<'_>, message: MessageRef, body: &SealedBody) -> Result<()> {
+    let derived = match &body.payload {
+        Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
+            // Unrenderable nested prose has no text index; it must not stall acceptance
+            // of an otherwise authenticated copy or later independent deliveries.
+            rtk_codec::from_slice::<crate::DerivedContent>(&value.content)?
+                .text()
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
+    let summary = match &body.payload {
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::SUMMARY_CONTROL =>
+        {
+            Some(rtk_codec::from_slice::<crate::SummaryContent>(body)?)
+        }
+        _ => None,
+    };
     let text = match &body.payload {
         Payload::Text(text) => Some(text.text.as_str()),
+        Payload::External(data) if data.source.starts_with("ratatoskr:space/") => {
+            derived.as_deref()
+        }
         Payload::External(data) => std::str::from_utf8(&data.content).ok(),
-        _ => None,
+        _ => summary.as_ref().map(|summary| summary.text.as_str()),
     };
     if let Some(text) = text {
         let terms = terms(text);

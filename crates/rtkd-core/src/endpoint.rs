@@ -627,13 +627,54 @@ impl EndpointRuntime {
             if state != rtk_sdk::StartupState::Normal {
                 return Err(Error::refused(
                     Outcome::PolicyInputStale,
-                    "endpoint requires safe rejoin",
+                    if state == rtk_sdk::StartupState::Synchronizing {
+                        "broker endpoint record regressed"
+                    } else {
+                        "endpoint requires safe rejoin"
+                    },
                 ));
             }
         }
         self.ensure_solo().await?;
         self.publish_broker_spaces(client).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
+        // Try startup replay before accepting new effects (§4.6). A broker with stale feeds
+        // must remain connected for catch-up and cursor reads; the SDK keeps execution
+        // fenced by resync_pending until authenticated replay completes. Resync may advance
+        // the local counter, so register its resulting state after the attempt.
+        let needs_feeds = match self.endpoint.require_fresh_authority().await {
+            Ok(()) => false,
+            Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale)) => true,
+            Err(error) => return Err(domain(error)),
+        };
+        let feeds_ready = if needs_feeds {
+            match client.refresh_authority().await {
+                Ok(()) => true,
+                Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale)) => {
+                    eprintln!(
+                        "rtkd: startup authority feeds are stale; execution remains suspended"
+                    );
+                    false
+                }
+                Err(error) => return Err(domain(error)),
+            }
+        } else {
+            true
+        };
+        if feeds_ready {
+            for space in self.endpoint.spaces().await.map_err(domain)? {
+                let recovered = self
+                    .endpoint
+                    .complete_fork_attachments(space, rtk_proto::MAX_BUNDLE_LEN as u64, client)
+                    .await;
+                if let Err(error) = recovered {
+                    let outcome = rtk_types::HasOutcome::outcome(&error);
+                    // Per-copy retry/quarantine is durable in the SDK (§10.1). A bad
+                    // draft must not prevent attaching or serving unrelated messages.
+                    eprintln!("rtkd: pending fork remains held: {outcome}");
+                }
+            }
+        }
         client.register_endpoint_state().await.map_err(domain)?;
         Ok(())
     }

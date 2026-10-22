@@ -169,6 +169,16 @@ fn all_vectors() -> Vectors {
     }
 
     // Authority journal.
+    v.add(
+        "authority-request-force-close",
+        &AuthorityEvent::RequestForceClose {
+            space: space(),
+            request: request(),
+            operator: principal(),
+            device: device(),
+            report: vec![1, 2, 3],
+        },
+    );
     for (name, event) in authority_events(&keys) {
         v.add(&format!("authority-{name}"), &event);
     }
@@ -548,6 +558,64 @@ fn all_vectors() -> Vectors {
     v.add("signed-card", &Signed::sign(card(), &keys.device).unwrap());
 
     v
+}
+
+/// Bytes pinned at ca52d187: restore must open every original sealed payload (§19).
+#[test]
+fn original_sealed_bodies_remain_readable() {
+    for line in include_str!("golden/sealed-v1.txt").lines() {
+        let (name, hex) = line.split_once(' ').unwrap();
+        let bytes: Vec<u8> = hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let mut framed = Vec::new();
+        if name == "sealed-body-plaintext" {
+            framed = bytes;
+        } else {
+            rtk_codec::write_bytes(&mut framed, &bytes);
+        }
+        let body = SealedBody::from_plaintext(&framed).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(body.lineage.derived_from.is_empty(), "{name}");
+        assert_eq!(
+            body.lineage.trust_floor,
+            if matches!(body.payload, Payload::External(_)) {
+                TrustFloor::External
+            } else {
+                TrustFloor::MemberVerified
+            },
+            "{name}"
+        );
+        let (_, current) = body.to_plaintext(&[]).unwrap();
+        let back = SealedBody::from_plaintext(&current).unwrap();
+        assert_eq!(
+            body.encode().unwrap().as_slice(),
+            back.encode().unwrap().as_slice(),
+            "{name}"
+        );
+        if name == "sealed-body-plaintext" {
+            let hex = include_str!("golden/signed-text-v1.hex").trim();
+            let bytes: Vec<u8> = hex
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            let header: SignedHeader = rtk_codec::from_slice(&bytes).unwrap();
+            rtk_crypto::verify_opening(
+                &header.statement.content_commitment,
+                &body.franking_key,
+                &header.statement.commitment_input().unwrap(),
+                &body.encode().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body.payload, full_body().payload);
+        }
+    }
 }
 
 fn other_request() -> rtk_types::RequestId {

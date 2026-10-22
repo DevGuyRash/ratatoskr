@@ -835,6 +835,18 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
         Payload::Text(text) => (Some(text.text), None),
         Payload::Notice(notice) => (Some(notice.text), None),
         Payload::Progress(progress) => (Some(progress.note), None),
+        Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
+            let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content)
+                .map_err(|_| Error::malformed("derived content"))?;
+            (content.text().map_err(domain)?, None)
+        }
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == rtk_sdk::SUMMARY_CONTROL =>
+        {
+            let summary: rtk_sdk::SummaryContent =
+                rtk_codec::from_slice(&body).map_err(|_| Error::malformed("summary"))?;
+            (Some(summary.text), None)
+        }
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::REPUTATION_RESPONSE_CONTROL =>
         {

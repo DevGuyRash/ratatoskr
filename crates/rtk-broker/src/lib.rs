@@ -56,6 +56,7 @@ pub mod endpoint_state;
 mod error;
 pub mod federation;
 mod feed;
+pub mod floor;
 #[cfg(feature = "gateway-links")]
 pub mod gateway;
 mod hub;
@@ -107,3 +108,5 @@ pub use router::{
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use sink::SinkSession;
 pub use wire::TrustAnchor;
+
+pub mod request_control;

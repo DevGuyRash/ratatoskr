@@ -491,12 +491,14 @@ pub(crate) fn verify_local_permit(
     }
     crate::approval::committed(ctx.tx, permit.space, permit.request, &log.approvals)?;
     if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
-        || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.engaged()
+        || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::dispatch::retention_gate(ctx, request.message())?.map_err(SdkError::Outcome)?;
-    crate::dispatch::revalidate(ctx, &space, request.message()).map_err(SdkError::Outcome)?;
+    crate::coordination::execution_gate(ctx, permit.space, permit.request)?;
+    crate::dispatch::revalidate_execution(ctx, &space, request.message())
+        .map_err(SdkError::Outcome)?;
     Ok(())
 }
 
@@ -762,11 +764,17 @@ impl EffectRunner {
                 crate::recovery_evidence::require_ready(ctx)?;
                 let record = space::load(ctx.tx, message.space)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
-                let authority = crate::dispatch::revalidate(ctx, &record, message).map(|_| ());
-                // A warning, or an andon in force for this principal, holds every effect: none
-                // starts, and none continues (§20, §14.5).
+                let authority = crate::dispatch::revalidate_execution(ctx, &record, message)
+                    .map(|_| ())
+                    .and_then(|()| {
+                        crate::coordination::execution_gate(ctx, message.space, request_id)
+                            .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+                    });
+                // Space warnings pause automation. Stop-execution holds running effects;
+                // pause-dispatch is checked when starting claims or dispatch (§20, §14.5).
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
-                    || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?.engaged();
+                    || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?
+                        .stop_execution;
                 let resync = crate::rejoin::rejoin_state(ctx.tx)?.resync_pending;
                 let request = crate::request::require(ctx.tx, message.space, request_id)?;
                 let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
@@ -1450,6 +1458,12 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let mut storage = log_key(space, record.statement.request_id);
     storage.extend_from_slice(record.statement.attempt_id.as_bytes());
     storage.extend_from_slice(&record.statement.time.as_millis().to_be_bytes());
+    crate::coordination::reconciled(
+        ctx,
+        space,
+        record.statement.request_id,
+        record.statement.resolution,
+    )?;
     ctx.tx.put(kind::RECONCILIATION, &storage, &record)
 }
 
@@ -2277,4 +2291,68 @@ pub(crate) fn receive_disclosure(
         intent.statement.actor,
     )?)?;
     record_disclosure(ctx.tx, &intent)
+}
+
+/// Conservatively retained unresolved attempts for an operator force-close (§14.4).
+pub(crate) fn unresolved_attempts(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<BTreeSet<AttemptId>> {
+    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+    let mut attempts = std::collections::BTreeMap::new();
+    for (kind, prefix) in [
+        (crate::evidence::ATTEMPT, effect.as_bytes().as_slice()),
+        (crate::evidence::ATTEMPT, space.as_bytes().as_slice()),
+        (kind::ATTEMPT_COPY, effect.as_bytes().as_slice()),
+    ] {
+        for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(kind, prefix)? {
+            if record.statement.request_id == request && record.statement.effect_id == effect {
+                attempts.insert(record.statement.attempt_id, record);
+            }
+        }
+    }
+    let local: Option<AttemptLog> = ctx.tx.get(kind::ATTEMPT, &log_key(space, request))?;
+    if let Some(record) = local
+        .as_ref()
+        .filter(|log| log.record_acked)
+        .and_then(|log| log.record.clone())
+    {
+        attempts.insert(record.statement.attempt_id, record);
+    }
+    let reconciled: BTreeSet<_> = ctx
+        .tx
+        .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &log_key(space, request))?
+        .into_iter()
+        .map(|(_, record)| record.statement)
+        .filter(|record| {
+            matches!(
+                record.resolution,
+                Resolution::ConfirmedDone | Resolution::ConfirmedNotDone
+            )
+        })
+        .map(|record| record.attempt_id)
+        .collect();
+    let mut unresolved = BTreeSet::new();
+    for (attempt, _) in attempts {
+        if reconciled.contains(&attempt) {
+            continue;
+        }
+        if local
+            .as_ref()
+            .is_some_and(|log| log.not_sent == Some(attempt))
+        {
+            continue;
+        }
+        let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+            crate::evidence::OUTCOME,
+            &crate::evidence::outcome_key(space, attempt),
+        )?;
+        if local.as_ref().is_some_and(|log| log.evidence_gap)
+            || outcome.is_none_or(|outcome| outcome.statement.status == OutcomeStatus::Unknown)
+        {
+            unresolved.insert(attempt);
+        }
+    }
+    Ok(unresolved)
 }

@@ -76,6 +76,7 @@ where
                 .unwrap()
                 .is_empty()
         );
+        let epoch_before_read = bob.endpoint.space_info(space).await.unwrap().epoch;
         bob.endpoint.dispatch(hidden).await.unwrap();
         assert!(
             bob.endpoint
@@ -85,6 +86,15 @@ where
                 .is_empty()
         );
         bob.endpoint.acknowledge(hidden).await.unwrap();
+        if trigger == rtk_types::BurnTrigger::ViewOnce {
+            // §8.5 rotates the epoch after this burn. This search test uses a frozen
+            // decision clock, so finish that observable maintenance before its next send.
+            eventually(&alice.endpoint, || async {
+                alice.endpoint.space_info(space).await.unwrap().epoch > epoch_before_read
+                    && bob.endpoint.space_info(space).await.unwrap().epoch > epoch_before_read
+            })
+            .await;
+        }
     }
     let signal = bob
         .endpoint

@@ -5,9 +5,9 @@ use rtk_types::{
     AttemptId, BurnClass, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
     ThreadId, Timestamp,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CancellationState {
     Requested,
     Acknowledged,
@@ -15,13 +15,13 @@ pub enum CancellationState {
     CleanedUp,
     ForceClosed,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanupStep {
     pub request: RequestId,
     pub deadline: Timestamp,
     pub completed_at: Option<Timestamp>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForceCloseRecord {
     pub request: RequestId,
     pub outstanding_cleanup: Vec<RequestId>,
@@ -29,7 +29,7 @@ pub struct ForceCloseRecord {
     pub unknown_attempts: BTreeSet<AttemptId>,
     pub at: Timestamp,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cancellation {
     request: RequestId,
     state: CancellationState,
@@ -59,6 +59,9 @@ impl Cancellation {
     /// Record the first completion time, even when it is late. Persist the changed projection
     /// on `TimedOut` too: it records real completion without claiming the deadline was met.
     /// Replaying a completion never changes its time or its timeliness.
+    pub fn force_close_record(&self) -> Option<&ForceCloseRecord> {
+        self.force_close.as_ref()
+    }
     pub fn complete_cleanup(&mut self, request: RequestId, now: Timestamp) -> Result<()> {
         if self.state != CancellationState::Stopped {
             return Err(Outcome::PolicyDenied.into());
@@ -160,13 +163,57 @@ impl Cancellation {
 }
 /// Request ancestry supplies propagation and boundary gates. A cancellation blocks new child work
 /// immediately, without consulting consent. The caller journals a force-close authority event.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CancellationTree {
     parents: BTreeMap<RequestId, Option<RequestId>>,
     children: BTreeMap<RequestId, BTreeSet<RequestId>>,
     cancellations: BTreeMap<RequestId, Cancellation>,
 }
 impl CancellationTree {
+    /// Restore an active, independently stored request subtree (§14.4, §15.3).
+    pub fn from_rows(
+        rows: Vec<(RequestId, Option<RequestId>, Option<Cancellation>)>,
+    ) -> Result<Self> {
+        if rows.len() > 65_536 {
+            return Err(Outcome::Overloaded.into());
+        }
+        let mut tree = Self::default();
+        for (id, parent, cancellation) in rows {
+            if tree.parents.insert(id, parent).is_some() || parent == Some(id) {
+                return Err(Outcome::CasConflict.into());
+            }
+            if let Some(parent) = parent {
+                tree.children.entry(parent).or_default().insert(id);
+            }
+            if let Some(cancellation) = cancellation {
+                if cancellation.request != id {
+                    return Err(Outcome::Malformed.into());
+                }
+                tree.cancellations.insert(id, cancellation);
+            }
+        }
+        for id in tree.parents.keys() {
+            let mut current = Some(*id);
+            for depth in 0..=tree.parents.len() {
+                let Some(id) = current else {
+                    break;
+                };
+                if depth == tree.parents.len() {
+                    return Err(Outcome::Malformed.into());
+                }
+                current = *tree.parents.get(&id).ok_or(Outcome::DependencyMissing)?;
+            }
+        }
+        Ok(tree)
+    }
+    /// Storage projection: one row per request, with its own cancellation evidence (§14.4).
+    pub fn rows(
+        &self,
+    ) -> impl Iterator<Item = (RequestId, Option<RequestId>, Option<&Cancellation>)> {
+        self.parents
+            .iter()
+            .map(|(id, parent)| (*id, *parent, self.cancellations.get(id)))
+    }
     /// Add a newly admitted request to the active projection. The driver must first reject reused
     /// request IDs through its durable request admission/deduplication state, including IDs removed
     /// by `retire`. `RequestBook::insert` supplies this check for the in-memory request projection.
@@ -223,6 +270,9 @@ impl CancellationTree {
         } else {
             Ok(())
         }
+    }
+    pub fn cancellation(&self, id: RequestId) -> Option<&Cancellation> {
+        self.cancellations.get(&id)
     }
     pub fn cancellation_mut(&mut self, id: RequestId) -> Option<&mut Cancellation> {
         self.cancellations.get_mut(&id)
@@ -329,7 +379,7 @@ impl Andon {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterruptState {
     Notified,
     Acknowledged,
@@ -337,7 +387,7 @@ pub enum InterruptState {
     ReportedCouldNot,
     DeadlineMissed,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CooperativeInterrupt {
     request: Option<RequestId>,
     deadline: Timestamp,
@@ -415,7 +465,7 @@ impl CooperativeInterrupt {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     pub id: MessageRef,
     pub payload: NoticePayload,
@@ -505,14 +555,8 @@ impl NoticeBoard {
         })
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub enum TrustFloor {
-    External,
-    BridgeAsserted,
-    HostAsserted,
-    MemberVerified,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub use rtk_proto::TrustFloor;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintLineage {
     pub derived_from: BTreeSet<MessageRef>,
     pub trust_floor: TrustFloor,

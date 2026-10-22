@@ -2931,7 +2931,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -4973,7 +4973,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.cross-post/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.cross-post/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Re-encrypt selected messages into another space with provenance and author consent.",
@@ -5499,6 +5499,1541 @@
     },
     "annotations": {
       "readOnlyHint": false
+    }
+  },
+  {
+    "name": "budget_apply",
+    "description": "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.",
+    "inputSchema": {
+      "$defs": {
+        "BudgetRequest": {
+          "additionalProperties": false,
+          "description": "Administrative local monetary-ledger decision (PRD §14.3).",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Rce"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.budget.apply/2:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Administrative local monetary-ledger decision (PRD §14.3).",
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/Rce"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "budget_get",
+    "description": "Read the durable local ledger and its advisory qualification.",
+    "inputSchema": {
+      "$defs": {
+        "BudgetGetRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "ledger": {
+              "$ref": "#/$defs/Rce"
+            }
+          },
+          "required": [
+            "ledger"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.budget.get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "ledger": {
+          "$ref": "#/$defs/Rce"
+        }
+      },
+      "required": [
+        "ledger"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "budget_binding",
+    "description": "Read the immutable request/content/price/output-cap reservation binding.",
+    "inputSchema": {
+      "$defs": {
+        "BudgetBindingRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "ledger": {
+              "$ref": "#/$defs/Rce"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            }
+          },
+          "required": [
+            "ledger",
+            "request"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.budget.binding/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "ledger": {
+          "$ref": "#/$defs/Rce"
+        },
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "ledger",
+        "request"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "interrupt_reports",
+    "description": "Read recipient-authenticated acknowledgement, safe-point and inability reports, with deadline status.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "MessageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.interrupt.reports/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "safety_apply",
+    "description": "Sequence cancellation, cleanup or cooperative interrupt reports.",
+    "inputSchema": {
+      "$defs": {
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SafetyRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Rce"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "command"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.safety.apply/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/Rce"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "command"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "safety_get",
+    "description": "Read durable cancellation or interrupt state, evaluating its deadline.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SafetyGetRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "interrupt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MessageRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "request": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.safety.get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "interrupt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "request_force_close",
+    "description": "Force-close under operator authority, recording unfinished cleanup and unknown effects.",
+    "inputSchema": {
+      "$defs": {
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestRef": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.request.force-close/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "request"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "request_force_close_get",
+    "description": "Explain unfinished work retained by a force-close authority event.",
+    "inputSchema": {
+      "$defs": {
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestRef": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.request.force-close-get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "request"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "request_constraints_add",
+    "description": "Add inherited restrictions without removing any parent constraint.",
+    "inputSchema": {
+      "$defs": {
+        "ConstraintAddRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "additional": {
+              "$ref": "#/$defs/Rce"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request",
+            "additional"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.request.constraints-add/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "additional": {
+          "$ref": "#/$defs/Rce"
+        },
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "request",
+        "additional"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "request_constraints_get",
+    "description": "Read the accumulated constraints enforced by the request gate.",
+    "inputSchema": {
+      "$defs": {
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestRef": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.request.constraints-get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "request"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "message_lineage",
+    "description": "Read authenticated source references and trust floor after ordinary content and burn gates.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "MessageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.message.lineage/2:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "message_derived",
+    "description": "Send a derived message with authenticated source taint and inherited retention.",
+    "inputSchema": {
+      "$defs": {
+        "DerivedTextRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "sources": {
+              "items": {
+                "$ref": "#/$defs/MessageRef"
+              },
+              "type": "array"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "space",
+            "thread",
+            "sources",
+            "text"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.message.derived/2:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/MessageRef"
+          },
+          "type": "array"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "text": {
+          "type": "string"
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "space",
+        "thread",
+        "sources",
+        "text"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "summarize",
+    "description": "Seal a member-produced summary with authenticated source lineage and inherited retention.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SummaryRequest": {
+          "additionalProperties": false,
+          "description": "Summarize selected source messages at a declared member endpoint (§6.6).",
+          "properties": {
+            "sources": {
+              "items": {
+                "$ref": "#/$defs/MessageRef"
+              },
+              "type": "array"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "space",
+            "thread",
+            "sources",
+            "text"
+          ],
+          "type": "object"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.summarize/2:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Summarize selected source messages at a declared member endpoint (§6.6).",
+      "properties": {
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/MessageRef"
+          },
+          "type": "array"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "text": {
+          "type": "string"
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "space",
+        "thread",
+        "sources",
+        "text"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "consent_publish_derivatives",
+    "description": "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.",
+    "inputSchema": {
+      "$defs": {
+        "DerivativeConsentRequest": {
+          "additionalProperties": false,
+          "description": "Publish the caller's current in-group derivative-consent projection (§12.9).",
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "value": {
+              "$ref": "#/$defs/DerivativeValue"
+            }
+          },
+          "required": [
+            "space",
+            "value"
+          ],
+          "type": "object"
+        },
+        "DerivativeValue": {
+          "enum": [
+            "deny",
+            "within-space",
+            "allow"
+          ],
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.consent.publish-derivatives/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Publish the caller's current in-group derivative-consent projection (§12.9).",
+      "properties": {
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "value": {
+          "$ref": "#/$defs/DerivativeValue"
+        }
+      },
+      "required": [
+        "space",
+        "value"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "floor",
+    "description": "Request, grant or yield the broker-enforced rotating send right.",
+    "inputSchema": {
+      "$defs": {
+        "FloorRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/Rce"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "action"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.floor/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/Rce"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "action"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "coordination_apply",
+    "description": "Sequence a commit-reveal round, workflow or register-history transition.",
+    "inputSchema": {
+      "$defs": {
+        "CoordinationRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Rce"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "command"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.coordination.apply/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/Rce"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "command"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "coordination_get",
+    "description": "Read a durable round or workflow with deadline outcomes.",
+    "inputSchema": {
+      "$defs": {
+        "CoordinationGetRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "id"
+          ],
+          "type": "object"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.coordination.get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "id"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "wait_for",
+    "description": "Hold message dispatch until its dependencies arrive or its deadline.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "WaitForRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "deadline": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "dependencies": {
+              "items": {
+                "$ref": "#/$defs/MessageRef"
+              },
+              "type": "array"
+            },
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message",
+            "dependencies",
+            "deadline"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.wait-for/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "dependencies": {
+          "items": {
+            "$ref": "#/$defs/MessageRef"
+          },
+          "type": "array"
+        },
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message",
+        "dependencies",
+        "deadline"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handling_begin",
+    "description": "Begin guarded local request handling.",
+    "inputSchema": {
+      "$defs": {
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestRef": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handling.begin/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "request"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handling_report",
+    "description": "Report handling success or failure under its claim generation, with bounded retry and poison quarantine.",
+    "inputSchema": {
+      "$defs": {
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "HandlingReportRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "failure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Outcome"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request",
+            "generation"
+          ],
+          "type": "object"
+        },
+        "Outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "unregistered-target",
+                "target-unavailable",
+                "durably-queued",
+                "policy-denied",
+                "policy-input-stale",
+                "budget-denied",
+                "budget-unboundable",
+                "declined-by-recipient-policy",
+                "declined-by-executor",
+                "no-willing-executor",
+                "burned-before-delivery",
+                "expired-undelivered",
+                "expired-unacknowledged",
+                "epoch-stale",
+                "unsupported-requirement",
+                "unsupported-for-recipient",
+                "unsupported-for-reach-class",
+                "capability-absent",
+                "overloaded",
+                "journal-unavailable",
+                "fenced",
+                "secret-budget-exhausted",
+                "secret-budget-unreachable",
+                "cas-conflict",
+                "not-admitted",
+                "not-visible",
+                "ceremony-required",
+                "timed-out (state unknown)",
+                "unknown",
+                "failed",
+                "bundle-stale",
+                "offline-stale",
+                "fired",
+                "expired-unmet",
+                "withheld",
+                "dependency-missing",
+                "dependency-burned",
+                "burn-conflicts-retention-floor",
+                "burn-conflicts-acceptance-contract",
+                "view-consumed-unconfirmed",
+                "quote-weakens-class",
+                "quote-not-in-target",
+                "quote-denied-by-author",
+                "quote-hidden: sync-required",
+                "mention-unresolved",
+                "not-notified: recipient-policy",
+                "valid, not delivered",
+                "target-burned",
+                "target-mismatch",
+                "policy-stale: sync required",
+                "leave-pending",
+                "separation-required",
+                "handle-unavailable",
+                "handle-retired",
+                "device-duplicate",
+                "broker-record-regressed",
+                "cell-would-seal",
+                "secret-budget-zero-veiled-refused",
+                "twin-not-distinct",
+                "twin-not-independent",
+                "decrypt-failed",
+                "imported, pending-activation",
+                "issuance-aborted",
+                "not-found",
+                "malformed",
+                "signature-invalid",
+                "header-mismatch",
+                "wake-denied",
+                "wake-denied: no-right",
+                "wake-denied: rate-limit",
+                "wake-denied: recipient-policy",
+                "wake-downgraded",
+                "wake-downgraded: no-right",
+                "wake-downgraded: rate-limit",
+                "wake-downgraded: recipient-policy",
+                "secret-use-denied",
+                "secret-use-denied: outside adapter",
+                "outcome-unknown",
+                "outcome-unknown: evidence-gap",
+                "bound-violated:kt-max-staleness",
+                "bound-violated:kt-witness-k",
+                "bound-violated:kt-witness-n",
+                "bound-violated:capability-token-lifetime",
+                "bound-violated:capability-token-lifetime-sensitive",
+                "bound-violated:revocation-feed-freshness",
+                "bound-violated:consent-freshness",
+                "bound-violated:burn-sync-max-staleness",
+                "bound-violated:dedup-retention",
+                "bound-violated:controller-objection-window",
+                "bound-violated:external-key-role-binding-lifetime",
+                "bound-violated:external-key-status-polling",
+                "bound-violated:passphrase-entropy",
+                "bound-violated:argon2id-memory",
+                "bound-violated:argon2id-passes",
+                "bound-violated:secret-use-rate",
+                "bound-violated:airlock-window",
+                "bound-violated:backup-retention",
+                "bound-violated:twin-gate-reissue",
+                "bound-violated:twin-comparison-coverage",
+                "bound-violated:unevidenced-live-values-per-slot",
+                "bound-violated:orp-monitor-cadence",
+                "bound-violated:M",
+                "bound-violated:N_try",
+                "bound-violated:N_import",
+                "bound-violated:v-quorum",
+                "bound-violated:Q_L",
+                "bound-violated:gate-minted-authority-lifetime",
+                "bound-violated:burn-ceiling",
+                "bound-violated:dispute-window",
+                "bound-violated:acceptance-deadline",
+                "bound-violated:ledger-detail-retention",
+                "bound-violated:link-l0-lifetime",
+                "bound-violated:link-l1-lifetime",
+                "bound-violated:link-l2-lifetime",
+                "bound-violated:link-l3-lifetime",
+                "bound-violated:ticket-lifetime",
+                "bound-violated:max-auto-reply-depth",
+                "bound-violated:unverified-depth-auto-replies",
+                "bound-violated:webhook-attempt-deadline",
+                "bound-violated:webhook-connect-deadline",
+                "bound-violated:ingest-ack-deadline",
+                "bound-violated:retry-backoff-base",
+                "bound-violated:retry-backoff-cap",
+                "bound-violated:retry-horizon",
+                "bound-violated:redrive-window",
+                "bound-violated:signature-freshness",
+                "bound-violated:response-body-read-max",
+                "bound-violated:ping-max-size",
+                "bound-violated:egress-event-max-size",
+                "bound-violated:ingest-body-max-size",
+                "bound-violated:sink-url-max-length",
+                "bound-violated:challenge-reverify-interval",
+                "bound-violated:challenge-reverify-lead",
+                "bound-violated:bundle-max-size",
+                "bound-violated:bundle-max-items",
+                "bound-violated:bundle-max-qr-parts",
+                "bound-violated:bundle-reassembly-timeout",
+                "extension-budget-exceeded:fuel",
+                "extension-budget-exceeded:wall-clock",
+                "extension-budget-exceeded:linear-memory",
+                "extension-budget-exceeded:host-allocation",
+                "extension-budget-exceeded:handles",
+                "extension-budget-exceeded:output",
+                "extension-budget-exceeded:concurrency",
+                "extension-budget-exceeded:external-requests"
+              ],
+              "type": "string"
+            },
+            {
+              "maxLength": 152,
+              "pattern": "^unsupported-requirement:[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^unsupported-requirement:[a-z]$",
+              "type": "string"
+            },
+            {
+              "maxLength": 149,
+              "pattern": "^capability-withdrawn:[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^capability-withdrawn:[a-z]$",
+              "type": "string"
+            },
+            {
+              "maxLength": 87,
+              "pattern": "^prohibited-combination:[A-Za-z0-9._-]{1,64}$",
+              "type": "string"
+            }
+          ]
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handling.report/2:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Outcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "request",
+        "generation"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handling_get",
+    "description": "Read durable handling and dead-letter evidence.",
+    "inputSchema": {
+      "$defs": {
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestRef": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handling.get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "request"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
     }
   },
   {
@@ -6159,6 +7694,59 @@
         "request",
         "reason",
         "evidence"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "outbox_redrive",
+    "description": "Redrive an exhausted immutable send with its original idempotency key after reauthorization.",
+    "inputSchema": {
+      "$defs": {
+        "OutboxRedriveRequest": {
+          "additionalProperties": false,
+          "description": "Redrive the original send identified by its caller-chosen idempotency key (§10.1).",
+          "properties": {
+            "idempotency_key": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "idempotency_key"
+          ],
+          "type": "object"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.outbox.redrive/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Redrive the original send identified by its caller-chosen idempotency key (§10.1).",
+      "properties": {
+        "idempotency_key": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "idempotency_key"
       ],
       "type": "object"
     },

@@ -184,7 +184,16 @@ pub(crate) fn validate_opened(
     opened: Opened,
     sender: &DeviceCertificate,
 ) -> std::result::Result<ValidatedMessage, Outcome> {
-    validate_steps(ctx, record, opened, sender).map_err(|(_, outcome)| outcome)
+    validate_steps(ctx, record, opened, sender, Boundary::Dispatch).map_err(|(_, outcome)| outcome)
+}
+
+pub(crate) fn validate_opened_execution(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    opened: Opened,
+    sender: &DeviceCertificate,
+) -> std::result::Result<ValidatedMessage, Outcome> {
+    validate_steps(ctx, record, opened, sender, Boundary::ToolCall).map_err(|(_, outcome)| outcome)
 }
 
 /// Steps 2–5 for an opened message (§6.4), naming the step that refused. Each step's evidence
@@ -194,16 +203,28 @@ fn validate_steps(
     record: &SpaceRecord,
     opened: Opened,
     sender: &DeviceCertificate,
+    boundary: Boundary,
 ) -> std::result::Result<ValidatedMessage, (u8, Outcome)> {
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
-    facts::check_certificate(ctx.tx, ctx.now, &ctx.inner.trust, sender)
+    // A sequenced lifecycle fact uses its historical admission (§6.5); later device removal
+    // cannot revoke an acceptance already observed by another member.
+    let certificate_at = if matches!(&opened.body().payload,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == crate::request_lifecycle::CONTROL)
+    {
+        opened.annotation().statement.delivered_at
+    } else {
+        ctx.now
+    };
+    facts::check_certificate(ctx.tx, certificate_at, &ctx.inner.trust, sender)
         .map_err(|_| (2, Outcome::NotAdmitted))?;
     let admission = AdmissionChecked::attest(&opened);
     // Step 3: header honesty, including the quote rules: a quote names a target in this space
     // and carries its excerpt's own digest, and never weakens the target's class.
     let header = opened.header().statement.clone();
     check_quote(ctx, record, &opened).map_err(|outcome| (3, outcome))?;
+    crate::lineage::check(ctx, &opened, sender).map_err(|outcome| (3, outcome))?;
     let registry = match &opened.body().payload {
         Payload::Request(request) => {
             let descriptor = ctx.inner.registry.resolve(&request.op);
@@ -241,7 +262,7 @@ fn validate_steps(
         .map_err(|o| (4, o))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
-            check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;
+            check_request(ctx, record, &header, sender, payload, boundary).map_err(|o| (4, o))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
@@ -406,6 +427,7 @@ fn check_request(
     header: &rtk_proto::PublicHeader,
     sender: &DeviceCertificate,
     payload: &rtk_proto::RequestPayload,
+    boundary: Boundary,
 ) -> std::result::Result<(), Outcome> {
     if payload.deadline <= ctx.now {
         return Err(Outcome::TimedOut);
@@ -416,16 +438,11 @@ fn check_request(
     // Ancestry: a root needs `request:root`; a child names a parent this endpoint holds.
     let parent = match header.parent_request {
         None => None,
-        Some(parent) => {
-            let held =
-                crate::request::load(ctx.tx, record.space, parent).map_err(|e| e.outcome())?;
-            let held = held.ok_or(Outcome::PolicyDenied)?;
-            Some(rtk_delivery::ParentAncestry {
-                request: parent,
-                digest: held.header.statement.ancestry_digest,
-                hop_count: held.header.statement.hop_count,
-            })
-        }
+        Some(parent) => Some(
+            crate::safety::parent_ancestry(ctx, record.space, parent)
+                .map_err(|e| e.outcome())?
+                .ok_or(Outcome::DependencyMissing)?,
+        ),
     };
     let root_authorized = record.policy.holds(sender.principal, "request:root");
     rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)
@@ -445,7 +462,7 @@ fn check_request(
         sender,
         &payload.op,
         &payload.args,
-        Boundary::Dispatch,
+        boundary,
     )
 }
 
@@ -469,9 +486,38 @@ pub(crate) fn authority(
         budget: header.budget_claim.as_ref().map(|c| c.ledger.clone()),
         ..OperationRequest::new(op.to_owned(), args.to_vec())
     };
+    let request_id = if header.kind == rtk_types::Kind::Request {
+        Some(header.request_id)
+    } else {
+        header.parent_request
+    };
+    if let Some(request) = request_id {
+        crate::safety::boundary(ctx, record.space, request).map_err(|e| e.outcome())?;
+        let inherited = if crate::request::load(ctx.tx, record.space, request)
+            .map_err(|e| e.outcome())?
+            .is_some()
+        {
+            crate::safety::constraints(ctx, record.space, request).map_err(|e| e.outcome())?
+        } else if let Some(parent) = header.parent_request {
+            crate::safety::boundary(ctx, record.space, parent).map_err(|e| e.outcome())?;
+            crate::safety::constraints(ctx, record.space, parent).map_err(|e| e.outcome())?
+        } else {
+            rtk_policy::InheritedConstraints::default()
+        };
+        let member = crate::posture::current(ctx.tx, sender.device, ctx.now)
+            .map_err(|e| e.outcome())?
+            .map(|p| p.declaration);
+        if !inherited.permits(
+            &operation,
+            member.as_ref(),
+            ctx.inner.registry.resolve(op).effect_class,
+        ) {
+            return Err(Outcome::PolicyDenied);
+        }
+    }
     let attribution =
         crate::delegate::attribution(ctx.tx, record.space, sender.device, header.idempotency_key)?;
-    operation_authority(
+    operation_authority_constraints(
         ctx,
         record,
         sender,
@@ -484,7 +530,19 @@ pub(crate) fn authority(
         boundary,
         attribution.is_some(),
     )
-    .map(|_| ())
+    .and_then(|(rights, inherited)| {
+        let _ = rights;
+        if header.kind == rtk_types::Kind::Request {
+            ctx.tx
+                .put(
+                    "validated-request-constraints",
+                    &crate::request::key(record.space, header.request_id),
+                    &inherited,
+                )
+                .map_err(|e| e.outcome())?;
+        }
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,6 +556,36 @@ pub(crate) fn operation_authority(
     boundary: Boundary,
     intersect_member: bool,
 ) -> std::result::Result<std::collections::BTreeSet<rtk_policy::Right>, Outcome> {
+    operation_authority_constraints(
+        ctx,
+        record,
+        sender,
+        operation,
+        capability,
+        holder,
+        boundary,
+        intersect_member,
+    )
+    .map(|(rights, _)| rights)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn operation_authority_constraints(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: &DeviceCertificate,
+    operation: &OperationRequest,
+    capability: &rtk_proto::CapabilityRef,
+    holder: rtk_crypto::VerifyingKey,
+    boundary: Boundary,
+    intersect_member: bool,
+) -> std::result::Result<
+    (
+        std::collections::BTreeSet<rtk_policy::Right>,
+        rtk_policy::InheritedConstraints,
+    ),
+    Outcome,
+> {
     let gateway_registry;
     let registry = if intersect_member {
         gateway_registry =
@@ -586,6 +674,15 @@ pub(crate) fn operation_authority(
         crate::andon::in_force(ctx.tx, record.space, sender.principal).map_err(|e| e.outcome())?;
     restrictions.pause_dispatch |= andon.pause_dispatch;
     restrictions.stop_execution |= andon.stop_execution;
+    if matches!(
+        boundary,
+        Boundary::ToolCall
+            | Boundary::ExternalCall
+            | Boundary::AttemptJournal
+            | Boundary::EgressDelivery
+    ) {
+        restrictions.pause_dispatch = false;
+    }
     let mut input = rtk_policy::AuthorityInput {
         registry,
         principal: sender.principal,
@@ -627,7 +724,10 @@ pub(crate) fn operation_authority(
             return Err(checked.outcome.unwrap_or(Outcome::PolicyDenied));
         }
     }
-    Ok(verification.rights)
+    Ok((
+        verification.rights,
+        rules.inherited.attenuate(verification.constraints),
+    ))
 }
 
 /// The hop limit for request lineage (§6.4; policy-defined, the PRD gives no number).
@@ -1053,6 +1153,15 @@ fn header_only(
             refused_at: None,
         },
     )?;
+    if header.statement.kind == rtk_types::Kind::Request {
+        if !space::roster(ctx, record.space)?
+            .iter()
+            .any(|certificate| certificate.device == header.statement.sender_device)
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        crate::safety::record_header(ctx, header, annotation, sender)?;
+    }
     Ok(Processed::Done(DeliveryReport {
         message,
         receipts: Vec::new(),
@@ -1382,7 +1491,7 @@ fn foreign_delivery(
     )?];
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
-    let validated = match validate_steps(ctx, record, opened, &sender) {
+    let validated = match validate_steps(ctx, record, opened, &sender, Boundary::Dispatch) {
         Ok(validated) => validated,
         Err((4, Outcome::PolicyInputStale)) if waiting_control => return Ok(Processed::Wait),
         Err((4, Outcome::PolicyInputStale))
@@ -1410,7 +1519,7 @@ fn foreign_delivery(
             )?));
         }
     };
-    receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
+    ctx.tx.raw().execute_batch("SAVEPOINT received_apply")?;
     ctx.tx.put_with_secret(
         kind::MESSAGE,
         &seq_key(message.space, message.seq),
@@ -1431,7 +1540,7 @@ fn foreign_delivery(
         },
         Some(&plaintext),
     )?;
-    crate::ops::apply_sequenced(
+    if let Some(outcome) = crate::ops::apply_sequenced(
         ctx,
         record,
         &annotation,
@@ -1440,7 +1549,23 @@ fn foreign_delivery(
         validated.body(),
         false,
         history_only,
-    )?;
+    )? {
+        ctx.tx
+            .raw()
+            .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
+        return Ok(Processed::Done(deny(
+            ctx,
+            &annotation,
+            &header,
+            &mls,
+            sender.principal,
+            4,
+            outcome,
+            receipts,
+        )?));
+    }
+    ctx.tx.raw().execute_batch("RELEASE received_apply")?;
+    receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
     crate::dispatch::enqueue(ctx, record, &validated, sender.principal, history_only)?;
     Ok(Processed::Done(DeliveryReport {
         message,
