@@ -205,7 +205,12 @@ fn classification(
     }))?)
 }
 fn checks(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<DeliveryChecks> {
-    let record = crate::space::load(ctx.tx, held.space)?;
+    let record = ctx.tx.require(
+        crate::store::kind::SPACE,
+        held.space.as_bytes(),
+        "space record",
+    )?;
+    crate::receive::held(ctx.tx, held.message())?;
     let authority = crate::dispatch::revalidated(ctx, &record, held.message())?.map(|_| ());
     let burn =
         crate::dispatch::retention_gate(ctx, held.message())?.map_err(|outcome| match outcome {
@@ -217,13 +222,17 @@ fn checks(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<Deliver
     {
         Err(Outcome::OutcomeUnknown { reason: None })
     } else {
-        classification(ctx, held).map_err(|e| e.outcome())
+        crate::receive::verdict(classification(ctx, held))?
     };
     Ok(DeliveryChecks {
         authority,
         burn,
         effect,
-        budget: crate::budget::check(ctx, &record, &held.header.statement).map_err(|e| e.outcome()),
+        budget: crate::receive::verdict(crate::budget::check(
+            ctx,
+            &record,
+            &held.header.statement,
+        ))?,
         consent: crate::consent::decide(
             ctx,
             rtk_proto::ConsentAction::Dispatch,

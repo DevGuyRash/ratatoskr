@@ -1093,9 +1093,7 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
         return Err(outcome.into());
     }
-    let bytes = receive::message_body(ctx.tx, target.space, target.seq)?
-        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-    let body = SealedBody::from_plaintext(&bytes)?;
+    let body = crate::receive::held_body(ctx.tx, &held)?;
     let member = match (&body.payload, &quote.excerpt) {
         (Payload::Text(text), Excerpt::Text(excerpt)) => text.text.contains(excerpt),
         (Payload::Secret(secret), Excerpt::SecretHandle(handle)) => secret.handle.id() == *handle,

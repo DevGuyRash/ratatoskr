@@ -25,11 +25,16 @@ fn key(space: SpaceId, id: RequestId) -> Vec<u8> {
     crate::request::key(space, id)
 }
 fn round(ctx: &Ctx<'_>, space: SpaceId, id: RequestId) -> Result<CommitRevealRound> {
-    let bytes = ctx
-        .tx
-        .get_secret(ROUND, &key(space, id))?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    Ok(rtk_codec::from_slice(&bytes)?)
+    let storage_key = key(space, id);
+    if !ctx.tx.exists(ROUND, &storage_key)? {
+        return Err(Outcome::NotFound.into());
+    }
+    let bytes = crate::store::kept(
+        ctx.tx.get_secret(ROUND, &storage_key)?,
+        "commit-reveal round",
+        || Ok(false),
+    )?;
+    crate::store::stored(ROUND, &bytes)
 }
 fn save_round(
     ctx: &Ctx<'_>,

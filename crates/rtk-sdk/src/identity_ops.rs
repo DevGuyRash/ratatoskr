@@ -138,7 +138,7 @@ impl Endpoint {
                 }
             };
             if bytes.len() != 64 {
-                return Err(Outcome::Malformed.into());
+                return Err(crate::store::corrupt("local authority seeds"));
             }
             let mut vrf = zeroize::Zeroizing::new([0; 32]);
             let mut log = zeroize::Zeroizing::new([0; 32]);

@@ -232,8 +232,13 @@ pub(crate) fn recovery_state(
     let Some(facts) = crate::facts::load(tx, principal)? else {
         return Ok(None);
     };
-    let device_set = facts.device_set(now)?;
-    let root = crate::trust::root_in(tx, trust, facts.credential.statement.org).ok();
+    let device_set = facts.device_set_with_trust(now, trust)?;
+    let root = crate::receive::verdict(crate::trust::root_in(
+        tx,
+        trust,
+        facts.credential.statement.org,
+    ))?
+    .ok();
     Ok(rtk_identity::replay_recoveries(
         &entries(tx, principal, own)?,
         principal,
@@ -352,8 +357,13 @@ fn held_recoveries(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    let device_set = facts.device_set(now)?;
-    let root = crate::trust::root_in(tx, trust, facts.credential.statement.org).ok();
+    let device_set = facts.device_set_with_trust(now, trust)?;
+    let root = crate::receive::verdict(crate::trust::root_in(
+        tx,
+        trust,
+        facts.credential.statement.org,
+    ))?
+    .ok();
     Ok(rtk_identity::replay_recoveries(
         &held,
         principal,
@@ -526,7 +536,7 @@ pub(crate) fn withholds_high_risk(
 ) -> Result<bool> {
     // A recovered identity whose announcement has not reached the sequencer has opened no
     // window yet.
-    if ctx.principal().ok() == Some(principal) && crate::identity_recovery::unannounced(ctx)? {
+    if ctx.principal()? == principal && crate::identity_recovery::unannounced(ctx)? {
         return Ok(true);
     }
     withheld_from(ctx.tx, &ctx.inner.trust, ctx.now, principal, device)
@@ -841,8 +851,9 @@ fn replay(
 ) -> Result<IdentityState> {
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let device_set = facts.device_set(ctx.now)?;
-    let root = crate::trust::root(ctx, facts.credential.statement.org).ok();
+    let device_set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let root =
+        crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
     let mut entries = entries(ctx.tx, principal, own)?;
     if let Some(event) = extra {
         let last = entries.last();
@@ -1290,14 +1301,7 @@ impl Endpoint {
                 for (key, bytes) in page {
                     if ctx.tx.get::<Timestamp>("identity-membership-retry", &key)?
                         .is_some_and(|next| next > ctx.now) { continue; }
-                    let record: crate::space::SpaceRecord = match rtk_codec::from_slice(&bytes) {
-                        Ok(record) => record,
-                        Err(_) => {
-                            tracing::warn!(target: "rtk_sdk", "identity membership upgrade held: invalid space record");
-                            ctx.tx.put("identity-membership-retry", &key, &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)))?;
-                            continue;
-                        }
-                    };
+                    let record: crate::space::SpaceRecord = crate::store::stored(kind::SPACE, &bytes)?;
                     if !record.is_operational()
                         || !ctx.tx.exists(
                             crate::native_broker::PUBLISHED_SPACE,

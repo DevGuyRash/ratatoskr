@@ -171,9 +171,6 @@ impl PrincipalFacts {
     }
 
     /// Rebuild the authenticated device set, verifying every signature in the chain.
-    pub(crate) fn device_set(&self, now: Timestamp) -> Result<DeviceSet> {
-        self.rebuild_device_set(now, None)
-    }
     pub(crate) fn device_set_with_trust(
         &self,
         now: Timestamp,
@@ -333,13 +330,14 @@ impl PrincipalFacts {
         &self,
         device: DeviceId,
         trust: &KtTrust,
+        org_trust: &TrustAnchors,
         now: Timestamp,
         max_age: rtk_types::DurationMs,
     ) -> Result<KtAdmissionEvidence> {
         self.entry(device)
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         let certificate = &self
-            .device_set(now)?
+            .device_set_with_trust(now, org_trust)?
             .device(device)
             .map(rtk_identity::Device::current_certificate)
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;

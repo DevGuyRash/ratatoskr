@@ -322,7 +322,8 @@ pub(crate) fn replace_queued_body(tx: &Tx<'_>, entry: &OutboxEntry, bytes: &[u8]
 /// derived from, makes it burned.
 pub(crate) fn pending_body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Zeroizing<Vec<u8>>> {
     crate::store::kept(body(tx, entry)?, "queued message body", || {
-        tx.exists("derived-burn-pending", &entry.id.0)
+        Ok(tx.exists("derived-burn-pending", &entry.id.0)?
+            || tx.exists(kind::OUTBOX_REDACTED, &entry.id.0)?)
     })
 }
 
@@ -1532,8 +1533,8 @@ fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
         SendGate::Refused => return Err(Outcome::PolicyDenied.into()),
     }
     let record = space::load(ctx.tx, entry.space)?;
-    let bytes = body(ctx.tx, &entry)?.ok_or(Outcome::TargetBurned)?;
-    SealedBody::from_plaintext(&bytes)?;
+    let bytes = pending_body(ctx.tx, &entry)?;
+    crate::store::stored_body(&bytes)?;
     if ctx.tx.exists(kind::OUTBOX_REDACTED, &entry.id.0)?
         || ctx.tx.exists("derived-burn-pending", &entry.id.0)?
     {

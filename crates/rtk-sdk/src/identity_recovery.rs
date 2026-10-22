@@ -124,10 +124,14 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
     let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(());
     };
-    let Some(signer) = facts.device_set(ctx.now).ok().and_then(|set| {
-        set.recovery_key()
-            .filter(|_| set.device(certificate.statement.device).is_none())
-    }) else {
+    let Some(signer) =
+        crate::receive::verdict(facts.device_set_with_trust(ctx.now, &ctx.inner.trust))?
+            .ok()
+            .and_then(|set| {
+                set.recovery_key()
+                    .filter(|_| set.device(certificate.statement.device).is_none())
+            })
+    else {
         return Ok(());
     };
     if certificate.statement.admitted_by != Admitter::RecoverySigner(principal) {
@@ -224,7 +228,7 @@ impl Endpoint {
             {
                 return approval(&facts, entry.certificate.clone(), entry.signer);
             }
-            let set = facts.device_set(ctx.now)?;
+            let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
             let signer = set
                 .recovery_key()
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;

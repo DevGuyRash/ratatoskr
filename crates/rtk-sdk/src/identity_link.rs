@@ -81,7 +81,7 @@ pub(crate) fn complete_link(
     crate::identity_journal::require_not_ended(ctx, principal)?;
     let mut facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let mut set = facts.device_set(ctx.now)?;
+    let mut set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
     let rendered = crate::ceremony::render(proposal)?;
     let approved = rtk_identity::validate_device_link(
         &rtk_identity::DeviceLinkRequest {

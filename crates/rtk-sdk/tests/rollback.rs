@@ -450,9 +450,10 @@ async fn unreadable_facts_about_the_sender_do_not_deny_its_message() {
             .await
             .is_err()
     );
-    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.space_info(space).await.is_err());
     assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
     write(&facts);
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
 
     let reports = bob.endpoint.process_delivery(delivery).await.unwrap();
     assert!(reports[0].denial.is_none());
@@ -673,10 +674,11 @@ async fn corrupt_mls_state_holds_the_client_without_further_attempts() {
         }
     );
     assert_eq!(sessions.load(Ordering::SeqCst), 1);
-    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.space_info(space).await.is_err());
     assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
 
     corruption.restore();
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
     let c = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     common::eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(space).await.unwrap().cursor >= message.seq
@@ -1184,6 +1186,68 @@ async fn a_missing_held_message_record_does_not_deny_dispatch() {
         bob.endpoint.dispatch(unknown).await.unwrap_err().outcome(),
         Outcome::NotFound
     );
+    a.close().await;
+}
+
+/// PRD P8 and §14.8: validating a derived message must not turn damage to an already held
+/// source into a durable verdict on the new message or move its receiver past that message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_lineage_source_body_does_not_deny_the_derived_message() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(173).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "source of lineage".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(id).await.unwrap();
+    bob.endpoint
+        .process_delivery(items_after(&broker, space, cursor).await.remove(0))
+        .await
+        .unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "derived from the source".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derived_from.insert(source);
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, source.seq).await.remove(0);
+    let damage = DamagedBody::missing(&bob, source);
+    let error = bob
+        .endpoint
+        .process_delivery(delivery.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        source.seq
+    );
+    assert_eq!(denials_queued(&bob), 0);
+    damage.lift();
+    let reports = bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .any(|report| report.message == message && report.denial.is_none())
+    );
+    assert_eq!(text_of(&bob, message).await, "derived from the source");
     a.close().await;
 }
 
@@ -2249,10 +2313,11 @@ async fn unreadable_facts_about_the_sender_do_not_leave_its_header_out_of_its_ch
             .is_err(),
         "the delivery reports the endpoint's fault"
     );
-    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.space_info(space).await.is_err());
     assert_eq!(bob.endpoint.refusal(sent[0]).await.unwrap(), None);
     assert_eq!(denials_queued(&bob), 0);
     damage.lift();
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
 
     // It comes again and is refused for what it is, with its header followed: the next message
     // of the sender continues an intact chain.
@@ -2310,10 +2375,11 @@ async fn unreadable_facts_about_the_sender_do_not_deny_a_header_only_item() {
             .is_err(),
         "the delivery reports the endpoint's fault"
     );
-    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.space_info(space).await.is_err());
     assert_eq!(bob.endpoint.refusal(message).await.unwrap(), None);
     assert_eq!(denials_queued(&bob), 0);
     damage.lift();
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
 
     let reports = bob.endpoint.process_delivery(delivery).await.unwrap();
     assert!(reports[0].denial.is_none());
@@ -2513,8 +2579,8 @@ async fn a_failed_mls_write_does_not_leave_a_space_contradicted_but_not_blocked(
 
 /// A decision that depends on who is in a space reads the roster from its MLS group. A group this
 /// endpoint cannot read is a fault of the endpoint, not a space without members: the introduction
-/// is not refused as `not-visible`. The surface that shows the space still works, for an endpoint
-/// with damaged state can still be inspected.
+/// is not refused as `not-visible`. The space remains listed for inspection; its current label
+/// is unavailable until the damaged state reads again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_that_cannot_be_read_is_not_an_empty_roster() {
     let _serial = FAILPOINTS.lock().await;
@@ -2532,15 +2598,10 @@ async fn a_group_that_cannot_be_read_is_not_an_empty_roster() {
         .await
         .unwrap_err();
     assert_eq!(error.outcome(), Outcome::Failed);
-    assert!(
-        alice
-            .endpoint
-            .space_info(space)
-            .await
-            .unwrap()
-            .members
-            .is_empty()
-    );
+    // A current label cannot be earned from unreadable state. The metadata-only space list
+    // remains inspectable while this richer labels surface reports the endpoint fault.
+    assert!(alice.endpoint.space_info(space).await.is_err());
+    assert!(alice.endpoint.spaces().await.unwrap().contains(&space));
     corruption.restore();
     assert!(
         alice

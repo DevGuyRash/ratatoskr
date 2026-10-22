@@ -49,8 +49,9 @@ fn active_devices(
     facts: &crate::PrincipalFacts,
     current: Option<&KtEntry>,
     now: rtk_types::Timestamp,
+    trust: &crate::TrustAnchors,
 ) -> Result<Vec<rtk_proto::DeviceCertificate>> {
-    let set = facts.device_set(now)?;
+    let set = facts.device_set_with_trust(now, trust)?;
     let mut devices: Vec<_> = facts
         .chain
         .iter()
@@ -216,11 +217,12 @@ impl Endpoint {
                 if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
                     Vec::new()
                 } else {
-                    active_devices(&facts, current.as_ref(), ctx.now)?
+                    active_devices(&facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
                 };
             // The bindings its journal installed, renewed and revoked, applied before its
             // controller statements are evaluated with them.
-            let state = crate::identity_journal::settle_peer(ctx, principal).ok();
+            let state =
+                crate::receive::verdict(crate::identity_journal::settle_peer(ctx, principal))?.ok();
             let entry = KtEntry {
                 principal,
                 devices,
@@ -268,7 +270,7 @@ impl Endpoint {
                 if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
                     Vec::new()
                 } else {
-                    active_devices(&facts, current.as_ref(), ctx.now)?
+                    active_devices(&facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
                 };
             let controller_set = match identity.credential.statement.controller_set {
                 Some(_) => {

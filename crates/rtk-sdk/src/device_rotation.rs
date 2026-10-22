@@ -154,7 +154,7 @@ pub(crate) fn resumable(ctx: &mut Ctx<'_>, record: &space::SpaceRecord) -> Resul
     }
     let device = ctx.inner.device;
     let current = ctx.inner.keys().verifying_key();
-    Ok(leaf_key(ctx, record.space, device).is_none_or(|key| key == current))
+    Ok(leaf_key(ctx, record.space, device)?.is_none_or(|key| key == current))
 }
 
 /// Advance the rotation in `space` (run before anything else is prepared there): announce it,
@@ -313,13 +313,18 @@ pub(crate) fn leaf_key(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     device: DeviceId,
-) -> Option<VerifyingKey> {
-    with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))
-        .ok()?
+) -> Result<Option<VerifyingKey>> {
+    let Some(info) = crate::receive::verdict(with_mls_read(ctx, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?)
+    }))?
+    .ok() else {
+        return Ok(None);
+    };
+    Ok(info
         .members
         .into_iter()
         .find(|member| member.device == device)
-        .map(|member| member.device_key)
+        .map(|member| member.device_key))
 }
 
 /// Every key this device signed with: the one in use and the ones its rotations replaced.

@@ -2682,6 +2682,7 @@ pub(crate) fn check_admission(
     let kt = candidate_facts.kt_evidence(
         candidate.device,
         &crate::space_management::admission_trust(&trust.kt, record)?,
+        trust,
         now,
         record.policy.kt_max_staleness,
     )?;

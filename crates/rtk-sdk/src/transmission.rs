@@ -54,7 +54,9 @@ pub(crate) fn ready(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 /// Persist admission before handing bytes to the transport. A crash before or after the
 /// write keeps the same immutable header/idempotency key and cannot reset the attempt cap.
 pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
-    let entry = crate::outbox::load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+    let entry = crate::store::kept(crate::outbox::load(ctx.tx, id)?, "outbox entry", || {
+        Ok(false)
+    })?;
     if !matches!(entry.state, crate::outbox::EntryState::Prepared { .. }) {
         return Ok(false);
     }
@@ -143,7 +145,7 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let at = ctx
         .tx
         .get::<Timestamp>(EXHAUSTED_AT, &id.0)?
-        .ok_or(Outcome::Malformed)?;
+        .ok_or_else(|| crate::store::missing("transmission exhaustion time"))?;
     if ctx.now < at {
         return Err(Outcome::Malformed.into());
     }

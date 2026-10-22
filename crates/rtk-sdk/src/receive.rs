@@ -333,7 +333,7 @@ fn validate_steps(
     // and carries its excerpt's own digest, and never weakens the target's class.
     let header = opened.header().statement.clone();
     check_quote(ctx, record, &opened).map_err(at_step(3))?;
-    crate::lineage::check(ctx, &opened, sender).map_err(|outcome| (3, outcome))?;
+    crate::lineage::check(ctx, &opened, sender).map_err(at_step(3))?;
     let registry = match &opened.body().payload {
         Payload::Request(request) => {
             let descriptor = ctx.inner.registry.resolve(&request.op);
@@ -1151,6 +1151,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         header.statement.sender_device,
                     )
                 })
+                .transpose()?
                 .flatten();
             let history_only = freshness == Some(Outcome::BundleStale);
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
@@ -1234,9 +1235,11 @@ fn sender_signed(
     {
         return Ok(true);
     }
-    Ok(before
-        .or_else(|| crate::device_rotation::leaf_key(ctx, header.statement.space, device))
-        .is_some_and(|key| header.verify(&key).is_ok()))
+    let key = match before {
+        Some(key) => Some(key),
+        None => crate::device_rotation::leaf_key(ctx, header.statement.space, device)?,
+    };
+    Ok(key.is_some_and(|key| header.verify(&key).is_ok()))
 }
 
 /// Follow the sender chain of another device across an item whose header is authentic: signed
