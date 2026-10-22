@@ -1317,7 +1317,6 @@ impl Custodian {
         let result = if twin_gated {
             self.twin_read(record, request, &prepared, &admitted, value, now)
                 .await
-                .map(|(output, echo)| Release::Ready(output, echo))
         } else {
             let check = self.release_check(record, &prepared).await?;
             let scrubber = release_scrubber(
@@ -2001,7 +2000,7 @@ impl Received {
     /// or M release every reply received is also looked at for the value as it arrives, so that
     /// a reply the adapter rejects, and the failure that follows, still record an echo (§7.11
     /// scrubbing: every match is recorded).
-    fn for_release(
+    pub(crate) fn for_release(
         check: Check,
         value: &SecretValue,
         kind: rtk_types::SecretKind,
@@ -2054,7 +2053,7 @@ impl Received {
     }
 
     /// Whether scrubbing or a scan found the value in what was received.
-    fn echo(&self) -> bool {
+    pub(crate) fn echo(&self) -> bool {
         self.echo.load(std::sync::atomic::Ordering::SeqCst)
     }
 

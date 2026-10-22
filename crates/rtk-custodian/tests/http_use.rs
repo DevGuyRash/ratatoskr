@@ -23,6 +23,8 @@ struct Acme {
     issued: Vec<String>,
     /// `get_order`'s `total_cents` reflects the key's first digit.
     reflect: bool,
+    /// Override `get_order`'s reply for each credential independently.
+    read_replies: BTreeMap<String, serde_json::Value>,
     /// `create_order` returns this as the order `id`.
     echo: Option<String>,
     redirect: bool,
@@ -72,6 +74,9 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
             return Reply::Hangup;
         }
         let reply = if let Some(order) = seen.path.strip_prefix("/v1/orders/") {
+            if let Some(body) = s.read_replies.get(&key) {
+                return Reply::Json(200, body.clone());
+            }
             let cents = if s.reflect {
                 i64::from(key.as_bytes()[5] - b'0')
             } else {
@@ -1609,6 +1614,105 @@ async fn twin_gated_reads_release_only_matching_fields_and_are_uncharged() {
             .iter()
             .any(|label| { label == "worst admissible compared field p_f = 1" })
     );
+}
+
+/// R10-2 (§7.11 scrubbing and fixed schema refusal): both twin executions scan their own
+/// credential, including raw fields discarded by projection. Either or both schema rejections
+/// remain `failed`, with either execution's echo in the signed use record. Successful pairs
+/// keep the same matched projection and also record an echo from either discarded raw field.
+#[tokio::test]
+async fn twin_gated_replies_record_either_credentials_echo_even_when_rejected() {
+    for rejected in [[true, true], [true, false], [false, true], [false, false]] {
+        for echo_from in [None, Some(0), Some(1)] {
+            let world = World::start(true).await;
+            let (primary, _) = exchanged_pair(&world).await;
+            assert_eq!(
+                world.custodian.explain(primary.handle).await.unwrap().cap,
+                48
+            );
+            let keys = world.acme.lock().unwrap().issued.clone();
+            let replies = keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    let mut body = json!({
+                        "id": "o1", "status": "paid", "total_cents": 4200,
+                        "request_id": "request-o1"
+                    });
+                    if rejected[index] {
+                        body["status"] = json!(17);
+                    }
+                    if echo_from == Some(index) {
+                        body["detail"] = json!(key);
+                    }
+                    (key.clone(), body)
+                })
+                .collect();
+            world.acme.lock().unwrap().read_replies = replies;
+            let cell = Cell::register(&world.custodian, world.env.now()).await;
+            let call = cell.call(
+                &world.creator,
+                &primary,
+                "bound:acme-http:get_order",
+                &params(&[("order", text("o1"))]),
+                UseEffect::Internal,
+                None,
+                world.env.now(),
+            );
+            let answer = world.custodian.use_secret(call).await;
+            let failed = rejected[0] || rejected[1];
+            if failed {
+                assert_eq!(refusal(&answer), Outcome::Failed);
+            } else {
+                assert_eq!(
+                    json_of(&done(&answer)),
+                    json!({"id": "o1", "status": "paid", "total_cents": 4200})
+                );
+                assert!(matches!(
+                    answer.result,
+                    UseResult::Done { echo_detected, .. } if echo_detected == echo_from.is_some()
+                ));
+            }
+            for key in &keys {
+                assert!(never_the_value(&answer, key.as_bytes()));
+            }
+            let signed = answer.ledger.as_ref().unwrap();
+            let entry = signed
+                .verify(&world.custodian.identity().statement_key)
+                .unwrap();
+            assert_eq!(entry.outcome, failed.then_some(Outcome::Failed));
+            assert_eq!(entry.echo_detected, echo_from.is_some());
+            assert_eq!(entry.use_class, Some(UseClass::Mediated(MraClass::Mra2)));
+            assert_eq!(
+                world
+                    .custodian
+                    .ledger(primary.handle, entry.seq)
+                    .await
+                    .unwrap(),
+                vec![signed.clone()]
+            );
+            let reads: Vec<_> = world
+                .fake
+                .seen()
+                .into_iter()
+                .filter(|s| s.path == "/v1/orders/o1")
+                .collect();
+            assert_eq!(
+                reads.len(),
+                2,
+                "neither rejection nor echo reissues the pair"
+            );
+            assert_eq!(
+                reads
+                    .iter()
+                    .map(|s| s.authorization.as_ref())
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                2,
+                "the two executions present distinct credentials"
+            );
+        }
+    }
 }
 
 /// APX-G-TWIN-GATED-READ (AT-G7): a destination that reflects the credential makes the pair
