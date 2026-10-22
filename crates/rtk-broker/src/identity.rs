@@ -392,9 +392,9 @@ where
             return Ok(false);
         };
         Ok(evidence.iter().any(|evidence| {
+            // The entry lists only the principal's own devices (`publish_kt`).
             let device = &evidence.certificate.statement;
-            device.principal == principal
-                && entry.devices.contains(device)
+            entry.devices.contains(device)
                 && evidence
                     .consent
                     .verify(&device.device_key)
