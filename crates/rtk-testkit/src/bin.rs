@@ -121,6 +121,10 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
 /// linker replace a build output by a new file and never write one in place, so a build of
 /// another feature set leaves the saved file as it was. Where the file system cannot link, the
 /// copy is the fallback.
+///
+/// When `saved` is already a link to the same file (another process saved the same unchanged
+/// build), the rename does nothing and leaves the temporary name behind, so the temporary name is
+/// removed afterwards if it is still there.
 fn save_executable(built: &Path, saved: &Path) {
     let name = saved
         .file_name()
@@ -131,7 +135,11 @@ fn save_executable(built: &Path, saved: &Path) {
     let _ = std::fs::remove_file(&staged);
     let made = std::fs::hard_link(built, &staged)
         .or_else(|_| std::fs::copy(built, &staged).map(drop))
-        .and_then(|()| std::fs::rename(&staged, saved));
+        .and_then(|()| std::fs::rename(&staged, saved))
+        .and_then(|()| match std::fs::remove_file(&staged) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        });
     if let Err(e) = made {
         let _ = std::fs::remove_file(&staged);
         panic!("save feature-specific executable {}: {e}", saved.display());
@@ -283,6 +291,36 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["built", "newer", "saved"], "no staging file is left");
+    }
+
+    /// Another test process saved the same unchanged build before this one, so the saved name is
+    /// already a link to the built file: saving it again changes nothing and leaves nothing
+    /// behind. A temporary name left by each such process would keep the executable of an older
+    /// build alive across rebuilds.
+    #[test]
+    fn saving_an_unchanged_build_again_leaves_no_staging_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let exe = std::env::current_exe().expect("test executable");
+        let dir = tempfile::tempdir_in(exe.parent().expect("executable directory"))
+            .expect("temporary directory");
+        let (built, saved) = (dir.path().join("built"), dir.path().join("saved"));
+        copied_by_a_child("/bin/sh", &built);
+
+        save_executable(&built, &saved);
+        save_executable(&built, &saved);
+
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["built", "saved"], "no staging file is left");
+        assert_eq!(
+            std::fs::metadata(&built).expect("built").ino(),
+            std::fs::metadata(&saved).expect("saved").ino(),
+            "the saved file is still the built one"
+        );
     }
 
     /// Threads of this process start programs while a build is saved and run, as the tests that
