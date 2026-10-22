@@ -28,6 +28,7 @@ use rtk_types::{
 };
 
 struct Setup {
+    broker: common::SqliteBroker,
     pki: Pki,
     alice: Member,
     bob: Member,
@@ -48,6 +49,7 @@ async fn setup(clock: Arc<dyn Clock>, seed: u64) -> Setup {
     b.connected(WAIT).await.unwrap();
     let space = direct_space(&pki, &alice, &a, &bob).await;
     Setup {
+        broker,
         pki,
         alice,
         bob,
@@ -917,4 +919,167 @@ async fn a_principal_grant_can_be_bound_to_another_active_device_but_not_a_forei
     );
     s.a.close().await;
     s.b.close().await;
+}
+
+/// PRD §6.4/§10.1/§12.3: a receiver must retry a revocation after a local write failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_revocation_storage_failure_rolls_back_and_the_same_item_can_retry() {
+    let s = setup(Arc::new(SystemClock), 11211).await;
+    let mut rights = s
+        .alice
+        .endpoint
+        .authority_view(s.space, s.alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(Right::new("grant:issue").unwrap());
+    let update = s
+        .alice
+        .endpoint
+        .publish_authority(
+            s.space,
+            s.alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.a.wait_accepted(update, WAIT).await.unwrap();
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let (_, typed) = request(&s, CHARGE_E2, capability.clone(), args.clone()).await;
+    s.bob
+        .endpoint
+        .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+    s.b.close().await;
+    s.a.close().await;
+    s.alice
+        .endpoint
+        .revoke_grant(s.space, capability)
+        .await
+        .unwrap();
+    let queued = s.alice.endpoint.outbox_batch(10).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    let a = BrokerClient::start(s.alice.endpoint.clone(), s.broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let sequence = a.wait_accepted(queued[0].0, WAIT).await.unwrap();
+    let log = s.broker.log(s.space).await;
+    let applied = s.bob.endpoint.space_info(s.space).await.unwrap().cursor;
+    for delivery in log
+        .iter()
+        .filter(|d| d.annotation.statement.seq > applied && d.annotation.statement.seq < sequence)
+    {
+        s.bob
+            .endpoint
+            .process_delivery(delivery.clone())
+            .await
+            .unwrap();
+    }
+    let delivery = log
+        .into_iter()
+        .find(|d| d.annotation.statement.seq == sequence)
+        .unwrap();
+    let reference = delivery.annotation.statement.message_ref();
+    let cursor = s.bob.endpoint.space_info(s.space).await.unwrap().cursor;
+    assert_eq!(cursor.0 + 1, sequence.0);
+    let database = rusqlite::Connection::open(&s.bob.db).unwrap();
+    let revoked_rows = || {
+        database
+            .query_row(
+                "SELECT COUNT(*) FROM sdk_records WHERE kind='grant-revoked'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let before = revoked_rows();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_grant_revocation BEFORE INSERT ON sdk_records
+        WHEN NEW.kind='grant-revoked'
+        BEGIN SELECT RAISE(ABORT, 'injected revocation write failure'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        s.bob
+            .endpoint
+            .process_delivery(delivery.clone())
+            .await
+            .unwrap_err(),
+        SdkError::Store(_)
+    ));
+    assert_eq!(
+        s.bob.endpoint.space_info(s.space).await.unwrap().cursor,
+        cursor
+    );
+    assert!(
+        s.bob
+            .endpoint
+            .history_entry(reference)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(revoked_rows(), before);
+    s.bob
+        .endpoint
+        .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+    database
+        .execute_batch("DROP TRIGGER fail_grant_revocation")
+        .unwrap();
+    let reports = s.bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].denial.is_none());
+    assert_eq!(
+        s.bob.endpoint.space_info(s.space).await.unwrap().cursor,
+        sequence
+    );
+    assert!(revoked_rows() > before);
+    assert_eq!(
+        s.bob
+            .endpoint
+            .authorize_tool(typed, CHARGE_E2.into(), args)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let thread = s
+        .alice
+        .endpoint
+        .space_info(s.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = s
+        .alice
+        .endpoint
+        .send_text(s.space, thread, "after retried revocation".into())
+        .await
+        .unwrap();
+    let following = a.wait_accepted(id, WAIT).await.unwrap();
+    let log = s.broker.log(s.space).await;
+    for delivery in log.into_iter().filter(|d| {
+        d.annotation.statement.seq > sequence && d.annotation.statement.seq <= following
+    }) {
+        let reports = s.bob.endpoint.process_delivery(delivery).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].denial.is_none());
+    }
+    let visible = s
+        .bob
+        .endpoint
+        .visible_message(s.alice.endpoint.sent_ref(id).await.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(visible.payload, rtk_proto::Payload::Text(ref text) if text.text == "after retried revocation")
+    );
+    a.close().await;
 }
