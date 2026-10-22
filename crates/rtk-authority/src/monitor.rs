@@ -7,7 +7,7 @@ use crate::{
 use rtk_crypto::{KeyClass, KeyStore, StatementClass};
 use rtk_proto::{ControllerKeyId, KeyMaterial, Signed, Statement};
 use rtk_store::{JournalApplier, JournalStore};
-use rtk_types::{DurationMs, Outcome, Param, PrincipalId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Param, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +108,19 @@ pub struct PollSchedule {
     pub next: Timestamp,
     pub stale: bool,
 }
+/// Bounded durable scheduler page. Registration index entries commit with the watch and KT
+/// update, so a crash cannot acknowledge a watch that disappears from the polling driver.
+pub struct MonitorPage {
+    pub next_cursor: u64,
+    pub due: Vec<(PrincipalId, ControllerKeyId)>,
+}
+/// Separate durable poll health; existing Watch and signed StatusHighWater bytes do not change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorPollStatus {
+    pub held: Outcome,
+    pub failures: u32,
+    pub retry_at: Timestamp,
+}
 /// Pure schedule decision. Failures never advance the successful-poll high-water mark.
 pub fn poll_schedule(
     now: Timestamp,
@@ -161,6 +174,27 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             rtk_net::Destination::parse(source.url())?;
         }
         let id = registration.key.id()?;
+        let index_key = key("monitor-index-position", &(binding.principal(), id))?;
+        if self.db.raw(index_key).await?.is_none() {
+            let count_key = key("monitor-index-count", &())?;
+            let count: u64 = self.db.read(count_key).await?.unwrap_or(0);
+            tx.changes.push(
+                self.db
+                    .change(key("monitor-index", &count)?, &(binding.principal(), id))
+                    .await?,
+            );
+            tx.changes.push(self.db.change(index_key, &count).await?);
+            tx.changes.push(
+                self.db
+                    .change(count_key, &count.checked_add(1).ok_or_else(denied)?)
+                    .await?,
+            );
+        }
+        // A verified renewal starts a fresh polling schedule, including clearing a prior hold.
+        tx.changes.push(crate::persistence::Change {
+            key: key("monitor-poll-status", &(binding.principal(), id))?,
+            after: None,
+        });
         let watch = Watch {
             registration,
             binding: binding.binding_id()?,
@@ -307,6 +341,191 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             high_water: watch.high_water,
             stale,
         })
+    }
+    /// Backfill the additive scheduler index from old journal records in bounded pages.
+    /// Watch and Transaction retain their old encodings; only authenticated monitor changes
+    /// whose hashed storage key matches their contents enter the new index.
+    pub async fn index_legacy_monitors(&self) -> Result<()> {
+        if self
+            .db
+            .read::<bool>(key("monitor-index-migrated", &())?)
+            .await?
+            == Some(true)
+        {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        if self
+            .db
+            .read::<bool>(key("monitor-index-migrated", &())?)
+            .await?
+            == Some(true)
+        {
+            return Ok(());
+        }
+        let cursor_key = key("monitor-index-migration-cursor", &())?;
+        let from: u64 = self.db.read(cursor_key).await?.unwrap_or(1);
+        let head = self.db.journal.head(self.db.scope).await?;
+        let entries = self.db.journal.read_from(self.db.scope, from, 128).await?;
+        let mut cursor = from;
+        let count_key = key("monitor-index-count", &())?;
+        let mut count: u64 = self.db.read(count_key).await?.unwrap_or(0);
+        let mut staged = std::collections::BTreeSet::new();
+        for entry in entries {
+            let transaction: crate::persistence::Transaction =
+                crate::persistence::decode(entry.body())?;
+            cursor = entry.position().checked_add(1).ok_or_else(denied)?;
+            for change in transaction.changes {
+                let Some(bytes) = change.after else { continue };
+                let Ok(watch) = crate::persistence::decode::<Watch>(&bytes) else {
+                    continue;
+                };
+                let target = (watch.registration.principal, watch.registration.key.id()?);
+                if change.key != key("monitor", &target)? || !staged.insert(target) {
+                    continue;
+                }
+                let position_key = key("monitor-index-position", &target)?;
+                if self.db.raw(position_key).await?.is_none() {
+                    tx.changes.push(
+                        self.db
+                            .change(key("monitor-index", &count)?, &target)
+                            .await?,
+                    );
+                    tx.changes.push(self.db.change(position_key, &count).await?);
+                    count = count.checked_add(1).ok_or_else(denied)?;
+                }
+            }
+        }
+        tx.changes.push(self.db.change(count_key, &count).await?);
+        tx.changes.push(self.db.change(cursor_key, &cursor).await?);
+        if cursor > head.position {
+            tx.changes.push(
+                self.db
+                    .change(key("monitor-index-migrated", &())?, &true)
+                    .await?,
+            );
+        }
+        self.db.commit(tx).await
+    }
+    /// Enumerate a bounded page of authenticated watches due according to the same pure
+    /// PollSchedule used by explicit polling. Expired registrations advance the cursor.
+    pub async fn monitor_page(&self, from: u64, max: usize) -> Result<MonitorPage> {
+        if max == 0 || max > 128 {
+            return Err(Error::Refused(Outcome::Malformed));
+        }
+        self.index_legacy_monitors().await?;
+        self.db.sync().await?;
+        let count: u64 = self
+            .db
+            .read(key("monitor-index-count", &())?)
+            .await?
+            .unwrap_or(0);
+        let from = if from >= count { 0 } else { from };
+        let end = from.saturating_add(max as u64).min(count);
+        let now = self.clock.now();
+        let mut due = Vec::new();
+        for position in from..end {
+            let (principal, id): (PrincipalId, ControllerKeyId) = self
+                .db
+                .read(key("monitor-index", &position)?)
+                .await?
+                .ok_or_else(missing)?;
+            if self
+                .monitor_poll_status(principal, id)
+                .await?
+                .is_some_and(|status| now < status.retry_at)
+            {
+                continue;
+            }
+            let watch = match self
+                .db
+                .read::<Watch>(key("monitor", &(principal, id))?)
+                .await
+            {
+                Ok(Some(watch)) => watch,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.record_monitor_poll(principal, id, Some(error.outcome()))
+                        .await?;
+                    continue;
+                }
+            };
+            if now >= watch.validity_start && now < watch.expiry {
+                let schedule = poll_schedule(
+                    now,
+                    watch
+                        .high_water
+                        .as_ref()
+                        .map(|head| head.statement.polled_at),
+                    watch.next_attempt,
+                    watch.registration.polling,
+                );
+                match schedule {
+                    Ok(schedule) if schedule.due => due.push((principal, id)),
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.record_monitor_poll(principal, id, Some(error.outcome()))
+                            .await?
+                    }
+                }
+            }
+        }
+        Ok(MonitorPage {
+            next_cursor: if end == count { 0 } else { end },
+            due,
+        })
+    }
+    /// Health is visible even when the underlying binding has expired or been revoked.
+    pub async fn monitor_poll_status(
+        &self,
+        principal: PrincipalId,
+        id: ControllerKeyId,
+    ) -> Result<Option<MonitorPollStatus>> {
+        self.db
+            .read(key("monitor-poll-status", &(principal, id))?)
+            .await
+    }
+    /// The polling owner records a fault against this item and continues its bounded pass.
+    /// Success removes the health row; failures overwrite one row rather than accumulating traffic.
+    pub async fn record_monitor_poll(
+        &self,
+        principal: PrincipalId,
+        id: ControllerKeyId,
+        failure: Option<Outcome>,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        if self
+            .db
+            .raw(key("monitor", &(principal, id))?)
+            .await?
+            .is_none()
+        {
+            return Err(missing());
+        }
+        let storage = key("monitor-poll-status", &(principal, id))?;
+        let old: Option<MonitorPollStatus> = self.db.read(storage).await?;
+        if let Some(held) = failure {
+            let failures = old.map_or(1, |status| status.failures.saturating_add(1));
+            let seconds =
+                (60u64.saturating_mul(1u64 << failures.min(7).saturating_sub(1))).min(3600);
+            let status = MonitorPollStatus {
+                held,
+                failures,
+                retry_at: self
+                    .clock
+                    .now()
+                    .saturating_add(DurationMs::from_secs(seconds)),
+            };
+            tx.changes.push(self.db.change(storage, &status).await?);
+        } else if old.is_some() {
+            tx.changes.push(crate::persistence::Change {
+                key: storage,
+                after: None,
+            });
+        } else {
+            return Ok(());
+        }
+        self.db.commit(tx).await
     }
     /// Public binding metadata from applied KT and the status monitor, including revocations.
     /// A stale poll is disclosed by its high-water time and never erases a key from a listing.
