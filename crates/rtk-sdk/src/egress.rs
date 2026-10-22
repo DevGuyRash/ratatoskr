@@ -35,13 +35,16 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         .scan::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", space.as_bytes())?
     {
         let d = &signed.statement;
-        let key = crate::evidence::historical_key(ctx, d.device)?;
-        // Assurance is recomputed from authenticated org posture, never from a stored label.
-        let org = crate::facts::load(ctx.tx, d.member)?
+        let member =
+            crate::facts::load(ctx.tx, d.member)?.ok_or(SdkError::from(Outcome::NotAdmitted))?;
+        let key = member
+            .entry(d.device)
             .ok_or(SdkError::from(Outcome::NotAdmitted))?
-            .credential
+            .certificate
             .statement
-            .org;
+            .device_key;
+        // Assurance is recomputed from authenticated org posture, never from a stored label.
+        let org = member.credential.statement.org;
         let posture = crate::posture::current(ctx.tx, d.device, ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
@@ -84,6 +87,7 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let verified = match cached {
             Some(value) => value,
             None => {
+                tracing::trace!(target: "rtk_sdk::egress::verify", "verify declaration");
                 let value =
                     SequencedDeclaration::verify(signed, &key, seq, local).map_err(error)?;
                 let mut cache = ctx

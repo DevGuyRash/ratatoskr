@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 use crate::error::Result;
 
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
+pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mls_kv(k BLOB PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
@@ -155,6 +156,7 @@ pub(crate) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    tracing::trace!(target: "rtk_sdk::decode", record_type = std::any::type_name::<T>(), "decode record");
     Ok(rtk_codec::from_slice_with_limits(bytes, STORED)?)
 }
 
@@ -173,6 +175,8 @@ impl Db {
         };
         db.txn(|tx| {
             tx.raw().execute_batch(SCHEMA)?;
+            // Derived label inputs are disposable across builds; never migrate a cache layout.
+            tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
             // PRD §4.2/§22.8: old signed/persisted layouts require an explicit migration.
             // Refuse before loading MLS or partially opening a legacy space collection.
             let version: Option<u32> = tx.get(kind::SINGLETON, RECORD_VERSION_KEY)?;
@@ -261,10 +265,12 @@ impl Tx<'_> {
         key: &[u8],
         value: &T,
     ) -> Result<()> {
+        let bytes = encode(value)?;
+        self.invalidate_label_inputs(kind, key, Some(&bytes))?;
         self.tx.execute(
             "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,NULL)
              ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value",
-            params![kind, key, encode(value)?],
+            params![kind, key, bytes],
         )?;
         Ok(())
     }
@@ -277,10 +283,12 @@ impl Tx<'_> {
         value: &T,
         secret: Option<&[u8]>,
     ) -> Result<()> {
+        let bytes = encode(value)?;
+        self.invalidate_label_inputs(kind, key, Some(&bytes))?;
         self.tx.execute(
             "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,?4)
              ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value, secret=excluded.secret",
-            params![kind, key, encode(value)?, secret],
+            params![kind, key, bytes, secret],
         )?;
         Ok(())
     }
@@ -308,6 +316,7 @@ impl Tx<'_> {
     }
 
     pub(crate) fn delete(&self, kind: &str, key: &[u8]) -> Result<()> {
+        self.invalidate_label_inputs(kind, key, None)?;
         self.tx.execute(
             "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
             params![kind, key],
@@ -317,6 +326,7 @@ impl Tx<'_> {
 
     /// Delete every record of `kind` whose key starts with `prefix`.
     pub(crate) fn delete_prefix(&self, kind: &str, prefix: &[u8]) -> Result<()> {
+        self.invalidate_label_inputs(kind, prefix, None)?;
         match upper_bound(prefix) {
             Some(upper) => self.tx.execute(
                 "DELETE FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3",
@@ -327,6 +337,37 @@ impl Tx<'_> {
                 params![kind, prefix],
             )?,
         };
+        Ok(())
+    }
+
+    /// PRD §3.5/§7.5: invalidate derived inputs in the same transaction as their evidence.
+    /// Policy generation and roster epoch are checked by the cache reader. Evidence changes
+    /// are rare, so invalidating all spaces avoids a second index of cross-space dependencies.
+    fn invalidate_label_inputs(&self, kind: &str, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        let relevant = matches!(
+            kind,
+            kind::PEER
+                | kind::CONTROLLER
+                | "member-posture"
+                | "egress-sequenced"
+                | "egress-org-attestation"
+                | "gateway-inventory"
+                | "label-admission"
+                | "label-member-host-parties"
+                | "label-current-devices"
+                | "label-operator-effects"
+                | "label-operator-parties"
+                | "standing-plaintext-path"
+                | "label-member-embedded"
+        ) || (kind == kind::SINGLETON
+            && matches!(key, b"identity" | b"marks" | b"ceremony-client-release"));
+        if relevant {
+            self.tx.execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND NOT EXISTS(
+                    SELECT 1 FROM sdk_records WHERE kind=?2 AND key=?3 AND value=?4)",
+                params![LABEL_INPUT_CACHE, kind, key, value],
+            )?;
+        }
         Ok(())
     }
 

@@ -45,6 +45,125 @@ pub struct SpaceInventories {
     pub exported: rtk_labels::ledger::ExportedObjects,
     pub combinations: rtk_labels::CombinationReport,
 }
+
+/// Disposable PRD §3.5 evaluation inputs. Evidence writes invalidate this transactionally;
+/// the time interval ends at the next freshness, posture or standing-path transition.
+#[derive(Serialize, Deserialize)]
+struct CachedInputs {
+    generation: rtk_types::Generation,
+    epoch: u64,
+    from: rtk_types::Timestamp,
+    until: Option<rtk_types::Timestamp>,
+    input: LabelInputs,
+    facts: rtk_labels::ConfigFacts,
+}
+
+fn cached_inputs(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    members: &[DeviceCertificate],
+    epoch: u64,
+) -> Result<CachedInputs> {
+    if let Some(cached) = ctx
+        .tx
+        .get::<CachedInputs>(crate::store::LABEL_INPUT_CACHE, record.space.as_bytes())?
+        && cached.generation == record.policy.generation
+        && cached.epoch == epoch
+        && cached.from <= ctx.now
+        && cached.until.is_none_or(|until| ctx.now < until)
+    {
+        return Ok(cached);
+    }
+    tracing::trace!(target: "rtk_sdk::label_inputs", "recompute label inputs");
+    let declarations = crate::egress::declarations(ctx, record.space)?;
+    let input = inputs(
+        ctx,
+        record.space,
+        &record.policy,
+        members,
+        epoch,
+        &declarations,
+    )?;
+    let generations = input
+        .roster
+        .iter()
+        .map(|m| {
+            (
+                (m.certificate.principal, m.certificate.device),
+                record.policy.generation,
+            )
+        })
+        .collect();
+    let inventory = rtk_labels::inventory::plaintext_inventory(
+        record.space,
+        &input.roster,
+        &declarations,
+        &generations,
+        ctx.now,
+    );
+    let facts =
+        crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
+    let mut from = rtk_types::Timestamp::UNIX_EPOCH;
+    let mut until = None;
+    let mut boundary = |at: rtk_types::Timestamp| {
+        if at <= ctx.now {
+            from = from.max(at);
+        } else {
+            until = Some(until.map_or(at, |old: rtk_types::Timestamp| old.min(at)));
+        }
+    };
+    // Inclusive age bounds become stale one millisecond after their deadlines. Include
+    // lower boundaries too: a clock correction must not reuse evidence from the future.
+    let tick = rtk_types::DurationMs::from_millis(1);
+    if let Some(at) = input.kt.head_at {
+        boundary(at);
+        boundary(
+            at.saturating_add(input.kt.max_staleness)
+                .saturating_add(tick),
+        );
+    }
+    for declaration in &declarations {
+        let d = declaration.declaration();
+        boundary(d.issued_at);
+        boundary(
+            d.issued_at
+                .saturating_add(d.refresh_interval)
+                .saturating_add(tick),
+        );
+    }
+    for member in members {
+        if let Some(posture) = ctx
+            .tx
+            .get::<Signed<crate::MemberPosture>>("member-posture", member.device.as_bytes())?
+        {
+            boundary(posture.statement.at);
+            boundary(posture.statement.expires);
+        }
+    }
+    for (_, path) in ctx
+        .tx
+        .scan::<crate::StandingPath>("standing-plaintext-path", record.space.as_bytes())?
+    {
+        boundary(path.expires);
+        if let Some(join) = path.join {
+            boundary(join.expires_at);
+        }
+    }
+    let cached = CachedInputs {
+        generation: record.policy.generation,
+        epoch,
+        from,
+        until,
+        input,
+        facts,
+    };
+    ctx.tx.put(
+        crate::store::LABEL_INPUT_CACHE,
+        record.space.as_bytes(),
+        &cached,
+    )?;
+    Ok(cached)
+}
 fn refused(error: rtk_labels::Error) -> SdkError {
     error.outcome().into()
 }
@@ -507,35 +626,9 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         ctx.tx
             .put("label-current-devices", space.as_bytes(), &present)?;
     }
-    let declarations = crate::egress::declarations(ctx, space)?;
-    let input = inputs(
-        ctx,
-        space,
-        &record.policy,
-        &snapshot.members,
-        snapshot.epoch,
-        &declarations,
-    )?;
+    let cached = cached_inputs(ctx, &record, &snapshot.members, snapshot.epoch)?;
+    let input = &cached.input;
     let mut history = history(ctx.tx, space)?;
-    let generations = input
-        .roster
-        .iter()
-        .map(|m| {
-            (
-                (m.certificate.principal, m.certificate.device),
-                record.policy.generation,
-            )
-        })
-        .collect();
-    let inventory = rtk_labels::inventory::plaintext_inventory(
-        space,
-        &input.roster,
-        &declarations,
-        &generations,
-        ctx.now,
-    );
-    let facts =
-        crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
     let previous = history.clone();
     history
         .advance_with_combinations(
@@ -544,8 +637,8 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
                 seq: record.cursor,
             },
             record.policy.generation,
-            &input,
-            Some(&facts),
+            input,
+            Some(&cached.facts),
             ctx.now,
         )
         .map_err(refused)?;
@@ -565,7 +658,7 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     ctx.tx
         .put("label-current-history", space.as_bytes(), &history)?;
     if history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
-        && rtk_labels::labels::evaluate(&input, ctx.now).label
+        && rtk_labels::labels::evaluate(input, ctx.now).label
             == rtk_types::ConfidentialityLabel::HostConfidential
     {
         // The existing MLS maintenance driver advances the epoch before preparing new content.
