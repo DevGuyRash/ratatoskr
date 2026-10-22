@@ -448,11 +448,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         // Outgoing authority readiness suffices to mirror: the peer may still be
         // replaying its incoming authority lane (PRD §19).
         let mut peer = FakePeer::connect_unsynced(&site, &ca, &certificate, peer_key.clone()).await;
-        while !matches!(
-            peer.recv(WAIT).await.expect("outgoing authority barrier"),
-            PeerMessage::AuthoritySynced
-        ) {}
-        peer.send(&PeerMessage::AuthorityReady).await;
+        peer.finish_sync().await.unwrap();
         while !matches!(
             peer.recv(WAIT).await.expect("initial retained heads"),
             PeerMessage::JournalHeads(_)
