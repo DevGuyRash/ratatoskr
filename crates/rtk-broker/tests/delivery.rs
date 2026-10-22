@@ -2728,6 +2728,85 @@ async fn retention_retry(dormant: bool) {
 }
 
 #[tokio::test]
+async fn a_deposed_actor_cancels_a_retention_retry_already_registered() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"deposed retry", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(10)),
+        }]);
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"deposed retry"))
+            .await,
+    )
+    .unwrap();
+    let scope = rtk_proto::Scope::Space(space);
+    let before = env.journal_head(Db::Authority, scope).await;
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        // The failed commit and its immediate repair leave a retry scheduled at +1 s.
+        let failed = primary.fail_applies(scope, Outcome::JournalUnavailable, 2);
+        clock.advance(DurationMs::from_secs(10));
+        tokio::time::advance(std::time::Duration::from_millis(10_001)).await;
+        failed.await.unwrap();
+        let successor = rtk_broker::BrokerKeys::from_seed(&[29; 32], "rtk.broker.kt")
+            .unwrap()
+            .broker_id();
+        rtk_store::PrimaryStore::advance_generation(
+            &primary,
+            space,
+            rtk_types::Generation(accepted.annotation.statement.generation.0 + 1),
+            successor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            refused(
+                &owner
+                    .call(&message(&id, space, 0, &Spec::text(), b"old writer"))
+                    .await
+            ),
+            Outcome::Fenced
+        );
+        owner.close().await;
+        let calls = primary.apply_calls(scope);
+        for _ in 0..4 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_millis(1001)).await;
+            assert_eq!(
+                https.request("GET", "/r", Vec::new(), &[]).await.status,
+                200
+            );
+        }
+        assert_eq!(
+            primary.apply_calls(scope),
+            calls,
+            "deposition cancels the previously registered retry"
+        );
+        assert_eq!(
+            env.journal_head(Db::Authority, scope).await,
+            before,
+            "a pending retry must not reacquire the successor's scope (PRD §18.3)"
+        );
+    })
+    .await;
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn retention_ticks_do_not_extend_an_unwatched_actors_idle_deadline() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let broker = env.start(Start::default()).await;

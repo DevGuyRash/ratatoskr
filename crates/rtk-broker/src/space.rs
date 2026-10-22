@@ -733,8 +733,19 @@ where
     }
 
     async fn stop(&mut self) {
-        if self.exists()
-            && !self.deposed
+        if self.deposed {
+            self.shared
+                .retention_deadlines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.space);
+            self.shared
+                .retention_retry_delay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.space);
+            self.shared.retention_changed.notify_one();
+        } else if self.exists()
             && let Some(at) = self.retention_next
         {
             self.shared
