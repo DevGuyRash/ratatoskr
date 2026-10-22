@@ -535,14 +535,14 @@ pub(crate) fn apply_sequenced(
                     bytes,
                     annotation.statement.delivered_at,
                 ) {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::safety::CONSTRAINT_CONTROL if !history_only => {
                 if let Err(error) =
                     crate::safety::receive_constraints(ctx, record.space, sender, bytes)
                 {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::coordination::CONTROL if !history_only => {
@@ -554,7 +554,7 @@ pub(crate) fn apply_sequenced(
                     bytes,
                     annotation.statement.delivered_at,
                 ) {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::request_lifecycle::CONTROL if !history_only => {
@@ -566,7 +566,7 @@ pub(crate) fn apply_sequenced(
                     bytes,
                     annotation.statement.delivered_at,
                 ) {
-                    return Ok(Some(error.outcome()));
+                    return denial_or_retry(error);
                 }
             }
             crate::andon::ANDON_CONTROL if !history_only => {
@@ -719,7 +719,7 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Interrupt(payload) if !history_only => {
             if let Err(error) = crate::safety::notify(ctx, message, sender, payload) {
-                return Ok(Some(error.outcome()));
+                return denial_or_retry(error);
             }
         }
         Payload::Request(request) => {

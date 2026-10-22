@@ -252,7 +252,7 @@ impl PrincipalFacts {
     }
 
     /// Replay the authenticated history through the time of a sequenced statement (§4.3, §6.5).
-    fn device_set_at(mut self, now: Timestamp) -> Result<DeviceSet> {
+    fn device_set_at(mut self, now: Timestamp, trust: &TrustAnchors) -> Result<DeviceSet> {
         // A catch-up statement can precede later admissions or removals already recorded here.
         // Replay the prefix through the identity crate, which owns device-set verification.
         self.chain
@@ -269,7 +269,7 @@ impl PrincipalFacts {
             self.recovery_binding = None;
             self.recovery_key = None;
         }
-        self.device_set(now)
+        self.device_set_with_trust(now, trust)
     }
 
     /// The chain entry that certifies `device`.
@@ -525,7 +525,7 @@ pub(crate) fn check_certificate(
         return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
     };
     let set = facts
-        .device_set_at(now)
+        .device_set_at(now, trust)
         .map_err(|_| rtk_mls::Error::Credential)?;
     match set.device(cert.device) {
         Some(device)
@@ -548,7 +548,7 @@ pub(crate) fn device_key(
     device: DeviceId,
 ) -> Result<VerifyingKey> {
     let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let set = facts.device_set_at(now)?;
+    let set = facts.device_set_at(now, trust)?;
     set.device(device)
         .filter(|device| device.is_active())
         .map(|device| device.current_key())

@@ -252,6 +252,319 @@ async fn through(member: &Member, space: SpaceId, seq: Seq) {
     .await;
 }
 
+#[derive(Clone, Copy)]
+enum DeliveryWriteFailure {
+    Cancellation,
+    Constraints,
+    Coordination,
+    Lifecycle,
+    Interrupt,
+}
+
+/// PRD §6.4/§10.1: a failed local write leaves a sequenced item pending, with no denial.
+async fn delivery_write_failure(case: DeliveryWriteFailure) {
+    let team = Team::new(7900 + case as u64 * 10).await;
+    let request = team.submit().await;
+    let thread = team
+        .alice
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .main_thread;
+    if matches!(case, DeliveryWriteFailure::Lifecycle) {
+        EffectRunner::new(team.bob.endpoint.clone())
+            .claim(&team.b, team.space, request, Generation(1))
+            .await
+            .unwrap();
+        let result = team
+            .bob
+            .endpoint
+            .send_result(
+                team.space,
+                thread,
+                request,
+                ResultStatus::Completed,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        team.through(team.b.wait_accepted(result, WAIT).await.unwrap())
+            .await;
+    }
+    if matches!(case, DeliveryWriteFailure::Interrupt) {
+        let mut rights = team
+            .alice
+            .endpoint
+            .authority_view(team.space, team.alice.principal)
+            .await
+            .unwrap()
+            .rights;
+        rights.insert(rtk_policy::Right::new("interrupt").unwrap());
+        let update = team
+            .alice
+            .endpoint
+            .publish_authority(
+                team.space,
+                team.alice.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        team.through(team.a.wait_accepted(update, WAIT).await.unwrap())
+            .await;
+    }
+    team.b.close().await;
+    let workflow = RequestId::from_bytes([79; 16]);
+    let (outbox, kind) = match case {
+        DeliveryWriteFailure::Cancellation => (
+            team.alice
+                .endpoint
+                .safety_control(
+                    team.space,
+                    SafetyCommand::Cancel {
+                        request,
+                        cleanup: Vec::new(),
+                        reason: "stop this request".into(),
+                    },
+                )
+                .await
+                .unwrap(),
+            "cancellation-request",
+        ),
+        DeliveryWriteFailure::Constraints => (
+            team.alice
+                .endpoint
+                .add_request_constraints(
+                    team.space,
+                    request,
+                    [rtk_policy::Constraint::NoExternalEffects].into(),
+                )
+                .await
+                .unwrap(),
+            "request-constraints",
+        ),
+        DeliveryWriteFailure::Coordination => (
+            team.alice
+                .endpoint
+                .coordinate(
+                    team.space,
+                    Coordinate::CreateWorkflow {
+                        workflow,
+                        steps: vec![rtk_delivery::WorkflowStep {
+                            request,
+                            effect_class: rtk_types::EffectClass::E1,
+                            compensation: None,
+                            dependencies: Default::default(),
+                        }],
+                    },
+                )
+                .await
+                .unwrap(),
+            "coordination-workflow",
+        ),
+        DeliveryWriteFailure::Lifecycle => (
+            team.alice
+                .endpoint
+                .accept_request(
+                    team.space,
+                    request,
+                    vec![AcceptanceEvidence::ArtifactHash([79; 32])],
+                )
+                .await
+                .unwrap(),
+            "request-lifecycle",
+        ),
+        DeliveryWriteFailure::Interrupt => {
+            let mut compose = rtk_sdk::Compose::new(
+                team.space,
+                thread,
+                rtk_proto::Payload::Interrupt(rtk_proto::InterruptPayload {
+                    request: Some(request),
+                    reason: "yield before the next tool".into(),
+                    deadline: team.pki.now().saturating_add(DurationMs::from_secs(30)),
+                }),
+            );
+            compose.audience = Audience::Principals([team.bob.principal].into());
+            compose.wake = WakeLevel::Interrupt;
+            compose.wake_targets.insert(team.bob.principal);
+            (
+                team.alice.endpoint.send(compose).await.unwrap(),
+                "cooperative-interrupt",
+            )
+        }
+    };
+    let sequence = team.a.wait_accepted(outbox, WAIT).await.unwrap();
+    let cursor = team
+        .bob
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .cursor;
+    let deliveries = team.broker.log(team.space).await;
+    for delivery in deliveries.iter().filter(|delivery| {
+        delivery.annotation.statement.seq > cursor && delivery.annotation.statement.seq < sequence
+    }) {
+        team.bob
+            .endpoint
+            .process_delivery(delivery.clone())
+            .await
+            .unwrap();
+    }
+    let delivery = deliveries
+        .into_iter()
+        .find(|delivery| delivery.annotation.statement.seq == sequence)
+        .unwrap();
+    let reference = delivery.annotation.statement.message_ref();
+    let cursor = team
+        .bob
+        .endpoint
+        .space_info(team.space)
+        .await
+        .unwrap()
+        .cursor;
+    assert_eq!(cursor.0 + 1, sequence.0);
+    let database = rusqlite::Connection::open(&team.bob.db).unwrap();
+    database
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_delivery_write BEFORE INSERT ON sdk_records
+             WHEN NEW.kind='{kind}'
+             BEGIN SELECT RAISE(ABORT, 'injected delivery write failure'); END;"
+        ))
+        .unwrap();
+    assert!(matches!(
+        team.bob
+            .endpoint
+            .process_delivery(delivery.clone())
+            .await
+            .unwrap_err(),
+        rtk_sdk::SdkError::Store(_)
+    ));
+    assert_eq!(
+        team.bob
+            .endpoint
+            .space_info(team.space)
+            .await
+            .unwrap()
+            .cursor,
+        cursor
+    );
+    assert!(
+        team.bob
+            .endpoint
+            .history_entry(reference)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    database
+        .execute_batch("DROP TRIGGER fail_delivery_write")
+        .unwrap();
+    let reports = team.bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].denial.is_none());
+    assert_eq!(
+        team.bob
+            .endpoint
+            .space_info(team.space)
+            .await
+            .unwrap()
+            .cursor,
+        sequence
+    );
+    match case {
+        DeliveryWriteFailure::Cancellation => {
+            let Some(rtk_delivery::SafetyView::Cancellation(cancel)) = team
+                .bob
+                .endpoint
+                .cancellation(team.space, request)
+                .await
+                .unwrap()
+            else {
+                panic!("the retried cancellation must be recorded");
+            };
+            assert_eq!(cancel.state(), rtk_delivery::CancellationState::CleanedUp);
+        }
+        DeliveryWriteFailure::Constraints => assert!(
+            team.bob
+                .endpoint
+                .inherited_constraints(team.space, request)
+                .await
+                .unwrap()
+                .as_set()
+                .contains(&rtk_policy::Constraint::NoExternalEffects)
+        ),
+        DeliveryWriteFailure::Coordination => {
+            let rtk_delivery::CoordinationView::Workflow(graph) = team
+                .bob
+                .endpoint
+                .coordination(team.space, workflow)
+                .await
+                .unwrap()
+            else {
+                panic!("the retried workflow must be recorded");
+            };
+            assert_eq!(
+                graph.state(request),
+                Some(rtk_delivery::WorkflowStepState::Pending)
+            );
+        }
+        DeliveryWriteFailure::Lifecycle => assert_eq!(
+            team.bob
+                .endpoint
+                .request_snapshot(team.space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RequestState::Accepted
+        ),
+        DeliveryWriteFailure::Interrupt => {
+            let rtk_delivery::SafetyView::Interrupt(interrupt) = team
+                .bob
+                .endpoint
+                .cooperative_interrupt(reference)
+                .await
+                .unwrap()
+            else {
+                panic!("the retried interrupt must be recorded");
+            };
+            assert_eq!(interrupt.state(), rtk_delivery::InterruptState::Notified);
+        }
+    }
+    team.a.close().await;
+    team.c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancellation_write_failure_preserves_the_delivery_for_retry() {
+    delivery_write_failure(DeliveryWriteFailure::Cancellation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_write_failure_preserves_the_delivery_for_retry() {
+    delivery_write_failure(DeliveryWriteFailure::Constraints).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coordination_write_failure_preserves_the_delivery_for_retry() {
+    delivery_write_failure(DeliveryWriteFailure::Coordination).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lifecycle_write_failure_preserves_the_delivery_for_retry() {
+    delivery_write_failure(DeliveryWriteFailure::Lifecycle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_write_failure_preserves_the_delivery_for_retry() {
+    delivery_write_failure(DeliveryWriteFailure::Interrupt).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admin_executor_cannot_accept_work_without_the_requesters_nomination() {
     let team = Team::new(7770).await;
