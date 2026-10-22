@@ -437,9 +437,13 @@ async fn an_unsolicited_share_is_a_peer_verdict_but_a_lost_published_receiver_is
         .into_iter()
         .find(|report| report.message == message)
         .unwrap();
-    assert!(
-        report.denial.is_none(),
-        "the control is received without taking effect"
+    assert_eq!(
+        report.denial,
+        Some(rtk_proto::Denial {
+            message,
+            outcome: Outcome::PolicyInputStale,
+        }),
+        "an unsolicited share is refused with its peer verdict"
     );
     assert_eq!(
         alice
