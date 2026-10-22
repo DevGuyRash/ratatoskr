@@ -1116,6 +1116,63 @@ async fn a_stored_body_that_is_missing_does_not_burn_the_message() {
     a.close().await;
 }
 
+/// PRD P8 and §6.4: an inbox entry proves that its message was held. Losing that local record
+/// leaves the entry pending, queues no denial, and allows dispatch when storage reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_held_message_record_does_not_deny_dispatch() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(133).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let text = "dispatch after the message record returns";
+    let id = alice
+        .endpoint
+        .send_text(space, thread, text.into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    bob.endpoint
+        .process_delivery(items_after(&broker, space, cursor).await.remove(0))
+        .await
+        .unwrap();
+    assert_eq!(denials_queued(&bob), 0);
+
+    let damage = DamagedBody::record_missing(&bob, message);
+    let error = bob.endpoint.dispatch(message).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    assert_eq!(
+        bob.endpoint
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        InboxState::Pending
+    );
+    assert_eq!(denials_queued(&bob), 0);
+    damage.lift();
+    assert_eq!(text_of(&bob, message).await, text);
+    assert_eq!(denials_queued(&bob), 0);
+
+    let unknown = MessageRef {
+        seq: Seq(u64::MAX),
+        ..message
+    };
+    assert_eq!(
+        bob.endpoint.dispatch(unknown).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    a.close().await;
+}
+
 /// A message queued for a delegate of the gateway, behind the attribution the gateway sends
 /// ahead of it, on an endpoint with no client to send it. Returns the message and the delegate.
 async fn queued_for_a_delegate(alice: &Member, space: SpaceId) -> (OutboxId, PrincipalId) {

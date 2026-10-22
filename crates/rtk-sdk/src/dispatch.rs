@@ -603,6 +603,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     }
     // A fault of this endpoint's own storage ends the pass with that error: the entry stays
     // pending and is dispatched again, instead of being held and its sender told `failed`.
+    receive::held(ctx.tx, entry.message)?;
     let validated = match revalidated(ctx, &record, entry.message)? {
         Ok(validated) => validated,
         Err(Outcome::TargetBurned | Outcome::NotVisible) => {
