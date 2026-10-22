@@ -5005,7 +5005,8 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
         .submit_controller_statement(&daemon.client, signed)
         .await;
     assert!(
-        matches!(write, Ok(rtk_sdk::ControllerWrite::Pending(_)) | Err(_)),
+        matches!(write, Ok(rtk_sdk::ControllerWrite::Pending(_)))
+            || matches!(&write, Err(error) if error.outcome() == Outcome::PolicyDenied),
         "invalid dependent counted: {write:?}"
     );
     assert_eq!(published(&daemon, &u).await, None);
@@ -5218,6 +5219,77 @@ async fn a_legacy_renewal_keeps_its_authority_before_same_instant_revocation() {
     assert_eq!(bindings_of(&daemon).await, expected);
     maintain_clocked(&daemon).await;
     assert_eq!(published(&daemon, &e).await, Some((false, Some(next))));
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// PRD §4.6, §18.2: identity maintenance upgrades a native membership that predates
+/// audience-bound entitlement; reopening keeps the verified proof, without a new join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.endorse_feeds().await;
+    // This identity-only fixture starts a fresh broker after local enrollment. Publish its
+    // pre-existing local spaces and register the initial state, as ordinary startup does.
+    for space in daemon.runtime.endpoint().spaces().await.unwrap() {
+        daemon
+            .runtime
+            .endpoint()
+            .publish_space(&daemon.client, space)
+            .await
+            .unwrap();
+    }
+    daemon.client.register_endpoint_state().await.unwrap();
+    daemon.client.synchronize_endpoint().await.unwrap();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let view = api::completed(
+        a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            name: "legacy-membership".into(),
+            template: "template.solo".parse().unwrap(),
+            confidentiality: rtk_types::Confidentiality::Sealed,
+            discoverability: rtk_types::Discoverability::Private,
+            required_capabilities: vec![],
+            retention: None,
+            policy: None,
+            profile: CryptoProfile::Standard,
+            history_policy: HistoryPolicy::ReShare,
+            archive_custodians: vec![],
+            witnesses: None,
+            kt_max_staleness: None,
+        })
+        .await,
+    );
+    let stored = |dir: &std::path::Path| {
+        rtk_store::EndpointStore::open(dir.join("endpoint.db")).unwrap().with_txn(|tx| {
+            let rows: Vec<Vec<u8>> = tx.prepare("SELECT value FROM sdk_records WHERE kind='identity-membership-upgraded' AND key=?1")
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?
+                .query_map([view.space.as_bytes().as_slice()], |row| row.get(0))
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?
+                .collect::<Result<_, _>>()
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?;
+            Ok(rows.into_iter().next())
+        }).unwrap()
+    };
+    assert_eq!(stored(daemon.dir.path()), None);
+    maintain_clocked(&daemon).await;
+    let bytes = stored(daemon.dir.path()).expect("maintenance installed the upgrade proof");
+    let receipt: Signed<rtk_broker::identity_admission::AdmissionReceipt> =
+        rtk_codec::from_slice(&bytes).unwrap();
+    receipt
+        .verify(&daemon.broker_signer.verifying_key())
+        .unwrap();
+    let permission = receipt.statement.validation.statement.permission;
+    permission.verify(&daemon.device.verifying_key()).unwrap();
+    assert_eq!(permission.statement.principal, daemon.runtime.principal());
+    assert_eq!(permission.statement.space, view.space);
+    assert_eq!(permission.statement.consent, None);
+    daemon.client.register_endpoint_state().await.unwrap();
+    a.close().await;
+    let daemon = daemon.restart().await;
+    daemon.client.synchronize_endpoint().await.unwrap();
+    maintain_clocked(&daemon).await;
+    assert_eq!(stored(daemon.dir.path()), Some(bytes));
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }

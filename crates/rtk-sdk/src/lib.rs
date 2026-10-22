@@ -217,7 +217,7 @@ pub use recovery_evidence::{
 pub use reinitialize::{
     RecoveryAgreement, RecoveryMembership, ReinitializationDecision, ReinitializationPlan,
 };
-pub use rejoin::{RejoinState, StartupState};
+pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
     EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
 };

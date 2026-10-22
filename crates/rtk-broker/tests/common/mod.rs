@@ -2028,6 +2028,25 @@ pub fn join_consent(
 
 /// A commit at `epoch` adding `adds`, each with the join-consent its device signed for the
 /// space, and removing `removes`.
+/// RFC 9420 Welcome public framing addressed to the supplied package references.
+pub fn welcome_for(references: &[rtk_proto::KeyPackageRef]) -> Vec<u8> {
+    let mut secrets = Vec::new();
+    for reference in references {
+        secrets.push(32);
+        secrets.extend_from_slice(&reference.0);
+        secrets.extend_from_slice(&[1, 0, 1, 0]);
+    }
+    let mut bytes = vec![0, 1, 0, 3, 0, 1];
+    if secrets.len() < 64 {
+        bytes.push(secrets.len() as u8);
+    } else {
+        bytes.extend_from_slice(&(0x4000u16 | secrets.len() as u16).to_be_bytes());
+    }
+    bytes.extend_from_slice(&secrets);
+    bytes.extend_from_slice(&[1, 0]);
+    bytes
+}
+
 pub fn commit(
     id: &Identity,
     space: SpaceId,
@@ -2044,6 +2063,10 @@ pub fn commit(
     };
     let header = header(id, space, &spec, b"commit");
     let mls = mls_private(space, epoch, 3, &header.aad().unwrap(), b"commit");
+    let consents: Vec<_> = adds
+        .iter()
+        .map(|invitee| join_consent(invitee, space, id.principal))
+        .collect();
     MembershipCommit {
         device_generation: 0,
         header,
@@ -2053,13 +2076,16 @@ pub fn commit(
         welcome: if adds.is_empty() {
             Vec::new()
         } else {
-            mls_welcome()
+            welcome_for(
+                &consents
+                    .iter()
+                    .map(|consent| consent.statement.key_package_ref)
+                    .collect::<Vec<_>>(),
+            )
         },
         rotation: None,
-        consents: adds
-            .iter()
-            .map(|invitee| join_consent(invitee, space, id.principal))
-            .collect(),
+        permissions: Vec::new(),
+        consents,
     }
 }
 

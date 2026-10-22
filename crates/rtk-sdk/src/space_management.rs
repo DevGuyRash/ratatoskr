@@ -872,6 +872,7 @@ impl Endpoint {
                 };
                 let mut rotation = None;
                 let mut consents = Vec::new();
+                let mut permissions = Vec::new();
                 let (adds, removes, welcome) = match *purpose {
                     space::CommitPurpose::Remove { device } => (vec![], vec![device], vec![]),
                     space::CommitPurpose::Update => (vec![], vec![], vec![]),
@@ -900,6 +901,12 @@ impl Endpoint {
                             .clone();
                         // The device's consent goes with it: the evidence of its admission the
                         // space's sequencer gives the broker homing its principal (§4.6).
+                        if let Some(permission) = ctx.tx.get(
+                            "identity-join-permission",
+                            &crate::native_broker::permission_key(&consent)?,
+                        )? {
+                            permissions.push(permission);
+                        }
                         consents.push((**consent).clone());
                         (vec![certificate], vec![], welcome.clone())
                     }
@@ -913,6 +920,7 @@ impl Endpoint {
                     welcome,
                     rotation,
                     consents,
+                    permissions,
                 }))
             })
             .await?;
@@ -1184,6 +1192,7 @@ pub(crate) async fn self_remove_frame(
                     welcome: vec![],
                     rotation: None,
                     consents: vec![],
+                    permissions: vec![],
                 },
             )
             .map_err(SdkError::from)

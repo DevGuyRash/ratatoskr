@@ -317,6 +317,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
             welcome: vec![5, 6],
             rotation: None,
             consents: Vec::new(),
+            permissions: Vec::new(),
         }
     );
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), legacy);
@@ -336,6 +337,29 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     let bytes = rtk_codec::to_vec(&consenting).unwrap();
     assert_eq!(decode::<MembershipCommit>(&bytes).unwrap(), consenting);
     vectors.push(("membership-commit-consents", bytes));
+    let permitted = MembershipCommit {
+        permissions: vec![
+            Signed::sign(
+                rtk_broker::identity_admission::JournalPermission {
+                    principal: s.principal,
+                    org: s.org,
+                    device: s.device,
+                    space: consenting.header.statement.space,
+                    sequencer: rtk_proto::BrokerId::from_key(
+                        &key(8100, KeyClass::Broker).verifying_key(),
+                    ),
+                    expires: s.at,
+                    consent: Some(consent(&s)),
+                },
+                &s.device_key,
+            )
+            .unwrap(),
+        ],
+        ..consenting
+    };
+    let bytes = rtk_codec::to_vec(&permitted).unwrap();
+    assert_eq!(decode::<MembershipCommit>(&bytes).unwrap(), permitted);
+    vectors.push(("membership-commit-permissions", bytes));
 
     // Identity-journal submissions and reads sent before an identity authority's access.
     let submit = LegacyIdentitySubmit { event: event(&s) };

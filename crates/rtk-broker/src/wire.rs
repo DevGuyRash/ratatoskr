@@ -97,6 +97,8 @@ pub mod ops {
     pub const SPACE_CREATED: &str = "space.created";
     /// [`MembershipCommit`](super::MembershipCommit).
     pub const COMMIT: &str = "space.commit";
+    /// Upgrade an existing admitted leaf with audience-bound journal permission.
+    pub const IDENTITY_MEMBERSHIP: &str = "identity.membership";
     /// [`WelcomeDeliver`](super::WelcomeDeliver).
     pub const WELCOME: &str = "space.welcome";
     /// [`NoticeDeliver`](super::NoticeDeliver).
@@ -228,13 +230,15 @@ pub struct MembershipCommit {
     /// leaf (§4.5). A commit without one keeps the shape written before rotations existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation: Option<Box<KeyRotation>>,
-    /// The join-consent each added device signed for this space before any commit or Welcome
-    /// existed (§4.3), in the order of `adds`. The space's roster keeps each with its device:
-    /// it is the evidence of the device's admission that a peer homing the device's principal
-    /// needs before it serves that principal's identity journal to the space's members (§4.6,
-    /// §18.1). A commit without them keeps the shape written before consents were carried.
+    /// The join-consent each added device signed before any commit or Welcome (§4.3), in
+    /// `adds` order. At admission it must be live and name the actual inviter and one of the
+    /// Welcome's KeyPackages. Consent alone never confers journal access. A commit without
+    /// it keeps its earlier encoding and requires an explicit membership upgrade for access.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub consents: Vec<Signed<JoinConsent>>,
+    /// Audience-bound permission for each added device. Legacy commits grant no peer access.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<Signed<crate::identity_admission::JournalPermission>>,
 }
 
 impl<'de> Deserialize<'de> for MembershipCommit {
@@ -254,6 +258,8 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             rotation: compat::Newer<Option<Box<KeyRotation>>>,
             #[serde(default)]
             consents: compat::Newer<Vec<Signed<JoinConsent>>>,
+            #[serde(default)]
+            permissions: compat::Newer<Vec<Signed<crate::identity_admission::JournalPermission>>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(MembershipCommit {
@@ -265,8 +271,21 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             welcome: fields.welcome,
             rotation: fields.rotation.0,
             consents: fields.consents.0,
+            permissions: fields.permissions.0,
         })
     }
+}
+
+/// A currently admitted device upgrades its own membership without changing the MLS leaf.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityMembership {
+    pub permission: Signed<crate::identity_admission::JournalPermission>,
+}
+
+/// The completed-membership proof retained by the sequencer after a verified upgrade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityMembershipAccepted {
+    pub receipt: Signed<crate::identity_admission::AdmissionReceipt>,
 }
 
 /// What admitted a device to a space, as the space's sequencer holds it: the device's
@@ -615,6 +634,12 @@ macro_rules! frame_body {
 frame_body!(SpaceCreate, caps::SIGNATURE_BINDING, ops::SPACE_CREATE);
 frame_body!(SpaceCreated, caps::SIGNATURE_BINDING, ops::SPACE_CREATED);
 frame_body!(MembershipCommit, caps::SIGNATURE_BINDING, ops::COMMIT);
+frame_body!(IdentityMembership, AUTHORITY_CAP, ops::IDENTITY_MEMBERSHIP);
+frame_body!(
+    IdentityMembershipAccepted,
+    AUTHORITY_CAP,
+    "identity.membership-accepted"
+);
 frame_body!(WelcomeDeliver, caps::SIGNATURE_BINDING, ops::WELCOME);
 frame_body!(NoticeDeliver, caps::SIGNATURE_BINDING, ops::NOTICE);
 frame_body!(PolicyChange, caps::SIGNATURE_BINDING, ops::POLICY);

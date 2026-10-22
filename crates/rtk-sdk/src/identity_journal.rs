@@ -1269,6 +1269,84 @@ impl Endpoint {
         Err(Outcome::Overloaded.into())
     }
 
+    /// Upgrade existing native memberships before device loss (§4.6, §18.2). Each pass
+    /// handles at most 64 spaces, isolates a refusal, and backs off that space for an hour.
+    /// Successful upgrades need no further device traffic and are kept by the sequencer.
+    async fn upgrade_journal_memberships(&self, client: &BrokerClient) -> Result<()> {
+        let upgrades = self
+            .run(|ctx| {
+                let identity = ctx.identity()?;
+                let mut upgrades = Vec::new();
+                let after = ctx.tx.get::<Vec<u8>>(kind::SINGLETON, b"identity-membership-scan")?;
+                let page: Vec<(Vec<u8>, Vec<u8>)> = ctx.tx.raw().prepare(
+                    "SELECT key,value FROM sdk_records WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3"
+                )?.query_map(rusqlite::params![kind::SPACE, after.unwrap_or_default(), MEMBER_READ_PAGES as i64], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                if let Some((last, _)) = page.last() {
+                    ctx.tx.put(kind::SINGLETON, b"identity-membership-scan", last)?;
+                } else {
+                    ctx.tx.delete(kind::SINGLETON, b"identity-membership-scan")?;
+                }
+                for (key, bytes) in page {
+                    if ctx.tx.get::<Timestamp>("identity-membership-retry", &key)?
+                        .is_some_and(|next| next > ctx.now) { continue; }
+                    let record: crate::space::SpaceRecord = match rtk_codec::from_slice(&bytes) {
+                        Ok(record) => record,
+                        Err(_) => {
+                            tracing::warn!(target: "rtk_sdk", "identity membership upgrade held: invalid space record");
+                            ctx.tx.put("identity-membership-retry", &key, &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)))?;
+                            continue;
+                        }
+                    };
+                    if !record.is_operational()
+                        || !ctx.tx.exists(
+                            crate::native_broker::PUBLISHED_SPACE,
+                            record.space.as_bytes(),
+                        )?
+                        || ctx
+                            .tx
+                            .exists("identity-membership-upgraded", record.space.as_bytes())?
+                    {
+                        continue;
+                    }
+                    let permission = Signed::sign(
+                        rtk_broker::identity_admission::JournalPermission {
+                            principal: identity.certificate.statement.principal,
+                            org: identity.credential.statement.org,
+                            device: ctx.inner.device,
+                            space: record.space,
+                            sequencer: rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker),
+                            expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                            consent: None,
+                        },
+                        ctx.inner.keys().signing(),
+                    )?;
+                    upgrades.push(rtk_broker::wire::IdentityMembership { permission });
+                }
+                Ok(upgrades)
+            })
+            .await?;
+        for upgrade in upgrades {
+            let space = upgrade.permission.statement.space;
+            let result: Result<rtk_broker::wire::IdentityMembershipAccepted> =
+                client.request(&upgrade, SUBMIT_TIMEOUT).await;
+            self.run(move |ctx| {
+                if let Ok(accepted) = &result
+                    && accepted.receipt.verify(&ctx.inner.trust.broker).is_ok()
+                    && accepted.receipt.statement.validation.statement.permission == upgrade.permission
+                {
+                    ctx.tx.put("identity-membership-upgraded", space.as_bytes(), &accepted.receipt)?;
+                    ctx.tx.delete("identity-membership-retry", space.as_bytes())?;
+                } else {
+                    ctx.tx.put("identity-membership-retry", space.as_bytes(), &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)))?;
+                    tracing::warn!(target: "rtk_sdk", %space, "identity membership upgrade held; retry after one hour");
+                }
+                Ok(())
+            }).await?;
+        }
+        Ok(())
+    }
+
     /// Read the identity journal of the other principals of this device's spaces, through a
     /// space it shares with each, and record what it holds as a broadcast notice is recorded
     /// (§4.6, §12.9): a principal that lost every device has none left to broadcast a recovery
@@ -1279,6 +1357,7 @@ impl Endpoint {
     /// rounds. A journal that cannot be read now (the principal left the space) is tried again
     /// in a later round.
     pub async fn sync_member_identities(&self, client: &BrokerClient) -> Result<()> {
+        self.upgrade_journal_memberships(client).await?;
         let (members, from) = self
             .run(|ctx| {
                 let own = ctx.principal()?;

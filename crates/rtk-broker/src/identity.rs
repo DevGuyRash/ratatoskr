@@ -20,16 +20,11 @@
 //! at a peer reaches the sequencer through the federation link like any request for the space
 //! (§18.1). When a peer homes the principal, the sequencer asks that peer, the one pinned for the
 //! org the read names, for the page over the same link, with what admitted the principal's
-//! devices to the space as its roster holds it. The peer serves a principal it homes only for a
-//! space one of the principal's devices consented to join (§4.3): a join-consent for that space
-//! signed with the key of a device certificate the principal's KT entry there lists. That
-//! evidence exists from the device's admission on, before the principal ever uses the space, and
-//! the sequencer presents it with every read, so it needs nothing this broker saw of the
-//! principal's traffic and survives a restore of its records. The peer remembers that the asking
-//! peer showed it, so a device the principal later removes or rotates does not end the
-//! entitlement. Then it takes the sequencer's word that its roster holds the reader, and signs
-//! the receipts and the page itself. A broker's endpoints verify those with the peer keys it
-//! signs in its peer directory.
+//! devices to the space. Its audience-bound permission was authenticated by the home
+//! broker before admission; the named sequencer signed its completion under the space fence.
+//! A captured consent, unfinished invitation or receipt for another peer grants no access.
+//! The receipt keeps the original certificate and home validation, so later device removal,
+//! rotation and empty-primary home restoration do not change the admission's authentication.
 //!
 //! KT publications come from the principal's org identity authority: a KT entry signed by an
 //! identity-authority key the pinned org root certifies, replacing exactly the entry it names
@@ -49,8 +44,7 @@ use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::{
     AuthorityAccess, IdentityLog, IdentityLogEntry, IdentityLogProgress, IdentityLogRead,
-    IdentityReceipt, IdentitySequenced, IdentitySubmit, JoinEvidence, KtPublish, KtPublished,
-    decode, encode,
+    IdentityReceipt, IdentitySequenced, IdentitySubmit, KtPublish, KtPublished, decode, encode,
 };
 
 /// The largest identity event the journal accepts. Statements, vetoes and announcements are a
@@ -275,7 +269,7 @@ async fn co_member<P, J>(
     caller: &Caller,
     space: rtk_types::SpaceId,
     principal: rtk_types::PrincipalId,
-) -> BrokerResult<Vec<JoinEvidence>>
+) -> BrokerResult<Vec<Signed<crate::identity_admission::AdmissionReceipt>>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -302,17 +296,23 @@ where
     if !member || roster.devices_of(principal).next().is_none() {
         return Err(BrokerError::not_found());
     }
-    Ok((roster.members.values())
-        .filter(|entry| entry.principal == principal)
-        .filter_map(crate::wire::RosterEntry::evidence)
-        .take(EVIDENCE)
-        .collect())
+    let mut evidence = Vec::new();
+    if let Some(bytes) = tx
+        .get_sequenced(
+            StateTable::Registers,
+            crate::identity_admission::key(principal),
+        )
+        .await?
+    {
+        evidence.push(decode(&bytes)?);
+    }
+    Ok(evidence)
 }
 
 /// Whether this broker homes `principal`, and so holds its identity journal (§18.1). A broker
 /// without peers homes every principal it serves; with peers, one homes the principals its KT
 /// holds of the orgs no peer homes.
-async fn journal_homed_here<P, J>(
+pub(crate) async fn journal_homed_here<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
 ) -> BrokerResult<bool>
@@ -347,7 +347,7 @@ async fn from_home<P, J>(
     read: &IdentityLogRead,
     space: rtk_types::SpaceId,
     reader: rtk_types::PrincipalId,
-    evidence: Vec<JoinEvidence>,
+    evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
 ) -> BrokerResult<IdentityLog>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -364,121 +364,40 @@ where
         .await
 }
 
-/// Where this broker stores the peers that showed it a device of `principal` homed here
-/// consented to join `space`.
-fn remote_space_key(space: rtk_types::SpaceId) -> rtk_proto::DedupKey {
-    crate::wire::state_key("remote-space", space.as_bytes())
-}
-
-/// Whether `evidence` shows that a device of `principal` consented to join `space` (§4.3): a
-/// join-consent for `space` signed with the key of a device certificate of the principal that
-/// its KT entry here lists, as this broker authenticates the principal's devices. A consent is
-/// signed by the device itself before any commit or Welcome exists, so a peer cannot make one
-/// up for a space the principal never agreed to join.
-async fn consented<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    principal: rtk_types::PrincipalId,
-    space: rtk_types::SpaceId,
-    mut evidence: Vec<JoinEvidence>,
-) -> BrokerResult<bool>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    evidence.truncate(EVIDENCE);
-    let kt = shared.kt.clone();
-    crate::space::run_compute(shared, move || {
-        let Some(entry) = kt.entry(principal) else {
-            return Ok(false);
-        };
-        Ok(evidence.iter().any(|evidence| {
-            // The entry lists only the principal's own devices (`publish_kt`).
-            let device = &evidence.certificate.statement;
-            entry.devices.contains(device)
-                && evidence
-                    .consent
-                    .verify(&device.device_key)
-                    .is_ok_and(|consent| consent.space == space)
-        }))
-    })
-    .await
-}
-
-/// Remember, durably, that `peer` showed that a device of `principal`, homed here, consented to
-/// join `space` ([`consented`]): the peer keeps reading the principal's journal through the
-/// space after the principal removes that device or rotates its key.
-async fn note_remote_space<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    principal: rtk_types::PrincipalId,
-    space: rtk_types::SpaceId,
-    peer: rtk_proto::BrokerId,
-) -> BrokerResult<()>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let scope = Scope::Principal(principal);
-    let lock = shared.scope_lock(scope);
-    let _guard = lock.lock().await;
-    let mut tx = shared
-        .journals
-        .primary
-        .begin_apply(JournalKind::Authority, scope, None)
-        .await?;
-    let mut peers: Vec<rtk_proto::BrokerId> = tx
-        .get(remote_space_key(space))
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-    if !peers.contains(&peer) {
-        peers.push(peer);
-        peers.sort();
-        tx.put(remote_space_key(space), rtk_codec::to_vec(&peers)?)
-            .await?;
-        tx.commit().await?;
-    }
-    Ok(())
-}
-
-/// A page of the journal of `principal`, when this broker homes it, for `peer`, which sequences
-/// `space`, a space the principal and a member share. Only when `peer` showed, with this read
-/// (`evidence`) or an earlier one, that a device of the principal consented to join `space`
-/// ([`consented`]) does this broker take the peer's word for its roster; any other read gets
-/// the uniform `not-found` (§18.2), whatever the space and reader it names.
+/// A home-signed historical validation and its named sequencer's completed admission
+/// authenticate this read after device removal, rotation, consent expiry and primary restore.
+/// Old primary-only remote-space tuples and captured consents grant nothing.
 pub(crate) async fn homed_page<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
     after: u64,
     space: rtk_types::SpaceId,
     peer: rtk_proto::BrokerId,
-    evidence: Vec<JoinEvidence>,
+    mut evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
 ) -> BrokerResult<Option<IdentityLog>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    let shown = shared
-        .journals
-        .primary
-        .state(
-            JournalKind::Authority,
-            Scope::Principal(principal),
-            remote_space_key(space),
-        )
-        .await?
-        .map(|bytes| decode::<Vec<rtk_proto::BrokerId>>(&bytes))
-        .transpose()?
-        .is_some_and(|peers| peers.contains(&peer));
-    if !shown {
-        if !consented(shared, principal, space, evidence).await? {
-            return Err(BrokerError::not_found());
-        }
-        note_remote_space(shared, principal, space, peer).await?;
-    }
     if !journal_homed_here(shared, principal).await? {
         return Ok(None);
+    }
+    let key = shared
+        .federation
+        .as_ref()
+        .and_then(|federation| federation.peer_key(peer))
+        .ok_or_else(BrokerError::not_found)?;
+    let home = shared.keys.verifying_key();
+    evidence.truncate(EVIDENCE);
+    let valid = crate::space::run_compute(shared, move || {
+        Ok(evidence.iter().any(|receipt| {
+            crate::identity_admission::permits(receipt, &home, &key, principal, space).is_ok()
+        }))
+    })
+    .await?;
+    if !valid {
+        return Err(BrokerError::not_found());
     }
     Ok(Some(page(shared, principal, after).await?))
 }

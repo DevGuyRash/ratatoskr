@@ -8,6 +8,15 @@ use rtk_types::Outcome;
 
 pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
 
+pub(crate) fn permission_key(
+    consent: &rtk_proto::Signed<rtk_proto::JoinConsent>,
+) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.identity.join-permission",
+        consent,
+    )?)
+}
+
 pub(crate) async fn outbox_frame(
     endpoint: &Endpoint,
     id: OutboxId,
@@ -29,6 +38,7 @@ pub(crate) async fn outbox_frame(
                 welcome: Vec::new(),
                 rotation: None,
                 consents: Vec::new(),
+                permissions: Vec::new(),
             };
             match *purpose {
                 crate::space::CommitPurpose::Add {
@@ -55,6 +65,12 @@ pub(crate) async fn outbox_frame(
                     commit.adds.push(certificate);
                     // The device's consent goes with it: the evidence of its admission the
                     // space's sequencer gives the broker homing its principal (§4.6).
+                    if let Some(permission) = ctx.tx.get(
+                        "identity-join-permission",
+                        &crate::native_broker::permission_key(&consent)?,
+                    )? {
+                        commit.permissions.push(permission);
+                    }
                     commit.consents.push(*consent);
                     commit.welcome = welcome;
                 }

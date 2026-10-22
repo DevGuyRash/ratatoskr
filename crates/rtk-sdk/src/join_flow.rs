@@ -380,6 +380,11 @@ impl Endpoint {
                             .find(|p| p.invitation.as_ref() == Some(&invitation));
                         if let Some(pending) = pending {
                             let offer = crate::JoinOffer {
+                                permission: space::journal_permission(
+                                    ctx,
+                                    &invitation,
+                                    &pending.consent,
+                                )?,
                                 invitation: invitation.clone(),
                                 key_package: pending.key_package,
                                 consent: pending.consent,

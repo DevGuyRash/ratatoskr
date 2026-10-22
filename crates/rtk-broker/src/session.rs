@@ -2131,6 +2131,19 @@ where
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
             Ok(vec![Frame::wrap(0, &receipt)?])
         }
+        (AUTHORITY_CAP, wire::ops::IDENTITY_MEMBERSHIP) => {
+            let upgrade: wire::IdentityMembership = frame.open()?;
+            let space = upgrade.permission.statement.space;
+            let ack = ask_session(session, retry, handle(shared, space), |reply| {
+                Command::IdentityMembership {
+                    caller,
+                    permission: upgrade.permission,
+                    reply,
+                }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
         (AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
             let read: wire::IdentityLogRead = frame.open()?;
             let log = crate::identity::log(shared, &caller, read).await?;
@@ -2324,6 +2337,14 @@ where
         (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
             frame.open::<wire::LinkDiagnosticRead>().ok()?.space
         }
+        (AUTHORITY_CAP, wire::ops::IDENTITY_MEMBERSHIP) => {
+            frame
+                .open::<wire::IdentityMembership>()
+                .ok()?
+                .permission
+                .statement
+                .space
+        }
         // A member's read of another principal's identity journal through a space goes to the
         // space's sequencer, which holds the roster that authorizes it (§4.6, §18.1).
         (AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
@@ -2462,7 +2483,10 @@ where
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     let space = commit.header.statement.space;
-    let pairs: Vec<_> = (commit.adds.iter().map(|cert| cert.statement.device_key))
+    let pairs: Vec<_> = commit
+        .adds
+        .iter()
+        .map(|cert| cert.statement.device_key)
         .zip(commit.consents.iter().cloned())
         .collect();
     run_compute(shared, move || {

@@ -48,6 +48,10 @@ on_both! {
     a_member_reads_a_journal_homed_at_neither_its_broker_nor_the_spaces_sequencer => member_journal_reads_across_three_brokers;
     a_peer_reads_a_homed_journal_only_for_a_space_its_device_consented_to_join => journal_reads_need_a_consent_to_the_space;
     a_member_reads_the_journal_of_a_principal_lost_before_it_used_the_space => member_reads_before_first_use;
+    an_admission_checks_consent_and_audience_before_installing_entitlement => admission_boundaries;
+    rotation_preserves_journal_access_before_the_first_member_read => journal_access_after_rotation;
+    a_real_admission_outlives_its_join_consents_expiry => journal_access_after_consent_expiry;
+    captured_admission_artifacts_grant_no_access_to_an_unrelated_peer => captured_admission;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
@@ -1315,6 +1319,63 @@ fn through(alice: &Identity, space: SpaceId, org: Option<OrgId>) -> IdentityLogR
     }
 }
 
+/// An existing admitted leaf explicitly upgrades; an unrelated or forged permission grants
+/// no access. This takes the same public path maintenance uses for legacy memberships.
+async fn upgrade_journal(
+    client: &mut Client,
+    identity: &Identity,
+    space: SpaceId,
+    sequencer: BrokerId,
+) -> Signed<rtk_broker::identity_admission::AdmissionReceipt> {
+    let permission = Signed::sign(
+        rtk_broker::identity_admission::JournalPermission {
+            principal: identity.principal,
+            org: identity.credential.statement.org,
+            device: identity.device,
+            space,
+            sequencer,
+            expires: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+            consent: None,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let ack: rtk_broker::wire::IdentityMembershipAccepted = open_or_refusal(
+        &client
+            .call(&rtk_broker::wire::IdentityMembership { permission })
+            .await,
+    )
+    .unwrap();
+    ack.receipt
+}
+
+fn permitted_commit(
+    owner: &Identity,
+    invitee: &Identity,
+    space: SpaceId,
+    epoch: u64,
+    sequencer: BrokerId,
+) -> rtk_broker::wire::MembershipCommit {
+    let mut commit = commit(owner, space, epoch, Generation(1), &[invitee], &[]);
+    let consent = commit.consents[0].clone();
+    commit.permissions.push(
+        Signed::sign(
+            rtk_broker::identity_admission::JournalPermission {
+                principal: invitee.principal,
+                org: invitee.credential.statement.org,
+                device: invitee.device,
+                space,
+                sequencer,
+                expires: consent.statement.expiry,
+                consent: Some(consent),
+            },
+            &invitee.key,
+        )
+        .unwrap(),
+    );
+    commit
+}
+
 /// A member homed at a peer reads another principal's identity journal through a space they
 /// share, whichever of their brokers sequences it (§4.6, §12.9, §18.1, §18.2): the read goes to
 /// the space's sequencer over the federation link, as every request for the space does, and the
@@ -1333,6 +1394,33 @@ async fn member_journal_reads(env: Env) {
     let own = journaled(&env, &mut alice, &alice_id).await;
     let (at_a, _) = space_with(&mut alice, &mut [&mut bob]).await;
     let (at_b, _) = space_with(&mut bob, &mut [&mut alice]).await;
+    assert_eq!(
+        refused(&bob.call(&through(&alice_id, at_b, org)).await),
+        Outcome::NotFound,
+        "a legacy roster alone grants no peer entitlement"
+    );
+    let forged = Signed::sign(
+        rtk_broker::identity_admission::JournalPermission {
+            principal: alice_id.principal,
+            org: env.org.id,
+            device: alice_id.device,
+            space: at_b,
+            sequencer: pair.b_site.id(),
+            expires: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+            consent: None,
+        },
+        &alice_id.key,
+    )
+    .unwrap();
+    assert!(
+        open_or_refusal::<rtk_broker::wire::IdentityMembershipAccepted>(
+            &bob.call(&rtk_broker::wire::IdentityMembership { permission: forged })
+                .await
+        )
+        .is_err(),
+        "an admitted reader cannot upgrade another principal's leaf"
+    );
+    upgrade_journal(&mut alice, &alice_id, at_b, pair.b_site.id()).await;
     alice.close().await;
     let a_key = directory_key(&mut bob, &pair.b.key, env.org.id).await;
     assert_eq!(a_key, pair.a.key);
@@ -1359,6 +1447,44 @@ async fn member_journal_reads(env: Env) {
     assert_eq!(
         refused(&bob.call(&through(&alice_id, at_b, None)).await),
         Outcome::TargetUnavailable
+    );
+    // Removing the originally consenting leaf keeps access through another real leaf of
+    // the principal. Removing its last leaf ends the entitlement; legacy re-admission must
+    // upgrade again instead of inheriting the ended membership's receipt.
+    let other = env.org.device_of(alice_id.principal);
+    add_members(&mut bob, at_b, 1, &[&other]).await;
+    open_or_refusal::<SendAccepted>(
+        &bob.call(&commit(
+            &bob_id,
+            at_b,
+            2,
+            Generation(1),
+            &[],
+            &[alice_id.device],
+        ))
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        open_or_refusal::<IdentityLog>(&bob.call(&through(&alice_id, at_b, org)).await),
+        Ok(own)
+    );
+    open_or_refusal::<SendAccepted>(
+        &bob.call(&commit(
+            &bob_id,
+            at_b,
+            3,
+            Generation(1),
+            &[],
+            &[other.device],
+        ))
+        .await,
+    )
+    .unwrap();
+    add_members(&mut bob, at_b, 4, &[&alice_id]).await;
+    assert_eq!(
+        refused(&bob.call(&through(&alice_id, at_b, org)).await),
+        Outcome::NotFound
     );
     bob.close().await;
     pair.stop().await;
@@ -1425,6 +1551,7 @@ async fn member_journal_reads_across_three_brokers(env: Env) {
     let mut carol = Client::connect(c.addr, &env.ca, &carol_id).await;
     let own = journaled(&env, &mut alice, &alice_id).await;
     let (space, _) = space_with(&mut carol, &mut [&mut alice, &mut bob]).await;
+    upgrade_journal(&mut alice, &alice_id, space, c_site.id()).await;
     alice.close().await;
     a.stop().await;
     let a = a_site
@@ -1571,23 +1698,17 @@ async fn journal_reads_need_a_consent_to_the_space(env: Env) {
         );
     }
 
-    // Alice's consent to the space F sequences: F gets her page, then again without evidence.
+    // A captured invitation, including one naming this very peer, never proves admission.
     for (id, evidence) in [
         (10, vec![evidence(&alice_id, &alice_id, joined)]),
         (11, vec![]),
     ] {
-        match ask(&mut fake, id, alice, joined, nobody, evidence).await {
-            PeerMessage::Journal {
-                page: Some(page),
-                refused: None,
-                ..
-            } => {
-                assert_eq!(*page, own);
-                page.progress.unwrap().verify(&a.key).unwrap();
-            }
-            other => panic!("expected Alice's page: {other:?}"),
-        }
+        assert_eq!(
+            ask(&mut fake, id, alice, joined, nobody, evidence).await,
+            not_found(id)
+        );
     }
+    assert!(!own.entries.is_empty());
     assert_eq!(
         ask(&mut fake, 12, alice, invented, nobody, vec![]).await,
         not_found(12)
@@ -1635,13 +1756,32 @@ async fn member_reads_before_first_use(env: Env) {
         wrong.consents = consents;
         assert_eq!(refused(&bob.call(&wrong).await), outcome);
     }
-    add_members(&mut bob, space, 0, &[&alice_id]).await;
+    let accepted = bob
+        .call(&permitted_commit(
+            &bob_id,
+            &alice_id,
+            space,
+            0,
+            pair.b_site.id(),
+        ))
+        .await;
+    open_or_refusal::<SendAccepted>(&accepted).unwrap();
     let a_key = directory_key(&mut bob, &pair.b.key, env.org.id).await;
     let read: IdentityLog =
         open_or_refusal(&bob.call(&through(&alice_id, space, org)).await).unwrap();
     assert_eq!(read, own);
     read.entries[0].receipt.verify(&a_key).unwrap();
 
+    pair.a.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+        kt_entry_of(alice_id.principal, &alice_id.credential, &[]),
+    );
+    let retained: IdentityLog =
+        open_or_refusal(&bob.call(&through(&alice_id, space, org)).await).unwrap();
+    assert_eq!(
+        retained, own,
+        "removing every consenting key does not revoke the space's admission"
+    );
     pair.a.stop().await;
     pair.a_site.stores.primary = Stores::named(&env, "consent-backup").await.primary;
     pair.a = pair
@@ -1659,6 +1799,380 @@ async fn member_reads_before_first_use(env: Env) {
     assert_eq!(read, own);
     bob.close().await;
     pair.stop().await;
+}
+
+/// PRD §4.3, §18.2: forged inputs sent raw cannot complete admission. The actual
+/// inviter, addressed KeyPackage, live consent and named sequencer are checked before writes.
+async fn admission_boundaries(env: Env) {
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    journaled(&env, &mut alice, &alice_id).await;
+    alice.close().await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let space = create_space(&mut bob).await;
+    for variant in 0..6 {
+        let mut forged = permitted_commit(&bob_id, &alice_id, space, 0, pair.b_site.id());
+        let mut consent = forged.consents[0].statement.clone();
+        let mut permission = forged.permissions[0].statement.clone();
+        let expected = match variant {
+            0 => {
+                consent.expiry = now();
+                Outcome::NotAdmitted
+            }
+            1 => {
+                consent.inviter_principal = alice_id.principal;
+                Outcome::NotAdmitted
+            }
+            2 => {
+                consent.key_package_ref = rtk_proto::KeyPackageRef([13; 32]);
+                Outcome::NotAdmitted
+            }
+            3 => {
+                permission.sequencer = pair.a_site.id();
+                Outcome::NotFound
+            }
+            4 => {
+                permission.principal = bob_id.principal;
+                Outcome::NotAdmitted
+            }
+            _ => {
+                permission.expires = now();
+                Outcome::NotFound
+            }
+        };
+        forged.consents[0] = Signed::sign(consent, &alice_id.key).unwrap();
+        permission.consent = Some(forged.consents[0].clone());
+        forged.permissions[0] = Signed::sign(permission, &alice_id.key).unwrap();
+        if variant < 3 {
+            forged.permissions.clear();
+        }
+        assert_eq!(
+            refused(&bob.call(&forged).await),
+            expected,
+            "forged variant {variant}"
+        );
+        assert_eq!(
+            refused(&bob.call(&through(&alice_id, space, Some(env.org.id))).await),
+            Outcome::NotFound,
+            "no admission or entitlement was installed"
+        );
+    }
+    open_or_refusal::<SendAccepted>(
+        &bob.call(&permitted_commit(
+            &bob_id,
+            &alice_id,
+            space,
+            0,
+            pair.b_site.id(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(
+        !open_or_refusal::<IdentityLog>(
+            &bob.call(&through(&alice_id, space, Some(env.org.id))).await
+        )
+        .unwrap()
+        .entries
+        .is_empty()
+    );
+    bob.close().await;
+    pair.stop().await;
+}
+
+/// PRD §4.5, §4.6: the first journal read after a normal rotation uses the immutable
+/// original admission, not the signature checked against the replacement certificate.
+async fn journal_access_after_rotation(env: Env) {
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let own = journaled(&env, &mut alice, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let space = create_space(&mut bob).await;
+    open_or_refusal::<SendAccepted>(
+        &bob.call(&permitted_commit(
+            &bob_id,
+            &alice_id,
+            space,
+            0,
+            pair.b_site.id(),
+        ))
+        .await,
+    )
+    .unwrap();
+    let next = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let certificate = Signed::sign(
+        rtk_proto::DeviceCertificate {
+            device_key: next.verifying_key(),
+            admitted_by: rtk_proto::Admitter::Device(alice_id.device),
+            ..alice_id.certificate.statement.clone()
+        },
+        &next,
+    )
+    .unwrap();
+    let mut rotated = commit(&alice_id, space, 1, Generation(1), &[], &[]);
+    rotated.rotation = Some(Box::new(rtk_broker::wire::KeyRotation {
+        rotation: rtk_identity::DeviceKeyRotation::sign(
+            alice_id.device,
+            &alice_id.key,
+            next.verifying_key(),
+            now(),
+        )
+        .unwrap(),
+        certificate: certificate.clone(),
+    }));
+    open_or_refusal::<SendAccepted>(&alice.call(&rotated).await).unwrap();
+    pair.a.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+        kt_entry_of(alice_id.principal, &alice_id.credential, &[&certificate]),
+    );
+    alice.close().await;
+    let read = open_or_refusal::<IdentityLog>(
+        &bob.call(&through(&alice_id, space, Some(env.org.id))).await,
+    );
+    bob.close().await;
+    pair.stop().await;
+    assert_eq!(read, Ok(own));
+}
+
+/// PRD §4.3, §4.6: consent expiry bounds admission, not an already admitted member's
+/// entitlement. Sequencer time advances after acceptance, with no target device connected.
+async fn journal_access_after_consent_expiry(env: Env) {
+    let ca = PeerCa::new();
+    let b_org = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = || Start {
+        trust: Some(vec![env.org.anchor.clone(), b_org.anchor.clone()]),
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let a = a_site
+        .start(&env, vec![b_site.as_peer(&ca)], options())
+        .await;
+    let b = b_site
+        .start(&env, vec![a_site.as_peer(&ca)], options())
+        .await;
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+    let alice_id = env.org.identity();
+    let bob_id = b_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let own = journaled(&env, &mut alice, &alice_id).await;
+    alice.close().await;
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let space = create_space(&mut bob).await;
+    let mut admission = permitted_commit(&bob_id, &alice_id, space, 0, b_site.id());
+    admission.consents[0].statement.expiry =
+        rtk_env::Clock::now(&*clock).saturating_add(rtk_types::DurationMs::from_mins(1));
+    admission.consents[0] =
+        Signed::sign(admission.consents[0].statement.clone(), &alice_id.key).unwrap();
+    admission.permissions[0].statement.expires = admission.consents[0].statement.expiry;
+    admission.permissions[0].statement.consent = Some(admission.consents[0].clone());
+    admission.permissions[0] =
+        Signed::sign(admission.permissions[0].statement.clone(), &alice_id.key).unwrap();
+    open_or_refusal::<SendAccepted>(&bob.call(&admission).await).unwrap();
+    clock.advance(rtk_types::DurationMs::from_mins(2));
+    let read = open_or_refusal::<IdentityLog>(
+        &bob.call(&through(&alice_id, space, Some(env.org.id))).await,
+    );
+    bob.close().await;
+    a.stop().await;
+    b.stop().await;
+    assert_eq!(read, Ok(own));
+}
+
+/// PRD §18.2, §18.7: F captures a real B admission receipt and every earlier artifact.
+/// Only B is its audience; F cannot serve its own invented reader with any captured proof.
+async fn captured_admission(env: Env) {
+    let ca = PeerCa::new();
+    let b_org = Org::new(false);
+    let f_org = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
+    let mut f_site = Site::other(&env, &ca, "f.peers.test", f_org.id, "f.example").await;
+    let signing = FakePeer::key_below(a_site.id());
+    f_site.key = signing.verifying_key();
+    let options = || Start {
+        trust: Some(vec![
+            env.org.anchor.clone(),
+            b_org.anchor.clone(),
+            f_org.anchor.clone(),
+        ]),
+        ..Start::default()
+    };
+    let a = a_site
+        .start(
+            &env,
+            vec![b_site.as_peer(&ca), f_site.as_peer(&ca)],
+            options(),
+        )
+        .await;
+    let b = b_site
+        .start(&env, vec![a_site.as_peer(&ca)], options())
+        .await;
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+    let mut fake = FakePeer::connect(&a_site, &ca, &f_site.cert, signing.clone(), None).await;
+    wait_peered(&a, f_site.id()).await;
+    let alice_id = env.org.identity();
+    let bob_id = b_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let own = journaled(&env, &mut alice, &alice_id).await;
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let space = create_space(&mut bob).await;
+    let commit = permitted_commit(&bob_id, &alice_id, space, 0, b_site.id());
+    open_or_refusal::<SendAccepted>(&bob.call(&commit).await).unwrap();
+    let receipt = upgrade_journal(&mut alice, &alice_id, space, b_site.id()).await;
+    alice.close().await;
+    assert_eq!(
+        open_or_refusal::<IdentityLog>(
+            &bob.call(&through(&alice_id, space, Some(env.org.id))).await
+        ),
+        Ok(own)
+    );
+    // F can re-sign a captured receipt with its own key; the home-signed audience remains B.
+    for (id, admissions) in [
+        (801, vec![]),
+        (802, vec![receipt.clone()]),
+        (
+            803,
+            vec![Signed::sign(receipt.statement.clone(), &signing).unwrap()],
+        ),
+    ] {
+        fake.send(&PeerMessage::AdmittedJournalRead {
+            id,
+            principal: alice_id.principal,
+            after: 0,
+            space,
+            reader: f_org.identity().principal,
+            admissions,
+        })
+        .await;
+        loop {
+            if let PeerMessage::Journal {
+                id: answered,
+                page,
+                refused,
+            } = fake.recv(WAIT).await.unwrap()
+            {
+                if answered == id {
+                    assert!(page.is_none());
+                    assert_eq!(refused, Some(Outcome::NotFound));
+                    break;
+                }
+            }
+        }
+    }
+    fake.send(&PeerMessage::ValidateAdmission {
+        id: 804,
+        certificate: alice_id.certificate.clone(),
+        permission: commit.permissions[0].clone(),
+    })
+    .await;
+    loop {
+        if let PeerMessage::AdmissionValidated {
+            id: 804,
+            validation,
+        } = fake.recv(WAIT).await.unwrap()
+        {
+            assert!(
+                validation.is_none(),
+                "captured permission has the wrong peer audience"
+            );
+            break;
+        }
+    }
+    // Home validation authenticates only the current KT device and the exact audience.
+    // An unconsummated valid permission gets historical validation but no journal read.
+    let base = rtk_broker::identity_admission::JournalPermission {
+        principal: alice_id.principal,
+        org: env.org.id,
+        device: alice_id.device,
+        space,
+        sequencer: fake.id,
+        expires: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+        consent: Some(commit.consents[0].clone()),
+    };
+    let unlisted = env.org.device_of(alice_id.principal);
+    for variant in 0..6 {
+        let mut permission = base.clone();
+        let mut certificate = alice_id.certificate.clone();
+        let mut signer = &alice_id.key;
+        match variant {
+            0 => {
+                certificate = unlisted.certificate.clone();
+                signer = &unlisted.key;
+                permission.device = unlisted.device;
+                permission.consent = Some(
+                    Signed::sign(commit.consents[0].statement.clone(), &unlisted.key).unwrap(),
+                );
+            }
+            1 => {
+                signer = &bob_id.key;
+            }
+            2 => {
+                permission.principal = bob_id.principal;
+            }
+            3 => {
+                permission.expires = now();
+            }
+            4 => {
+                permission.org = bob_id.credential.statement.org;
+            }
+            _ => {
+                permission.consent.as_mut().unwrap().statement.space =
+                    SpaceId::from_bytes(random16());
+            }
+        }
+        let id = 805 + variant;
+        fake.send(&PeerMessage::ValidateAdmission {
+            id,
+            certificate,
+            permission: Signed::sign(permission, signer).unwrap(),
+        })
+        .await;
+        loop {
+            if let PeerMessage::AdmissionValidated {
+                id: answered,
+                validation,
+            } = fake.recv(WAIT).await.unwrap()
+                && answered == id
+            {
+                assert!(
+                    validation.is_none(),
+                    "invalid home-validation variant {variant}"
+                );
+                break;
+            }
+        }
+    }
+    fake.send(&PeerMessage::ValidateAdmission {
+        id: 811,
+        certificate: alice_id.certificate.clone(),
+        permission: Signed::sign(base, &alice_id.key).unwrap(),
+    })
+    .await;
+    loop {
+        if let PeerMessage::AdmissionValidated {
+            id: 811,
+            validation,
+        } = fake.recv(WAIT).await.unwrap()
+        {
+            validation
+                .expect("positive home-validation control")
+                .verify(&a.key)
+                .unwrap();
+            break;
+        }
+    }
+    bob.close().await;
+    a.stop().await;
+    b.stop().await;
 }
 
 /// `bob@b.example` asked of A resolves through B's KT (FED-18.1-HANDLE-RESOLVE): the answer

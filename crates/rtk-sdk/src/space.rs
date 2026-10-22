@@ -460,7 +460,7 @@ pub(crate) fn verify_policy(
 
 /// An invitation into a space, signed by the inviting device (§4.3): what the invitee's
 /// consent manifest is evaluated against.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Invitation {
     /// The space.
     pub space: SpaceId,
@@ -495,6 +495,53 @@ pub struct Invitation {
     /// A signed request when the approver holds admit rather than initiating an invitation.
     #[serde(default)]
     pub join_intent: Option<Signed<crate::JoinIntent>>,
+    /// The space's designated sequencer, bound into the invitee's journal permission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequencer: Option<rtk_proto::BrokerId>,
+}
+
+impl<'de> Deserialize<'de> for Invitation {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            space: SpaceId,
+            inviter: PrincipalId,
+            inviter_device: DeviceId,
+            invitee: PrincipalId,
+            policy: SpacePolicy,
+            group: GroupPolicy,
+            main_thread: ThreadId,
+            expires: Timestamp,
+            note: Option<String>,
+            policy_statement: Signed<PolicyStatement>,
+            revoked_grants: Vec<Vec<u8>>,
+            broker_generation: Option<Generation>,
+            join_intent: Option<Signed<crate::JoinIntent>>,
+            #[serde(default)]
+            sequencer: compat::Newer<Option<rtk_proto::BrokerId>>,
+        }
+        let f: Fields = compat::fields(deserializer)?;
+        Ok(Self {
+            space: f.space,
+            inviter: f.inviter,
+            inviter_device: f.inviter_device,
+            invitee: f.invitee,
+            policy: f.policy,
+            group: f.group,
+            main_thread: f.main_thread,
+            expires: f.expires,
+            note: f.note,
+            policy_statement: f.policy_statement,
+            revoked_grants: f.revoked_grants,
+            broker_generation: f.broker_generation,
+            join_intent: f.join_intent,
+            sequencer: f.sequencer.0,
+        })
+    }
 }
 
 const INVITATION: StatementClass =
@@ -508,7 +555,7 @@ impl Statement for Invitation {
 
 /// The invitee's answer when its manifest allows the join: a fresh KeyPackage and a
 /// join-consent bound to it, signed before any commit or Welcome exists.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct JoinOffer {
     /// The invitation answered.
     pub invitation: Signed<Invitation>,
@@ -519,6 +566,37 @@ pub struct JoinOffer {
     pub consent: Signed<JoinConsent>,
     /// The invitee device's certificate.
     pub certificate: Signed<DeviceCertificate>,
+    /// Journal permission for the exact sequencer named in the invitation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Signed<rtk_broker::identity_admission::JournalPermission>>,
+}
+
+impl<'de> Deserialize<'de> for JoinOffer {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            invitation: Signed<Invitation>,
+            #[serde(with = "serde_bytes")]
+            key_package: Vec<u8>,
+            consent: Signed<JoinConsent>,
+            certificate: Signed<DeviceCertificate>,
+            #[serde(default)]
+            permission:
+                compat::Newer<Option<Signed<rtk_broker::identity_admission::JournalPermission>>>,
+        }
+        let f: Fields = compat::fields(deserializer)?;
+        Ok(Self {
+            invitation: f.invitation,
+            key_package: f.key_package,
+            consent: f.consent,
+            certificate: f.certificate,
+            permission: f.permission.0,
+        })
+    }
 }
 
 /// What `rtk dm` opened.
@@ -1817,6 +1895,7 @@ fn invite_with_intent(
         note: None,
         policy_statement: record.policy_statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
+        sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
         broker_generation: broker_generation(ctx.tx, space)?,
         join_intent,
     };
@@ -1845,6 +1924,7 @@ fn propose_direct(
         note,
         policy_statement: planned.statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
+        sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
         broker_generation: None,
         join_intent: None,
     };
@@ -2107,12 +2187,42 @@ fn join_offer(
         accepted_in_ceremony,
     };
     ctx.tx.put(kind::JOIN, &key_package.1.0, &pending)?;
+    let permission = journal_permission(ctx, &invitation, &consent)?;
     Ok(JoinDecision::Offer(Box::new(JoinOffer {
+        permission,
         invitation,
         key_package: key_package.0,
         consent,
         certificate: identity.certificate,
     })))
+}
+
+/// Reuse the pending consent to create the same audience-bound permission after an airlock.
+pub(crate) fn journal_permission(
+    ctx: &Ctx<'_>,
+    invitation: &Signed<Invitation>,
+    consent: &Signed<JoinConsent>,
+) -> Result<Option<Signed<rtk_broker::identity_admission::JournalPermission>>> {
+    let identity = ctx.identity()?;
+    invitation
+        .statement
+        .sequencer
+        .map(|sequencer| {
+            Signed::sign(
+                rtk_broker::identity_admission::JournalPermission {
+                    principal: identity.certificate.statement.principal,
+                    org: identity.credential.statement.org,
+                    device: ctx.inner.device,
+                    space: consent.statement.space,
+                    sequencer,
+                    expires: consent.statement.expiry,
+                    consent: Some(consent.clone()),
+                },
+                ctx.inner.keys().signing(),
+            )
+            .map_err(SdkError::from)
+        })
+        .transpose()
 }
 
 /// The airlock's entries burn when their window lapses (§12.9: unaccepted introductions burn
@@ -2401,6 +2511,43 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
         offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
         ctx.tx.delete(kind::DIRECT_PROPOSAL, space.as_bytes())?;
         materialize(ctx, planned)?;
+    }
+    if offer.invitation.statement.sequencer.is_some() && offer.permission.is_none() {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
+    if let Some(permission) = &offer.permission {
+        permission.verify(&offer.certificate.statement.device_key)?;
+        if permission.statement.consent.as_ref() != Some(&offer.consent)
+            || Some(permission.statement.sequencer) != offer.invitation.statement.sequencer
+            || permission.statement.principal != offer.certificate.statement.principal
+            || permission.statement.device != offer.certificate.statement.device
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let pending = ctx
+            .tx
+            .scan_after::<Signed<rtk_broker::identity_admission::JournalPermission>>(
+                "identity-join-permission",
+                &[],
+                None,
+                128,
+            )?;
+        let mut live = 0;
+        for (key, held) in pending {
+            if held.statement.expires <= ctx.now {
+                ctx.tx.delete("identity-join-permission", &key)?;
+            } else {
+                live += 1;
+            }
+        }
+        if live >= 128 {
+            return Err(Outcome::Overloaded.into());
+        }
+        ctx.tx.put(
+            "identity-join-permission",
+            &crate::native_broker::permission_key(&offer.consent)?,
+            permission,
+        )?;
     }
     let mut record = load(ctx.tx, space)?;
     require_sendable(&record)?;

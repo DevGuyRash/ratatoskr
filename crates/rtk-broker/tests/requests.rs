@@ -1014,7 +1014,7 @@ async fn delivery_service(env: Env) {
     let Some(Item::Welcome(WelcomeDeliver { welcome, .. })) = first.first() else {
         panic!("the added device's first item is its Welcome: {first:?}");
     };
-    assert_eq!(welcome, &mls_welcome());
+    assert_eq!(welcome, &adding.welcome);
 
     let membership = rtk_proto_membership();
     let signed = header(&alice_id, space, &membership, b"commit");
@@ -1027,6 +1027,7 @@ async fn delivery_service(env: Env) {
         welcome: Vec::new(),
         rotation: None,
         consents: Vec::new(),
+        permissions: Vec::new(),
     };
     assert_eq!(
         refused(&alice.call(&framed_as_app).await),
