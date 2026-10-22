@@ -2383,6 +2383,69 @@ async fn retention_deadlines_survive_restart_and_a_transient_actor_load_failure(
 }
 
 #[tokio::test]
+async fn a_failed_member_actor_load_preserves_the_dormant_retention_wake() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        },
+    )
+    .await;
+    let baseline = broker.running.tasks();
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let header = altered_header(&id, space, &Spec::text(), b"member load failure", |h| {
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime {
+            at: clock.now().saturating_add(DurationMs::from_secs(900)),
+        }]);
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 0, b"member load failure"))
+            .await,
+    )
+    .unwrap();
+    owner.close().await;
+    let https = Https::new(broker.addr, &env.ca);
+    rtk_testkit::with_paused_time(async {
+        for _ in 0..302 {
+            clock.advance(DurationMs::from_secs(1));
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(https.request("GET", "/r", Vec::new(), &[]).await.status, 200);
+        }
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while broker.running.tasks() > baseline {
+            assert!(std::time::Instant::now() < wall_deadline, "actor did not idle-stop");
+            tokio::task::yield_now().await;
+        }
+        let failed = primary.fail_next_apply(rtk_proto::Scope::Space(space));
+        let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+        assert_eq!(
+            refused(&owner.call(&rtk_proto::CursorRead { space, after: Seq(0), max: 1 }).await),
+            Outcome::JournalUnavailable
+        );
+        failed.await.unwrap();
+        owner.close().await;
+        // No client or member request wakes this space after the failed load (PRD §8.1).
+        clock.advance(DurationMs::from_secs(620));
+        tokio::time::advance(std::time::Duration::from_millis(620_001)).await;
+        let wall_deadline = std::time::Instant::now() + WAIT;
+        while env.query_count(Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=1 AND length(ciphertext)=0",
+            &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap())],
+        ).await != 1 {
+            assert!(std::time::Instant::now() < wall_deadline, "a failed member load lost the registered retention wake");
+            tokio::task::yield_now().await;
+        }
+    }).await;
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn retention_ticks_do_not_extend_an_unwatched_actors_idle_deadline() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let broker = env.start(Start::default()).await;

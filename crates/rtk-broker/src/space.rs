@@ -266,12 +266,6 @@ where
         return handle.clone();
     }
     let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
-    shared
-        .retention_deadlines
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&space);
-    shared.retention_changed.notify_one();
     let handle = SpaceHandle { tx };
     spaces.insert(space, handle.clone());
     let shared_task = shared.clone();
@@ -314,6 +308,14 @@ where
             return;
         }
     };
+    // Only a loaded actor takes ownership of its dormant wake. A member request that
+    // fails to load must leave the registered deadline available to the worker (§8.1).
+    shared
+        .retention_deadlines
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&space);
+    shared.retention_changed.notify_one();
     let mut pending = None;
     if actor.exists()
         && let Err(error) = actor.expire_content(None).await
