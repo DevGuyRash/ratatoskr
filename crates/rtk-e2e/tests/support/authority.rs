@@ -638,7 +638,8 @@ impl Drop for StatusSource {
 
 /// A PostgreSQL server with TLS 1.3 and two databases, as the role is configured to reach them.
 pub struct Postgres {
-    _cluster: rtk_testkit::PgCluster,
+    cluster: rtk_testkit::PgCluster,
+    journal_database: String,
     pub configuration: rtkd_core::roles::AuthorityPostgres,
 }
 impl Postgres {
@@ -692,11 +693,41 @@ impl Postgres {
         };
         let primary = database().await;
         let journal = database().await;
+        let journal_database = journal
+            .connection
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix("dbname="))
+            .expect("the journal database is named")
+            .to_owned();
         Some(Self {
             configuration: rtkd_core::roles::AuthorityPostgres { primary, journal },
-            _cluster: cluster,
+            journal_database,
+            cluster,
         })
     }
+    /// A superuser session on the journal database, for tests that hold its locks.
+    pub async fn journal_session(&self) -> tokio_postgres::Client {
+        self.cluster.connect(&self.journal_database).await
+    }
+}
+
+/// A second state directory with the same provisioned authority: its keys, configuration and
+/// database, as a second host started from the same installation would have.
+pub fn clone_authority_state(from: &Org) -> tempfile::TempDir {
+    use std::os::unix::fs::DirBuilderExt;
+    let state = tempfile::tempdir().unwrap();
+    let directory = state.path().join("authority");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    for entry in std::fs::read_dir(from.directory()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), directory.join(entry.file_name())).unwrap();
+        }
+    }
+    state
 }
 
 #[path = "../../../rtk-authority/tests/support/openpgp.rs"]

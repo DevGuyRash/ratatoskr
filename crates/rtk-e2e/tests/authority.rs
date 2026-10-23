@@ -990,6 +990,70 @@ async fn each_start_takes_the_next_generation_and_a_fenced_authority_writes_noth
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_starts_racing_for_the_fence_leave_exactly_one_writer() {
+    let mut org = Org::new();
+    let Some(postgres) = support::Postgres::start(&org.directory()).await else {
+        return;
+    };
+    org.configuration.postgres = Some(postgres.configuration.clone());
+    org.write_configuration();
+    let binary = rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["postgres"]);
+    // A first start creates the stores and takes generation 1.
+    Daemon::start_with(org.state.path(), &binary)
+        .await
+        .stop()
+        .await;
+    let other = support::clone_authority_state(&org);
+
+    // Hold the journal's fence row so that both authorities read the same head and then wait to
+    // advance it: the interleaving that lets two starts share one generation.
+    let session = postgres.journal_session().await;
+    session
+        .batch_execute("BEGIN; SELECT 1 FROM journal_heads FOR UPDATE")
+        .await
+        .unwrap();
+    let first = Daemon::spawn(org.state.path(), &binary).await;
+    let second = Daemon::spawn(other.path(), &binary).await;
+    let observer = postgres.journal_session().await;
+    wait_for(|| async {
+        let waiting: i64 = observer
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        (waiting >= 2).then_some(())
+    })
+    .await;
+    session.batch_execute("COMMIT").await.unwrap();
+
+    // Both come up. The fence moved twice, so the incarnations took different generations: the
+    // first start took generation 1, and these two took 2 and 3.
+    for daemon in [&first, &second] {
+        let reply = wait_for(|| async { daemon.call(AuthorityRequest::Status).await.ok() }).await;
+        assert_eq!(head(reply.0).generation, rtk_types::Generation(3));
+    }
+    let mut written = Vec::new();
+    for (n, daemon) in [(9, &first), (10, &second)] {
+        let plan = org.human_plan(n);
+        let command = org.invitation(&plan);
+        written.push(daemon.call(AuthorityRequest::IssueTicket(command)).await);
+    }
+    let writers = written.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(writers, 1, "exactly one incarnation keeps write authority");
+    let refused = written
+        .iter()
+        .find_map(|result| result.as_ref().err())
+        .unwrap();
+    assert_eq!(refused.outcome(), Outcome::Fenced);
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_local_journal_fails_closed_and_never_claims_independence() {
     let mut org = Org::new();
     org.configuration.restored = true;
