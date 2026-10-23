@@ -285,6 +285,29 @@ pub(crate) fn initial_policy(
             counterpart,
         },
     };
+    // The floor right `bridge:attach` (PRD §17.6) is delegated on its own. The broker's authority
+    // journal enforces the named right, so each holder carries it as a role of its own and
+    // needs no administration to attach.
+    let attach = [crate::space::BRIDGE_ATTACH];
+    let holders: Vec<_> = record
+        .policy
+        .rights
+        .keys()
+        .copied()
+        .filter(|principal| record.policy.holds(*principal, crate::space::BRIDGE_ATTACH))
+        .collect();
+    if !holders.is_empty() {
+        policy
+            .roles
+            .insert("bridge-attacher".into(), crate::space::rights(&attach));
+        for holder in holders {
+            policy
+                .assignments
+                .entry(holder)
+                .or_insert_with(|| policy.default_roles.clone())
+                .insert("bridge-attacher".into());
+        }
+    }
     policy.visibility = record.policy.policy.discoverability;
     policy.confidentiality = record.policy.policy.confidentiality;
     policy.generation = record.policy.generation;

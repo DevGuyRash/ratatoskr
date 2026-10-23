@@ -278,6 +278,9 @@ pub(crate) const OWNER_RIGHTS: &[&str] = &[
     "andon",
 ];
 
+/// The floor right to attach a mirror or relay-sealed bridge (PRD §17.6).
+pub(crate) const BRIDGE_ATTACH: &str = "bridge:attach";
+
 pub(crate) fn rights(names: &[&str]) -> BTreeSet<Right> {
     names
         .iter()
