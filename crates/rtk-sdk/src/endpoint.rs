@@ -255,6 +255,13 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
             ids.insert(def.capability_id());
         }
     }
+    for level in ["link.l0", "link.l1", "link.l2"] {
+        if let Some(def) = rtk_types::capabilities::lookup(level)
+            && !def.is_withdrawn()
+        {
+            ids.insert(def.capability_id());
+        }
+    }
     #[cfg(feature = "gateway")]
     if let Some(def) = rtk_types::capabilities::lookup("link.l3") {
         ids.insert(def.capability_id());

@@ -213,7 +213,7 @@ fn plan_named(
     )?;
     Ok(planned)
 }
-fn create_named(
+pub(crate) fn create_named(
     ctx: &mut Ctx<'_>,
     template: TemplateDocument,
     kind: SpaceKind,

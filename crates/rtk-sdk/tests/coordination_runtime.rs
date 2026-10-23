@@ -345,6 +345,10 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
     policy.roles.get_mut("owner").unwrap().extend([
         rtk_policy::Right::new("secret:create").unwrap(),
         rtk_policy::Right::new("secret:use").unwrap(),
+        rtk_policy::Right::new("declassify").unwrap(),
+        rtk_policy::Right::new("link:create:L0").unwrap(),
+        rtk_policy::Right::new("link:create:L1").unwrap(),
+        rtk_policy::Right::new("link:create:L2").unwrap(),
     ]);
     let notice = rtk_broker::wire::Notice::Policy(Box::new(policy));
     let annotation = rtk_proto::Signed::sign(
