@@ -84,6 +84,10 @@ fn main() {
         "a_grant_whose_own_expiry_has_passed_is_never_given_to_the_process",
         &mut |rt| rt.block_on(a_grant_whose_own_expiry_has_passed_is_never_given_to_the_process()),
     );
+    run(
+        "an_instance_with_the_most_unfinished_effects_begins_no_more",
+        &mut |rt| rt.block_on(an_instance_with_the_most_unfinished_effects_begins_no_more()),
+    );
     println!("test result: {}", if failed == 0 { "ok" } else { "FAILED" });
     std::process::exit(i32::from(failed != 0));
 }
@@ -332,7 +336,13 @@ impl Fixture {
         let provision = rtkd_core::extension::EndpointProvision {
             signer: signer().verifying_key(),
             runtime: Runtime::Wasmi,
-            budgets: Budgets::default(),
+            // Journaling an effect waits on the broker, so a loaded machine needs room: what is
+            // under test here is authority, not the clock.
+            budgets: {
+                let mut budgets = Budgets::default();
+                budgets.invocation.wall_clock = DurationMs::from_secs(60);
+                budgets
+            },
             packages: vec![rtkd_core::extension::PinnedPackage {
                 pin: rtk_crypto::sha256(&package.wasm),
                 package,
@@ -427,7 +437,7 @@ impl Fixture {
     /// request's deadline does not bound: only the endpoint's own check does.
     async fn request(
         &self,
-        tag: u8,
+        tag: u32,
         operation: &str,
         args: Vec<u8>,
         deadline: Timestamp,
@@ -437,7 +447,7 @@ impl Fixture {
             .request_capability(self.space, operation.to_owned(), DurationMs::from_mins(5))
             .await
             .unwrap();
-        let id = RequestId::from_bytes([tag; 16]);
+        let id = RequestId::from_bytes(std::array::from_fn(|at| tag.to_le_bytes()[at % 4]));
         let (outbox, request) = endpoint
             .request_with_id_idempotent(
                 RequestSpec {
@@ -454,7 +464,7 @@ impl Fixture {
                 },
                 Some(id),
                 id,
-                rtk_crypto::sha256(&[tag]),
+                rtk_crypto::sha256(&tag.to_le_bytes()),
             )
             .await
             .unwrap();
@@ -466,7 +476,7 @@ impl Fixture {
         rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(5))
     }
 
-    async fn operation(&self, tag: u8) -> RequestId {
+    async fn operation(&self, tag: u32) -> RequestId {
         self.request(
             tag,
             OPERATION,
@@ -479,7 +489,7 @@ impl Fixture {
     /// A grant of network access to `origin` for `request`, expiring at `expires_at`.
     async fn grant(
         &self,
-        tag: u8,
+        tag: u32,
         origin: &str,
         request: RequestId,
         expires_at: Timestamp,
@@ -644,5 +654,56 @@ async fn a_grant_whose_own_expiry_has_passed_is_never_given_to_the_process() {
         1,
         "only the control request was delivered"
     );
+    fixture.finish().await;
+}
+
+/// Every effect an instance begins is recorded before it is attempted, and kept while its
+/// outcome is unknown, so the record is bounded: a process that never stops asking cannot grow
+/// it without limit. At the bound no further effect is attempted, and the refusal is typed. An
+/// effect that finished does not count, however many there have been.
+async fn an_instance_with_the_most_unfinished_effects_begins_no_more() {
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    let fixture = Fixture::start(&[&sink], &ca, &sink.url()).await;
+    let origin = origin_of(&sink.url());
+    let mut tag = 100;
+    async fn effect(fixture: &Fixture, origin: &str, tag: &mut u32) {
+        *tag += 2;
+        let request = fixture.operation(*tag).await;
+        let granted = fixture
+            .grant(*tag + 1, origin, request, Fixture::deadline())
+            .await;
+        let _ = fixture.invoke(request, vec![granted]).await;
+    }
+    let attempted = |fixture: &Fixture| {
+        fixture
+            .log()
+            .iter()
+            .filter(|line| *line == "answered executed")
+            .count()
+    };
+    // Some effects finish: the remote answers.
+    for done in 1..=8 {
+        effect(&fixture, &origin, &mut tag).await;
+        assert_eq!(attempted(&fixture), done);
+    }
+    // Then the remote fails after acting, so each call's outcome stays unknown.
+    sink.set_reply(rtk_testkit::Reply::Fail(503));
+    for unknown in 1..=64 {
+        effect(&fixture, &origin, &mut tag).await;
+        assert_eq!(
+            attempted(&fixture),
+            8 + unknown,
+            "unfinished effect {unknown} was attempted although the finished ones do not count: {:?}",
+            fixture.log().iter().rev().take(3).collect::<Vec<_>>()
+        );
+    }
+    effect(&fixture, &origin, &mut tag).await;
+    assert_eq!(
+        fixture.log().last().map(String::as_str),
+        Some("answered refused:overloaded"),
+        "no 65th effect is begun while 64 are unfinished"
+    );
+    assert_eq!(sink.deliveries().len(), 72, "and none was sent");
     fixture.finish().await;
 }

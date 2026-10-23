@@ -231,3 +231,78 @@ async fn a_checkpoint_is_taken_while_another_invocation_is_still_running() {
         );
     }
 }
+
+/// PRD §16.5: effects the old generation already started stay in the attempt journal and the
+/// swap report lists them. An effect whose outcome is still unknown is as unfinished after
+/// several swaps as after one, so it stays reported until it is acknowledged as reconciled.
+#[test]
+fn an_unreconciled_effect_is_reported_by_every_later_swap_until_it_is_acknowledged() {
+    use rtk_types::{AttemptId, DeviceId, DurationMs, EffectClass, EffectId, RequestId, Timestamp};
+    for host in runtimes() {
+        let first = compiled(&*host, manifest([]), &module(&[], "i32.const 0"));
+        let second = compiled(&*host, manifest([]), &module(&[], "i32.const 1"));
+        let id = RegistrationId::from_bytes([4; 16]);
+        let started = ExtensionInstance::install(
+            id,
+            first.clone(),
+            Placement::Endpoint,
+            Budgets::default(),
+            HostServices::default(),
+        )
+        .unwrap();
+        let mut snapshot = started.checkpoint().unwrap();
+        let attempt = AttemptId::from_bytes([6; 16]);
+        let InstanceCheckpoint::V1 { effects, .. } = &mut snapshot;
+        effects.push(EffectReport {
+            generation: Generation(1),
+            attempt: rtk_proto::AttemptRecord {
+                attempt_id: attempt,
+                effect_id: EffectId::from_bytes([7; 32]),
+                request_id: RequestId::from_bytes([8; 16]),
+                claim_generation: Generation(1),
+                effect_class: EffectClass::E3,
+                executor: DeviceId::from_bytes([9; 16]),
+                time: Timestamp::UNIX_EPOCH,
+                disclosure_ref: None,
+                args_commitment: rtk_proto::ArgsCommitment([8; 32]),
+            },
+            status: rtk_proto::OutcomeStatus::Unknown,
+            outcome: Some(Outcome::OutcomeUnknown { reason: None }),
+        });
+        // It was started under generation 1; the instance is back under generation 3 and swaps
+        // twice, so the effect is two generations old when the second swap reports.
+        let restored = ExtensionInstance::install_at_generation(
+            id,
+            first.clone(),
+            Placement::Endpoint,
+            Budgets::default(),
+            HostServices::default(),
+            Generation(3),
+        )
+        .unwrap();
+        restored.restore_checkpoint(snapshot).unwrap();
+        for (target, label) in [(&second, "first swap"), (&first, "second swap")] {
+            let report = restored
+                .hot_swap(target.clone(), Vec::new(), None, DurationMs::ZERO)
+                .unwrap();
+            assert!(matches!(report.status, SwapStatus::Activated), "{label}");
+            assert_eq!(
+                report
+                    .effects
+                    .iter()
+                    .map(|effect| effect.attempt.attempt_id)
+                    .collect::<Vec<_>>(),
+                [attempt],
+                "{label} lists the effect an earlier generation started"
+            );
+        }
+        restored.acknowledge_effect(attempt).unwrap();
+        let report = restored
+            .hot_swap(second.clone(), Vec::new(), None, DurationMs::ZERO)
+            .unwrap();
+        assert!(
+            report.effects.is_empty(),
+            "a reconciled effect is no longer reported"
+        );
+    }
+}

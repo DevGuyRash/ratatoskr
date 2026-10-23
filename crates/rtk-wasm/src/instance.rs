@@ -736,10 +736,12 @@ impl ExtensionInstance {
         }
         c.state_version = c.state_version.saturating_add(1);
         c.quiescing = false;
+        // An effect stays reported until it is acknowledged as reconciled, whichever generation
+        // started it: a restored one from several swaps ago is as unfinished as the last one's.
         let effects = c
             .effects
             .values()
-            .filter(|e| e.generation == old_generation)
+            .filter(|e| e.generation <= old_generation)
             .cloned()
             .collect();
         self.inner.finished.notify_all();

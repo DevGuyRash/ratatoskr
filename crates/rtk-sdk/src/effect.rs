@@ -1257,6 +1257,37 @@ impl EffectRunner {
         Ok(log.record.filter(|_| log.record_acked))
     }
 
+    /// This device's attempt for the request's effect while that effect is unreconciled: the
+    /// journal acknowledged the attempt, no definite outcome was recorded for it, and no
+    /// reconciler resolved it (§10.2, §10.3). `None` when no attempt was journaled or the effect
+    /// has been settled. A component that must name the effects a swap leaves running reads
+    /// this: the answer comes from the journal, not from any process's memory.
+    pub async fn unreconciled_attempt(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<Signed<AttemptRecord>>> {
+        self.endpoint
+            .run(move |ctx| {
+                let key = log_key(space, request);
+                let Some(log) = ctx.tx.get::<AttemptLog>(kind::ATTEMPT, &key)? else {
+                    return Ok(None);
+                };
+                let definite = log
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
+                let reconciled = !ctx
+                    .tx
+                    .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &key)?
+                    .is_empty();
+                Ok(log
+                    .record
+                    .filter(|_| log.record_acked && !definite && !reconciled))
+            })
+            .await
+    }
+
     /// Authenticated attempt records for diagnostics; copies that fail device verification are
     /// omitted. The returned records contain metadata and commitments only.
     pub async fn attempt_records(

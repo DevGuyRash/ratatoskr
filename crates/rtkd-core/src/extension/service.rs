@@ -43,8 +43,25 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 const GRANT_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
 
 /// What survives a restart of one instance: the generation it must exceed, the module it was
-/// running, the state it committed, and the destinations it declared (so a crash cannot leave
-/// a plaintext recipient declared that no longer exists).
+/// running, the state it committed, the destinations it declared (so a crash cannot leave a
+/// plaintext recipient declared that no longer exists), and the requests that began an external
+/// effect that is not known to be finished (so neither a restart nor a later swap loses them).
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct State {
+    generation: Generation,
+    module_hash: Option<[u8; 32]>,
+    checkpoint: Option<InstanceCheckpoint>,
+    declared: Vec<Destination>,
+    outstanding: Vec<Outstanding>,
+}
+/// A request that began an external effect under `generation`. It is recorded before the
+/// effect is attempted, so the effect cannot outlive the memory of it.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Outstanding {
+    generation: Generation,
+    request: RequestId,
+}
+/// The stored form. An earlier layout is read and migrated, and never written.
 #[derive(Serialize, Deserialize)]
 enum Record {
     V1 {
@@ -53,17 +70,31 @@ enum Record {
         checkpoint: Option<InstanceCheckpoint>,
         declared: Vec<Destination>,
     },
+    V2(State),
 }
-impl Default for Record {
-    fn default() -> Self {
-        Self::V1 {
-            generation: Generation(0),
-            module_hash: None,
-            checkpoint: None,
-            declared: Vec::new(),
+impl Record {
+    fn into_state(self) -> State {
+        match self {
+            Self::V1 {
+                generation,
+                module_hash,
+                checkpoint,
+                declared,
+            } => State {
+                generation,
+                module_hash,
+                checkpoint,
+                declared,
+                outstanding: Vec::new(),
+            },
+            Self::V2(state) => state,
         }
     }
 }
+
+/// An instance starts no effect while this many of its earlier ones are unfinished, as it holds
+/// no more grants than `MAX_GRANTS` for one invocation: an operator has that many to reconcile.
+const MAX_OUTSTANDING: usize = 64;
 
 fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "extension")
@@ -178,6 +209,9 @@ pub struct Extensions {
     instances: tokio::sync::Mutex<BTreeMap<(SpaceId, String), Arc<Instance>>>,
     /// Whether stale declarations from a previous process were retired.
     recovered: tokio::sync::Mutex<bool>,
+    /// Held while one instance's durable record is read, changed and written, so concurrent
+    /// invocations and lifecycle steps never overwrite one another's fields.
+    records: tokio::sync::Mutex<()>,
 }
 
 impl Extensions {
@@ -195,6 +229,7 @@ impl Extensions {
             clock,
             instances: Default::default(),
             recovered: Default::default(),
+            records: Default::default(),
         })
     }
 
@@ -213,26 +248,42 @@ impl Extensions {
         Ok(RegistrationId::from_bytes(id))
     }
 
-    async fn record(endpoint: &Endpoint, space: SpaceId, id: RegistrationId) -> Result<Record> {
+    async fn state(endpoint: &Endpoint, space: SpaceId, id: RegistrationId) -> Result<State> {
         match endpoint.extension_record(space, id).await.map_err(domain)? {
-            None => Ok(Record::default()),
-            Some(bytes) => rtk_codec::from_slice(&bytes)
+            None => Ok(State::default()),
+            Some(bytes) => rtk_codec::from_slice::<Record>(&bytes)
+                .map(Record::into_state)
                 .map_err(|_| Error::malformed("extension instance record")),
         }
     }
-    async fn save(
+    async fn store(
         endpoint: &Endpoint,
         space: SpaceId,
         id: RegistrationId,
-        record: &Record,
+        state: &State,
     ) -> Result<()> {
         let bytes = Zeroizing::new(
-            rtk_codec::to_vec(record).map_err(|_| Error::malformed("extension instance record"))?,
+            rtk_codec::to_vec(&Record::V2(state.clone()))
+                .map_err(|_| Error::malformed("extension instance record"))?,
         );
         endpoint
             .store_extension_record(space, id, bytes)
             .await
             .map_err(domain)
+    }
+    /// Change one instance's durable record, one writer at a time.
+    async fn update<T>(
+        &self,
+        endpoint: &Endpoint,
+        space: SpaceId,
+        id: RegistrationId,
+        change: impl FnOnce(&mut State) -> T,
+    ) -> Result<T> {
+        let _records = self.records.lock().await;
+        let mut state = Self::state(endpoint, space, id).await?;
+        let changed = change(&mut state);
+        Self::store(endpoint, space, id, &state).await?;
+        Ok(changed)
     }
 
     /// Retire the declarations an earlier process left behind, one record at a time: a record
@@ -256,15 +307,13 @@ impl Extensions {
         let mut clean = true;
         for (space, id) in instances.into_iter().filter(|(_, id)| !owned.contains(id)) {
             let item = async {
-                let Record::V1 { declared, .. } = Self::record(endpoint, space, id).await?;
+                let State { declared, .. } = Self::state(endpoint, space, id).await?;
                 if declared.is_empty() {
                     return Ok::<(), Error>(());
                 }
                 declare(endpoint, client, space, &declared, &[], false).await?;
-                let mut record = Self::record(endpoint, space, id).await?;
-                let Record::V1 { declared, .. } = &mut record;
-                declared.clear();
-                Self::save(endpoint, space, id, &record).await
+                self.update(endpoint, space, id, |state| state.declared.clear())
+                    .await
             };
             if let Err(error) = item.await {
                 clean = false;
@@ -326,27 +375,28 @@ impl Extensions {
         namespace: &str,
         instance: &Instance,
     ) -> Result<Installation> {
-        let mut record = Self::record(endpoint, space, instance.id).await?;
-        let Record::V1 {
-            generation,
-            module_hash,
-            checkpoint,
-            declared,
-        } = &mut record;
+        // The generation is durable before anything is installed under it, so a grant made
+        // for an earlier incarnation can never match this one (PRD §16.4).
+        let (generation, module_hash, checkpoint, previous) = self
+            .update(endpoint, space, instance.id, |state| {
+                state.generation.next().map(|next| {
+                    state.generation = next;
+                    (
+                        next,
+                        state.module_hash,
+                        state.checkpoint.clone(),
+                        state.declared.clone(),
+                    )
+                })
+            })
+            .await?
+            .ok_or_else(|| Error::refused(Outcome::Fenced, "extension generation"))?;
         let pinned = match module_hash {
-            Some(hash) => self.catalog.by_hash(namespace, hash),
+            Some(hash) => self.catalog.by_hash(namespace, &hash),
             None => self.catalog.initial(namespace),
         }
         .ok_or_else(|| Error::refused(Outcome::NotFound, "extension module"))?
         .clone();
-        // The generation is durable before anything is installed under it, so a grant made
-        // for an earlier incarnation can never match this one (PRD §16.4).
-        *generation = generation
-            .next()
-            .ok_or_else(|| Error::refused(Outcome::Fenced, "extension generation"))?;
-        let (generation, checkpoint, previous) =
-            (*generation, checkpoint.clone(), declared.clone());
-        Self::save(endpoint, space, instance.id, &record).await?;
         let RoleState::Running {
             pid, incarnation, ..
         } = instance.role.clone().wait_running().await?
@@ -378,14 +428,11 @@ impl Extensions {
         let added = destinations(space, &pinned.package, &declaration)?;
         // Record what is about to be published before publishing it, so a failure between the
         // two leaves a record that a later start retires and not a declaration nobody owns.
-        let mut record = Self::record(endpoint, space, instance.id).await?;
-        let Record::V1 {
-            declared,
-            module_hash,
-            ..
-        } = &mut record;
-        (*declared, *module_hash) = (merged(&previous, &added), Some(pinned.pin));
-        Self::save(endpoint, space, instance.id, &record).await?;
+        self.update(endpoint, space, instance.id, |state| {
+            state.declared = merged(&previous, &added);
+            state.module_hash = Some(pinned.pin);
+        })
+        .await?;
         declare(
             endpoint,
             client,
@@ -395,9 +442,10 @@ impl Extensions {
             pinned.package.manifest.state.is_some(),
         )
         .await?;
-        let Record::V1 { declared, .. } = &mut record;
-        *declared = added;
-        Self::save(endpoint, space, instance.id, &record).await?;
+        self.update(endpoint, space, instance.id, |state| {
+            state.declared = added.clone()
+        })
+        .await?;
         instance.unit(Command::Declare(declaration.clone())).await?;
         *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
             pid,
@@ -735,6 +783,12 @@ impl Extensions {
                     Response::Effect { request: id, call } if id == request => {
                         let answer = if std::mem::replace(&mut performed, true) {
                             EffectAnswer::Refused(Outcome::PolicyDenied)
+                        } else if let Err(error) = self
+                            .begin_effect(endpoint, &instance, admitted.generation, request)
+                            .await
+                        {
+                            // Nothing is attempted that the record of it could not be kept for.
+                            EffectAnswer::Refused(error.outcome())
                         } else {
                             // An effect cut off here stays in the journal as it stood: the
                             // attempt is acknowledged before the first byte, and its outcome is
@@ -773,12 +827,19 @@ impl Extensions {
                 .wall_clock
                 .as_millis(),
         ) + std::time::Duration::from_secs(40);
-        let result = match tokio::time::timeout(patience, collecting).await {
-            Ok(finished) => finished?,
-            Err(_) => {
-                let _ = instance.role.clone().stop().await;
-                return Err(Error::refused(Outcome::TimedOut, "extension invocation"));
-            }
+        let finished = tokio::time::timeout(patience, collecting).await;
+        if finished.is_err() {
+            let _ = instance.role.clone().stop().await;
+        }
+        // However the invocation ended, the record of its effect is brought up to date: it
+        // stays while the journal does not show the effect finished, so a refusal or a lost
+        // process does not lose it.
+        if performed {
+            self.settle_effect(endpoint, &instance, request).await;
+        }
+        let result = match finished {
+            Ok(result) => result?,
+            Err(_) => return Err(Error::refused(Outcome::TimedOut, "extension invocation")),
         };
         // Exported logs are a declared destination; nothing else reaches tracing.
         if let Ok(logs) = result.logs_for_export("tracing") {
@@ -804,7 +865,7 @@ impl Extensions {
             .map_err(domain)?
             .and_then(|snapshot| snapshot.result)
             .map(|(_, message)| message);
-        // What the guest committed, and any attempt whose outcome is unknown, survive a restart.
+        // What the guest committed survives a restart of the extension process.
         let kept = self.checkpoint(endpoint, &instance).await;
         if performed && completion.is_none() {
             // The attempt is journaled and its outcome is not known: the reconciler owns it.
@@ -911,16 +972,16 @@ impl Extensions {
         let new_destinations = destinations(space, &candidate.package, &declaration)?;
         // The next generation can never reuse a number an earlier incarnation held, even if
         // this process dies mid-swap; the old module stays recorded until the swap is known.
-        let mut record = Self::record(endpoint, space, instance.id).await?;
-        let Record::V1 { generation, .. } = &mut record;
-        *generation = (*generation).max(rollback);
-        Self::save(endpoint, space, instance.id, &record).await?;
+        self.update(endpoint, space, instance.id, |state| {
+            state.generation = state.generation.max(rollback)
+        })
+        .await?;
         // Declared before the new module can hold the capability that needs declaring, and
         // recorded before it is declared.
-        let mut record = Self::record(endpoint, space, instance.id).await?;
-        let Record::V1 { declared, .. } = &mut record;
-        *declared = merged(&old_destinations, &new_destinations);
-        Self::save(endpoint, space, instance.id, &record).await?;
+        self.update(endpoint, space, instance.id, |state| {
+            state.declared = merged(&old_destinations, &new_destinations)
+        })
+        .await?;
         declare(
             endpoint,
             client,
@@ -930,9 +991,10 @@ impl Extensions {
             candidate.package.manifest.state.is_some(),
         )
         .await?;
-        let Record::V1 { declared, .. } = &mut record;
-        *declared = new_destinations.clone();
-        Self::save(endpoint, space, instance.id, &record).await?;
+        self.update(endpoint, space, instance.id, |state| {
+            state.declared = new_destinations.clone()
+        })
+        .await?;
         let quiesce = self
             .catalog
             .provision()
@@ -969,72 +1031,46 @@ impl Extensions {
             Response::Refused(error) => return Err(domain(error)),
             _ => return Err(Error::malformed("extension swap reply")),
         };
-        // Grants given to the swap prove the expansion was authorized; they do not stay live.
-        // Each request presents its own, so the next generation starts with none.
-        if matches!(report.status, SwapStatus::Activated) {
-            for capability in candidate.package.manifest.capabilities.clone() {
-                instance.unit(Command::Revoke(capability)).await?;
+        let finished = async {
+            // Grants given to the swap prove the expansion was authorized; they do not stay live.
+            // Each request presents its own, so the next generation starts with none.
+            if matches!(report.status, SwapStatus::Activated) {
+                for capability in candidate.package.manifest.capabilities.clone() {
+                    instance.unit(Command::Revoke(capability)).await?;
+                }
             }
-        }
-        // An effect still in flight in this process started under the old generation: the swap
-        // does not revoke it, and the report names it (§16.5).
-        let runner = EffectRunner::new(endpoint.clone());
-        let active: Vec<RequestId> = instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .requests
-            .iter()
-            .copied()
-            .collect();
-        for running in active {
-            let finished: std::collections::BTreeSet<_> = runner
-                .outcome_records(space, running)
-                .await
-                .map(|records| {
-                    records
-                        .into_iter()
-                        .filter(|record| record.statement.status != OutcomeStatus::Unknown)
-                        .map(|record| record.statement.attempt_id)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for attempt in runner
-                .attempt_records(space, running)
-                .await
-                .unwrap_or_default()
-            {
-                let attempt = attempt.statement;
-                if !finished.contains(&attempt.attempt_id)
-                    && !report
-                        .effects
-                        .iter()
-                        .any(|seen| seen.attempt.attempt_id == attempt.attempt_id)
+            // The effects an earlier generation began stay in the attempt journal: the swap does
+            // not revoke them, and the report names each one whose outcome is still unknown
+            // (§16.5). They are read from the instance's record and the journal, so the loss of
+            // the extension process does not lose them.
+            for (generation, attempt) in self.outstanding_effects(endpoint, &instance).await? {
+                if !report
+                    .effects
+                    .iter()
+                    .any(|seen| seen.attempt.attempt_id == attempt.attempt_id)
                 {
                     report.effects.push(rtk_wasm::EffectReport {
-                        generation: old_generation,
+                        generation,
                         attempt,
                         status: OutcomeStatus::Unknown,
                         outcome: Some(Outcome::OutcomeUnknown { reason: None }),
                     });
                 }
             }
-        }
-        let activated = matches!(report.status, SwapStatus::Activated);
-        let (package, destinations_now, module_hash_now) = if activated {
-            (candidate.clone(), new_destinations.clone(), candidate.pin)
-        } else {
-            (live.package.clone(), old_destinations, live.package.pin)
-        };
-        let declaration_now = Declaration::for_module(
-            instance.id,
-            report.generation,
-            &package.package.manifest,
-            package.pin,
-        );
-        // The running module, its migrated state and its declarations become durable in one
-        // record, so a restart never pairs a module with another module's state.
-        let settled = async {
+            let activated = matches!(report.status, SwapStatus::Activated);
+            let (package, destinations_now, module_hash_now) = if activated {
+                (candidate.clone(), new_destinations.clone(), candidate.pin)
+            } else {
+                (live.package.clone(), old_destinations, live.package.pin)
+            };
+            let declaration_now = Declaration::for_module(
+                instance.id,
+                report.generation,
+                &package.package.manifest,
+                package.pin,
+            );
+            // The running module, its migrated state and its declarations become durable in one
+            // record, so a restart never pairs a module with another module's state.
             if !activated {
                 // The old module is back under a fresh generation with no grants; its own
                 // declaration is what the inventory must say again.
@@ -1052,29 +1088,27 @@ impl Extensions {
                     .await?;
             }
             let checkpoint = Self::take_checkpoint(&instance).await?;
-            let mut record = Self::record(endpoint, space, instance.id).await?;
-            let Record::V1 {
-                declared,
-                module_hash,
-                checkpoint: saved,
-                ..
-            } = &mut record;
-            (*declared, *module_hash, *saved) =
-                (destinations_now, Some(module_hash_now), Some(checkpoint));
-            Self::save(endpoint, space, instance.id, &record).await
+            self.update(endpoint, space, instance.id, |state| {
+                state.declared = destinations_now;
+                state.module_hash = Some(module_hash_now);
+                state.checkpoint = Some(checkpoint);
+            })
+            .await?;
+            *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
+                package,
+                declaration: declaration_now,
+                ..live
+            });
+            Ok::<_, Error>(())
         }
         .await;
-        if let Err(error) = settled {
-            // The child runs a module this process could not make durable: never keep it.
+        if let Err(error) = finished {
+            // The child runs a module this process could not settle: never keep it. The record
+            // still names the module that was running, which is what the next start installs.
             let _ = instance.role.clone().stop().await;
             *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(error);
         }
-        *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
-            package,
-            declaration: declaration_now,
-            ..live
-        });
         Ok(Swapped {
             old_generation: report.old_generation,
             generation: report.generation,
@@ -1102,12 +1136,97 @@ impl Extensions {
     /// Record what the guest committed so a restarted process resumes from it.
     async fn checkpoint(&self, endpoint: &Endpoint, instance: &Instance) -> Result<()> {
         let checkpoint = Self::take_checkpoint(instance).await?;
-        let mut record = Self::record(endpoint, instance.space, instance.id).await?;
-        let Record::V1 {
-            checkpoint: saved, ..
-        } = &mut record;
-        *saved = Some(checkpoint);
-        Self::save(endpoint, instance.space, instance.id, &record).await
+        self.update(endpoint, instance.space, instance.id, |state| {
+            state.checkpoint = Some(checkpoint)
+        })
+        .await
+    }
+
+    /// Record that `request` is about to begin an external effect under `generation`. This
+    /// comes before the effect, so no failure, cancellation or loss of the extension process can
+    /// separate the effect from the instance that began it.
+    async fn begin_effect(
+        &self,
+        endpoint: &Endpoint,
+        instance: &Instance,
+        generation: Generation,
+        request: RequestId,
+    ) -> Result<()> {
+        self.update(endpoint, instance.space, instance.id, |state| {
+            if state.outstanding.iter().any(|seen| seen.request == request) {
+                return Ok(());
+            }
+            if state.outstanding.len() >= MAX_OUTSTANDING {
+                return Err(Error::refused(Outcome::Overloaded, "extension effects"));
+            }
+            state.outstanding.push(Outstanding {
+                generation,
+                request,
+            });
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Drop `request` from the record once the journal shows its effect settled or never begun.
+    /// An effect that is not known to be finished stays recorded.
+    async fn settle_effect(&self, endpoint: &Endpoint, instance: &Instance, request: RequestId) {
+        let runner = EffectRunner::new(endpoint.clone());
+        if matches!(
+            runner.unreconciled_attempt(instance.space, request).await,
+            Ok(None)
+        ) {
+            let _ = self
+                .update(endpoint, instance.space, instance.id, |state| {
+                    state.outstanding.retain(|seen| seen.request != request)
+                })
+                .await;
+        }
+    }
+
+    /// Every external effect this instance began whose outcome is not known, each with the
+    /// generation that began it, as the journal has it. A recorded request the journal shows
+    /// settled, or that never became an attempt, is dropped from the record, unless it is still
+    /// running: its attempt may not have reached the journal yet.
+    async fn outstanding_effects(
+        &self,
+        endpoint: &Endpoint,
+        instance: &Instance,
+    ) -> Result<Vec<(Generation, rtk_proto::AttemptRecord)>> {
+        let runner = EffectRunner::new(endpoint.clone());
+        let recorded = Self::state(endpoint, instance.space, instance.id)
+            .await?
+            .outstanding;
+        let running = instance
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .clone();
+        let mut unfinished = Vec::new();
+        let mut settled = std::collections::BTreeSet::new();
+        for entry in recorded {
+            match runner
+                .unreconciled_attempt(instance.space, entry.request)
+                .await
+                .map_err(domain)?
+            {
+                Some(attempt) => unfinished.push((entry.generation, attempt.statement)),
+                None if !running.contains(&entry.request) => {
+                    settled.insert(entry.request);
+                }
+                None => {}
+            }
+        }
+        if !settled.is_empty() {
+            self.update(endpoint, instance.space, instance.id, |state| {
+                state
+                    .outstanding
+                    .retain(|seen| !settled.contains(&seen.request))
+            })
+            .await?;
+        }
+        Ok(unfinished)
     }
 
     /// Stop every instance and retire what it declared. A declaration that cannot be retired
@@ -1122,13 +1241,13 @@ impl Extensions {
             }
             if let Some(client) = client {
                 let retired = tokio::time::timeout(SHUTDOWN_WAIT, async {
-                    let Record::V1 { declared, .. } =
-                        Self::record(endpoint, instance.space, instance.id).await?;
+                    let State { declared, .. } =
+                        Self::state(endpoint, instance.space, instance.id).await?;
                     declare(endpoint, client, instance.space, &declared, &[], false).await?;
-                    let mut record = Self::record(endpoint, instance.space, instance.id).await?;
-                    let Record::V1 { declared, .. } = &mut record;
-                    declared.clear();
-                    Self::save(endpoint, instance.space, instance.id, &record).await
+                    self.update(endpoint, instance.space, instance.id, |state| {
+                        state.declared.clear()
+                    })
+                    .await
                 })
                 .await
                 .unwrap_or_else(|_| {

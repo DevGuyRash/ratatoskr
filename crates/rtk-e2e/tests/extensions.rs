@@ -2104,3 +2104,89 @@ async fn a_remote_that_answers_late_costs_the_invocation_no_more_than_its_wall_c
         "the invocation ended after {elapsed:?}, not when the remote answered"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_effect_stays_reported_by_swaps_through_process_and_daemon_restarts() {
+    use rtk_testkit::Reply as SinkReply;
+    let mut budgets = Budgets::default();
+    budgets.invocation.wall_clock = DurationMs::from_secs(3);
+    let mut n = networked(budgets).await;
+
+    // Two effects begin and neither is known to have finished: one whose answer cannot be told
+    // (the remote failed), and one the endpoint stopped waiting for at the wall clock.
+    let mut unfinished = Vec::new();
+    for (tag, reply, expected) in [
+        (
+            40,
+            SinkReply::Fail(503),
+            Outcome::OutcomeUnknown { reason: None },
+        ),
+        (
+            50,
+            SinkReply::Delay(std::time::Duration::from_secs(8)),
+            Outcome::ExtensionBudgetExceeded {
+                axis: rtk_types::MeterAxis::WallClock,
+            },
+        ),
+    ] {
+        n.sink.set_reply(reply);
+        let (request, grants) = n.call(tag).await;
+        let outcome = outcome_of(n.e.invoke(request, grants).await);
+        assert!(
+            matches!(
+                (&outcome, &expected),
+                (
+                    Outcome::OutcomeUnknown { .. },
+                    Outcome::OutcomeUnknown { .. }
+                )
+            ) || outcome == expected,
+            "{outcome}"
+        );
+        unfinished.push(request);
+    }
+    n.sink.wait_for(2, std::time::Duration::from_secs(30)).await;
+
+    let named = |swap: &ExtensionSwap| {
+        let mut requests: Vec<RequestId> = swap
+            .outstanding_effects
+            .iter()
+            .map(|effect| effect.decode().unwrap().request_id)
+            .collect();
+        requests.sort();
+        requests
+    };
+    let mut expected = unfinished.clone();
+    expected.sort();
+
+    // The extension process is lost. Its replacement runs under a fresh generation and knows
+    // nothing of the effects, yet the next swap still names both: they are the endpoint's
+    // record and the journal's, not the process's.
+    let daemon = n.e.daemon.process.as_ref().unwrap().child.id();
+    let host = children_of(daemon)
+        .into_iter()
+        .find(|pid| command_line(*pid).contains("ext-host"))
+        .expect("the extension process");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(host as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let again = n.e.install_namespace("test.net").await;
+    assert!(again.generation > n.installation.generation);
+    let swapped = completed(n.swap_to(&n.second).await);
+    assert!(!swapped.rolled_back);
+    assert_eq!(named(&swapped), expected);
+
+    // Nor does the daemon's own restart end them: they stay reported by each later swap, under
+    // each later generation, until a reconciler settles them.
+    n.e.daemon.restart().await;
+    // `up` reattaches the broker the restarted daemon has not started yet.
+    assert_eq!(up(&n.e.daemon).await.solo.space, n.e.space);
+    n.e.install_namespace("test.net").await;
+    let swapped = completed(n.swap_to(&n.first).await);
+    assert_eq!(named(&swapped), expected);
+
+    // None of this ran either effect again.
+    assert_eq!(n.sink.deliveries().len(), 2);
+}

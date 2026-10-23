@@ -2775,3 +2775,116 @@ async fn outbound_identity_survives_restart_and_evidence_replay_postgres() {
     };
     outbound_identity(pki, broker).await;
 }
+
+/// A component that must name the effects a swap leaves behind (§16.5) asks the journal: an
+/// effect is unreconciled while its attempt is acknowledged and neither a definite outcome nor
+/// a reconciler's resolution exists for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_effect_is_unreconciled_until_its_outcome_is_known_or_a_reconciler_settles_it() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(351, PrincipalKind::Agent).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    let space = t.space;
+    let begin = |tag: u32| {
+        let (alice, bob, carol, a) = (&t.alice, &t.bob, &t.carol, &t.a);
+        async move { effect_request(alice, &[bob, carol], a, space, NOTIFY_E3, tag).await }
+    };
+
+    // Before anything was attempted there is nothing to report.
+    let untouched = begin(4).await;
+    assert!(
+        runner
+            .unreconciled_attempt(space, untouched)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // An effect that finished with a definite outcome is not unreconciled.
+    let finished = begin(5).await;
+    runner
+        .claim(&t.b, space, finished, Generation(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        runner.run(&t.b, space, finished, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert!(
+        runner
+            .unreconciled_attempt(space, finished)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // An attempt the journal never acknowledged was never called: nothing is left running.
+    let unacknowledged = begin(7).await;
+    runner
+        .claim(&t.b, space, unacknowledged, Generation(1))
+        .await
+        .unwrap();
+    failpoints::set("executor.pb1", Action::Error);
+    assert!(
+        runner
+            .run(&t.b, space, unacknowledged, &system)
+            .await
+            .is_err()
+    );
+    failpoints::remove("executor.pb1");
+    assert!(
+        runner
+            .unreconciled_attempt(space, unacknowledged)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fake.counts().requests,
+        1,
+        "only the finished effect called out"
+    );
+
+    // One whose answer cannot be told is, and it names the attempt that was journaled first.
+    let unknown = begin(6).await;
+    runner
+        .claim(&t.b, space, unknown, Generation(1))
+        .await
+        .unwrap();
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        runner.run(&t.b, space, unknown, &system).await.unwrap(),
+        EffectOutcome::OutcomeUnknown { reason: None }
+    );
+    let attempt = runner
+        .unreconciled_attempt(space, unknown)
+        .await
+        .unwrap()
+        .expect("an acknowledged attempt without an outcome is unreconciled");
+    assert_eq!(attempt.statement.request_id, unknown);
+    assert_eq!(
+        Some(attempt),
+        runner.journaled_attempt(space, unknown).await.unwrap()
+    );
+
+    // A reconciler's resolution settles it, wherever the executor learns of it.
+    EffectRunner::new(t.alice.endpoint.clone())
+        .reconcile(&t.a, space, unknown, Resolution::Abandoned)
+        .await
+        .unwrap();
+    eventually(&t.bob.endpoint, || async {
+        runner
+            .unreconciled_attempt(space, unknown)
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
