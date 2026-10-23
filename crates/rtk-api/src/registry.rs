@@ -694,7 +694,7 @@ catalogue! {
     LinkList: "link.list", 3, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
     LinkOpen: "link.open", 3, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
     LinkRedeem: "link.redeem", 3, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
-    LinkPost: "link.post", 2, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
+    LinkPost: "link.post", 3, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
     LinkRevoke: "link.revoke", 2, LinkRequest => Committed, Link, false, "Revoke future link service without claiming recall.";
     Paste: "paste", 4, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
     Locate: "locate", 2, LocateRequest => LocateResult, Read, false, "Create a non-authorizing locator for a visible object.";

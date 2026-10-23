@@ -13,6 +13,9 @@ pub struct LinkCreateRequest {
     /// or a JSON value. It never leaves the caller's staging namespace and this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase_transfer: Option<TransferId>,
+    /// How many deposits a drop box (`verb = post`) takes: its quota (§13.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<u32>,
     pub shortener: Option<ShortenerInput>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -65,6 +68,13 @@ pub struct LinkOpenRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkPostRequest {
+    /// Caller-private handoff of the drop box's URL with its key fragment, for a box this
+    /// endpoint has not opened yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_transfer: Option<TransferId>,
+    /// Caller-private passphrase handoff for an L2 drop box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_transfer: Option<TransferId>,
     #[schemars(with = "Via<LinkId>")]
     pub link: LinkId,
     #[serde(with = "base64_bytes")]

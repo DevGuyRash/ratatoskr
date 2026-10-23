@@ -4887,6 +4887,16 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "uses": {
+            "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "verb": {
             "$ref": "#/components/schemas/LinkVerb"
           }
@@ -4971,11 +4981,33 @@
             "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
             "type": "string"
           },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+          },
           "idempotency_key": {
             "$ref": "#/components/schemas/RequestId"
           },
           "link": {
             "$ref": "#/components/schemas/LinkId"
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for an L2 drop box."
           }
         },
         "required": [
@@ -31909,7 +31941,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.post/2"
+                          "const": "cli.json.link.post/3"
                         }
                       }
                     }
@@ -31934,7 +31966,7 @@
         },
         "summary": "Post ciphertext to a drop box under send idempotency.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.post/2",
+        "x-rtk-json-capability": "cli.json.link.post/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",

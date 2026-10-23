@@ -10617,6 +10617,16 @@
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
+            "uses": {
+              "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "verb": {
               "$ref": "#/$defs/LinkVerb"
             }
@@ -14731,6 +14741,16 @@
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
+            "uses": {
+              "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "verb": {
               "$ref": "#/$defs/LinkVerb"
             }
@@ -14927,6 +14947,16 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "uses": {
+          "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "verb": {
           "$ref": "#/$defs/LinkVerb"
@@ -15324,11 +15354,33 @@
               "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
               "type": "string"
             },
+            "credential_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+            },
             "idempotency_key": {
               "$ref": "#/$defs/RequestId"
             },
             "link": {
               "$ref": "#/$defs/LinkId"
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for an L2 drop box."
             }
           },
           "required": [
@@ -15341,9 +15393,14 @@
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.post/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.post/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Deposit ciphertext in a drop box with scoped send idempotency.",
@@ -15354,11 +15411,33 @@
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
         },
+        "credential_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+        },
         "idempotency_key": {
           "$ref": "#/$defs/RequestId"
         },
         "link": {
           "$ref": "#/$defs/LinkId"
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for an L2 drop box."
         }
       },
       "required": [

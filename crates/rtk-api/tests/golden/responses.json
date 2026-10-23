@@ -7378,7 +7378,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.post/2"
+    "schema": "cli.json.link.post/3"
   },
   "link.redeem": {
     "operation": "link.redeem",
