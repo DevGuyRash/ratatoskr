@@ -477,6 +477,10 @@ pub(crate) async fn local_post(
                 Error::refused(Outcome::OutcomeUnknown { reason: None }, "local API reply")
             })?;
             let status = response.status();
+            if !status.is_success() {
+                // A refusal by the transport carries nothing worth reading.
+                return Ok((status, false, zeroize::Zeroizing::new(Vec::new())));
+            }
             let binary = response
                 .headers()
                 .get(header::CONTENT_TYPE)
