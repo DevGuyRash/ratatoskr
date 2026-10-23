@@ -510,7 +510,7 @@ async fn import(
         let (data, _) = paths(context, *upload)?;
         let bytes = tokio::fs::read(data).await?;
         match endpoint.endpoint().import_bundle(bytes.clone()).await {
-            Ok(report) => merge_import(&mut result, report),
+            Ok(report) => merge_import(&mut result, relay(&endpoint, bytes, report).await),
             Err(error) if error.outcome() == Outcome::Malformed => {
                 let part = match rtk_proto::QrPart::decode(&bytes) {
                     Ok(part) => part,
@@ -544,8 +544,10 @@ async fn import(
                 match assembly.add(&part, now) {
                     Ok(Some(bundle)) => {
                         qr = None;
-                        match endpoint.endpoint().import_bundle(bundle).await {
-                            Ok(report) => merge_import(&mut result, report),
+                        match endpoint.endpoint().import_bundle(bundle.clone()).await {
+                            Ok(report) => {
+                                merge_import(&mut result, relay(&endpoint, bundle, report).await)
+                            }
                             Err(error) => {
                                 result.rejected += 1;
                                 result.outcomes.push(error.outcome());
@@ -592,6 +594,43 @@ async fn import(
         }
     }
     crate::api::completed(operation, result)
+}
+
+/// Submit the bundle's outbound sends to the sequencer when this daemon is attached to one
+/// (§5.1): an endpoint applies none of them, and the sequencer sequences each exactly once.
+/// Without a sequencer they stay `capability-absent` here; the bundle can be imported again.
+async fn relay(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    bytes: Vec<u8>,
+    mut report: rtk_sdk::BundleImport,
+) -> rtk_sdk::BundleImport {
+    if !report
+        .items
+        .iter()
+        .any(|item| item.outcome == Some(Outcome::CapabilityAbsent))
+    {
+        return report;
+    }
+    let Ok(client) = endpoint.sequencer().await else {
+        return report;
+    };
+    match client.relay_bundle(bytes).await {
+        Ok(relayed) => {
+            for item in relayed {
+                if let Some(slot) = report
+                    .items
+                    .iter_mut()
+                    .find(|slot| slot.index == item.index)
+                {
+                    slot.outcome = item.outcome;
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(outcome = %error.outcome(), "bundle outbound sends not relayed");
+        }
+    }
+    report
 }
 
 fn merge_import(result: &mut rtk_api::dto::BundleResult, report: rtk_sdk::BundleImport) {

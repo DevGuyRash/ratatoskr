@@ -529,3 +529,74 @@ impl Endpoint {
         self.secret_for_custodian(message, custodian).await
     }
 }
+
+impl crate::BrokerClient {
+    /// Carry a bundle's outbound sends to the sequencer (§5.1): a member that was offline wrote
+    /// them into its bundle, addressed to the sequencer, and whoever imports the bundle while
+    /// connected submits them. Only the exporter's own sends travel, each with the exporter's
+    /// certificate and credential as this endpoint holds them, and the sequencer checks and
+    /// deduplicates each exactly as if its sender had sent it; the carrier gains nothing by it.
+    /// Each outbound item's result is returned by its index: `None` when sequenced (or already
+    /// sequenced), otherwise the typed refusal. One item's refusal never stops the others.
+    pub async fn relay_bundle(&self, bytes: Vec<u8>) -> Result<Vec<ImportedItem>> {
+        let outbound = self
+            .endpoint
+            .run(move |ctx| {
+                let (bundle, _, _) = open(ctx, &bytes)?;
+                let exporter = bundle.manifest().exporter;
+                let space = bundle.manifest().space;
+                let mut relayed = Vec::new();
+                for (index, item) in bundle.items().iter().enumerate() {
+                    let BundleItem::Outbound(message) = item else {
+                        continue;
+                    };
+                    let header = &message.header.statement;
+                    if header.sender_device != exporter || header.space != space {
+                        relayed.push((index, Err(Outcome::HeaderMismatch)));
+                        continue;
+                    }
+                    let principal = facts::principal_of(ctx.tx, exporter)?
+                        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                    let facts = facts::load(ctx.tx, principal)?
+                        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+                    let certificate = facts
+                        .entry(exporter)
+                        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                        .certificate
+                        .clone();
+                    relayed.push((
+                        index,
+                        Ok(rtk_broker::wire::RelayedSend {
+                            message: message.clone(),
+                            certificate,
+                            credential: facts.credential.clone(),
+                        }),
+                    ));
+                }
+                Ok(relayed)
+            })
+            .await?;
+        let mut results = Vec::with_capacity(outbound.len());
+        for (index, relayed) in outbound {
+            let outcome = match relayed {
+                Err(outcome) => Some(outcome),
+                Ok(relayed) => match self
+                    .request::<_, rtk_proto::SendAccepted>(
+                        &relayed,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await
+                {
+                    Ok(accepted) => accepted
+                        .receipt
+                        .verify(&self.endpoint.inner.trust.broker)
+                        .err()
+                        .map(|_| Outcome::SignatureInvalid),
+                    Err(error) => Some(error.outcome()),
+                },
+            };
+            results.push(ImportedItem { index, outcome });
+        }
+        Ok(results)
+    }
+}

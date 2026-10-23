@@ -82,6 +82,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::POST
                 | wire::ops::POST_DELIVER
                 | wire::ops::SEND_CHILD
+                | wire::ops::SEND_RELAYED
                 | wire::ops::BLOB_PUT
                 | wire::ops::BLOB_SEAL
                 | wire::ops::BLOB_GET
@@ -1636,6 +1637,29 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::SEND_RELAYED) => {
+            let relayed: wire::RelayedSend = frame.open()?;
+            let sender = relayed_sender(shared, &relayed).await?;
+            let message = relayed.message;
+            let envelope = prepare(shared, &sender, &message.header, &message.mls).await?;
+            crate::endpoint_state::observe(shared, &sender, message.device_generation).await?;
+            if !matches!(
+                envelope.content_type,
+                ContentType::Application | ContentType::Proposal
+            ) {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            let space = handle(shared, message.header.statement.space);
+            let accepted = ask_session(session, retry, space, |reply| Command::Send {
+                caller: sender,
+                message,
+                content: crate::space::Content::Sealed(envelope),
+                parent: None,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
+        }
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
             let child: wire::ChildSend = frame.open()?;
             let message = child.message;
@@ -2330,6 +2354,15 @@ where
                 .statement
                 .space
         }
+        (caps::SIGNATURE_BINDING, wire::ops::SEND_RELAYED) => {
+            frame
+                .open::<wire::RelayedSend>()
+                .ok()?
+                .message
+                .header
+                .statement
+                .space
+        }
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
             frame
                 .open::<wire::ChildSend>()
@@ -2489,6 +2522,51 @@ where
 /// Parallel preparation of a submission (§15.1): the header must be the sender's own, signed by
 /// its device key (checked on the compute pool), and bound to the MLS ciphertext as its AAD;
 /// the cleartext MLS framing must name the header's space.
+/// The sender of a relayed send (§5.1), authenticated as its session would be: a current
+/// credential, a certificate it covers that is not revoked, and a principal this broker homes.
+/// Its signed header, checked next, is its proof of possession.
+async fn relayed_sender<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    relayed: &wire::RelayedSend,
+) -> BrokerResult<Caller>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let now = shared.now();
+    let certificate = relayed.certificate.statement.clone();
+    let credential = verify_credential(shared, &relayed.credential, now).await?;
+    if credential.principal_id != certificate.principal || credential.expiry <= now {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    if shared
+        .federation
+        .as_ref()
+        .is_some_and(|federation| federation.home_of(credential.org).is_some())
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    verify_certificate(shared, &relayed.certificate, &credential, now, false).await?;
+    if shared
+        .is_revoked(certificate.principal, certificate.device)
+        .await?
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let probationary = shared
+        .probationary(credential.org, credential.principal_id)
+        .await?;
+    Ok(Caller {
+        device: certificate.device,
+        principal: certificate.principal,
+        org: credential.org,
+        key: certificate.device_key,
+        probationary,
+        certificate: relayed.certificate.clone(),
+        credential: relayed.credential.clone(),
+    })
+}
+
 async fn prepare<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,

@@ -131,6 +131,8 @@ pub mod ops {
     pub const CARD_ACK: &str = "authority.card-ack";
     /// [`ChildSend`](super::ChildSend).
     pub const SEND_CHILD: &str = "send.child";
+    /// [`RelayedSend`](super::RelayedSend).
+    pub const SEND_RELAYED: &str = "send.relayed";
     /// [`TransparentPost`](super::TransparentPost).
     pub const POST: &str = "space.post";
     /// [`PostDeliver`](super::PostDeliver).
@@ -568,6 +570,20 @@ pub struct ChildSend {
     pub parent: ParentProof,
 }
 
+/// A send another member wrote while offline and put in a bundle addressed to the sequencer
+/// (§5.1), submitted by whoever carries the bundle. It carries the sender's own signed header and
+/// ciphertext with the sender's certificate and credential; the carrier gains nothing by it, and
+/// the send is checked and deduplicated exactly as if its sender had sent it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayedSend {
+    /// The sender's send, as it wrote it.
+    pub message: rtk_proto::SendMessage,
+    /// The sender device's certificate.
+    pub certificate: Signed<rtk_proto::DeviceCertificate>,
+    /// The sender principal's credential.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+}
+
 /// A post into a transparent space (§6.2: broker-readable): the sender-signed header with the
 /// text in the clear and the franking key that opens the header's content commitment over it
 /// (§9.4), so the broker can check that the text is what the sender committed to. Sequenced like
@@ -763,6 +779,7 @@ frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
 frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
+frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
 frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
 /// Bind the authenticated recipient to its notify registration before publication.
