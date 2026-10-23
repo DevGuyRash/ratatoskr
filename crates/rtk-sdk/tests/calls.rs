@@ -357,6 +357,62 @@ async fn moderation_and_explicit_speaking_policy_are_authorized_and_labelled() {
 }
 
 #[tokio::test]
+async fn the_newcomers_label_follows_the_policy_it_is_handed() {
+    use rtk_proto::PrincipalKind;
+    use rtk_types::Generation;
+    let t = Team::new().await;
+    t.command(
+        &t.a,
+        &t.ac,
+        CallCommand::SpeakingMode {
+            generation: Generation(0),
+            mode: SpeakingMode::Visible,
+        },
+    )
+    .await;
+    // The newcomer is admitted and reads its label before it hears anything from the space:
+    // the label is hidden-speaking still.
+    let c = common::Member::enroll(&t.pki, 15003, PrincipalKind::Human).await;
+    common::introduce(&t.a, &c).await;
+    common::introduce(&t.b, &c).await;
+    let invitation = t.a.endpoint.invite(t.space, c.principal).await.unwrap();
+    let offer = match c.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&c, t.space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
+    };
+    let pending = t.a.endpoint.admit(offer).await.unwrap();
+    t.ac.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = t.a.endpoint.welcome(pending).await.unwrap();
+    c.endpoint.accept_welcome(welcome).await.unwrap();
+    let visible = |endpoint: &rtk_sdk::Endpoint| {
+        let endpoint = endpoint.clone();
+        let space = t.space;
+        async move {
+            endpoint
+                .space_inventories(space)
+                .await
+                .unwrap()
+                .combinations
+                .reductions
+                .iter()
+                .any(|r| r.id.to_string() == "LR-17")
+        }
+    };
+    assert!(!visible(&c.endpoint).await);
+    // Then it hears the handoff, and its label follows the policy as the others' does.
+    let client = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
+        c.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    client.connected(WAIT).await.unwrap();
+    eventually(&c.endpoint, || visible(&c.endpoint)).await;
+    assert!(visible(&t.a.endpoint).await);
+    client.stop().await.unwrap();
+    t.close().await;
+}
+
+#[tokio::test]
 async fn the_speaking_policy_needs_space_admin_even_with_no_call_running() {
     let t = Team::new().await;
     let policy = t.a.endpoint.call_speaking_policy(t.space).await.unwrap();
@@ -863,6 +919,13 @@ async fn standing(endpoint: &rtk_sdk::Endpoint, message: rtk_types::MessageRef) 
     ))
     .unwrap()
 }
+/// Wait until `endpoint` holds the call `message` announced.
+async fn holds(endpoint: &rtk_sdk::Endpoint, message: rtk_types::MessageRef) {
+    eventually(endpoint, || async {
+        endpoint.call_session(message).await.is_ok()
+    })
+    .await;
+}
 /// Every member derives the same call, and the same speaking policy.
 async fn agree(members: &[&rtk_sdk::Endpoint], message: rtk_types::MessageRef) {
     let space = message.space;
@@ -1049,19 +1112,6 @@ async fn a_device_admitted_with_no_call_running_takes_the_speaking_policy() {
     })
     .await;
     assert!(c.member.endpoint.call_sessions().await.unwrap().is_empty());
-    // Its label reflects the policy it was handed, as everyone else's does.
-    for endpoint in [&t.a.endpoint, &c.member.endpoint] {
-        assert!(
-            endpoint
-                .space_inventories(t.space)
-                .await
-                .unwrap()
-                .combinations
-                .reductions
-                .iter()
-                .any(|r| r.id.to_string() == "LR-17")
-        );
-    }
     // The next change compares against the generation everyone holds.
     t.command(
         &t.a,
@@ -1161,6 +1211,7 @@ async fn controls_between_an_admission_and_its_handoff_are_void_for_every_member
     t.finish_admission(&c, &cc, pending).await;
     // A handed over the state at the admission, which the void controls did not change.
     let members = [&t.a.endpoint, &t.b.endpoint, &c.endpoint];
+    holds(&c.endpoint, message).await;
     agree(&members, message).await;
     for endpoint in members {
         let held = endpoint.call_session(message).await.unwrap();
@@ -1263,6 +1314,7 @@ async fn refused_handoff(
     t.finish_admission(&c, &cc, pending).await;
     // The newcomer took neither the call nor the policy of the handoff it refused, and the
     // committer's real handoff, which follows, serves it: it agrees with the others.
+    holds(&c.endpoint, message).await;
     agree(&[&t.a.endpoint, &t.b.endpoint, &c.endpoint], message).await;
     let policy = c.endpoint.call_speaking_policy(t.space).await.unwrap();
     assert_eq!(policy.generation, rtk_types::Generation(0));
@@ -1385,6 +1437,7 @@ async fn a_handoff_for_another_commit_or_another_audience_is_void() {
     }
     // The real handoff followed and the newcomer holds the policy everyone holds.
     let members = [&t.a.endpoint, &t.b.endpoint, &c.endpoint];
+    holds(&c.endpoint, message).await;
     agree(&members, message).await;
     let policy = c.endpoint.call_speaking_policy(t.space).await.unwrap();
     assert_eq!(policy.generation, rtk_types::Generation(0));
@@ -1417,8 +1470,16 @@ async fn the_window_ends_at_its_last_position_even_if_no_handoff_comes() {
         announcement: message,
     })
     .unwrap();
+    // Anything B sent while confirming the admission has been sequenced by now.
+    let settled = loop {
+        let before = tip().await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if tip().await == before {
+            break before;
+        }
+    };
     let mut last = None;
-    for _ in tip().await..commit.0 + 255 {
+    for _ in settled..commit.0 + 255 {
         last = Some(t.send_control(&t.b, "rtk-sdk.call/1", junk.clone()).await);
     }
     if let Some(last) = last {

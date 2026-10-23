@@ -325,10 +325,7 @@ fn adopt(ctx: &mut Ctx<'_>, space: SpaceId, handoff: Handoff) -> Result<()> {
             )?;
         }
     }
-    ctx.tx.put(MODE, space.as_bytes(), &handoff.policy)?;
-    // The speaking policy and the call feed the space label.
-    ctx.tx
-        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
+    ctx.tx.put(MODE, space.as_bytes(), &handoff.policy)
 }
 
 fn error(e: rtk_calls::Error) -> SdkError {
