@@ -284,8 +284,8 @@ pub(crate) fn receive_handoff(
     ctx.tx.delete(WINDOW, space.as_bytes())
 }
 
-/// Take the call and policy a committer handed over as this device's own, brought up to the
-/// group as it stands now (later commits merged before the handoff arrived).
+/// Take the call and policy a committer handed over as this device's own, once they are shown
+/// to describe the group as it stands.
 fn adopt(ctx: &mut Ctx<'_>, space: SpaceId, handoff: Handoff) -> Result<()> {
     let snapshot = with_mls(
         ctx,
