@@ -1,0 +1,62 @@
+# Shared-operator hosting is deliberately outside this grammar until a concrete listed
+# server version has passed every cross-key ownership probe (PRD Appendix E5).
+id = "shlink"
+domain = "shlink"
+kind = "protocol"
+feature = "adapter-http"
+review = "unreviewed"
+queue = 0
+placement = { kind = "header", name = "x-api-key", prefix = "" }
+reflection = "Only a checked short-to-long mapping, a deletion verdict and a bounded public server version are projected. API keys, raw error bodies, visit data, listing, editing and redirect rules are never returned."
+leaks = "The public link mapping, outcome and timing; the shortener operator sees click metadata and can redirect browsers."
+max_response_bytes = 65536
+
+[[operations]]
+name = "create"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+params = [
+    { name = "hosting", type = "enum", values = ["principal-own-instance"], fixed = true },
+    { name = "long_url", type = "text", max = 2048, charset = "printable" },
+    { name = "expiry_ms", type = "integer", min = 1, max = 253402300799000 },
+    { name = "max_visits", type = "integer", min = 1, max = 4294967295 },
+    { name = "tags_json", type = "text", max = 8192, charset = "printable" },
+]
+projection = [{ name = "short_url", type = "text", max = 2048, rule = "compared", near_uniform_bits = 0 }]
+
+[[operations]]
+name = "lookup"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+params = [
+    { name = "hosting", type = "enum", values = ["principal-own-instance"], fixed = true },
+    { name = "slug", type = "text", max = 52, charset = "id" },
+    { name = "long_url", type = "text", max = 2048, charset = "printable" },
+    { name = "expiry_ms", type = "integer", min = 1, max = 253402300799000 },
+    { name = "max_visits", type = "integer", min = 1, max = 4294967295 },
+]
+projection = [
+    { name = "found", type = "boolean", rule = "compared" },
+    { name = "short_url", type = "text", max = 2048, rule = "compared", near_uniform_bits = 0 },
+]
+
+[[operations]]
+name = "delete"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+params = [
+    { name = "hosting", type = "enum", values = ["principal-own-instance"], fixed = true },
+    { name = "short_url", type = "text", max = 2048, charset = "printable" },
+]
+projection = [{ name = "deleted", type = "boolean", rule = "compared" }]
+
+[[operations]]
+name = "health"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+params = [{ name = "hosting", type = "enum", values = ["principal-own-instance"], fixed = true }]
+projection = [{ name = "version", type = "text", max = 128, rule = "compared", near_uniform_bits = 0 }]
