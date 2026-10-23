@@ -349,7 +349,25 @@ impl Extensions {
         .await
     }
 
-    /// Settle the instance on exactly `keep`: retire what it declared beyond that.
+    /// What the other instances of this endpoint in `space` declare, from their records. A
+    /// destination is one entry of the member's declaration whoever needs it, so it may be
+    /// retired only when none of them does.
+    async fn declared_by_others(
+        endpoint: &Endpoint,
+        space: SpaceId,
+        except: RegistrationId,
+    ) -> Result<Vec<Destination>> {
+        let mut all = Vec::new();
+        for (other_space, id) in endpoint.extension_instances().await.map_err(domain)? {
+            if other_space == space && id != except {
+                all = merged(&all, &Self::state(endpoint, space, id).await?.declared);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Settle the instance on exactly `keep`: retire what it declared beyond that, except what
+    /// another instance still declares.
     async fn settle(
         &self,
         endpoint: &Endpoint,
@@ -360,9 +378,13 @@ impl Extensions {
     ) -> Result<()> {
         let _declaring = self.declaring.lock().await;
         let held = Self::state(endpoint, space, id).await?.declared;
+        let others = Self::declared_by_others(endpoint, space, id).await?;
         let retire: Vec<Destination> = held
             .into_iter()
-            .filter(|destination| !keep.iter().any(|kept| kept.id == destination.id))
+            .filter(|destination| {
+                !keep.iter().any(|kept| kept.id == destination.id)
+                    && !others.iter().any(|other| other.id == destination.id)
+            })
             .collect();
         if !retire.is_empty() {
             declare(endpoint, client, space, &retire, &[], false).await?;
@@ -1468,7 +1490,6 @@ async fn declare(
             declaration.destinations.push(item.clone());
         }
     }
-    let published = declaration.clone();
     let outbox = endpoint
         .publish_egress_declaration(declaration, None)
         .await
@@ -1477,27 +1498,5 @@ async fn declare(
         .wait_accepted(outbox, BROKER_WAIT)
         .await
         .map_err(domain)?;
-    // The next declaration starts from this device's own view of this one, so the view must
-    // hold it first.
-    tokio::time::timeout(BROKER_WAIT, async {
-        loop {
-            let held = endpoint
-                .gateway_inventories(space)
-                .await
-                .map_err(domain)?
-                .into_iter()
-                .any(|inventory| inventory.declaration.statement == published);
-            if held {
-                return Ok(());
-            }
-            tokio::time::sleep(POLL).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err(Error::refused(
-            Outcome::TimedOut,
-            "extension declaration view",
-        ))
-    })
+    Ok(())
 }

@@ -2355,3 +2355,79 @@ async fn a_swap_keeps_the_old_declaration_until_the_old_generation_is_done_and_r
         "and was retired once nothing could use it"
     );
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_retires_a_destination_only_when_no_other_instance_still_uses_it() {
+    let versions = |namespace: &str, tag: u8| {
+        (
+            declared_version(namespace, tag, true, None, 1, true),
+            declared_version(namespace, tag + 1, false, None, 1, true),
+        )
+    };
+    let (a_logs, a_quiet) = versions("test.a", b'1');
+    let (b_logs, b_quiet) = versions("test.b", b'3');
+    let e = endpoint(
+        vec![a_logs, a_quiet.clone(), b_logs, b_quiet.clone()],
+        Budgets::default(),
+    )
+    .await;
+    e.authorize(&DECLARATION_RIGHTS).await;
+    e.install_namespace("test.a").await;
+    let b = e.install_namespace("test.b").await;
+    assert!(declared_names(&e.declared().await).contains("tracing"));
+
+    // One instance stops logging; the other still does, so the destination stays declared,
+    // and the other can still export to it.
+    assert!(!completed(e.swap_namespace("test.a", &a_quiet).await).rolled_back);
+    assert!(
+        declared_names(&e.declared().await).contains("tracing"),
+        "test.b still logs to it"
+    );
+    let request = e.submit_to("test.b.run", 10, serde_json::json!({})).await;
+    let grant = e
+        .grant(e.grant_request_for(
+            "test.b.run",
+            &b,
+            14,
+            ExtensionCapability::Log,
+            Some(request),
+        ))
+        .await;
+    let timer = e
+        .grant(e.grant_request_for(
+            "test.b.run",
+            &b,
+            16,
+            ExtensionCapability::Timer,
+            Some(request),
+        ))
+        .await;
+    e.ok(request, vec![grant, timer]).await;
+    assert!(declared_names(&e.declared().await).contains("tracing"));
+
+    // The last instance to stop retires it.
+    assert!(!completed(e.swap_namespace("test.b", &b_quiet).await).rolled_back);
+    assert!(
+        !declared_names(&e.declared().await).contains("tracing"),
+        "nothing uses it any more"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn instances_installed_at_once_each_keep_their_own_declaration() {
+    let a = declared_version("test.ca", b'1', true, Some("dest-a"), 1, true);
+    let b = declared_version("test.cb", b'2', true, Some("dest-b"), 1, true);
+    let c = declared_version("test.cc", b'3', true, Some("dest-c"), 1, true);
+    let e = endpoint(vec![a, b, c], Budgets::default()).await;
+    e.authorize(&DECLARATION_RIGHTS).await;
+    // Their declarations are changes to one signed declaration of this device for the space,
+    // so none may be lost to another's.
+    let (_, _, _) = tokio::join!(
+        e.install_namespace("test.ca"),
+        e.install_namespace("test.cb"),
+        e.install_namespace("test.cc")
+    );
+    let names = declared_names(&e.declared().await);
+    for destination in ["dest-a", "dest-b", "dest-c", "tracing"] {
+        assert!(names.contains(destination), "{destination} in {names:?}");
+    }
+}
