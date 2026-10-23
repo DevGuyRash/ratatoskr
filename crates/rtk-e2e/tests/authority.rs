@@ -951,6 +951,151 @@ async fn opaque_serves_backup_retrieval_and_scoped_web_sessions_and_nothing_else
     daemon.stop().await;
 }
 
+/// Register a passphrase for backup retrieval and store `backup` under it, as the owner's device
+/// would: the device signs the registration and the upload, whose digests cover the backup.
+async fn store_backup(
+    daemon: &Daemon,
+    org: &mut Org,
+    human: &support::Human,
+    passphrase: &rtk_crypto::Passphrase,
+    backup: &[u8],
+    nonce: u8,
+) -> Result<(), rtkd_core::roles::AuthorityRefusal> {
+    use rtk_authority::{OpaquePurpose, OpaqueRegistration, OpaqueRegistrationUpload};
+    use rtk_crypto::OpaqueClientRegistration;
+    use rtkd_core::roles::OpaqueOperation;
+    let expiry = || SystemClock.now().saturating_add(DurationMs::from_mins(5));
+    let (client, request) = OpaqueClientRegistration::start(&mut org.rng, passphrase).unwrap();
+    let registration = Signed::sign(
+        OpaqueRegistration {
+            purpose: OpaquePurpose::BackupRetrieval,
+            principal: human.principal,
+            device: human.device,
+            request,
+            expiry: expiry(),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    let (AuthorityResponse::OpaqueMessage { response, .. }, _) = daemon
+        .call(AuthorityRequest::Opaque(OpaqueOperation::Register(
+            registration,
+        )))
+        .await?
+    else {
+        panic!("a registration response")
+    };
+    let (upload, _) = client.finish(&mut org.rng, passphrase, &response).unwrap();
+    let authorization = Signed::sign(
+        OpaqueRegistrationUpload {
+            purpose: OpaquePurpose::BackupRetrieval,
+            principal: human.principal,
+            device: human.device,
+            record_digest: rtk_crypto::sha256(&upload),
+            backup_digest: Some(rtk_crypto::sha256(backup)),
+            nonce: [nonce; 16],
+            expiry: expiry(),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    daemon
+        .call_with(
+            AuthorityRequest::Opaque(OpaqueOperation::Upload {
+                authorization,
+                encrypted_backup: Some(backup.to_vec()),
+            }),
+            Some(&upload),
+        )
+        .await
+        .map(drop)
+}
+
+/// Retrieve the backup stored under `passphrase` with a fresh OPAQUE login.
+async fn fetch_backup(
+    daemon: &Daemon,
+    org: &mut Org,
+    human: &support::Human,
+    passphrase: &rtk_crypto::Passphrase,
+) -> Vec<u8> {
+    use rtk_authority::OpaquePurpose;
+    use rtk_crypto::OpaqueClientLogin;
+    use rtkd_core::roles::OpaqueOperation;
+    let (client, request) = OpaqueClientLogin::start(&mut org.rng, passphrase).unwrap();
+    let (
+        AuthorityResponse::OpaqueMessage {
+            login: Some(id),
+            response,
+            ..
+        },
+        _,
+    ) = daemon
+        .call(AuthorityRequest::Opaque(OpaqueOperation::Login {
+            principal: human.principal,
+            purpose: OpaquePurpose::BackupRetrieval,
+            request,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("a login response")
+    };
+    let (finalization, _, _) = client.finish(passphrase, &response).unwrap();
+    let (
+        AuthorityResponse::OpaqueAccess {
+            encrypted_backup, ..
+        },
+        _,
+    ) = daemon
+        .call_with(
+            AuthorityRequest::Opaque(OpaqueOperation::Finish(id)),
+            Some(&finalization),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("an access")
+    };
+    encrypted_backup.expect("the stored backup")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backups_up_to_the_declared_limit_come_back_whole_and_larger_ones_are_refused() {
+    use rtk_authority::MAX_ENCRYPTED_BACKUP;
+    use rtk_crypto::{Passphrase, rand_core::RngCore};
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, _) = org.enroll_human(&daemon, 2).await;
+    let passphrase = Passphrase::generate(&mut org.rng, 96).unwrap();
+    let mut stored = Vec::new();
+    // A realistic backup holds contacts, verification state and history: far past a collection
+    // limit on bytes. The declared limit is the largest the service stores.
+    for (nonce, size) in [(1, 300 * 1024), (2, MAX_ENCRYPTED_BACKUP)] {
+        let mut backup = vec![0; size];
+        org.rng.fill_bytes(&mut backup);
+        store_backup(&daemon, &mut org, &human, &passphrase, &backup, nonce)
+            .await
+            .unwrap_or_else(|error| panic!("{size} bytes: {error}"));
+        assert_eq!(
+            fetch_backup(&daemon, &mut org, &human, &passphrase).await,
+            backup,
+            "{size} bytes"
+        );
+        stored = backup;
+    }
+    // One byte more is the service's refusal, not a malformed frame, and replaces nothing.
+    let too_big = vec![1; MAX_ENCRYPTED_BACKUP + 1];
+    let refusal = store_backup(&daemon, &mut org, &human, &passphrase, &too_big, 3)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.outcome(), Outcome::PolicyDenied);
+    assert_eq!(
+        fetch_backup(&daemon, &mut org, &human, &passphrase).await,
+        stored
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_start_takes_the_next_generation_and_a_fenced_authority_writes_nothing() {
     use rtk_store::JournalStore;

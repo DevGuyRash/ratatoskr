@@ -26,11 +26,13 @@ pub enum OpaqueOperation {
     /// The frame's secret is the OPAQUE record upload.
     Upload {
         authorization: Signed<OpaqueRegistrationUpload>,
+        #[serde(with = "serde_bytes")]
         encrypted_backup: Option<Vec<u8>>,
     },
     Login {
         principal: PrincipalId,
         purpose: OpaquePurpose,
+        #[serde(with = "serde_bytes")]
         request: Vec<u8>,
     },
     /// The frame's secret is the client's finalization.

@@ -17,6 +17,11 @@ pub enum OpaquePurpose {
 
 pub const OPAQUE_HOST_PATH: &str = "host-operated OPAQUE server: host path";
 
+/// The largest encrypted backup the service stores. One backup travels in one IPC frame of at
+/// most 1 MiB (`rtk-ipc`) together with its signed authorization and the OPAQUE upload, and comes
+/// back in one frame, so the bound leaves 64 KiB of that frame for everything else.
+pub const MAX_ENCRYPTED_BACKUP: usize = 960 * 1024;
+
 /// Call before advertising or routing OPAQUE. Password authentication never grants broker
 /// authority or an L3 read, including in builds that include OPAQUE.
 pub fn require_opaque(purpose: OpaquePurpose) -> Result<()> {
@@ -209,7 +214,7 @@ mod server {
                 .await?;
             if encrypted_backup
                 .as_ref()
-                .is_some_and(|backup| backup.len() > 4 * 1024 * 1024)
+                .is_some_and(|backup| backup.len() > MAX_ENCRYPTED_BACKUP)
                 || (a.purpose == OpaquePurpose::BackupRetrieval) != encrypted_backup.is_some()
                 || upload.len() > 4096
                 || rtk_crypto::sha256(&upload) != a.record_digest

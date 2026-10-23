@@ -90,6 +90,7 @@ pub enum AuthorityRequest {
     SubmitExternalRevocation {
         principal: PrincipalId,
         key: ControllerKeyId,
+        #[serde(with = "serde_bytes")]
         document: Vec<u8>,
     },
     KeyBindings(PrincipalId),
@@ -121,17 +122,19 @@ pub enum AuthorityResponse {
     Feed(Box<AuthorityFeed>),
     Lookup(Box<rtk_kt::LookupResult>),
     Checkpoint(Option<Box<rtk_kt::CheckpointNote>>),
-    Consistency(Vec<u8>),
+    Consistency(#[serde(with = "serde_bytes")] Vec<u8>),
     ExternalStatus(Box<ExternalStatus>),
     KeyBindings(Vec<(RoleBinding, bool, Option<Timestamp>)>),
     OpaqueMessage {
         login: Option<super::opaque::OpaqueLoginId>,
+        #[serde(with = "serde_bytes")]
         response: Vec<u8>,
         label: String,
     },
     OpaqueAccess {
         principal: PrincipalId,
         purpose: rtk_authority::OpaquePurpose,
+        #[serde(with = "serde_bytes")]
         encrypted_backup: Option<Vec<u8>>,
         expiry: Timestamp,
         label: String,
@@ -301,6 +304,70 @@ mod tests {
     //! panic, and accept only the canonical encoding.
     use super::*;
     use proptest::prelude::*;
+    use rtk_crypto::SigningKey;
+
+    #[test]
+    fn a_backup_of_the_declared_limit_travels_in_one_frame_in_both_directions() {
+        use rtk_authority::{
+            MAX_ENCRYPTED_BACKUP, OPAQUE_HOST_PATH, OpaquePurpose, OpaqueRegistrationUpload,
+        };
+        use rtk_crypto::{KeyClass, SeededRng};
+        use rtk_types::DeviceId;
+        let key = SigningKey::generate(&mut SeededRng::from_u64(1), KeyClass::Device);
+        let principal = PrincipalId::from_bytes([1; 16]);
+        let backup = vec![0xA5; MAX_ENCRYPTED_BACKUP];
+        // The worst case: the largest backup beside the largest private upload.
+        let secret = vec![1; MAX_SECRET];
+        let upload = Signed::sign(
+            OpaqueRegistrationUpload {
+                purpose: OpaquePurpose::BackupRetrieval,
+                principal,
+                device: DeviceId::from_bytes([2; 16]),
+                record_digest: [7; 32],
+                backup_digest: Some([8; 32]),
+                nonce: [9; 16],
+                expiry: Timestamp::from_millis(u64::MAX / 2),
+            },
+            &key,
+        )
+        .unwrap();
+        let request = AuthorityRequest::Opaque(OpaqueOperation::Upload {
+            authorization: upload,
+            encrypted_backup: Some(backup.clone()),
+        });
+        let bytes = frame(&request, Some(&secret)).unwrap();
+        let (
+            AuthorityRequest::Opaque(OpaqueOperation::Upload {
+                encrypted_backup, ..
+            }),
+            Some(read),
+        ) = unframe::<AuthorityRequest>(&bytes).unwrap()
+        else {
+            panic!("an upload")
+        };
+        assert_eq!(
+            (encrypted_backup.as_ref(), read.as_slice()),
+            (Some(&backup), secret.as_slice())
+        );
+        let reply = Reply::Completed(AuthorityResponse::OpaqueAccess {
+            principal,
+            purpose: OpaquePurpose::BackupRetrieval,
+            encrypted_backup: Some(backup.clone()),
+            expiry: Timestamp::from_millis(u64::MAX / 2),
+            label: OPAQUE_HOST_PATH.into(),
+        });
+        let bytes = reply_frame(&reply, Some(&secret)).unwrap();
+        let Ok((
+            AuthorityResponse::OpaqueAccess {
+                encrypted_backup, ..
+            },
+            _,
+        )) = decode_reply(&bytes)
+        else {
+            panic!("the backup comes back whole")
+        };
+        assert_eq!(encrypted_backup, Some(backup));
+    }
 
     #[test]
     fn a_reply_too_large_for_a_frame_becomes_a_refusal() {
