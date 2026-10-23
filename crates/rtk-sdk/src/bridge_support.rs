@@ -533,6 +533,80 @@ impl Endpoint {
     }
 }
 
+impl Endpoint {
+    /// Bring this author's published projection in line with their own consent manifest: name
+    /// the bridge attachments the manifest opts into, and drop the ones it no longer does
+    /// (PRD §12.9). The manifest is the controller-signed decision; this only materializes it
+    /// where other members' endpoints can read it. Returns `None` when nothing changed, so it
+    /// is cheap to call on every pass.
+    pub async fn sync_bridge_consent(
+        &self,
+        space: SpaceId,
+        candidates: Vec<BridgeCandidate>,
+    ) -> Result<Option<crate::OutboxId>> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let manifest = ctx.tx.get::<rtk_proto::ConsentManifest>(
+                crate::store::kind::SINGLETON,
+                b"consent-manifest",
+            )?;
+            let named: BTreeSet<rtk_types::RegistrationId> = candidates
+                .iter()
+                .filter(|candidate| {
+                    manifest.as_ref().is_some_and(|manifest| {
+                        manifest
+                            .rules
+                            .iter()
+                            .any(|rule| names_bridge(rule, space, ctx.now, candidate))
+                    })
+                })
+                .map(|candidate| candidate.registration)
+                .collect();
+            let key = rtk_codec::to_vec(&(space, me))?;
+            let old: Option<rtk_policy::ConsentProjection> =
+                ctx.tx.get("derivative-consent", &key)?;
+            let held = old
+                .as_ref()
+                .map(|p| p.bridge_attachments.clone())
+                .unwrap_or_default();
+            if named == held {
+                return Ok(None);
+            }
+            let value = if named.is_empty() {
+                old.as_ref()
+                    .map_or(rtk_proto::DerivativeValue::Deny, |p| p.value)
+            } else {
+                rtk_proto::DerivativeValue::Allow
+            };
+            let projection = rtk_policy::ConsentProjection {
+                principal: me,
+                space,
+                cg: old
+                    .map_or(0, |p| p.cg)
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                value,
+                bridge_attachments: named,
+                published_at: ctx.now,
+            };
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: crate::derivation::CONSENT_CONTROL.into(),
+                        body: rtk_codec::to_vec(&projection)?,
+                    }),
+                ),
+            )
+            .map(Some)
+        })
+        .await
+    }
+}
+
 /// Whether a live manifest rule is this author's opt-in for the candidate bridge (PRD §12.9):
 /// an `allow` of derivatives to `via-bridge` contact, in this space or everywhere, naming the
 /// attachment or its platform together with the bridge's declared operator. A general
