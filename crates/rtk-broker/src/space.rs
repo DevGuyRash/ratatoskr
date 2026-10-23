@@ -3667,10 +3667,7 @@ where
 
     /// What waits for the caller: invitations when it is the bridge, offers when it is the
     /// registrant. Nothing else about any handoff is visible.
-    async fn bridge_handoffs(
-        &self,
-        caller: &Caller,
-    ) -> BrokerResult<crate::wire::BridgeHandoffs> {
+    async fn bridge_handoffs(&self, caller: &Caller) -> BrokerResult<crate::wire::BridgeHandoffs> {
         if !self.exists() {
             return Err(BrokerError::not_found());
         }

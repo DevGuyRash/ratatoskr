@@ -1882,10 +1882,10 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             let input: wire::BridgeHandoffSubmit = frame.open()?;
             let parts = [&input.invitation, &input.offer, &input.welcome];
-            if parts
-                .iter()
-                .any(|part| part.as_ref().is_some_and(|b| b.len() > shared.limits.max_frame_bytes / 2))
-                || parts.iter().filter(|part| part.is_some()).count() != 1
+            if parts.iter().any(|part| {
+                part.as_ref()
+                    .is_some_and(|b| b.len() > shared.limits.max_frame_bytes / 2)
+            }) || parts.iter().filter(|part| part.is_some()).count() != 1
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
