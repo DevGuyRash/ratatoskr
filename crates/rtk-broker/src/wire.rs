@@ -59,6 +59,12 @@ pub mod ops {
     pub const JOIN_REQUEST: &str = "space.join-request";
     /// [`JoinCardRead`](super::JoinCardRead).
     pub const JOIN_CARD: &str = "space.join-card";
+    /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
+    pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
+    /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
+    pub const BRIDGE_HANDOFF_READ: &str = "space.bridge-handoff-read";
+    /// [`BridgeHandoffs`](super::BridgeHandoffs).
+    pub const BRIDGE_HANDOFFS: &str = "space.bridge-handoffs";
     /// [`Accepted`](super::Accepted).
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
@@ -607,6 +613,54 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+/// The admission handoff of a bridge attachment (PRD §17.6, §4.3). The bridge endpoint is not
+/// yet a member, so the signed invitation and the bridge's signed offer cross the broker as
+/// opaque bytes: the registrant writes the invitation for the bridge it declared, the bridge
+/// writes its offer, and neither can read the other's slot except as the addressee.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffSubmit {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// The registrant's invitation; `recipient` names the bridge principal.
+    #[serde(default, with = "serde_bytes")]
+    pub invitation: Option<Vec<u8>>,
+    /// The bridge's offer in answer to the invitation.
+    #[serde(default, with = "serde_bytes")]
+    pub offer: Option<Vec<u8>>,
+    /// The registrant's Welcome for the admitted bridge device.
+    #[serde(default, with = "serde_bytes")]
+    pub welcome: Option<Vec<u8>>,
+    #[serde(default)]
+    pub recipient: Option<PrincipalId>,
+}
+/// Read the handoffs addressed to the caller in one space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffRead {
+    pub space: SpaceId,
+}
+/// Invitations and Welcomes awaiting the caller as the bridge, and offers awaiting the caller
+/// as the registrant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffs {
+    pub invitations: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+    pub offers: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+    pub welcomes: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+}
+frame_body!(
+    BridgeHandoffSubmit,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFF
+);
+frame_body!(
+    BridgeHandoffRead,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFF_READ
+);
+frame_body!(
+    BridgeHandoffs,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFFS
+);
 frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);

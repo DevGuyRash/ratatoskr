@@ -77,6 +77,9 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::NOTICE
                 | wire::ops::POLICY
                 | wire::ops::JOIN_REQUEST
+                | wire::ops::BRIDGE_HANDOFF
+                | wire::ops::BRIDGE_HANDOFF_READ
+                | wire::ops::BRIDGE_HANDOFFS
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
                 | wire::ops::POST
@@ -1876,6 +1879,58 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
+            let input: wire::BridgeHandoffSubmit = frame.open()?;
+            let parts = [&input.invitation, &input.offer, &input.welcome];
+            if parts
+                .iter()
+                .any(|part| part.as_ref().is_some_and(|b| b.len() > shared.limits.max_frame_bytes / 2))
+                || parts.iter().filter(|part| part.is_some()).count() != 1
+            {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            // The registration is the authority journal's: only its registrant invites, and
+            // only for a bridge attachment that has not been removed.
+            let authority = crate::context::authority(shared);
+            match authority
+                .registration_owner(input.space, input.registration)
+                .await?
+            {
+                Some((owner, rtk_proto::RegistrationKind::Bridge))
+                    if input.offer.is_some() || owner == caller.principal => {}
+                Some(_) => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+                None => return Err(BrokerError::not_found()),
+            }
+            if authority
+                .registration_removed(input.space, input.registration)
+                .await?
+                .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let space = handle(shared, input.space);
+            let accepted = ask_session(session, retry, space, |reply| Command::BridgeHandoff {
+                caller,
+                registration: input.registration,
+                invitation: input.invitation,
+                offer: input.offer,
+                welcome: input.welcome,
+                recipient: input.recipient,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF_READ) => {
+            let input: wire::BridgeHandoffRead = frame.open()?;
+            let space = handle(shared, input.space);
+            let handoffs = ask_session(session, retry, space, |reply| Command::BridgeHandoffs {
+                caller,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &handoffs)?])
+        }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             let request: wire::JoinCardRead = frame.open()?;
             let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
@@ -2381,6 +2436,12 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_REQUEST) => {
             frame.open::<wire::JoinRequestSubmit>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
+            frame.open::<wire::BridgeHandoffSubmit>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF_READ) => {
+            frame.open::<wire::BridgeHandoffRead>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_PUT) => {
             frame.open::<crate::blob::BlobPut>().ok()?.space
