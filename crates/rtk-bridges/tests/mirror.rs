@@ -881,6 +881,76 @@ async fn a_stable_opt_in_is_published_again_before_its_projection_goes_stale() {
     assert_eq!(s.texts().len(), 2);
 }
 
+/// One adoption that stops at `boundary`, as a crash or a failed publication would stop it,
+/// then runs on.
+async fn interrupted_adoption(boundary: &'static str) {
+    use rtk_bridges::bridge::Adoption;
+    let s = Scenario::new().await;
+    // The announcement is sealed; wait until this bridge's endpoint holds it.
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member
+            .endpoint
+            .control_records(
+                s.space,
+                rtk_bridges::registration::ATTACHMENT.into(),
+                rtk_types::Seq(0),
+                8,
+            )
+            .await
+            .is_ok_and(|records| !records.is_empty())
+    })
+    .await;
+    rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
+    let first = s.bridge.adopt().await;
+    rtk_env::failpoints::remove(boundary);
+    assert!(
+        !first.unwrap().contains(&Adoption::Adopted(s.id)),
+        "{boundary}: not ready yet"
+    );
+    // Later passes finish it, once, wherever it stopped.
+    let finished = std::sync::Mutex::new(Vec::new());
+    sdk::eventually(&s.member.endpoint, || async {
+        let found = s.bridge.adopt().await.unwrap();
+        finished.lock().unwrap().extend(found);
+        !finished.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(finished.into_inner().unwrap(), [Adoption::Adopted(s.id)]);
+    assert_eq!(s.bridge.attachments().await.unwrap(), [s.id]);
+    // It is operational: an opted-in author's message crosses, and the plaintext inventory
+    // names the bridge as a declared recipient.
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "after the interrupted adoption").await;
+    assert_eq!(
+        s.bridge.mirror_pass(&registration).await.unwrap().posted,
+        1,
+        "{boundary}"
+    );
+    sdk::eventually(&s.alice.endpoint, || async {
+        s.alice
+            .endpoint
+            .space_inventories(s.space)
+            .await
+            .is_ok_and(|inventory| inventory.plaintext.render().contains("via mirror bridge"))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adoption_interrupted_at_any_boundary_is_finished_and_never_stranded() {
+    let _serial = SERIAL.lock().await;
+    for boundary in [
+        "bridge.adopt.registered",
+        "bridge.adopt.remembered",
+        "bridge.ready.routed",
+        "bridge.ready.queued",
+        "bridge.ready.accepted",
+    ] {
+        Box::pin(interrupted_adoption(boundary)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attachment_approval_is_a_single_use_ceremony_that_a_shell_cannot_confirm() {
     use rtk_proto::{CeremonyConfirmation, CeremonyDecision, Signed};

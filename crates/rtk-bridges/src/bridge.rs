@@ -139,7 +139,9 @@ impl<T> Bridge<T> {
             .certificate
             .statement
             .principal;
-        let mut report = Vec::new();
+        // An adoption that stopped short is finished before anything new is read: it must
+        // never be stranded between its registration and its inventory declaration.
+        let mut report = self.resume_pending().await;
         for space in self.endpoint.spaces().await.map_err(mapped)? {
             let cursor_key = key("bridge-scan", &space)?;
             let mut cursor = self
@@ -195,7 +197,10 @@ impl<T> Bridge<T> {
         {
             return refuse(Outcome::PolicyDenied);
         }
+        // Adoption is a resumable transition: a registration this bridge already persisted is
+        // remembered if a crash lost that, and its readiness is finished by the pending pass.
         if Registration::open(self.store.clone(), id).await.is_ok() {
+            retry(self.remember(id).await)?;
             return Ok(None);
         }
         let now = self.clock.now();
@@ -246,10 +251,50 @@ impl<T> Bridge<T> {
             Err(error) if transient(&error.0) => return Err(error),
             Err(error) => return refuse(error.0),
         };
-        self.remember(id).await?;
-        self.make_ready(&registration, declaration.destination.clone())
-            .await?;
-        Ok(Some(Adoption::Adopted(id)))
+        // From here the registration is persisted, so nothing below may drop the declaration:
+        // a fault is retried by a later scan or finished by the pending pass.
+        retry(boundary("bridge.adopt.registered"))?;
+        retry(self.remember(id).await)?;
+        retry(boundary("bridge.adopt.remembered"))?;
+        match self
+            .make_ready(&registration, declaration.destination.clone())
+            .await
+        {
+            Ok(()) => Ok(Some(Adoption::Adopted(id))),
+            Err(error) => {
+                tracing::debug!(outcome = %error.0, "attachment not yet ready; retried next pass");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Finish the adoption of every attachment this bridge holds that is not yet ready: route
+    /// bound, plaintext destination declared and accepted. A fault in one is logged and never
+    /// stops another, the scan or the daemon.
+    async fn resume_pending(&self) -> Vec<Adoption> {
+        let mut finished = Vec::new();
+        let Ok(held) = self.attachments().await else {
+            return finished;
+        };
+        let now = self.clock.now();
+        for id in held {
+            let Ok(registration) = Registration::open(self.store.clone(), id).await else {
+                continue;
+            };
+            if !registration.is_live(now).await || self.ready(id).await.unwrap_or(true) {
+                continue;
+            }
+            let Ok(destination) = registration.destination() else {
+                continue;
+            };
+            match self.make_ready(&registration, destination).await {
+                Ok(()) => finished.push(Adoption::Adopted(id)),
+                Err(error) => {
+                    tracing::debug!(outcome = %error.0, "attachment not yet ready; retried next pass");
+                }
+            }
+        }
+        finished
     }
 
     /// Bind the ingest signer and declare this bridge as a plaintext recipient. Nothing is
@@ -282,15 +327,18 @@ impl<T> Bridge<T> {
             })
             .await
             .map_err(mapped)?;
+        boundary("bridge.ready.routed")?;
         let outbox = self
             .endpoint
             .publish_bridge_destination(config.space, destination, false)
             .await
             .map_err(mapped)?;
+        boundary("bridge.ready.queued")?;
         self.client
             .wait_accepted(outbox, WAIT)
             .await
             .map_err(mapped)?;
+        boundary("bridge.ready.accepted")?;
         self.store.put(key("bridge-ready", &config.id)?, true).await
     }
 
@@ -464,4 +512,15 @@ pub(crate) fn transient(outcome: &Outcome) -> bool {
             | Outcome::PolicyStaleSyncRequired
             | Outcome::OutcomeUnknown { .. }
     )
+}
+
+/// A persistence boundary of adoption. A configured failpoint stands for the process stopping
+/// here; the adoption is finished by a later pass either way.
+fn boundary(name: &'static str) -> Result<()> {
+    rtk_env::failpoint!(name).map_err(|_| Error(Outcome::Failed))
+}
+
+/// A fault after the registration was persisted: whatever it was, a later pass retries.
+fn retry<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|_| Error(Outcome::JournalUnavailable))
 }
