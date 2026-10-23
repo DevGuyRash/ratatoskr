@@ -1370,6 +1370,23 @@ async fn a_killed_authority_is_restarted_by_the_supervisor_while_the_endpoint_ke
             .map(|reply| head(reply.0).generation)
     })
     .await;
+    // While it runs, the daemon reports it among its roles.
+    let status = daemon
+        .client()
+        .call::<rtk_api::ops::DaemonStatus>(
+            &rtk_api::dto::Empty {},
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let rtk_api::dto::Reply::Completed { result } = status.reply else {
+        panic!("a daemon status")
+    };
+    assert!(
+        result
+            .running
+            .contains(&rtk_api::dto::DaemonRole::Authority)
+    );
     // The role is the daemon's child whose command line names it; kill only that process.
     let daemon_pid = daemon.child.id().unwrap();
     let role = std::fs::read_dir(format!("/proc/{daemon_pid}/task"))
