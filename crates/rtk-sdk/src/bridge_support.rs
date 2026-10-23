@@ -469,8 +469,11 @@ impl Endpoint {
     /// The general derivative decision is the author's own and is carried through unchanged: a
     /// bridge opt-in is a separate, scoped grant and never widens it, and withdrawing the opt-in
     /// leaves exactly the narrower decision that was there. An author who published no general
-    /// decision has made none, which is `deny`. Returns `None` when nothing changed, so it is
-    /// cheap to call on every pass.
+    /// decision has made none, which is `deny`. A projection older than half the consent
+    /// freshness bound is published again with the same content and the next generation, so a
+    /// stable opt-in does not lapse into withholding while its rule is live (PRD §17.6: each
+    /// post uses the author's fresh projection). Returns `None` when there is nothing to
+    /// publish, so it is cheap to call on every pass.
     pub async fn sync_bridge_consent(
         &self,
         space: SpaceId,
@@ -502,7 +505,13 @@ impl Endpoint {
                 .as_ref()
                 .map(|p| p.bridge_attachments.clone())
                 .unwrap_or_default();
-            if named == held {
+            let aged = old.as_ref().is_some_and(|old| {
+                ctx.now
+                    .as_millis()
+                    .saturating_sub(old.published_at.as_millis())
+                    >= rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2
+            });
+            if named == held && (named.is_empty() || !aged) {
                 return Ok(None);
             }
             let projection = rtk_policy::ConsentProjection {

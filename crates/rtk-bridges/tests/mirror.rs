@@ -23,7 +23,8 @@ use rtk_proto::{BridgeMode, DerivativePolicy, DerivativeValue};
 use rtk_types::HasOutcome as _;
 use rtk_types::{DurationMs, RegistrationId, SecretHandleId};
 use std::collections::BTreeSet;
-use world::{OPERATOR, SERIAL, Scenario, milestones};
+use std::sync::Arc;
+use world::{OPERATOR, OffsetClock, SERIAL, Scenario, milestones};
 
 fn operation_registry_covers_every_platform() {
     for platform in Platform::ORDER {
@@ -837,6 +838,47 @@ async fn a_bridge_opt_in_never_widens_the_general_derivative_decision_and_withdr
     for kind in ["quote", "cross-post", "snapshot", "webhook", "project"] {
         assert_eq!(after[kind], Denied, "{kind} after the withdrawal");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stable_opt_in_is_published_again_before_its_projection_goes_stale() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(Arc::new(clock.clone())).await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "inside the first hour").await;
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
+    // Nothing to do while the projection is young.
+    assert!(
+        !s.sync(&s.bob, &s.b).await,
+        "a fresh projection is left alone"
+    );
+    // Forty minutes on, the same opt-in is published again with the next generation.
+    s.pass_time(&clock, DurationMs::from_mins(40)).await;
+    assert!(
+        s.sync(&s.bob, &s.b).await,
+        "an opt-in still live is refreshed before the hour is out"
+    );
+    assert!(!s.sync(&s.bob, &s.b).await, "and once, not on every pass");
+    let (who, id) = (s.bob.principal, s.id);
+    let first = s.member.endpoint.now();
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member
+            .endpoint
+            .consent_projections(s.space, [who].into())
+            .await
+            .unwrap()
+            .fresh(who, s.space, first, rtk_types::defaults::CONSENT_FRESHNESS)
+            .is_some_and(|p| p.cg == 2 && p.bridge_attachments.contains(&id))
+    })
+    .await;
+    // Forty more minutes: the first projection is now more than an hour old, the second is not.
+    s.pass_time(&clock, DurationMs::from_mins(40)).await;
+    s.says(&s.bob, &s.b, "past the first hour").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.posted, 1, "{report:?}");
+    assert_eq!(s.texts().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

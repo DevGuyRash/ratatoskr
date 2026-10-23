@@ -170,7 +170,7 @@ impl Base {
     }
     /// The world for a bridge serving `platform`.
     pub async fn build_for(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
-        let world = deployment::Deployment::start().await;
+        let world = deployment::Deployment::start_on(clock.clone()).await;
         let pki = &world.pki;
         let alice = {
             let member = enrollment::enroll_with(
@@ -539,6 +539,20 @@ impl Scenario {
             ..held
         };
         author.endpoint.narrow_consent(narrowed).await.unwrap();
+    }
+    /// Time passes for every endpoint, the broker and the bridge alike, and the authority feeds
+    /// every endpoint depends on are delivered afresh, as a live deployment's would be.
+    pub async fn pass_time(&self, clock: &OffsetClock, by: DurationMs) {
+        static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
+        clock.advance(by);
+        let position = FEEDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
+            member
+                .endpoint
+                .apply_feeds(self.world.pki.feeds(position))
+                .await
+                .unwrap();
+        }
     }
     pub async fn bob_opts_in(&self) {
         self.opts_in(&self.bob, &self.b).await;
