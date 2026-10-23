@@ -165,6 +165,7 @@ pub fn exchange(
         Request::SecretGet(args) => Box::pin(unary::<ops::SecretGet>(client, args)),
         Request::SecretUse(args) => Box::pin(unary::<ops::SecretUse>(client, args)),
         Request::SecretRelay(args) => Box::pin(unary::<ops::SecretRelay>(client, args)),
+        Request::SecretForward(args) => Box::pin(unary::<ops::SecretForward>(client, args)),
         Request::SecretReserve(args) => Box::pin(unary::<ops::SecretReserve>(client, args)),
         Request::SecretPolicy(args) => Box::pin(unary::<ops::SecretPolicy>(client, args)),
         Request::SecretRevoke(args) => Box::pin(unary::<ops::SecretRevoke>(client, args)),

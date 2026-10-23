@@ -875,6 +875,12 @@
     "response": "496242164dc97d232933911f244e97a878a4df4d7880a46b6608f459919b2c15",
     "schema": "cli.json.safety.get/1"
   },
+  "secret.forward": {
+    "outcomes": "6b81ec8ed0a85a11d19061b5579a02ad3ac3d2ca10d5d180208975e904053111",
+    "request": "ea4299c6ecddb2d358e515881de648f6d8d3cf71fe1b8b354d84f24d6f54f372",
+    "response": "8707739152a213481e92de90e6df5eed116d1bf9bd8b66db0eb9134488d87b1e",
+    "schema": "cli.json.secret.forward/1"
+  },
   "secret.get": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "585ef5246d42a68e5cedbcf5988dd62a997846333db6930300be27ec9c41fa60",

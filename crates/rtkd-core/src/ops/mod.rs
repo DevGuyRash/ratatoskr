@@ -388,8 +388,8 @@ pub async fn dispatch_with_caller(
         | Result
         | Accept
         | Reconcile => request::dispatch(operation, request, context).await,
-        SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretReserve
-        | SecretPolicy | SecretRevoke | SecretReveal | Run => {
+        SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretForward
+        | SecretReserve | SecretPolicy | SecretRevoke | SecretReveal | Run => {
             secret::dispatch(operation, request, context).await
         }
         RoleList

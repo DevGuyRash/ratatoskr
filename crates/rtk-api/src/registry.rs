@@ -242,6 +242,7 @@ impl OperationSpec {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
+            SecretForward => result.push(F::TargetBurned),
             HandleResolve => result.push(F::HandleRetired),
             _ => {}
         }
@@ -709,6 +710,7 @@ catalogue! {
     SecretGet: "secret.get", 3, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 2, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";
     SecretRelay: "secret.relay", 8, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
+    SecretForward: "secret.forward", 1, SecretForwardRequest => SecretForwardResult, Secret, false, "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.";
     SecretReserve: "secret.reserve", 2, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
     SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";

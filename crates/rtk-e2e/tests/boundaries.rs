@@ -2237,16 +2237,20 @@ async fn a_generated_secret_without_pass_through_uses_is_created_without_a_cerem
         secret::Fixture::with_features(common::Backend::Sqlite, &canary, TYPED_FEATURES).await;
     let digest = provision_bash(&fixture);
     let (handle, created) = fixture
-        .generate(serde_json::json!({"kind": "token", "bytes": 32}), None, |metadata| {
-            metadata["policy"]["acknowledgments"] = serde_json::json!([]);
-            metadata["policy"]["contained_uses"] = serde_json::json!([]);
-            metadata["policy"]["veiled_uses"] = serde_json::json!([{
-                "form": {"kind": "env", "name": "API_TOKEN"},
-                "executable_digest": digest,
-                "arguments": ["-c", "test -n \"$API_TOKEN\" && echo 2"],
-                "alphabet_bits": 2
-            }]);
-        })
+        .generate(
+            serde_json::json!({"kind": "token", "bytes": 32}),
+            None,
+            |metadata| {
+                metadata["policy"]["acknowledgments"] = serde_json::json!([]);
+                metadata["policy"]["contained_uses"] = serde_json::json!([]);
+                metadata["policy"]["veiled_uses"] = serde_json::json!([{
+                    "form": {"kind": "env", "name": "API_TOKEN"},
+                    "executable_digest": digest,
+                    "arguments": ["-c", "test -n \"$API_TOKEN\" && echo 2"],
+                    "alphabet_bits": 2
+                }]);
+            },
+        )
         .await;
     let created = match created {
         Ok(created) => created,
@@ -2282,7 +2286,11 @@ async fn a_generated_secret_without_pass_through_uses_is_created_without_a_cerem
     let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
         .unwrap_or_else(|_| panic!("veiled run: {response}"));
     let answer: serde_json::Value = serde_json::from_str(result.output.trim()).unwrap();
-    assert_eq!(answer, serde_json::json!({"symbol": 2}), "the generated value is in use");
+    assert_eq!(
+        answer,
+        serde_json::json!({"symbol": 2}),
+        "the generated value is in use"
+    );
     fixture.stop().await;
 }
 
@@ -2827,4 +2835,99 @@ async fn daemon_bootstrap_restarts_after_endpoint_commit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn daemon_bootstrap_restarts_after_key_persistence() {
     bootstrap_boundary("endpoint.created_keys").await;
+}
+
+/// §7.11 "Three ways to carry a secret", S1: a carrier forwards an envelope sealed to the
+/// final user's custodian key unchanged; it opens nothing and calls no custodian.
+/// `secret.forward` puts the `secret` message, as it is, into another space, through the CLI,
+/// the API and the daemon; it needs `secret:share` where the message is. (rtk-sdk's
+/// `secret_carry` test follows the envelope to the final user's custodian.) The secret is a
+/// generated veiled one, whose put names its message; it needs T-CELL.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
+    build_cell_init().await;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    fixture.record_postures().await;
+    let space = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                name: "carry team".into(),
+                template: "template.team".parse().unwrap(),
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                required_capabilities: Vec::new(),
+                retention: None,
+                policy: None,
+                profile: CryptoProfile::Standard,
+                history_policy: HistoryPolicy::ReShare,
+                archive_custodians: Vec::new(),
+                witnesses: None,
+                kt_max_staleness: None,
+            })
+            .await,
+    )
+    .space;
+    fixture.grant_own_rights(space, &["secret:create"]).await;
+    let digest = provision_bash(&fixture);
+    let (handle, created) = fixture
+        .generate(
+            serde_json::json!({"kind": "token", "bytes": 32}),
+            None,
+            |metadata| {
+                metadata["space"] = serde_json::json!(space);
+                metadata["policy"]["acknowledgments"] = serde_json::json!([]);
+                metadata["policy"]["contained_uses"] = serde_json::json!([]);
+                metadata["policy"]["veiled_uses"] = serde_json::json!([{
+                    "form": {"kind": "env", "name": "API_TOKEN"},
+                    "executable_digest": digest,
+                    "arguments": ["-c", "echo 2"],
+                    "alphabet_bits": 2
+                }]);
+            },
+        )
+        .await;
+    let source = match created {
+        Ok(created) => created.message,
+        Err(_) if std::env::var_os("RTK_ALLOW_SKIP_KVM").is_some() => {
+            eprintln!("T-CELL unavailable on this host; skipped");
+            fixture.stop().await;
+            return;
+        }
+        Err(proposal) => panic!("a ceremony was asked for: {proposal:?}"),
+    };
+    assert_eq!(source.space, space);
+    let target = fixture.up.solo.space;
+    let forward = serde_json::json!({"message": source, "space": target}).to_string();
+    // Without `secret:share` where the message is, nothing moves.
+    let (_, refused) = fixture
+        .daemon
+        .cli(&["secret", "forward", "--args", &forward], None)
+        .await;
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    assert_eq!(refused["reply"]["reason"], "secret:share", "{refused}");
+    fixture
+        .grant_own_rights(space, &["secret:create", "secret:share"])
+        .await;
+    let (status, response) = fixture
+        .daemon
+        .cli(&["secret", "forward", "--args", &forward], None)
+        .await;
+    assert!(status.success(), "forward: {response}");
+    let forwarded: SecretForwardResult =
+        serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(forwarded.message.space, target);
+    // The forwarded message carries the same secret: its handle, never a value.
+    let read = completed(
+        fixture
+            .daemon
+            .call::<ops::MessageRead>(&MessageRequest {
+                message: forwarded.message,
+            })
+            .await,
+    );
+    assert_eq!(read.secret.unwrap().decode().unwrap().id(), handle);
+    fixture.stop().await;
 }

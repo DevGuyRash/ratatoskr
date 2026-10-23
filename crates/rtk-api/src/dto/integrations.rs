@@ -200,6 +200,30 @@ pub struct SecretCreated {
     pub message: MessageRef,
 }
 
+/// Forward a `secret` message unchanged (§7.11 S1 carry): its envelopes, sealed to the final
+/// recipients' custodian keys, and the creator-signed policy go into another space as they are.
+/// The carrier opens nothing; it needs `secret:share` where the message is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretForwardRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// The thread to forward into; the space's main thread when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+}
+
+/// The forwarded `secret` message, as sequenced in the target space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretForwardResult {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+}
+
 /// The canonical non-secret handle, never its envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretView {

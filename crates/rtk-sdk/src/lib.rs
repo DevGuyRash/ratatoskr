@@ -157,6 +157,7 @@ mod search;
 mod summary;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
+mod secret_carry;
 pub mod secret_gate;
 mod space;
 pub mod space_management;

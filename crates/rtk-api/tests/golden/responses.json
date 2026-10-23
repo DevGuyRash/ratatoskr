@@ -8275,6 +8275,20 @@
     },
     "schema": "cli.json.run/4"
   },
+  "secret.forward": {
+    "operation": "secret.forward",
+    "reply": {
+      "result": {
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.secret.forward/1"
+  },
   "secret.get": {
     "operation": "secret.get",
     "reply": {

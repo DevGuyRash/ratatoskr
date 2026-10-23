@@ -686,6 +686,14 @@
     "enforcement": "X0",
     "secrets": []
   },
+  "secret.forward": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "secret.get": {
     "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
