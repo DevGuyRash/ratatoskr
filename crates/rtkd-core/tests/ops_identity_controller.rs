@@ -741,6 +741,7 @@ async fn a_surviving_device_replaces_a_lost_one_in_an_objection_window() {
         endpoint
             .secret_gate_state(f.space, "secret:share".into())
             .await
+            .and_then(|state| state.require())
             .is_ok()
     })
     .await;
@@ -815,6 +816,7 @@ async fn a_surviving_device_replaces_a_lost_one_in_an_objection_window() {
         endpoint
             .secret_gate_state(f.space, "secret:share".into())
             .await
+            .and_then(|state| state.require())
             .err()
             .map(|error| error.outcome()),
         Some(Outcome::PolicyDenied)
@@ -922,6 +924,7 @@ async fn a_surviving_device_replaces_a_lost_one_in_an_objection_window() {
     endpoint
         .secret_gate_state(f.space, "secret:share".into())
         .await
+        .and_then(|state| state.require())
         .unwrap();
     spend().await.unwrap();
     d.close().await;
@@ -2340,15 +2343,24 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
     assert!(detail.contains(&loosening), "{detail}");
     let mut revocation_id = [0; 16];
     revocation_id.copy_from_slice(&id[..16]);
-    let explained = api::completed(
-        a.call::<ops::Explain>(&ExplainRequest {
+    let response = a
+        .call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::Revocation(
                 rtk_proto::RevocationId::from_bytes(revocation_id).into(),
             ),
             diagram: false,
         })
-        .await,
-    );
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(explained),
+        reason: Some(reason),
+        ..
+    } = response.reply
+    else {
+        panic!("expected the observed portion of the revocation trace: {response:?}");
+    };
+    assert!(reason.contains("Partial revocation trace"));
     let actions = explained.revocation.unwrap().suspect_range_actions;
     assert_eq!(actions.len(), 2);
     let set_change = rtk_sdk::proposal_id(&change.digest().unwrap()).to_string();
@@ -2428,22 +2440,30 @@ async fn a_confirmed_decision_whose_step_failed_completes_when_retried() {
         proposal,
     };
 
-    // The human confirms, but the device holds no fresh KT head yet, so the binding cannot be
-    // journaled: the decision is authorized and its work is not done.
-    reported(
-        d.call::<ops::Confirm>(&confirm).await,
-        Outcome::PolicyInputStale,
-    );
+    // The human confirms, but persisting the binding evidence fails after authorization:
+    // the decision is authorized and its work is not done. The fault belongs only to this
+    // device's database and does not depend on authority-refresh timing.
+    let binding_writes = |blocked| {
+        rtk_store::EndpointStore::open(d_dir.path().join("endpoint.db"))
+            .unwrap()
+            .with_txn(|tx| {
+                tx.execute_batch(if blocked {
+                    "CREATE TRIGGER fail_binding_evidence BEFORE INSERT ON sdk_records \
+                     WHEN NEW.kind = 'binding-evidence' \
+                     BEGIN SELECT RAISE(ABORT, 'injected binding write fault'); END"
+                } else {
+                    "DROP TRIGGER fail_binding_evidence"
+                })
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
+            })
+            .unwrap();
+    };
+    binding_writes(true);
+    reported(d.call::<ops::Confirm>(&confirm).await, Outcome::Failed);
 
-    // Once the input arrives, the same confirmation completes what it authorized; after that
+    // Once the storage fault is repaired, the same confirmation completes its work; after that
     // the decision is spent.
-    let mut feeds = f.feeds.clone();
-    feeds.kt_at = Some(d_runtime.endpoint().now());
-    d_runtime
-        .endpoint()
-        .apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
-        .await
-        .unwrap();
+    binding_writes(false);
     reported(
         d.call::<ops::Confirm>(&confirm).await,
         Outcome::DurablyQueued,
@@ -2761,11 +2781,11 @@ async fn a_linked_device_holds_and_keeps_publishing_a_binding_another_device_mad
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = approve_link(&f, &a, &d).await;
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
-    let mut feeds = f.feeds.clone();
-    feeds.kt_at = Some(d_runtime.endpoint().now());
     d_runtime
-        .endpoint()
-        .apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
+        .sequencer()
+        .await
+        .unwrap()
+        .refresh_authority()
         .await
         .unwrap();
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();

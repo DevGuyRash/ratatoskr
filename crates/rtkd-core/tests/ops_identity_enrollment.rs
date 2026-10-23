@@ -984,11 +984,11 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
     // with it, renews it and revokes it as compromised. Each reaches KT through the authority,
     // which installs the binding from the principal's journal and evaluates the principal's
     // statements with it (§4.11).
-    let mut feeds = f.feeds.clone();
-    feeds.kt_at = Some(d_runtime.endpoint().now());
     d_runtime
-        .endpoint()
-        .apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
+        .sequencer()
+        .await
+        .unwrap()
+        .refresh_authority()
         .await
         .unwrap();
     let confirm = async |proposal| {

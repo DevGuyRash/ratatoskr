@@ -8,7 +8,7 @@ mod governance;
 mod support;
 
 use rtk_api::{dto::*, ops};
-use rtk_types::{ConfidentialityLabel, DurationMs, EffectClass, Outcome, RequestId};
+use rtk_types::{ConfidentialityLabel, DurationMs, EffectClass, HasOutcome, Outcome, RequestId};
 use support::{Api, completed};
 
 fn fixture<T: serde::de::DeserializeOwned>(operation: &str) -> T {
@@ -683,11 +683,27 @@ async fn daemon_status_reports_the_delivery_its_broker_client_holds() {
             outcome: Outcome::Failed,
         }
     );
-    // It stays reported, only Bob's status carries it, and the item was neither applied nor
-    // denied: his cursor is still before it.
+    // It stays reported, only Bob's status carries it, and metadata-only history contains
+    // neither the item nor anything after it. Current labels cannot be earned from corrupt
+    // MLS state, so the richer space-info surface reports that fault.
     assert_eq!(held(&b).await, Some(reported));
     assert_eq!(held(&a).await, None);
-    assert!(bob.endpoint().space_info(space).await.unwrap().cursor < sent.seq);
+    assert_eq!(
+        bob.endpoint()
+            .space_info(space)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Failed
+    );
+    assert!(
+        bob.endpoint()
+            .history(space)
+            .await
+            .unwrap()
+            .iter()
+            .all(|entry| entry.message.seq < sent.seq)
+    );
     assert!(bob.endpoint().history_entry(sent).await.unwrap().is_none());
     a.close().await;
     b.close().await;

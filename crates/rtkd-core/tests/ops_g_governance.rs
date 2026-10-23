@@ -1341,31 +1341,42 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
     let material = rtk_proto::KeyMaterial::ExternalEd25519(signer.verifying_key());
     let key = material.id().unwrap();
     let now = f.members[0].endpoint().now();
+    let binding = rtk_proto::RoleBinding {
+        role: rtk_proto::BindingRole::Controller,
+        key: material.clone(),
+        validity_start: now,
+        expiry: now.saturating_add(DurationMs::from_hours(1)),
+        status_sources: vec!["https://example.org/key-status".into()],
+    };
+    let statement = controller(&f, Body::RoleBinding(binding.clone()), true);
+    let attestation = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        material.clone(),
+        now,
+        binding.expiry,
+        &f.working,
+        &signer,
+        None,
+    )
+    .unwrap();
+    let client = f.members[0].sequencer().await.unwrap();
+    f.members[0]
+        .endpoint()
+        .bind_external_key(&client, statement, attestation.evidence(None, None))
+        .await
+        .unwrap();
     let change = controller(
         &f,
         Body::ControllerChange {
             base_version: 1,
-            change: ControllerSetChange::AddKey(material.clone()),
+            change: ControllerSetChange::AddKey(material),
             proposed_at: now,
         },
         true,
     );
     f.members[0]
         .endpoint()
-        .apply_controller_statement(change)
-        .await
-        .unwrap();
-    let binding = rtk_proto::RoleBinding {
-        role: rtk_proto::BindingRole::Controller,
-        key: material,
-        validity_start: now,
-        expiry: now.saturating_add(DurationMs::from_hours(1)),
-        status_sources: vec!["https://example.org/key-status".into()],
-    };
-    let statement = controller(&f, Body::RoleBinding(binding.clone()), true);
-    f.members[0]
-        .endpoint()
-        .apply_controller_statement(statement)
+        .submit_controller_statement(&client, change)
         .await
         .unwrap();
     let response = a
