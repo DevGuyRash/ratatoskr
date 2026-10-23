@@ -1021,7 +1021,9 @@ async fn an_authority_without_its_provisioned_keys_creates_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_authority_keeps_its_state_in_postgres_across_restarts() {
     let mut org = Org::new();
-    let postgres = support::Postgres::start(&org.directory()).await;
+    let Some(postgres) = support::Postgres::start(&org.directory()).await else {
+        return;
+    };
     org.configuration.postgres = Some(postgres.configuration.clone());
     org.write_configuration();
     let binary = rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["postgres"]);

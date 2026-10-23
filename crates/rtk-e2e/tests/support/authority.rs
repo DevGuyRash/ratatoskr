@@ -642,13 +642,20 @@ pub struct Postgres {
     pub configuration: rtkd_core::roles::AuthorityPostgres,
 }
 impl Postgres {
-    /// Store the CA the role verifies the server against in `directory`.
-    pub async fn start(directory: &Path) -> Self {
+    /// Store the CA the role verifies the server against in `directory`. Without PostgreSQL
+    /// binaries the skip is recorded (and fails the run unless the build allows it).
+    pub async fn start(directory: &Path) -> Option<Self> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let ca = rtk_testkit::TestCa::new();
         let certificate = ca.issue_localhost();
-        let mut cluster = rtk_testkit::PgCluster::start().await.unwrap();
+        let mut cluster = match rtk_testkit::PgCluster::start().await {
+            Ok(cluster) => cluster,
+            Err(skip) => {
+                skip.report();
+                return None;
+            }
+        };
         let data = cluster.primary().data_dir().to_owned();
         cluster.stop("primary").await;
         std::fs::write(data.join("server.crt"), certificate.cert_pem()).unwrap();
@@ -685,10 +692,10 @@ impl Postgres {
         };
         let primary = database().await;
         let journal = database().await;
-        Self {
+        Some(Self {
             configuration: rtkd_core::roles::AuthorityPostgres { primary, journal },
             _cluster: cluster,
-        }
+        })
     }
 }
 

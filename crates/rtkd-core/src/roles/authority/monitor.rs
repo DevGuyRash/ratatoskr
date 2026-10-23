@@ -165,7 +165,7 @@ pub(super) async fn drive<P, J>(
                     }
                 };
                 let MonitorPage { next_cursor, due, skipped: now_skipped } = page;
-                cursor = next_cursor;
+                let page_start = std::mem::replace(&mut cursor, next_cursor);
                 if now_skipped != skipped {
                     skipped = now_skipped;
                     tracing::warn!(skipped, "authority monitor skipped unreadable registrations");
@@ -173,6 +173,8 @@ pub(super) async fn drive<P, J>(
                 let now = clock.now();
                 for target in due {
                     if polls.len() >= CONCURRENT_POLLS {
+                        // Read this page again once a poll finishes, so nothing due is passed over.
+                        cursor = page_start;
                         break;
                     }
                     if running.values().any(|active| *active == target)
