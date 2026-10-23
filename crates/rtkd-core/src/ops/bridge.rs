@@ -31,24 +31,6 @@ pub(super) async fn dispatch(
     }
 }
 
-/// The attachment approval's ceremony: `proposal.get` renders it and `confirm` takes the
-/// signature of an enrolled device. `None` when the proposal is not an attachment's.
-pub(super) async fn ceremony(
-    operation: OperationId,
-    request: &Request,
-    context: Arc<DispatchContext>,
-) -> Result<Option<Value>> {
-    #[cfg(not(feature = "notify"))]
-    {
-        let _ = (operation, request, context);
-        Ok(None)
-    }
-    #[cfg(feature = "notify")]
-    {
-        enabled::ceremony(operation, request, context).await
-    }
-}
-
 /// One attachment as an explain trace shows it: the attachment this endpoint can see (or made
 /// and removed), and whether it was removed.
 pub(super) async fn diagnostic(
@@ -88,8 +70,8 @@ pub(crate) mod enabled {
     use super::*;
     use rtk_api::dto::{BridgeView, Committed, PageRequest, Platform, ProposalView, Rce};
     use rtk_bridges::{
-        attach::{self, Approvals, AttachPlan},
-        identity::{Account, EnrolledDevice},
+        attach::{self, AttachPlan},
+        identity::Account,
         principal,
         registration::Registration,
         store::BridgeStore,
@@ -288,20 +270,19 @@ pub(crate) mod enabled {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
         let identity = endpoint.identity().await.map_err(domain)?;
-        let plan = AttachPlan {
-            registration: RegistrationId::from_bytes([0; 16]),
-            space: input.space,
-            bridge: input.principal,
-            platform,
-            mode: input.mode,
-            operator: input.operator.clone(),
-            infrastructure: input.infrastructure.clone(),
-            stance: input.stance,
-            expires: rtk_env::SystemClock
-                .now()
-                .saturating_add(rtk_types::DurationMs::from_days(30))
-                .min(identity.credential.statement.expiry),
-        };
+        let plan = match input.approval {
+            // The plan the approval was asked for, which the space's approvers decide.
+            Some(proposal) => plan_for(context, proposal).await?,
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            planned(
+                RegistrationId::from_bytes([0; 16]),
+                input,
+                platform,
+                &identity,
+            )
+        });
         let direct = !matches!(
             endpoint.space_info(input.space).await.map_err(domain)?.kind,
             rtk_sdk::SpaceKind::Group
@@ -311,12 +292,13 @@ pub(crate) mod enabled {
                 attachment: attach::check(endpoint, &plan)
                     .await
                     .map_err(|error| error.0),
-                // The approval is a ceremony on an enrolled device; without one this is where
-                // the attachment would stop.
-                approval: if input.approval.is_some() {
-                    Ok(())
-                } else {
-                    Err(Outcome::CeremonyRequired)
+                // The space's own approval, judged as the commit point would judge it.
+                approval: match input.approval {
+                    Some(_) => attach::approval(endpoint, &plan)
+                        .await
+                        .map(drop)
+                        .map_err(|error| error.0),
+                    None => Err(Outcome::CeremonyRequired),
                 },
                 operator_declared: !input.operator.trim().is_empty(),
                 direct_space: direct,
@@ -330,6 +312,41 @@ pub(crate) mod enabled {
             },
             matches!(input.mode, rtk_proto::BridgeMode::RelaySealed),
         ))
+    }
+
+    /// The attachment a request asks for, with the platform's own reach and lifetime.
+    fn planned(
+        registration: RegistrationId,
+        input: &rtk_api::dto::BridgeAttachRequest,
+        platform: rtk_bridges::Platform,
+        identity: &rtk_sdk::Identity,
+    ) -> AttachPlan {
+        AttachPlan {
+            registration,
+            space: input.space,
+            bridge: input.principal,
+            platform,
+            mode: input.mode,
+            operator: input.operator.clone(),
+            infrastructure: input.infrastructure.clone(),
+            stance: input.stance,
+            reach_bound: attach::DEFAULT_REACH,
+            expires: rtk_env::SystemClock
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_days(30))
+                .min(identity.credential.statement.expiry),
+        }
+    }
+
+    /// The attachment awaiting the approvers' decision under `proposal`: it is the plan the
+    /// approval was asked for, kept until the attachment is made.
+    async fn plan_for(
+        context: &DispatchContext,
+        proposal: rtk_types::ProposalId,
+    ) -> Result<Option<AttachPlan>> {
+        attach::kept(&store(context)?, proposal)
+            .await
+            .map_err(domain)
     }
 
     /// Attachments change one at a time: two calls must not both consume one approval, and the
@@ -382,53 +399,67 @@ pub(crate) mod enabled {
         let me = runtime.principal();
         let endpoint = runtime.endpoint();
         let store = store(context)?;
-        let approvals = Approvals::new(store.clone());
         let now = rtk_env::SystemClock.now();
         let identity = endpoint.identity().await.map_err(domain)?;
-        let mut registration = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut registration);
-        let plan = AttachPlan {
-            registration: RegistrationId::from_bytes(registration),
-            space: input.space,
-            bridge: input.principal,
-            platform,
-            mode: input.mode,
-            operator: input.operator.clone(),
-            infrastructure: input.infrastructure.clone(),
-            stance: input.stance,
-            expires: now
-                .saturating_add(rtk_types::DurationMs::from_days(30))
-                .min(identity.credential.statement.expiry),
-        };
-        let Some(approval) = input.approval else {
-            // The approval names the platform and states what it keeps (PRD §17.6), and is
-            // decided in a ceremony on an enrolled device before anything is attached.
-            plan.render(me).map_err(domain)?;
+        let Some(proposal) = input.approval else {
+            // The approval is the space's (PRD §6.9): a standing-scope approval that names the
+            // platform and states what it keeps, decided in a ceremony on an enrolled device
+            // before anything is attached. This asks for it.
+            let mut registration = [0u8; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut registration);
+            let plan = planned(
+                RegistrationId::from_bytes(registration),
+                &input,
+                platform,
+                &identity,
+            );
             // No ceremony is offered for an attachment the guards would refuse.
             attach::check(endpoint, &plan).await.map_err(domain)?;
-            let proposal = approvals
-                .propose(plan, me, now, &mut rand_core::OsRng)
+            let attachment = plan.attachment(me, endpoint.device()).map_err(domain)?;
+            let request = endpoint
+                .bridge_attach_request(plan.space, &attachment)
+                .await
+                .map_err(domain)?;
+            // The space's other approvers see the ask; this endpoint's own human decides first.
+            let client = runtime.sequencer().await?;
+            let ask = endpoint
+                .request_approval(request.clone())
+                .await
+                .map_err(domain)?;
+            client
+                .wait_accepted(ask, Duration::from_secs(30))
+                .await
+                .map_err(domain)?;
+            let proposal = match endpoint
+                .approve(
+                    request,
+                    rtk_proto::ApprovalDecision::Approve,
+                    now.saturating_add(rtk_types::DurationMs::from_mins(10)),
+                )
+                .await
+            {
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => proposal,
+                Err(error) => return Err(domain(error)),
+                // The registry makes this a human decision, so nothing else can come back.
+                Ok(_) => {
+                    return Err(Error::refused(
+                        Outcome::PolicyDenied,
+                        "an attachment is approved in a ceremony",
+                    ));
+                }
+            };
+            attach::keep(&store, proposal, &plan)
                 .await
                 .map_err(domain)?;
             return crate::api::reported(
                 operation,
                 Outcome::CeremonyRequired,
-                Some(proposal.id),
+                Some(proposal),
                 Some("this platform keeps what it receives."),
             );
         };
-        let held = match approvals.consume(approval, me, now).await {
-            Ok(held) => held,
-            // An approval nobody has confirmed on an enrolled device attaches nothing.
-            Err(error) if error.0 == Outcome::CeremonyRequired => {
-                return crate::api::reported(
-                    operation,
-                    Outcome::CeremonyRequired,
-                    Some(approval),
-                    Some("confirm on an enrolled device"),
-                );
-            }
-            Err(error) => return Err(domain(error)),
+        let Some(held) = plan_for(context, proposal).await? else {
+            return Err(Error::refused(Outcome::NotFound, "attachment approval"));
         };
         if held.space != input.space
             || held.bridge != input.principal
@@ -444,19 +475,40 @@ pub(crate) mod enabled {
             ));
         }
         let client = runtime.sequencer().await?;
-        let registration = attach::begin(
+        let registration = match attach::begin(
             endpoint,
             &client,
-            store,
+            store.clone(),
             &super::super::notify::milestones()?,
             &held,
             now,
         )
         .await
-        .map_err(domain)?;
+        {
+            Ok(registration) => registration,
+            // The space's approvers have not all decided, or not on a separated channel: the
+            // same proposal stays open for them.
+            Err(error)
+                if matches!(
+                    error.0,
+                    Outcome::CeremonyRequired | Outcome::SeparationRequired
+                ) =>
+            {
+                return crate::api::reported(
+                    operation,
+                    error.0,
+                    Some(proposal),
+                    Some("confirm on an enrolled device"),
+                );
+            }
+            Err(error) => return Err(domain(error)),
+        };
         attach::invite(endpoint, &client, &registration)
             .await
             .map_err(domain)?;
+        // The approval is spent by the attachment it was asked for. Until here a retry finds the
+        // attachment already made and carries on from where it stopped.
+        attach::forget(&store, proposal).await.map_err(domain)?;
         let view = BridgeView {
             registration: held.registration,
             space: held.space,
@@ -754,100 +806,5 @@ pub(crate) mod enabled {
                 seq,
             },
         )
-    }
-
-    pub(super) async fn ceremony(
-        operation: OperationId,
-        request: &Request,
-        context: Arc<DispatchContext>,
-    ) -> Result<Option<Value>> {
-        match ceremony_inner(operation, request, context).await {
-            Ok(reply) => Ok(reply),
-            // A refusal is the typed reply of the operation; an unconfirmed approval names the
-            // proposal that still needs its ceremony.
-            Err(error) => {
-                let proposal = match request {
-                    Request::Confirm(input) if error.outcome() == Outcome::CeremonyRequired => {
-                        Some(input.proposal)
-                    }
-                    _ => None,
-                };
-                crate::api::reported(operation, error.outcome(), proposal, error.context())
-                    .map(Some)
-            }
-        }
-    }
-
-    async fn ceremony_inner(
-        operation: OperationId,
-        request: &Request,
-        context: Arc<DispatchContext>,
-    ) -> Result<Option<Value>> {
-        let id = match request {
-            Request::ProposalGet(input) => input.proposal,
-            Request::Confirm(input) => input.proposal,
-            _ => return Ok(None),
-        };
-        let runtime = context.endpoint()?;
-        let approvals = Approvals::new(store(&context)?);
-        let Ok(proposal) = approvals.proposal(id).await else {
-            return Ok(None);
-        };
-        if proposal.principal != runtime.principal() {
-            return Err(Error::refused(Outcome::NotVisible, "attachment approval"));
-        }
-        match request {
-            Request::Confirm(input) => {
-                let Some(confirmation) = &input.confirmation else {
-                    return crate::api::reported(
-                        operation,
-                        Outcome::CeremonyRequired,
-                        Some(id),
-                        Some("confirm on an enrolled device"),
-                    )
-                    .map(Some);
-                };
-                let confirmation = confirmation
-                    .decode()
-                    .map_err(|_| Error::malformed("ceremony confirmation"))?;
-                let (key, valid_until) = runtime
-                    .endpoint()
-                    .principal_device(proposal.principal, confirmation.statement.device)
-                    .await
-                    .map_err(domain)?;
-                approvals
-                    .confirm(
-                        id,
-                        Some(&confirmation),
-                        &EnrolledDevice {
-                            principal: proposal.principal,
-                            device: confirmation.statement.device,
-                            key,
-                            valid_until,
-                        },
-                        rtk_env::SystemClock.now(),
-                    )
-                    .await
-                    .map_err(domain)?;
-                // The approval is recorded for the attachment that consumes it; nothing is
-                // sequenced yet, so the answer is where the space stands.
-                let plan: AttachPlan = rtk_codec::from_slice(&proposal.decision)
-                    .map_err(|_| Error::malformed("attachment approval"))?;
-                let info = runtime
-                    .endpoint()
-                    .space_info(plan.space)
-                    .await
-                    .map_err(domain)?;
-                crate::api::completed(
-                    operation,
-                    Committed {
-                        generation: info.policy_generation,
-                        seq: info.cursor,
-                    },
-                )
-                .map(Some)
-            }
-            _ => crate::api::completed(operation, proposal_view(&proposal)?).map(Some),
-        }
     }
 }

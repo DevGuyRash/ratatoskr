@@ -1,32 +1,35 @@
 //! Attaching and detaching a mirror or relay-sealed bridge (PRD §17.6 "What a bridge is, by
 //! mode", §6.9 approvals, §4.3 pre-send rule, §19 authority events; spec 14 §3.9–3.10).
 //!
-//! Attaching needs the right `bridge:attach`, a space that is not locked, fresh authority and a
-//! ceremony-confirmed approval that names the platform and states what it keeps. It
-//! declares the plaintext recipient in the authority journal first, seals the declaration into
-//! the space, and admits the bridge endpoint through the SDK's ordinary admission. It opts no
-//! author in. Detaching is an authority event committed before this returns.
+//! Attaching needs the right `bridge:attach`, a space that is not locked, fresh authority and the
+//! space's own approval (§6.9): a standing-scope approval, decided in a ceremony by as many
+//! distinct named approvers as the policy requires, that names the platform, states what it keeps
+//! and bounds the attachment's reach and lifetime. It declares the plaintext recipient in the
+//! authority journal first, seals the declaration and the approvals it relied on into the space,
+//! and admits the bridge endpoint through the SDK's ordinary admission. It opts no author in.
+//! Detaching is an authority event committed before this returns.
 use crate::error::{malformed, mapped};
-use crate::identity::{self, EnrolledDevice};
 use crate::platform::Milestones;
-use crate::registration::{Config, Mode, Registration, RegistrationChecks};
-use crate::store::{BridgeStore, get, key, put};
-use crate::{Error, Platform, Result};
-use rtk_crypto::Rng;
-use rtk_labels::inventory::Placement;
-use rtk_proto::{
-    AuthorityEvent, BridgeMode, CeremonyClass, CeremonyConfirmation, ControlPayload, Proposal,
-    RegistrationKind, Signed,
+use crate::registration::{
+    Approved, Config, Mode, Registration, RegistrationChecks, attachment_of,
 };
+use crate::store::{BridgeStore, key};
+use crate::{Error, Platform, Result};
+use rtk_labels::inventory::Placement;
+use rtk_proto::{AuthorityEvent, BridgeMode, ControlPayload, RegistrationKind};
 use rtk_types::{
-    DurationMs, E3Stance, Generation, OperatingParty, Outcome, PrincipalId, ProposalId,
-    RegistrationId, SpaceId, Timestamp,
+    E3Stance, Generation, OperatingParty, Outcome, PrincipalId, ProposalId, RegistrationId,
+    SpaceId, Timestamp,
 };
 use rtk_webhooks::registration::RegistrationJournal;
 use serde::{Deserialize, Serialize};
 
-/// What the attaching human approves, exactly as rendered to them (PRD §17.6): the platform
-/// and mode, who operates the bridge, and the words "this platform keeps what it receives."
+/// The most messages an attachment carries under one approval unless its plan says otherwise.
+pub const DEFAULT_REACH: u64 = 100_000;
+
+/// What the attaching human asks the space to approve (PRD §17.6): the platform and mode, who
+/// operates the bridge, and the words "this platform keeps what it receives", with the standing
+/// scope's reach bound and the expiry that ends it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachPlan {
     pub registration: RegistrationId,
@@ -37,6 +40,8 @@ pub struct AttachPlan {
     pub operator: String,
     pub infrastructure: String,
     pub stance: E3Stance,
+    /// The upper bound on how many messages the attachment carries.
+    pub reach_bound: u64,
     pub expires: Timestamp,
 }
 impl AttachPlan {
@@ -78,162 +83,15 @@ impl AttachPlan {
             expires: self.expires,
         })
     }
-    /// The ceremony text. A conforming client shows exactly this and signs its digest.
-    pub fn render(&self, principal: PrincipalId) -> Result<String> {
-        let config = self.config(principal, rtk_types::DeviceId::from_bytes([0; 16]))?;
-        let mode = match self.mode {
-            BridgeMode::Mirror => "mirror",
-            _ => "relay-sealed",
-        };
-        Ok(format!(
-            "Attach bridge {} to space {} in {} mode as {}. Operator: {}. Infrastructure: {}. \
-             Effect stance: {}. {} This attaches the bridge; it does not opt any author in. \
-             Until the bridge's declaration is sequenced and acknowledged, nothing crosses it.",
-            self.bridge,
-            self.space,
-            mode,
-            principal,
-            or_undeclared(&self.operator),
-            or_undeclared(&self.infrastructure),
-            self.stance,
-            config.approval_text(),
-        ))
-    }
-}
-fn or_undeclared(value: &str) -> &str {
-    if value.trim().is_empty() {
-        "undeclared (counted as host-operated)"
-    } else {
-        value
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Pending {
-    proposal: Proposal,
-    plan: AttachPlan,
-    confirmed: bool,
-    consumed: bool,
-}
-
-/// The attacher's approval ceremony state. A proposal is one use: confirmed once on a
-/// separate device, consumed once by the attachment it names.
-#[derive(Clone)]
-pub struct Approvals {
-    store: BridgeStore,
-}
-impl Approvals {
-    pub fn new(store: BridgeStore) -> Self {
-        Self { store }
-    }
-    pub async fn propose(
+    /// The typed arguments the space's approvers sign for this plan: what they see rendered, and
+    /// what the approvals the attachment relies on are bound to (PRD §17.6, §6.9).
+    pub fn attachment(
         &self,
-        plan: AttachPlan,
-        principal: PrincipalId,
-        now: Timestamp,
-        rng: &mut (dyn Rng + Send),
-    ) -> Result<Proposal> {
-        let mut id = [0; 16];
-        rng.fill_bytes(&mut id);
-        let proposal = Proposal {
-            id: ProposalId::from_bytes(id),
-            class: CeremonyClass::HumanApproval,
-            principal,
-            decision: rtk_codec::to_vec(&plan).map_err(malformed)?,
-            created_at: now,
-            expiry: now.saturating_add(DurationMs::from_mins(5)),
-        };
-        self.store
-            .put(
-                key("attach-approval", &proposal.id)?,
-                Pending {
-                    proposal: proposal.clone(),
-                    plan,
-                    confirmed: false,
-                    consumed: false,
-                },
-            )
-            .await?;
-        Ok(proposal)
-    }
-    /// The proposal as stored, for rendering to the human.
-    pub async fn proposal(&self, id: ProposalId) -> Result<Proposal> {
-        Ok(self
-            .store
-            .get::<Pending>(key("attach-approval", &id)?)
-            .await?
-            .ok_or(Error(Outcome::NotFound))?
-            .proposal)
-    }
-    /// Record the human's confirmation of exactly the rendered plan. The device must be an
-    /// active, separately enrolled device of the proposal's principal; a shared shell is
-    /// `separation-required`.
-    pub async fn confirm(
-        &self,
-        id: ProposalId,
-        confirmation: Option<&Signed<CeremonyConfirmation>>,
-        device: &EnrolledDevice,
-        now: Timestamp,
-    ) -> Result<()> {
-        let pending: Pending = self
-            .store
-            .get(key("attach-approval", &id)?)
-            .await?
-            .ok_or(Error(Outcome::NotFound))?;
-        if pending.consumed || pending.confirmed {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        identity::confirm(&pending.proposal, confirmation, device, now)?;
-        self.store
-            .transaction(move |tx| {
-                let k = key("attach-approval", &id)?;
-                let mut current: Pending = get(tx, &k)?.ok_or(Error(Outcome::NotFound))?;
-                if current.confirmed || current.consumed {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                current.confirmed = true;
-                put(tx, &k, &current)
-            })
-            .await
-    }
-    /// Take the confirmed plan for the attachment. A plan is consumed once, by its own
-    /// principal, before its proposal lapses.
-    pub async fn consume(
-        &self,
-        id: ProposalId,
-        principal: PrincipalId,
-        now: Timestamp,
-    ) -> Result<AttachPlan> {
-        let pending: Pending = self
-            .store
-            .get(key("attach-approval", &id)?)
-            .await?
-            .ok_or(Error(Outcome::NotFound))?;
-        if !pending.confirmed {
-            return Err(Error(Outcome::CeremonyRequired));
-        }
-        if pending.proposal.principal != principal
-            || pending.consumed
-            || now
-                >= pending
-                    .proposal
-                    .expiry
-                    .saturating_add(DurationMs::from_mins(30))
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        self.store
-            .transaction(move |tx| {
-                let k = key("attach-approval", &id)?;
-                let mut current: Pending = get(tx, &k)?.ok_or(Error(Outcome::NotFound))?;
-                if !current.confirmed || current.consumed {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                current.consumed = true;
-                put(tx, &k, &current)?;
-                Ok(current.plan)
-            })
-            .await
+        registrant: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Result<rtk_sdk::BridgeAttachment> {
+        let declaration = Registration::declaration_of(&self.config(registrant, device)?)?;
+        attachment_of(&declaration, self.bridge, self.reach_bound)
     }
 }
 
@@ -354,7 +212,7 @@ async fn guards(
         } else {
             Err(Outcome::PolicyDenied)
         },
-        // The caller consumed a confirmed approval to hold `plan`.
+        // The space's approval is judged at the commit point, in `begin`.
         approval: Ok(()),
         approved_text: Some(config.approval_text()),
         locked,
@@ -371,8 +229,45 @@ pub async fn check(endpoint: &rtk_sdk::Endpoint, plan: &AttachPlan) -> Result<()
     guards(endpoint, plan).await.map(drop)
 }
 
-/// The first step of an attachment: the guards are decided and the attachment is recorded in the
-/// authority journal. The bridge is not yet a member and nothing crosses.
+/// The space's approval of `plan` as the commit point judges it now, without consuming it: the
+/// typed arguments approvers sign, and the approvals that count. Fails with the typed refusal §6.9
+/// gives (`ceremony-required`, `separation-required`, `policy-denied`).
+pub async fn approval(
+    endpoint: &rtk_sdk::Endpoint,
+    plan: &AttachPlan,
+) -> Result<(rtk_sdk::BridgeAttachment, rtk_sdk::StandingApproval)> {
+    let identity = endpoint.identity().await.map_err(mapped)?;
+    let attachment =
+        plan.attachment(identity.certificate.statement.principal, endpoint.device())?;
+    let standing = endpoint
+        .bridge_approval(plan.space, &attachment)
+        .await
+        .map_err(mapped)?;
+    Ok((attachment, standing))
+}
+
+/// Remember the plan an approval was asked for, under the proposal that asks the approver, until
+/// the attachment is made. Nothing about the approval itself is kept here.
+pub async fn keep(store: &BridgeStore, proposal: ProposalId, plan: &AttachPlan) -> Result<()> {
+    store
+        .put(key("attach-plan", &proposal)?, plan.clone())
+        .await
+}
+
+/// The plan an approval was asked for under `proposal`.
+pub async fn kept(store: &BridgeStore, proposal: ProposalId) -> Result<Option<AttachPlan>> {
+    store.get(key("attach-plan", &proposal)?).await
+}
+
+/// The attachment is made, or abandoned: the plan is not asked about again.
+pub async fn forget(store: &BridgeStore, proposal: ProposalId) -> Result<()> {
+    store.delete(key("attach-plan", &proposal)?).await
+}
+
+/// The first step of an attachment: the guards are decided, the space's approval is judged at the
+/// commit point, and the attachment is recorded in the authority journal. The bridge is not yet a
+/// member and nothing crosses. The approvals are consumed once the attachment is recorded, and a
+/// retry of the same attachment finds them consumed by it.
 pub async fn begin(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
@@ -381,17 +276,43 @@ pub async fn begin(
     plan: &AttachPlan,
     now: Timestamp,
 ) -> Result<Registration> {
-    let (config, checks) = guards(endpoint, plan).await?;
-    Registration::attach(
-        config,
-        plan.bridge,
-        checks,
-        milestones,
-        store,
-        &BridgeJournal::new(endpoint, client, plan.space, plan.registration),
-        now,
-    )
-    .await
+    let (config, mut checks) = guards(endpoint, plan).await?;
+    let (attachment, standing) = approval(endpoint, plan).await?;
+    checks.approval = Ok(());
+    // What the announcement will carry is kept before anything is declared, so an attachment that
+    // is recorded can always be announced.
+    store
+        .put(
+            key("attach-approved", &plan.registration)?,
+            Approved {
+                reach_bound: plan.reach_bound,
+                approval: standing.clone(),
+            },
+        )
+        .await?;
+    let registration = match Registration::open(store.clone(), plan.registration).await {
+        // A retry of an attachment that was recorded but whose approvals were not yet consumed.
+        Ok(held) if held.config() == &config => held,
+        Ok(_) => return Err(Outcome::CasConflict.into()),
+        Err(Error(Outcome::NotFound)) => {
+            Registration::attach(
+                config,
+                plan.bridge,
+                checks,
+                milestones,
+                store,
+                &BridgeJournal::new(endpoint, client, plan.space, plan.registration),
+                now,
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
+    endpoint
+        .consume_bridge_approval(plan.space, &attachment, &standing)
+        .await
+        .map_err(mapped)?;
+    Ok(registration)
 }
 
 /// Invite the bridge endpoint and leave the invitation for it at the broker. The bridge
@@ -493,7 +414,13 @@ pub async fn publish(
         .send(rtk_sdk::Compose::new(
             config.space,
             info.main_thread,
-            rtk_proto::Payload::Control(registration.attachment(bridge)?),
+            rtk_proto::Payload::Control(registration.attachment(
+                bridge,
+                Some(registration.approved().await?.ok_or(
+                    // Nothing was approved for this attachment, so there is nothing to announce.
+                    Error(Outcome::CeremonyRequired),
+                )?),
+            )?),
         ))
         .await
         .map_err(mapped)?;

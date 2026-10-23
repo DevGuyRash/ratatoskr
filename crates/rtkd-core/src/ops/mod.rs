@@ -254,11 +254,6 @@ pub async fn dispatch_with_caller(
     {
         return Ok(answer);
     }
-    if matches!(operation, ProposalGet | Confirm)
-        && let Some(answer) = bridge::ceremony(operation, &request, context.clone()).await?
-    {
-        return Ok(answer);
-    }
     if let Request::Confirm(input) = &request
         && input.confirmation.is_some()
     {

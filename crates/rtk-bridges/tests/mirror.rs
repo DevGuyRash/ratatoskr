@@ -326,6 +326,7 @@ async fn an_attachment_by_a_member_without_the_attach_right_is_refused() {
         operator: OPERATOR.into(),
         infrastructure: "Acme Cloud".into(),
         stance: Platform::Slack.outbound_kind().default_stance(),
+        reach_bound: attach::DEFAULT_REACH,
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
     };
     let dir = tempfile::tempdir().unwrap();
@@ -446,6 +447,7 @@ async fn an_administrator_without_the_attach_right_is_refused() {
         operator: OPERATOR.into(),
         infrastructure: "Acme Cloud".into(),
         stance: Platform::Slack.outbound_kind().default_stance(),
+        reach_bound: attach::DEFAULT_REACH,
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
     };
     let refused = attach::check(&s.alice.endpoint, &plan).await;
@@ -538,6 +540,7 @@ async fn a_delegate_holding_only_the_attach_right_declares_without_administering
         operator: OPERATOR.into(),
         infrastructure: "Acme Cloud".into(),
         stance: Platform::Slack.outbound_kind().default_stance(),
+        reach_bound: attach::DEFAULT_REACH,
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
     };
     sdk::eventually(&s.carol.endpoint, || async {
@@ -560,6 +563,7 @@ async fn relay_sealed_mode_is_refused_as_absent_where_no_bound_key_can_be_verifi
         operator: OPERATOR.into(),
         infrastructure: "Acme Cloud".into(),
         stance: Platform::Email.outbound_kind().default_stance(),
+        reach_bound: attach::DEFAULT_REACH,
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
     };
     assert!(
@@ -1037,121 +1041,4 @@ async fn attachments_are_listed_and_adopted_past_a_page_of_older_announcements()
     );
     // And the bridge adopts it from behind the same crowd.
     s.adopted().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_attachment_approval_is_a_single_use_ceremony_that_a_shell_cannot_confirm() {
-    use rtk_proto::{CeremonyConfirmation, CeremonyDecision, Signed};
-    let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
-    let approvals = rtk_bridges::attach::Approvals::new(s.attacher_store.clone());
-    let plan = AttachPlan {
-        registration: RegistrationId::from_bytes([77; 16]),
-        space: s.space,
-        bridge: s.member.principal,
-        platform: Platform::Slack,
-        mode: BridgeMode::Mirror,
-        operator: OPERATOR.into(),
-        infrastructure: "Acme Cloud".into(),
-        stance: Platform::Slack.outbound_kind().default_stance(),
-        expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
-    };
-    let proposal = approvals
-        .propose(
-            plan.clone(),
-            s.alice.principal,
-            s.world.pki.now(),
-            &mut rtk_crypto::OsRng,
-        )
-        .await
-        .unwrap();
-    // The ceremony text names the platform, the operator, and what the platform keeps.
-    let rendered = rtk_bridges::identity::render(&proposal).unwrap();
-    assert!(rendered.contains("Slack: this platform keeps what it receives."));
-    assert!(rendered.contains(OPERATOR));
-    let confirmation = |channel| {
-        let key = rtk_crypto::KeyStore::signing_key(&*s.alice.keystore, rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap();
-        Signed::sign(
-            CeremonyConfirmation {
-                proposal: proposal.id,
-                class: proposal.class,
-                decision: CeremonyDecision::Confirm,
-                rendered: rtk_proto::rendered_digest(&proposal, &rendered).unwrap(),
-                channel,
-                device: s.alice.device,
-                confirmed_at: s.alice.endpoint.now(),
-            },
-            &key,
-        )
-        .unwrap()
-    };
-    let (key, valid_until) = s
-        .alice
-        .endpoint
-        .principal_device(s.alice.principal, s.alice.device)
-        .await
-        .unwrap();
-    let device = rtk_bridges::identity::EnrolledDevice {
-        principal: s.alice.principal,
-        device: s.alice.device,
-        key,
-        valid_until,
-    };
-    // Nothing is attached until a device confirms.
-    assert_eq!(
-        approvals
-            .consume(proposal.id, s.alice.principal, s.world.pki.now())
-            .await
-            .unwrap_err()
-            .0,
-        rtk_types::Outcome::CeremonyRequired
-    );
-    assert_eq!(
-        approvals
-            .confirm(
-                proposal.id,
-                Some(&confirmation(rtk_proto::CeremonyChannel::SharedShell)),
-                &device,
-                s.alice.endpoint.now(),
-            )
-            .await
-            .unwrap_err()
-            .0,
-        rtk_types::Outcome::SeparationRequired
-    );
-    approvals
-        .confirm(
-            proposal.id,
-            Some(&confirmation(rtk_proto::CeremonyChannel::SeparateDevice)),
-            &device,
-            s.alice.endpoint.now(),
-        )
-        .await
-        .unwrap();
-    // Only the approving principal consumes it, and only once.
-    assert_eq!(
-        approvals
-            .consume(proposal.id, s.bob.principal, s.world.pki.now())
-            .await
-            .unwrap_err()
-            .0,
-        rtk_types::Outcome::PolicyDenied
-    );
-    assert_eq!(
-        approvals
-            .consume(proposal.id, s.alice.principal, s.world.pki.now())
-            .await
-            .unwrap(),
-        plan
-    );
-    assert_eq!(
-        approvals
-            .consume(proposal.id, s.alice.principal, s.world.pki.now())
-            .await
-            .unwrap_err()
-            .0,
-        rtk_types::Outcome::PolicyDenied
-    );
 }

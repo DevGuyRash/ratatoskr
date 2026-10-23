@@ -128,6 +128,14 @@ async fn an_approval_button_on_the_platform_answers_nothing() {
     let s = Scenario::new().await;
     let registration = s.adopted().await;
     world::link_bob(&s).await;
+    // The attachment itself was approved by the space, so approvals already stand in its history.
+    let approvals = |history: &[rtk_sdk::HistoryEntry]| {
+        history
+            .iter()
+            .filter(|row| row.kind == rtk_types::Kind::Approval)
+            .count()
+    };
+    let before = approvals(&s.alice.endpoint.history(s.space).await.unwrap());
     let button = s.slack_button("U-bob", "approve", "request-17").await;
     s.bridge
         .ingest_event(&registration, Inbound::Event(button), &NoFiles, &*s.m)
@@ -139,10 +147,9 @@ async fn an_approval_button_on_the_platform_answers_nothing() {
     assert_eq!(messages[0]["operation"]["name"], "slack.action");
     assert_eq!(messages[0]["operation"]["args"]["action_id"], "approve");
     let history = s.alice.endpoint.history(s.space).await.unwrap();
-    assert!(
-        !history
-            .iter()
-            .any(|row| row.kind == rtk_types::Kind::Approval),
+    assert_eq!(
+        approvals(&history),
+        before,
         "a platform account cannot answer a decision"
     );
 }

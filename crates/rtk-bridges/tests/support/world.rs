@@ -103,6 +103,11 @@ pub async fn acknowledge_growth(
             })
     })
     .await;
+    acknowledge_pending(member, space).await;
+}
+/// The member's confirmation that the space is as it now is, when their endpoint asks for one
+/// before it will send (PRD §4.3).
+pub async fn acknowledge_pending(member: &sdk::Member, space: SpaceId) {
     let changes = member.endpoint.membership_changes(space).await.unwrap();
     let Some(proposal) = changes.proposal else {
         return;
@@ -151,6 +156,23 @@ pub struct Base {
     pub store: BridgeStore,
     pub _dir: tempfile::TempDir,
 }
+/// What the space approves for an attachment: how many of its humans must approve, how many
+/// messages the attachment may carry and for how many hours.
+#[derive(Clone, Copy)]
+pub struct Terms {
+    pub threshold: usize,
+    pub reach_bound: u64,
+    pub hours: u64,
+}
+impl Default for Terms {
+    fn default() -> Self {
+        Self {
+            threshold: 1,
+            reach_bound: attach::DEFAULT_REACH,
+            hours: 4,
+        }
+    }
+}
 pub struct Scenario {
     pub base: Base,
     pub id: RegistrationId,
@@ -165,6 +187,252 @@ impl std::ops::Deref for Scenario {
     }
 }
 impl Base {
+    /// The client that carries one of the three humans' messages to the broker.
+    pub fn client_of(&self, member: &sdk::Member) -> &Arc<BrokerClient> {
+        [
+            (&self.alice, &self.a),
+            (&self.bob, &self.b),
+            (&self.carol, &self.c),
+        ]
+        .into_iter()
+        .find(|(human, _)| human.principal == member.principal)
+        .map(|(_, client)| client)
+        .expect("one of the world's humans")
+    }
+    /// Time passes for every endpoint, the broker and the bridge alike, and the authority feeds
+    /// every endpoint depends on are delivered afresh, as a live deployment's would be.
+    pub async fn pass_time(&self, clock: &OffsetClock, by: DurationMs) {
+        static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
+        clock.advance(by);
+        let position = FEEDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
+            member
+                .endpoint
+                .apply_feeds(self.world.pki.feeds(position))
+                .await
+                .unwrap();
+        }
+    }
+    /// A change of the space's policy, published and held by every member.
+    pub async fn change_policy(&self, change: rtk_sdk::space_management::PolicyChange) {
+        let info = self.alice.endpoint.space_info(self.space).await.unwrap();
+        let (outbox, generation) = self
+            .alice
+            .endpoint
+            .change_space_policy(self.space, info.policy_generation, change)
+            .await
+            .unwrap();
+        self.a.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+        self.alice
+            .endpoint
+            .publish_managed_policy(&self.a, self.space)
+            .await
+            .unwrap();
+        for peer in [&self.bob, &self.carol] {
+            sdk::eventually(&peer.endpoint, || async {
+                peer.endpoint
+                    .space_info(self.space)
+                    .await
+                    .is_ok_and(|info| info.policy_generation >= generation)
+            })
+            .await;
+        }
+    }
+    /// Alice changes the rights `member` holds in the space, published and held by every human.
+    pub async fn grant(
+        &self,
+        member: &sdk::Member,
+        change: impl FnOnce(&mut BTreeSet<rtk_policy::Right>),
+    ) {
+        let mut rights = self
+            .alice
+            .endpoint
+            .authority_view(self.space, member.principal)
+            .await
+            .unwrap()
+            .rights;
+        change(&mut rights);
+        let granted = self
+            .alice
+            .endpoint
+            .publish_authority(
+                self.space,
+                member.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        self.a.wait_accepted(granted, sdk::WAIT).await.unwrap();
+        self.alice
+            .endpoint
+            .publish_managed_policy(&self.a, self.space)
+            .await
+            .unwrap();
+        for peer in [&self.alice, &self.bob, &self.carol] {
+            sdk::eventually(&peer.endpoint, || async {
+                peer.endpoint
+                    .authority_view(self.space, member.principal)
+                    .await
+                    .is_ok_and(|view| view.rights == rights)
+            })
+            .await;
+        }
+    }
+    /// The space now requires `threshold` distinct approvers (PRD §6.9).
+    pub async fn set_threshold(&self, threshold: usize) {
+        self.change_policy(rtk_sdk::space_management::PolicyChange {
+            approval_threshold: Some(threshold),
+            ..Default::default()
+        })
+        .await;
+    }
+    /// What Alice asks to attach: this world's bridge on its platform, for `hours`.
+    pub fn plan(&self, registration: RegistrationId, hours: u64) -> AttachPlan {
+        AttachPlan {
+            registration,
+            space: self.space,
+            bridge: self.member.principal,
+            platform: self.platform,
+            mode: BridgeMode::Mirror,
+            operator: OPERATOR.into(),
+            infrastructure: "Acme Cloud".into(),
+            stance: self.platform.outbound_kind().default_stance(),
+            reach_bound: attach::DEFAULT_REACH,
+            expires: self
+                .world
+                .pki
+                .now()
+                .saturating_add(DurationMs::from_hours(hours)),
+        }
+    }
+    /// Alice asks the space to approve `plan`, as the daemon does: the request reaches every member.
+    pub async fn ask(&self, plan: &AttachPlan) -> rtk_sdk::BridgeAttachment {
+        let attachment = plan
+            .attachment(self.alice.principal, self.alice.device)
+            .unwrap();
+        let request = self
+            .alice
+            .endpoint
+            .bridge_attach_request(plan.space, &attachment)
+            .await
+            .unwrap();
+        let ask = self.alice.endpoint.request_approval(request).await.unwrap();
+        self.a.wait_accepted(ask, sdk::WAIT).await.unwrap();
+        attachment
+    }
+    /// One approver's endpoint renders the typed operation and holds it for their human.
+    pub async fn propose(
+        &self,
+        approver: &sdk::Member,
+        attachment: &rtk_sdk::BridgeAttachment,
+    ) -> (rtk_types::ProposalId, rtk_sdk::RenderedProposal) {
+        let space = self.space;
+        sdk::eventually(&approver.endpoint, || async {
+            approver
+                .endpoint
+                .bridge_attach_asks(space)
+                .await
+                .is_ok_and(|asks| asks.iter().any(|ask| ask.attachment == *attachment))
+        })
+        .await;
+        let ask = approver
+            .endpoint
+            .bridge_attach_asks(space)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|ask| ask.attachment == *attachment)
+            .unwrap();
+        let expiry = approver
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_mins(10));
+        let rtk_sdk::SdkError::CeremonyRequired(proposal) = approver
+            .endpoint
+            .approve(ask.request, rtk_proto::ApprovalDecision::Approve, expiry)
+            .await
+            .unwrap_err()
+        else {
+            panic!("an attachment is a human decision");
+        };
+        let rendered = approver.endpoint.proposal(proposal).await.unwrap();
+        (proposal, rendered)
+    }
+    /// The approver's human confirms what was rendered, on `channel`, and the signed approval is
+    /// sequenced. Returns the approval's message.
+    pub async fn confirm(
+        &self,
+        approver: &sdk::Member,
+        proposal: rtk_types::ProposalId,
+        rendered: &rtk_sdk::RenderedProposal,
+        channel: CeremonyChannel,
+    ) -> Result<MessageRef, rtk_sdk::SdkError> {
+        // A member who has not yet sent since the space grew confirms its membership first.
+        acknowledge_pending(approver, self.space).await;
+        approver
+            .endpoint
+            .verify_client_release(
+                sdk::release::trust(),
+                sdk::release::update(3, approver.endpoint.now(), &[1, 2]),
+                0,
+            )
+            .await
+            .unwrap();
+        let confirmed = approver
+            .endpoint
+            .confirm_proposal(
+                rendered.proposal.clone(),
+                CeremonyDecision::Confirm,
+                channel,
+            )
+            .await?;
+        let sent = approver
+            .endpoint
+            .approve_with_ceremony(proposal, confirmed)
+            .await?;
+        self.client_of(approver)
+            .wait_accepted(sent, sdk::WAIT)
+            .await
+            .unwrap();
+        Ok(approver.endpoint.sent_ref(sent).await.unwrap())
+    }
+    /// One approver decides, in a ceremony on a separated device. Returns what the ceremony
+    /// showed and the approval's message.
+    pub async fn decide(
+        &self,
+        approver: &sdk::Member,
+        attachment: &rtk_sdk::BridgeAttachment,
+    ) -> (String, MessageRef) {
+        let (proposal, rendered) = self.propose(approver, attachment).await;
+        let message = self
+            .confirm(
+                approver,
+                proposal,
+                &rendered,
+                CeremonyChannel::SeparateDevice,
+            )
+            .await
+            .unwrap();
+        (rendered.text, message)
+    }
+    /// The approvals reach Alice's endpoint, which judges them at the commit point.
+    pub async fn approved(&self, plan: &AttachPlan) {
+        sdk::eventually(&self.alice.endpoint, || async {
+            attach::approval(&self.alice.endpoint, plan).await.is_ok()
+        })
+        .await;
+    }
+    /// The space approves `plan` the way its approvers give approval.
+    pub async fn approve_attachment(&self, plan: &AttachPlan, approvers: &[&sdk::Member]) {
+        let attachment = self.ask(plan).await;
+        for approver in approvers {
+            self.decide(approver, &attachment).await;
+        }
+        self.approved(plan).await;
+    }
     pub async fn build(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
         Self::build_for(clock, Platform::Slack).await
     }
@@ -353,19 +621,29 @@ impl Scenario {
     }
     /// As [`Self::with_clock`], for a bridge serving `platform`.
     pub async fn on(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
-        let s = Box::pin(Self::build(clock, platform)).await;
+        Self::with_terms(clock, platform, Terms::default()).await
+    }
+    /// As [`Self::on`], with the terms the space approved.
+    pub async fn with_terms(
+        clock: Arc<dyn rtk_env::Clock>,
+        platform: Platform,
+        terms: Terms,
+    ) -> Box<Self> {
+        let s = Box::pin(Self::build(clock, platform, terms)).await;
         Box::pin(s.admitted()).await;
         s
     }
     /// The attachment declared and the bridge invited, with nothing yet done on the bridge's
     /// side: a bridge process's own rounds take it from here.
     pub async fn invited(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
-        Box::pin(Self::build(clock, Platform::Slack)).await
+        Box::pin(Self::build(clock, Platform::Slack, Terms::default())).await
     }
-    async fn build(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
+    async fn build(clock: Arc<dyn rtk_env::Clock>, platform: Platform, terms: Terms) -> Box<Self> {
         let base = Box::pin(Base::build_for(clock, platform)).await;
+        if terms.threshold > 1 {
+            base.set_threshold(terms.threshold).await;
+        }
         let (pki, alice, a) = (&base.world.pki, &base.alice, &base.a);
-        let (space, member) = (base.space, &base.member);
         let attacher_dir = tempfile::tempdir().unwrap();
         let attacher_store = BridgeStore::new(
             rtk_store::EndpointStore::open(attacher_dir.path().join("attacher.db")).unwrap(),
@@ -373,16 +651,14 @@ impl Scenario {
         );
         let id = RegistrationId::from_bytes([31; 16]);
         let plan = AttachPlan {
-            registration: id,
-            space,
-            bridge: member.principal,
-            platform: base.platform,
-            mode: BridgeMode::Mirror,
-            operator: OPERATOR.into(),
-            infrastructure: "Acme Cloud".into(),
-            stance: base.platform.outbound_kind().default_stance(),
-            expires: pki.now().saturating_add(DurationMs::from_hours(4)),
+            reach_bound: terms.reach_bound,
+            ..base.plan(id, terms.hours)
         };
+        // The space approves the attachment before anything is declared: as many of its humans as
+        // its policy names each decide, in a ceremony on a separated device.
+        let approvers = [&base.alice, &base.bob, &base.carol];
+        base.approve_attachment(&plan, &approvers[..terms.threshold])
+            .await;
         let attacher = attach::begin(
             &alice.endpoint,
             a,
@@ -539,20 +815,6 @@ impl Scenario {
             ..held
         };
         author.endpoint.narrow_consent(narrowed).await.unwrap();
-    }
-    /// Time passes for every endpoint, the broker and the bridge alike, and the authority feeds
-    /// every endpoint depends on are delivered afresh, as a live deployment's would be.
-    pub async fn pass_time(&self, clock: &OffsetClock, by: DurationMs) {
-        static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
-        clock.advance(by);
-        let position = FEEDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
-            member
-                .endpoint
-                .apply_feeds(self.world.pki.feeds(position))
-                .await
-                .unwrap();
-        }
     }
     pub async fn bob_opts_in(&self) {
         self.opts_in(&self.bob, &self.b).await;

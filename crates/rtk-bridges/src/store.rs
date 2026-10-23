@@ -83,6 +83,14 @@ impl BridgeStore {
     ) -> Result<()> {
         self.transaction(move |tx| put(tx, &key, &value)).await
     }
+    pub(crate) async fn delete(&self, key: Vec<u8>) -> Result<()> {
+        self.transaction(move |tx| {
+            tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                .map_err(|_| Error(Outcome::Failed))?;
+            Ok(())
+        })
+        .await
+    }
     /// All attachments sharing a platform workspace use the same origin namespace.
     pub async fn remember_post(
         &self,

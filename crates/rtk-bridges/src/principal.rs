@@ -7,7 +7,7 @@
 use crate::dialogue::{Dialogue, find, only_bridge, read_all, send};
 use crate::error::mapped;
 use crate::identity::{Account, ConfirmedOperation, EnrolledDevice, Operation, confirm};
-use crate::registration::{ATTACHMENT, Attachment};
+use crate::registration::{ATTACHMENT, Attachment, attachment_of};
 use crate::store::{BridgeStore, key};
 use crate::{Error, Result};
 use rtk_proto::{CeremonyConfirmation, Proposal, Signed};
@@ -223,7 +223,7 @@ pub async fn attachments(
         after = last.message.seq;
         let full = page.len() == 64;
         for record in page {
-            announced(client, space, &record, &mut out).await?;
+            announced(endpoint, client, space, &record, &mut out).await?;
         }
         if !full {
             return Ok(out);
@@ -233,6 +233,7 @@ pub async fn attachments(
 
 /// One announcement, listed if the journal agrees with it.
 async fn announced(
+    endpoint: &Endpoint,
     client: &BrokerClient,
     space: SpaceId,
     record: &rtk_sdk::ControlRecord,
@@ -256,11 +257,32 @@ async fn announced(
         Err(rtk_sdk::SdkError::Outcome(Outcome::NotFound)) => return Ok(()),
         Err(error) => return Err(mapped(error)),
     };
-    if status.registrant == record.sender
-        && attachment.declaration.registrant == record.sender
-        && attachment.declaration.space == space
+    if status.registrant != record.sender
+        || attachment.declaration.registrant != record.sender
+        || attachment.declaration.space != space
     {
-        out.push((attachment, !status.removed));
+        return Ok(());
+    }
+    // An attachment the space did not approve is not one an author can opt in to.
+    let Some(approved) = &attachment.approved else {
+        return Ok(());
+    };
+    let typed = match attachment_of(
+        &attachment.declaration,
+        attachment.bridge,
+        approved.reach_bound,
+    ) {
+        Ok(typed) => typed,
+        Err(_) => return Ok(()),
+    };
+    match endpoint
+        .verify_bridge_approval(space, &typed, &approved.approval, record.delivered_at)
+        .await
+    {
+        Ok(()) => out.push((attachment, !status.removed)),
+        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::PolicyDenied => {}
+        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::CeremonyRequired => {}
+        Err(error) => return Err(mapped(error)),
     }
     Ok(())
 }

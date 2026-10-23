@@ -269,6 +269,8 @@ impl<T: PlatformTransport> Bridge<T> {
         let Some((delivery, placeholder)) = self.plan(registration, row, now).await? else {
             return Ok(());
         };
+        // One message of the approval's reach, however often this one is retried.
+        registration.spend(row.message).await?;
         let request = fresh_request();
         self.set_flight(
             config.id,
@@ -353,7 +355,8 @@ impl<T: PlatformTransport> Bridge<T> {
         };
         let authorization = BridgeAuthorization {
             attachment: Ok(()),
-            approval: Ok(()),
+            // The space's standing-scope approval: held, in force, with reach left (PRD §6.9).
+            approval: registration.standing(row.message).await,
             // The bridge's own plaintext-inventory declaration names who operates it; an
             // unnamed operator is the host (PRD §17.6), declared as such.
             operator_declared: matches!(

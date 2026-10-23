@@ -9,7 +9,9 @@
 use crate::error::mapped;
 use crate::identity::Identities;
 use crate::platform::Milestones;
-use crate::registration::{ATTACHMENT, Attachment, Declaration, Local, Registration};
+use crate::registration::{
+    ATTACHMENT, Attachment, Declaration, Local, Registration, attachment_of,
+};
 use crate::store::{BridgeStore, get, key, put};
 use crate::{Error, Platform, Result};
 use rtk_crypto::SigningKey;
@@ -180,6 +182,7 @@ impl<T> Bridge<T> {
         let Ok(Attachment {
             declaration,
             bridge,
+            approved,
         }) = rtk_codec::from_slice::<Attachment>(&record.body)
         else {
             return Ok(None);
@@ -229,6 +232,31 @@ impl<T> Bridge<T> {
         {
             return refuse(Outcome::PolicyDenied);
         }
+        // The space must have approved this attachment (PRD §17.6, §6.9): a standing-scope
+        // approval by the distinct named approvers its policy requires, over exactly these words.
+        // The attacher's word that it did is not enough, so it is judged here, from the approvals.
+        let Some(approved) = approved else {
+            return refuse(Outcome::CeremonyRequired);
+        };
+        let attachment = match attachment_of(&declaration, me, approved.reach_bound) {
+            Ok(attachment) => attachment,
+            Err(error) => return refuse(error.0),
+        };
+        match self
+            .endpoint
+            .verify_bridge_approval(space, &attachment, &approved.approval, record.delivered_at)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) => {
+                let outcome = rtk_types::HasOutcome::outcome(&error);
+                return if transient(&outcome) {
+                    Err(Error(outcome))
+                } else {
+                    refuse(outcome)
+                };
+            }
+        }
         // One conversation is mirrored into one space at a time.
         for existing in self.attachments().await? {
             if let Ok(registration) = Registration::open(self.store.clone(), existing).await
@@ -237,6 +265,10 @@ impl<T> Bridge<T> {
                 return refuse(Outcome::Overloaded);
             }
         }
+        // The grant is kept before the registration exists, so a registration is never without it.
+        self.store
+            .put(key("standing-grant", &id)?, approved.reach_bound)
+            .await?;
         let registration = match Registration::adopt(
             &declaration,
             self.provision.platform,

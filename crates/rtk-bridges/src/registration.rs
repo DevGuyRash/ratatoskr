@@ -107,6 +107,59 @@ pub struct Declaration {
 pub struct Attachment {
     pub declaration: Declaration,
     pub bridge: PrincipalId,
+    /// The space's approval of the attachment, sealed here because the bridge joins after it was
+    /// given and cannot read what came before. An attachment without it carries nothing.
+    pub approved: Option<Approved>,
+}
+/// The approvals an attachment relied on and the reach they bound it to (PRD §6.9 standing scope).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Approved {
+    pub reach_bound: u64,
+    pub approval: rtk_sdk::StandingApproval,
+}
+/// The typed arguments the space's approvers sign for `declaration` (PRD §17.6, §6.9): the
+/// platform, who operates the bridge, and what the platform keeps. The attacher and the bridge
+/// derive them from the same declaration, so the approvals they judge are over the same words.
+pub fn attachment_of(
+    declaration: &Declaration,
+    bridge: PrincipalId,
+    reach_bound: u64,
+) -> Result<rtk_sdk::BridgeAttachment> {
+    let DestinationKind::Bridge { platform, mode } = &declaration.destination.kind else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    let known = Platform::ORDER
+        .into_iter()
+        .find(|known| known.name() == platform)
+        .ok_or(Error(Outcome::CapabilityAbsent))?;
+    let (operator, infrastructure) = match &declaration.destination.placement {
+        Placement::Service {
+            operator,
+            infrastructure,
+        } => (
+            operator
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            infrastructure
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        ),
+        Placement::EndpointLocal => return Err(Outcome::PolicyDenied.into()),
+    };
+    Ok(rtk_sdk::BridgeAttachment {
+        registration: declaration.registration,
+        bridge,
+        platform: known.display_name().into(),
+        mode: *mode,
+        operator,
+        infrastructure,
+        stance: known.outbound_kind().default_stance().to_string(),
+        statement: declaration.approval_text.clone(),
+        reach_bound,
+        expires: declaration.expires,
+    })
 }
 impl Config {
     pub fn approval_text(&self) -> String {
@@ -265,7 +318,7 @@ impl Registration {
                     name: DECLARATION.into(),
                     body: rtk_codec::to_vec(&reg.declaration()?).map_err(malformed)?,
                 },
-                Some(bridge) => reg.attachment(bridge)?,
+                Some(bridge) => reg.attachment(bridge, None)?,
             })
             .await
             .map_err(mapped)?;
@@ -422,15 +475,94 @@ impl Registration {
         self.admit(now).await.is_ok()
     }
     /// The sequenced announcement of a mirror or relay-sealed attachment that admitted `bridge`.
-    pub fn attachment(&self, bridge: PrincipalId) -> Result<ControlPayload> {
+    pub fn attachment(
+        &self,
+        bridge: PrincipalId,
+        approved: Option<Approved>,
+    ) -> Result<ControlPayload> {
         Ok(ControlPayload::Domain {
             name: ATTACHMENT.into(),
             body: rtk_codec::to_vec(&Attachment {
                 declaration: self.declaration()?,
                 bridge,
+                approved,
             })
             .map_err(malformed)?,
         })
+    }
+    /// What the attacher relied on for this attachment, kept until it is announced.
+    pub async fn approved(&self) -> Result<Option<Approved>> {
+        self.store
+            .get(key("attach-approved", &self.config.id)?)
+            .await
+    }
+    /// The grant a bridge holds for an attachment it verified, and how much of it is spent: the
+    /// standing scope's reach bound (PRD §6.9).
+    pub async fn grant(&self) -> Result<Option<u64>> {
+        self.store
+            .get(key("standing-grant", &self.config.id)?)
+            .await
+    }
+    /// Whether `message` may be admitted under the standing-scope approval the bridge verified:
+    /// either it was already counted against the approval's reach or reach is left. The
+    /// approval's expiry is the registration's, which every pass checks before it reads a
+    /// message.
+    pub async fn standing(
+        &self,
+        message: rtk_types::MessageRef,
+    ) -> core::result::Result<(), Outcome> {
+        // A bridged pair has no attachment to approve; its lock is what names it.
+        if self.is_pair().await.map_err(|error| error.0)? {
+            return Ok(());
+        }
+        let counted: Option<bool> = self
+            .store
+            .get(key("standing-counted", &(self.config.id, message.seq)).map_err(|e| e.0)?)
+            .await
+            .map_err(|error| error.0)?;
+        if counted.is_some() {
+            return Ok(());
+        }
+        let bound = self
+            .grant()
+            .await
+            .map_err(|error| error.0)?
+            .ok_or(Outcome::CeremonyRequired)?;
+        let spent: u64 = self
+            .store
+            .get(key("standing-spent", &self.config.id).map_err(|error| error.0)?)
+            .await
+            .map_err(|error| error.0)?
+            .unwrap_or(0);
+        if spent >= bound {
+            return Err(Outcome::PolicyDenied);
+        }
+        Ok(())
+    }
+    /// Spend one message of the standing scope's reach, once per message however often it is tried.
+    pub async fn spend(&self, message: rtk_types::MessageRef) -> Result<()> {
+        if self.is_pair().await? {
+            return Ok(());
+        }
+        let id = self.config.id;
+        let marker = key("standing-counted", &(id, message.seq))?;
+        let spent_key = key("standing-spent", &id)?;
+        let grant_key = key("standing-grant", &id)?;
+        self.store
+            .transaction(move |tx| {
+                if crate::store::get::<bool>(tx, &marker)?.is_some() {
+                    return Ok(());
+                }
+                let bound: u64 =
+                    crate::store::get(tx, &grant_key)?.ok_or(Error(Outcome::CeremonyRequired))?;
+                let spent: u64 = crate::store::get(tx, &spent_key)?.unwrap_or(0);
+                if spent >= bound {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                crate::store::put(tx, &spent_key, &(spent + 1))?;
+                crate::store::put(tx, &marker, &true)
+            })
+            .await
     }
     /// Whether the bridge of this attachment has been admitted to the space.
     pub async fn admitted(&self) -> Result<bool> {
@@ -452,15 +584,19 @@ impl Registration {
             .await
     }
     pub fn declaration(&self) -> Result<Declaration> {
+        Self::declaration_of(&self.config)
+    }
+    /// The declaration `config` makes, before any registration exists to make it.
+    pub fn declaration_of(config: &Config) -> Result<Declaration> {
         Ok(Declaration {
-            registration: self.config.id,
-            generation: self.config.generation,
-            space: self.config.space,
-            registrant: self.config.registrant,
-            device: self.config.device,
-            destination: self.destination()?,
-            expires: self.config.expires,
-            approval_text: self.config.approval_text(),
+            registration: config.id,
+            generation: config.generation,
+            space: config.space,
+            registrant: config.registrant,
+            device: config.device,
+            destination: Self::destination_of(config)?,
+            expires: config.expires,
+            approval_text: config.approval_text(),
         })
     }
     pub fn destination(&self) -> Result<Destination> {

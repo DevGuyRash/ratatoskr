@@ -157,7 +157,12 @@ fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
 }
 fn outcome<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
     match response.reply {
-        Reply::Reported { outcome, .. } => assert_eq!(outcome, expected),
+        reply @ Reply::Reported { .. } => {
+            let Reply::Reported { outcome, .. } = &reply else {
+                unreachable!()
+            };
+            assert_eq!(*outcome, expected, "{reply:?}");
+        }
         reply => panic!("expected {expected}, got {reply:?}"),
     }
 }
@@ -179,6 +184,17 @@ fn page() -> PageRequest {
     }
 }
 
+/// The words a proposal is rendered in: the space's approvals by the SDK, a bridge's own
+/// ceremonies by the bridge.
+fn render(base: &Base, proposal: &rtk_proto::Proposal) -> String {
+    match proposal.class {
+        rtk_proto::CeremonyClass::HumanApproval => {
+            base.alice.endpoint.render_proposal(proposal).unwrap().text
+        }
+        _ => rtk_bridges::identity::render(proposal).unwrap(),
+    }
+}
+
 /// What the member's enrolled device signs after the proposal is rendered to them.
 fn signed(
     base: &Base,
@@ -188,7 +204,7 @@ fn signed(
     let key = rtk_crypto::KeyStore::signing_key(&*base.alice.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
-    let rendered = rtk_bridges::identity::render(proposal).unwrap();
+    let rendered = render(base, proposal);
     Rce::new(
         &Signed::sign(
             CeremonyConfirmation {
@@ -292,13 +308,17 @@ async fn scenario() {
     // what it keeps (PRD §17.6).
     let first = ceremony_id(daemon.call::<ops::BridgeAttach>(&attach).await);
     let proposal = proposal_of(&daemon, first).await;
-    let text = rtk_bridges::identity::render(&proposal).unwrap();
+    let text = render(&base, &proposal);
     assert!(text.contains("Slack"), "{text}");
     assert!(
         text.contains("this platform keeps what it receives."),
         "{text}"
     );
     assert!(text.contains(OPERATOR), "{text}");
+    assert!(
+        text.contains("Approves future deliveries matching"),
+        "{text}"
+    );
     let with = |approval| BridgeAttachRequest {
         approval: Some(approval),
         ..attach.clone()
@@ -328,7 +348,7 @@ async fn scenario() {
             ))
             .await,
     );
-    // The approval is for exactly what it rendered, and it is spent by trying.
+    // The approval is for exactly what it rendered.
     outcome(
         daemon
             .call::<ops::BridgeAttach>(&BridgeAttachRequest {
@@ -336,10 +356,6 @@ async fn scenario() {
                 ..with(first)
             })
             .await,
-        Outcome::PolicyDenied,
-    );
-    outcome(
-        daemon.call::<ops::BridgeAttach>(&with(first)).await,
         Outcome::PolicyDenied,
     );
     assert!(
@@ -363,7 +379,14 @@ async fn scenario() {
             ))
             .await,
     );
-    let view: BridgeView = completed(daemon.call::<ops::BridgeAttach>(&with(second)).await);
+    // The approval is sequenced and returns to this endpoint before it can attach anything.
+    let view: BridgeView = sdk_until(&base, || async {
+        match daemon.call::<ops::BridgeAttach>(&with(second)).await.reply {
+            Reply::Completed { result } => Some(result),
+            _ => None,
+        }
+    })
+    .await;
     assert_eq!(view.space, space);
     assert_eq!(view.principal, bridge);
     assert_eq!(view.operator, OPERATOR);
