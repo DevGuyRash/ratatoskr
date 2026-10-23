@@ -424,6 +424,12 @@ impl Custodian {
         self.inner.cells.status()
     }
 
+    /// The cores this custodian's L cells run on: the launcher keeps E cells off them (§7.11
+    /// T-CELL: "L cells run on cores not shared with E cells").
+    pub fn cell_cores(&self) -> Vec<usize> {
+        self.inner.cells.cores()
+    }
+
     /// This custodian's signed conformance statement for its build (§25 F2).
     pub fn statement(&self) -> Result<rtk_proto::Signed<crate::conformance::ConformanceStatement>> {
         self.conformance_statement(&self.inner.conformance)

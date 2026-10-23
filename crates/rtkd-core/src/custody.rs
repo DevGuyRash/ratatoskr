@@ -194,6 +194,8 @@ pub struct CustodianInfo {
     pub conformance: rtk_proto::Signed<rtk_custodian::ConformanceStatement>,
     /// Whether veiled uses can run in this custodian's T-CELL (§7.11).
     pub t_cell: rtk_custodian::TCellStatus,
+    /// The cores its L cells run on, which no E cell may run on (§7.11 T-CELL).
+    pub cell_cores: Vec<usize>,
 }
 #[derive(Serialize, Deserialize)]
 enum Answer {
@@ -612,6 +614,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         identity: custodian.identity(),
         conformance: custodian.statement().map_err(domain)?,
         t_cell: custodian.t_cell(),
+        cell_cores: custodian.cell_cores(),
     };
     let gate = context.runtime_directory.join("gate.sock");
     let unused_ingest = context.runtime_directory.join("reserved-ingest.sock");

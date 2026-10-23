@@ -76,6 +76,9 @@ pub struct SandboxEvidence {
 pub struct SandboxLauncher {
     #[cfg(target_os = "linux")]
     executable: PathBuf,
+    /// Cores no E cell this launcher starts may run on: T-CELL's L-cell cores (§7.11).
+    #[cfg(target_os = "linux")]
+    excluded: Vec<usize>,
 }
 impl SandboxLauncher {
     /// The binary must dispatch `sandbox` through `reexec_entry` before starting any runtime.
@@ -85,7 +88,21 @@ impl SandboxLauncher {
         Self {
             #[cfg(target_os = "linux")]
             executable: executable.into(),
+            #[cfg(target_os = "linux")]
+            excluded: Vec::new(),
         }
+    }
+    /// Keep every E cell off `cores`, the cores the custodian's L cells run on (§7.11 T-CELL:
+    /// "L cells run on cores not shared with E cells"). A launch is refused
+    /// (`capability-absent`) when no other core is allowed, and the cell may not move itself.
+    pub fn excluding_cores(mut self, cores: Vec<usize>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            self.excluded = cores;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cores;
+        self
     }
 }
 
@@ -98,6 +115,9 @@ struct Plan {
     supervisor_pid: u32,
     #[serde(default)]
     proxy: bool,
+    /// The cores the cell may run on: every allowed one but the L cells'.
+    #[serde(default)]
+    cores: Option<Vec<usize>>,
 }
 
 /// Public material released to a paused, already-confined tool. Private CA keys and provider
@@ -326,6 +346,7 @@ mod linux_or_unix {
             }
             #[cfg(target_os = "linux")]
             {
+                let cores = self.e_cell_cores()?;
                 let root = tempfile::Builder::new().prefix("rtkd-cell-").tempdir()?;
                 let has_request = request.is_some();
                 let plan = serde_json::to_string(&Plan {
@@ -333,6 +354,7 @@ mod linux_or_unix {
                     request,
                     supervisor_pid: std::process::id(),
                     proxy,
+                    cores,
                 })
                 .map_err(|_| Error::malformed("sandbox plan"))?;
                 let (mut report, output) = UnixStream::pair()?;
@@ -367,6 +389,25 @@ mod linux_or_unix {
                     }
                 }
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    impl SandboxLauncher {
+        /// The cores an E cell may run on: every core this process may, but the excluded L-cell
+        /// cores. `None` when no core is excluded.
+        fn e_cell_cores(&self) -> Result<Option<Vec<usize>>> {
+            if self.excluded.is_empty() {
+                return Ok(None);
+            }
+            let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
+                .map_err(|_| Error::absent("E-cell cores"))?;
+            let cores: Vec<usize> = (0..nix::sched::CpuSet::count())
+                .filter(|cpu| allowed.is_set(*cpu).unwrap_or(false) && !self.excluded.contains(cpu))
+                .collect();
+            if cores.is_empty() {
+                return Err(Error::absent("no core for an E cell outside the L cells' cores"));
+            }
+            Ok(Some(cores))
         }
     }
     #[cfg(target_os = "linux")]
@@ -473,6 +514,18 @@ mod linux {
         })
     }
     fn keeper(plan: &Plan, raw: &str) -> Result<i32> {
+        // Off the L cells' cores before anything of the cell exists: init, the program and
+        // every process they start inherit this set, and seccomp forbids changing it.
+        if let Some(cores) = &plan.cores {
+            let mut set = nix::sched::CpuSet::new();
+            for core in cores {
+                layer(set.set(*core), "E-cell cores")?;
+            }
+            layer(
+                nix::sched::sched_setaffinity(unistd::Pid::from_raw(0), &set),
+                "E-cell cores",
+            )?;
+        }
         let executable = std::env::current_exe()?;
         let (uid, gid) = (unistd::getuid().as_raw(), unistd::getgid().as_raw());
         layer(
@@ -820,6 +873,8 @@ mod linux {
             libc::SYS_userfaultfd,
             libc::SYS_perf_event_open,
             libc::SYS_mknodat,
+            // An E cell stays off the L cells' cores (§7.11 T-CELL).
+            libc::SYS_sched_setaffinity,
         ];
         #[cfg(target_arch = "x86_64")]
         let denied = {

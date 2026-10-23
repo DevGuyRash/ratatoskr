@@ -136,6 +136,15 @@ impl CellBackend {
         }
     }
 
+    /// The cores L cells run on, which no E cell may run on (§7.11 T-CELL); none without T-CELL.
+    pub fn cores(&self) -> Vec<usize> {
+        match self {
+            #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+            Self::Hypervisor(hypervisor) => vec![hypervisor.core()],
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn veiled_available(&self) -> bool {
         !matches!(self, Self::Unavailable)
     }

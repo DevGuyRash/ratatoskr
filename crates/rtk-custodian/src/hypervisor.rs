@@ -7,8 +7,16 @@
 //! names by digest, so nothing it writes persists. The one channel is the machine's serial
 //! line: the value goes in once, one symbol comes out. The custodian destroys the machine at the
 //! end of the run budget whatever happened inside it, and the agent sees only the symbol, at the
-//! scheduled slot (C4). The machine is pinned to the host's last core, away from other work;
-//! physical and microarchitectural channels remain T-SIDE.
+//! scheduled slot (C4).
+//!
+//! L cells run on cores not shared with E cells (§7.11 T-CELL). The custodian reserves the last
+//! core it may run on for its cells and reports it; the sandbox launcher starts every E cell
+//! on the other cores, and forbids it to change that (`rtkd-core`'s sandbox). Each cell's
+//! machine is started from a thread confined to the reserved core, so QEMU and every thread it
+//! starts are born there and QEMU's own sandbox forbids them to move; the custodian checks every
+//! thread of the machine before the value goes in. A host that allows the custodian a single
+//! core cannot keep cells off E cells' cores and does not construct T-CELL. Physical and
+//! microarchitectural channels remain T-SIDE.
 //!
 //! A host without a usable `/dev/kvm`, QEMU, its kernel image or the cell init reports T-CELL
 //! unavailable, and veiled uses stay `capability-absent`.
@@ -41,8 +49,8 @@ pub struct Hypervisor {
     base: Vec<u8>,
     /// The directories those entries create.
     directories: BTreeSet<String>,
-    /// The core cells run on.
-    core: Option<usize>,
+    /// The core cells run on, which no E cell runs on.
+    core: usize,
 }
 
 impl Hypervisor {
@@ -98,11 +106,16 @@ impl Hypervisor {
                 &bytes,
             );
         }
-        let core = std::thread::available_parallelism()
-            .ok()
-            .map(|n| n.get())
-            .filter(|n| *n > 1)
-            .map(|n| n - 1);
+        // The last core this process may run on is the cells'; E cells get the others.
+        let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
+            .map_err(|_| "the cores this host allows are unknown")?;
+        let cores: Vec<usize> = (0..nix::sched::CpuSet::count())
+            .filter(|cpu| allowed.is_set(*cpu).unwrap_or(false))
+            .collect();
+        let [_, .., core] = cores.as_slice() else {
+            return Err("T-CELL needs a core no E cell runs on, and this host allows one core");
+        };
+        let core = *core;
         Ok(Self {
             kernel,
             programs: programs.to_owned(),
@@ -114,7 +127,15 @@ impl Hypervisor {
 
     /// What the custodian reports as the construction.
     pub(crate) fn construction(&self) -> String {
-        "T-CELL: a fresh KVM virtual machine per run, no network device, no shared filesystem, one serial channel, destroyed at its run budget".to_owned()
+        format!(
+            "T-CELL: a fresh KVM virtual machine per run on core {}, which no E cell runs on; no network device, no shared filesystem, one serial channel, destroyed at its run budget",
+            self.core
+        )
+    }
+
+    /// The core cells run on: E cells never run on it.
+    pub(crate) fn core(&self) -> usize {
+        self.core
     }
 
     /// Run the program named by `digest` once in a fresh cell. Every failure, and every answer
@@ -193,20 +214,28 @@ impl Hypervisor {
             .stderr(std::process::Stdio::null())
             // Cancelling the run destroys the cell (CI-2).
             .kill_on_drop(true);
-        let mut cell = command.spawn().map_err(|_| "the cell did not start")?;
+        // The machine is started from a thread confined to the cells' core: QEMU and every
+        // thread it starts are born on it, and its sandbox (`resourcecontrol=deny`) keeps them
+        // there.
+        let core = self.core;
+        let runtime = tokio::runtime::Handle::current();
+        let (spawned, started) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("rtk-cell-start".into())
+            .spawn(move || {
+                let _runtime = runtime.enter();
+                let cell = confine(core)
+                    .and_then(|()| command.spawn().map_err(|_| "the cell did not start"));
+                let _ = spawned.send(cell);
+            })
+            .map_err(|_| "the cell did not start")?;
+        let mut cell = started.await.map_err(|_| "the cell did not start")??;
         let result = async {
-            if let (Some(core), Some(pid)) = (self.core, cell.id()) {
-                let mut cpus = nix::sched::CpuSet::new();
-                if cpus.set(core).is_ok() {
-                    let _ = nix::sched::sched_setaffinity(
-                        nix::unistd::Pid::from_raw(pid as i32),
-                        &cpus,
-                    );
-                }
-            }
             let mut input = cell.stdin.take().ok_or("the cell channel")?;
             let mut output = cell.stdout.take().ok_or("the cell channel")?;
             expect(&mut output, READY).await?;
+            // No value enters a machine any of whose threads may run off the cells' core.
+            confined(cell.id().ok_or("the cell ended")?, core)?;
             let header = rtk_codec::to_vec(&Delivery {
                 placement,
                 args: args.to_vec(),
@@ -293,6 +322,36 @@ impl Hypervisor {
         std::io::Write::write_all(&mut file, &bytes).map_err(|_| "the cell initramfs")?;
         Ok(file)
     }
+}
+
+/// Confine the calling thread to `core`.
+fn confine(core: usize) -> Result<(), &'static str> {
+    let mut cpus = nix::sched::CpuSet::new();
+    cpus.set(core).map_err(|_| "the cells' core")?;
+    nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &cpus)
+        .map_err(|_| "the cells' core")
+}
+
+/// Whether every thread of process `pid` may run on `core` alone.
+fn confined(pid: u32, core: usize) -> Result<(), &'static str> {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).map_err(|_| "the cell's threads")?;
+    let mut threads = 0;
+    for task in tasks {
+        let thread = task
+            .ok()
+            .and_then(|task| task.file_name().to_str()?.parse::<i32>().ok())
+            .ok_or("the cell's threads")?;
+        let cpus = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(thread))
+            .map_err(|_| "the cell's threads")?;
+        if (0..nix::sched::CpuSet::count()).any(|cpu| cpus.is_set(cpu).unwrap_or(false) != (cpu == core)) {
+            return Err("a thread of the cell may run off its core");
+        }
+        threads += 1;
+    }
+    if threads == 0 {
+        return Err("the cell's threads");
+    }
+    Ok(())
 }
 
 /// Read the cell's channel until `magic`.

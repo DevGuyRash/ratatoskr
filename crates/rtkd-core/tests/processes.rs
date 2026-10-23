@@ -65,6 +65,11 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "agent-cores") {
+        agent_cores(&args[1..]);
+        return;
+    }
+    #[cfg(target_os = "linux")]
     if let Some(layer) = args.first().and_then(|a| a.strip_prefix("deny-")) {
         denied_layer(layer);
         return;
@@ -104,6 +109,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         kernel_confinement();
+        e_cells_stay_off_l_cell_cores();
         service_identity::run();
         installation::run();
         setup_failures_keep_their_outcomes();
@@ -758,6 +764,80 @@ fn agent(args: &[String]) {
     std::io::stdout().flush().unwrap();
     let mut command = [0];
     std::io::stdin().read_exact(&mut command).unwrap();
+}
+
+/// The CPUs this thread may run on.
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    let set = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0)).unwrap();
+    (0..nix::sched::CpuSet::count())
+        .filter(|cpu| set.is_set(*cpu).unwrap())
+        .collect()
+}
+
+/// Inside an E cell: it runs on every allowed core but the excluded one, and cannot move onto it.
+#[cfg(target_os = "linux")]
+fn agent_cores(args: &[String]) {
+    let excluded: usize = args[0].parse().unwrap();
+    let expected: Vec<usize> = args[1]
+        .split(',')
+        .map(|cpu| cpu.parse().unwrap())
+        .collect();
+    assert_eq!(allowed_cpus(), expected, "the E cell's cores");
+    let mut onto = nix::sched::CpuSet::new();
+    onto.set(excluded).unwrap();
+    assert_eq!(
+        nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &onto),
+        Err(nix::errno::Errno::EPERM),
+        "an E cell cannot move onto an L cell's core"
+    );
+    assert_eq!(allowed_cpus(), expected);
+    std::io::stdout().write_all(b"OK").unwrap();
+    std::io::stdout().flush().unwrap();
+}
+
+/// §7.11 T-CELL: "L cells run on cores not shared with E cells." The launcher starts an E cell
+/// on every core it may use except the custodian's L-cell cores, and the cell cannot change
+/// that; with no other core left, it starts nothing (`capability-absent`).
+#[cfg(target_os = "linux")]
+fn e_cells_stay_off_l_cell_cores() {
+    use std::os::unix::net::UnixStream;
+    let host = probe_host(&SandboxLauncher::new(std::env::current_exe().unwrap())).unwrap();
+    if !host.sandbox.complete_construction {
+        println!("X2 unavailable: no E cell to place");
+        return;
+    }
+    let cpus = allowed_cpus();
+    assert!(cpus.len() >= 2, "a host with a core for E cells and one for L cells");
+    let l_core = *cpus.last().unwrap();
+    let expected: Vec<String> = cpus[..cpus.len() - 1]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let launcher =
+        SandboxLauncher::new(std::env::current_exe().unwrap()).excluding_cores(vec![l_core]);
+    let mut request = SandboxRequest::new(std::env::current_exe().unwrap());
+    request.args = vec![
+        "agent-cores".into(),
+        l_core.to_string(),
+        expected.join(","),
+    ];
+    let (mut gate, inside) = UnixStream::pair().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut child = launcher.launch(request, inside).unwrap();
+    let mut answer = [0; 2];
+    gate.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"OK");
+    assert!(child.wait().unwrap().success());
+    let (_gate, inside) = UnixStream::pair().unwrap();
+    let refused = match SandboxLauncher::new(std::env::current_exe().unwrap())
+        .excluding_cores(cpus)
+        .launch(SandboxRequest::new("/usr/bin/true"), inside)
+    {
+        Err(error) => error,
+        Ok(_) => panic!("an E cell started with no core outside the L cells'"),
+    };
+    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
 }
 
 #[cfg(target_os = "linux")]

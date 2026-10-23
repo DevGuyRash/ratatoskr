@@ -1088,7 +1088,9 @@ mod implementation {
                 request
             }
         };
-        let launcher = SandboxLauncher::new(std::env::current_exe()?);
+        // E cells never run on the custodian's L-cell cores (§7.11 T-CELL).
+        let launcher = SandboxLauncher::new(std::env::current_exe()?)
+            .excluding_cores(peer.describe().await?.cell_cores);
         let (gate, child_gate) = std::os::unix::net::UnixStream::pair()?;
         gate.set_read_timeout(Some(WAIT))?;
         gate.set_write_timeout(Some(WAIT))?;
