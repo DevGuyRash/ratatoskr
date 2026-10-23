@@ -1781,6 +1781,12 @@ async fn a_valid_openpgp_revocation_ends_the_binding_in_every_form_polled_or_sub
                 &"not a certificate".to_owned(),
                 Outcome::Malformed,
             ),
+            // Genuine, but it states a compromise that the daemon's clock has not reached.
+            (
+                "a compromise time still ahead",
+                &key.future_compromise,
+                Outcome::PolicyDenied,
+            ),
         ] {
             assert_eq!(
                 daemon
