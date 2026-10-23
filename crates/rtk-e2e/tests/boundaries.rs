@@ -2195,6 +2195,21 @@ async fn build_cell_init() {
     .unwrap();
 }
 
+/// The CPUs a `status` file's `Cpus_allowed_list` line names, such as `0-3,6`.
+#[cfg(target_os = "linux")]
+fn allowed_cpus(status: &str) -> Vec<usize> {
+    let list = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .unwrap_or_default();
+    let mut cpus = Vec::new();
+    for range in list.trim().split(',').filter(|range| !range.is_empty()) {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        cpus.extend(first.parse::<usize>().unwrap()..=last.parse::<usize>().unwrap());
+    }
+    cpus
+}
+
 /// The operator provisions the veiled program, `bash` with its libraries, by its digest.
 #[cfg(target_os = "linux")]
 fn provision_bash(fixture: &secret::Fixture) -> String {
@@ -2298,8 +2313,9 @@ async fn a_generated_secret_without_pass_through_uses_is_created_without_a_cerem
 /// as `<handle>@veiled`. The confined tool names a use; the custodian runs the operator-provisioned
 /// program the policy names by digest in a fresh KVM cell with the value in its environment or on
 /// its standard input, and the tool receives only the one charged symbol the program chose. The
-/// value never reaches the tool or the endpoint. Needs a KVM host with QEMU; set
-/// `RTK_ALLOW_SKIP_KVM=1` to skip where T-CELL cannot be constructed.
+/// value never reaches the tool or the endpoint, and the tool runs on no core of the cells'.
+/// Needs a KVM host with QEMU; set `RTK_ALLOW_SKIP_KVM=1` to skip where T-CELL cannot be
+/// constructed.
 #[cfg(target_os = "linux")]
 async fn veiled_run(backend: common::Backend) {
     build_cell_init().await;
@@ -2365,6 +2381,9 @@ async fn veiled_run(backend: common::Backend) {
             .await,
     );
     let mount = format!("V={handle}@veiled");
+    // §7.11 T-CELL: "L cells run on cores not shared with E cells." The custodian keeps the last
+    // core it may run on for its cells; the confined tool, an E cell, runs on every other one.
+    let host = allowed_cpus(&std::fs::read_to_string("/proc/self/status").unwrap());
     for (name, expected) in [("veiled-0", 2), ("veiled-1", 3)] {
         let body = serde_json::json!({"use": name, "parameters": {}}).to_string();
         let response = fixture
@@ -2377,7 +2396,7 @@ async fn veiled_run(backend: common::Backend) {
                     "--",
                     "/usr/bin/sh",
                     "-c",
-                    "curl --fail --silent --show-error --data \"$1\" \"$V\"",
+                    "curl --fail --silent --show-error --data \"$1\" \"$V\" && echo && grep Cpus_allowed_list: /proc/self/status",
                     "tool",
                     &body,
                 ],
@@ -2393,10 +2412,16 @@ async fn veiled_run(backend: common::Backend) {
                 )
             });
         assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+        let (answer, cores) = result.output.trim().split_once('\n').unwrap();
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(result.output.trim()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(answer).unwrap(),
             serde_json::json!({"symbol": expected}),
             "{name}"
+        );
+        assert_eq!(
+            allowed_cpus(cores),
+            host[..host.len() - 1],
+            "the confined tool stays off the L cells' core"
         );
     }
     secret::scan_endpoint(
