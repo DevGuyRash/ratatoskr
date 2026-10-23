@@ -58,6 +58,7 @@ data-encoding.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+age.workspace = true
 tokio-util.workspace = true
 rtk-testkit.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }

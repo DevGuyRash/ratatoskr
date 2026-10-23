@@ -20,7 +20,7 @@ use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
 use rtk_links::{
     LinkVerb, RetrievalMode,
     endpoint::{self as wire, activate_runner},
-    machine::{Declaration, IpClass, State},
+    machine::{Declaration, DropReceiver, IpClass, State},
     snapshot::{Snapshot, SnapshotAttachment, SnapshotMessage},
 };
 use rtk_proto::{Payload, Signed};
@@ -28,6 +28,14 @@ use rtk_types::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
+
+mod dropbox;
+mod open;
+
+pub use dropbox::MAX_CIPHERTEXT;
+pub(crate) use dropbox::holds_send as holds_deposit;
+pub use open::{DropBoxInfo, OpenedLink};
+pub use rtk_links::deposits::DepositTask;
 
 const RECORD: &str = "link-record";
 const REFERENCE: &str = "link-reference";
@@ -55,6 +63,50 @@ pub struct LinkCreate {
     pub rights: BTreeSet<rtk_policy::Right>,
     /// Box content is exactly the single included message's attachment bytes (§13.10).
     pub paste: bool,
+    /// A drop box (`verb = Post`): its quota, and for a secret box the receiver the custodian
+    /// prepared (§13.5).
+    pub drop: Option<DropSpec>,
+}
+
+/// The most deposits one drop box may take (the per-link quota of §13.5).
+pub const MAX_DROP_USES: u32 = 1000;
+
+/// How a drop box receives.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropSpec {
+    /// Deposits the box takes before it stops serving.
+    pub uses: u32,
+    /// For a secret drop box, the receiver its custodian prepared: `secret = true`, this
+    /// principal, and the custodian's `age` recipient. A plain box gets a fresh receiver key,
+    /// which this endpoint keeps to open what is posted to it.
+    pub secret_receiver: Option<DropReceiver>,
+}
+
+/// What a creation fixes besides its input, so that the plan can be remade identically at
+/// execution.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Extras {
+    receiver: Option<DropReceiver>,
+    admission_key: Option<rtk_crypto::X25519Public>,
+}
+
+/// The forms this module creates: a snapshot or paste (L1, L2 `view`), a drop box (L1, L2
+/// `post`) and a space handle (L0).
+fn shape_allowed(input: &LinkCreate) -> bool {
+    let plain =
+        input.messages.is_empty() && !input.paste && input.mode == RetrievalMode::Repeatable;
+    match (input.level, input.verb) {
+        (LinkLevel::L1 | LinkLevel::L2, LinkVerb::View) => input.drop.is_none(),
+        (LinkLevel::L1 | LinkLevel::L2, LinkVerb::Post) => {
+            plain
+                && input
+                    .drop
+                    .as_ref()
+                    .is_some_and(|d| (1..=MAX_DROP_USES).contains(&d.uses))
+        }
+        (LinkLevel::L0, LinkVerb::View) => plain && input.drop.is_none(),
+        _ => false,
+    }
 }
 
 /// A link as its creator's endpoint reports it: the broker's record without any credential.
@@ -100,6 +152,7 @@ struct Saved {
     request_outbox: Option<crate::OutboxId>,
     control: Option<crate::OutboxId>,
     creation: Option<Signed<rtk_links::wire::CreateRequest>>,
+    extras: Extras,
     committed: bool,
     /// The cause serving was ended for, once this endpoint did so.
     ended: Option<EndedBy>,
@@ -239,7 +292,8 @@ fn required_rights(input: &LinkCreate) -> Result<BTreeSet<rtk_policy::Right>> {
         format!("link:create:{:?}", input.level),
         "request:root".into(),
     ];
-    if input.level != LinkLevel::L0 && input.verb == LinkVerb::View {
+    // The registry's descriptor for `link:create:L1` and `L2` names `declassify`, whatever the verb.
+    if input.level != LinkLevel::L0 {
         names.push("declassify".into());
     }
     if matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
@@ -542,6 +596,7 @@ fn plan(
     created_at: Timestamp,
     capability: &rtk_proto::CapabilityRef,
     ledger: rtk_proto::LedgerId,
+    extras: &Extras,
 ) -> Result<(rtk_links::machine::CreationPlan, Vec<Included>)> {
     let record = crate::space::load(ctx.tx, input.space)?;
     crate::space::require_sendable(&record)?;
@@ -564,7 +619,7 @@ fn plan(
         verb: input.verb,
         mode: Some(input.mode),
         expiry: Some(input.expiry),
-        uses: None,
+        uses: input.drop.as_ref().map(|drop| drop.uses),
         sources: resolved.sources,
         gateway: None,
         shortener: None,
@@ -572,9 +627,9 @@ fn plan(
         join_target: None,
         guest_threads: BTreeSet::new(),
         enrollment_org: None,
-        receiver: None,
+        receiver: extras.receiver.clone(),
         reader: ReachClass::R3,
-        admission_key: None,
+        admission_key: extras.admission_key,
     };
     let mut authority = rtk_links::machine::CreationAuthority {
         rights: record.policy.rights_of(ctx.principal()?),
@@ -705,6 +760,12 @@ impl Endpoint {
         origin: String,
         pass: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<LinkPrepared> {
+        // A space handle advertises the space's current admission key (§13.9).
+        let admission_key = if input.level == LinkLevel::L0 {
+            Some(self.admission_public_key(input.space).await?.public)
+        } else {
+            None
+        };
         self.run_changed(move |ctx| {
             if input.messages.len() > 256
                 || input.rights.len() > 64
@@ -717,9 +778,7 @@ impl Endpoint {
                     != input.messages.len()
                 || (input.level != LinkLevel::L2 && pass.is_some())
                 || input.expiry <= ctx.now
-                || !matches!(input.verb, LinkVerb::View)
-                || input.level == LinkLevel::L0
-                || input.level == LinkLevel::L3
+                || !shape_allowed(&input)
             {
                 return Err(Outcome::Malformed.into());
             }
@@ -756,6 +815,24 @@ impl Endpoint {
             let request = RequestId::from_bytes(ctx.random());
             let capability = mint_own_capability(ctx, &input)?;
             let created_at = ctx.now;
+            let receiver = if input.verb == LinkVerb::Post {
+                let secret = input.drop.as_ref().and_then(|d| d.secret_receiver.clone());
+                Some(match secret {
+                    Some(receiver) => {
+                        if !receiver.secret || receiver.principal != ctx.principal()? {
+                            return Err(Outcome::PolicyDenied.into());
+                        }
+                        receiver
+                    }
+                    None => dropbox::new_receiver(ctx, link)?,
+                })
+            } else {
+                None
+            };
+            let extras = Extras {
+                receiver,
+                admission_key,
+            };
             let (creation, _) = plan(
                 ctx,
                 &input,
@@ -763,6 +840,7 @@ impl Endpoint {
                 created_at,
                 &capability,
                 rtk_proto::LedgerId::from_bytes([0; 16]),
+                &extras,
             )?;
             let draft = creation.declaration().clone();
             let mut value = Saved {
@@ -776,6 +854,7 @@ impl Endpoint {
                 request_outbox: None,
                 control: None,
                 creation: None,
+                extras,
                 committed: false,
                 ended: None,
             };
@@ -929,6 +1008,7 @@ impl CreationSystem<'_> {
                         state.created_at,
                         &state.capability,
                         permit.disclosure.ok_or(Outcome::PolicyDenied)?,
+                        &state.extras,
                     )?;
                     if semantic_declaration(plan.declaration()) != state.draft {
                         return Err(Outcome::PolicyDenied.into());
@@ -987,6 +1067,7 @@ impl CreationSystem<'_> {
                     state.created_at,
                     &state.capability,
                     permit.disclosure.ok_or(Outcome::PolicyDenied)?,
+                    &state.extras,
                 )?;
                 if semantic_declaration(plan.declaration()) != state.draft {
                     return Err(Outcome::PolicyDenied.into());
@@ -1006,41 +1087,63 @@ impl CreationSystem<'_> {
                 let active = activate_runner(plan, &ledger, &key, &op, &args, &target, ctx.now)
                     .map_err(mapped)?;
                 let declaration = active.declaration().clone();
-                let content =
-                    box_content(&state.input, &declaration.skipped, &messages, &contents)?;
-                let fragment =
-                    rtk_links::urls::Fragment::generate(rtk_net::Origin::parse(&state.origin)?);
                 let pass = passphrase(private_get(ctx, PASSPHRASE, link)?)?;
                 let options = pass
                     .as_ref()
                     .map(|pass| (pass, rtk_crypto::Argon2Params::DEFAULT));
-                let provenance = rtk_links::linkbox::Provenance {
-                    link,
-                    creator: declaration.creator,
-                    device: declaration.device,
-                    created_at: declaration.created_at,
-                    source_label: declaration.source_label,
-                    level: declaration.level,
-                    content_digest: [0; 32],
+                let fragment =
+                    rtk_links::urls::Fragment::generate(rtk_net::Origin::parse(&state.origin)?);
+                let row = match (declaration.level, declaration.verb) {
+                    // A space handle serves instructions only: no box, no key (§13.5).
+                    (LinkLevel::L0, _) => {
+                        rtk_links::machine::NewLink::new(active, None, None).map_err(mapped)?
+                    }
+                    // A drop box serves the receiver descriptor with its bearer factor.
+                    (_, LinkVerb::Post) => {
+                        let boxed = rtk_links::dropbox::seal_box(
+                            &declaration,
+                            &fragment,
+                            options,
+                            ctx.inner.keys().signing(),
+                            ctx.rng,
+                        )
+                        .map_err(mapped)?;
+                        rtk_links::machine::NewLink::dropbox(active, boxed).map_err(mapped)?
+                    }
+                    _ => {
+                        let content =
+                            box_content(&state.input, &declaration.skipped, &messages, &contents)?;
+                        let provenance = rtk_links::linkbox::Provenance {
+                            link,
+                            creator: declaration.creator,
+                            device: declaration.device,
+                            created_at: declaration.created_at,
+                            source_label: declaration.source_label,
+                            level: declaration.level,
+                            content_digest: [0; 32],
+                        };
+                        let ciphertext = rtk_links::linkbox::seal(
+                            &fragment,
+                            options,
+                            provenance,
+                            &content,
+                            ctx.inner.keys().signing(),
+                            ctx.rng,
+                        )
+                        .map_err(mapped)?;
+                        rtk_links::machine::NewLink::new(active, Some(ciphertext), None)
+                            .map_err(mapped)?
+                    }
                 };
-                let ciphertext = rtk_links::linkbox::seal(
-                    &fragment,
-                    options,
-                    provenance,
-                    &content,
-                    ctx.inner.keys().signing(),
-                    ctx.rng,
-                )
-                .map_err(mapped)?;
-                let row = rtk_links::machine::NewLink::new(active, Some(ciphertext), None)
-                    .map_err(mapped)?;
-                let credential = LinkCredential {
-                    space: declaration.space,
-                    link,
-                    public_url: public_url(&declaration, &state.origin)?,
-                    fragment,
-                };
-                private_put(ctx, SECRET, link, &credential.export()?)?;
+                if declaration.level != LinkLevel::L0 {
+                    let credential = LinkCredential {
+                        space: declaration.space,
+                        link,
+                        public_url: public_url(&declaration, &state.origin)?,
+                        fragment,
+                    };
+                    private_put(ctx, SECRET, link, &credential.export()?)?;
+                }
                 // The declaration is queued now and the broker is asked only once it is in the
                 // space (§13.8, below): the creation request carries the canonical declaration
                 // as the broker's durable record that it was made. The room's copy is sealed
@@ -1531,7 +1634,7 @@ impl LinkDriver {
         let (stop, mut receiver) = tokio::sync::watch::channel(false);
         let mut changes = endpoint.inner.changes.subscribe();
         let task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
@@ -1545,6 +1648,9 @@ impl LinkDriver {
                 }
                 if let Err(error) = client.enforce_links().await {
                     tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
+                }
+                if let Err(error) = client.drive_deposits().await {
+                    tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
                 }
             }
         });
