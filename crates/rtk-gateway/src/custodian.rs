@@ -318,35 +318,13 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
     .map_err(|e| Error::from(e.outcome()))
 }
 
-// Safe AsyncFd over the inherited pipe: EOF stops the custodian even when the gateway
+// The owned inherited pipe reports EOF even when the gateway
 // is killed and cannot run Drop. No background stdin reader can outlive shutdown.
 async fn parent_closed() {
-    let Ok(file) = std::fs::File::open("/dev/stdin") else {
+    let Ok(mut pipe) = tokio::net::unix::pipe::OpenOptions::new().open_receiver("/dev/stdin")
+    else {
         return;
     };
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    let Ok(flags) = fcntl(&file, FcntlArg::F_GETFL) else {
-        return;
-    };
-    if fcntl(
-        &file,
-        FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
-    )
-    .is_err()
-    {
-        return;
-    }
-    let Ok(pipe) = tokio::io::unix::AsyncFd::new(file) else {
-        return;
-    };
-    loop {
-        let Ok(mut ready) = pipe.readable().await else {
-            return;
-        };
-        let mut byte = [0u8; 1];
-        match ready.try_io(|fd| std::io::Read::read(&mut fd.get_ref(), &mut byte)) {
-            Ok(_) => return,
-            Err(_) => continue,
-        }
-    }
+    let mut byte = [0u8; 1];
+    let _ = pipe.read(&mut byte).await;
 }
