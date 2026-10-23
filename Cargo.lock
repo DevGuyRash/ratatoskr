@@ -6989,6 +6989,7 @@ dependencies = [
  "rtk-types",
  "rtk-wake",
  "rtk-webhooks",
+ "rusqlite",
  "rustix",
  "rustls",
  "seccompiler",

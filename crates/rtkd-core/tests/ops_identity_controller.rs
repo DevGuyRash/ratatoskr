@@ -2444,17 +2444,20 @@ async fn a_confirmed_decision_whose_step_failed_completes_when_retried() {
     // the decision is authorized and its work is not done. The fault belongs only to this
     // device's database and does not depend on authority-refresh timing.
     let binding_writes = |blocked| {
-        rtk_store::EndpointStore::open(d_dir.path().join("endpoint.db"))
-            .unwrap()
-            .with_txn(|tx| {
-                tx.execute_batch(if blocked {
-                    "CREATE TRIGGER fail_binding_evidence BEFORE INSERT ON sdk_records \
-                     WHEN NEW.kind = 'binding-evidence' \
-                     BEGIN SELECT RAISE(ABORT, 'injected binding write fault'); END"
-                } else {
-                    "DROP TRIGGER fail_binding_evidence"
-                })
-                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
+        let connection = rusqlite::Connection::open_with_flags(
+            d_dir.path().join("endpoint.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        connection.busy_timeout(Duration::from_secs(5)).unwrap();
+        // Fixture DDL commits atomically without requesting the live endpoint's WAL cleanup.
+        connection
+            .execute_batch(if blocked {
+                "CREATE TRIGGER fail_binding_evidence BEFORE INSERT ON sdk_records \
+                 WHEN NEW.kind = 'binding-evidence' \
+                 BEGIN SELECT RAISE(ABORT, 'injected binding write fault'); END"
+            } else {
+                "DROP TRIGGER fail_binding_evidence"
             })
             .unwrap();
     };
@@ -5281,15 +5284,22 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
         .await,
     );
     let stored = |dir: &std::path::Path| {
-        rtk_store::EndpointStore::open(dir.join("endpoint.db")).unwrap().with_txn(|tx| {
-            let rows: Vec<Vec<u8>> = tx.prepare("SELECT value FROM sdk_records WHERE kind='identity-membership-upgraded' AND key=?1")
-                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?
-                .query_map([view.space.as_bytes().as_slice()], |row| row.get(0))
-                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?
-                .collect::<Result<_, _>>()
-                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?;
-            Ok(rows.into_iter().next())
-        }).unwrap()
+        use rusqlite::OptionalExtension;
+        // Observe the live endpoint without starting a write transaction or truncating its
+        // WAL. Cleanup belongs to the endpoint's writer, not to this fixture assertion.
+        let connection = rusqlite::Connection::open_with_flags(
+            dir.join("endpoint.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        connection
+            .query_row(
+                "SELECT value FROM sdk_records WHERE kind='identity-membership-upgraded' AND key=?1",
+                [view.space.as_bytes().as_slice()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .unwrap()
     };
     assert_eq!(stored(daemon.dir.path()), None);
     maintain_clocked(&daemon).await;

@@ -88,6 +88,7 @@ seccompiler.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true
 rtk-testkit.workspace = true
