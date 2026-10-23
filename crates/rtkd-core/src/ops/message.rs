@@ -48,30 +48,66 @@ pub async fn dispatch(
                 })
                 .transpose()?;
             compose.retention = input.retention;
+            if input.attachments.len() > MAX_ATTACHMENTS {
+                return Err(Error::malformed("attachments"));
+            }
             if !input.attachments.is_empty() {
                 let blobs = endpoint.sequencer().await?;
                 for attachment in input.attachments {
-                    let rtk_api::dto::AttachmentSource::Inline { data } = attachment.source else {
-                        return unavailable(
-                            operation,
-                            "attachment staging or stored-copy source is unavailable",
-                        );
+                    let prepared = match attachment.source {
+                        rtk_api::dto::AttachmentSource::Inline { data } => {
+                            endpoint
+                                .endpoint()
+                                .prepare_attachment(
+                                    input.space,
+                                    std::io::Cursor::new(zeroize::Zeroizing::new(data)),
+                                    attachment.name,
+                                    attachment.media_type,
+                                    MAX_ATTACHMENT_BYTES,
+                                    blobs.as_ref(),
+                                )
+                                .await
+                        }
+                        rtk_api::dto::AttachmentSource::Staged { upload } => {
+                            let file = super::transfer::staged(&context, upload).await?;
+                            endpoint
+                                .endpoint()
+                                .prepare_attachment(
+                                    input.space,
+                                    file,
+                                    attachment.name,
+                                    attachment.media_type,
+                                    MAX_ATTACHMENT_BYTES,
+                                    blobs.as_ref(),
+                                )
+                                .await
+                        }
+                        rtk_api::dto::AttachmentSource::Stored { message, index } => {
+                            if message.space != input.space {
+                                // Content from another space leaves it only as a managed
+                                // derivative with its own consent and disclosure (§6.6).
+                                return Err(Error::refused(
+                                    Outcome::PolicyDenied,
+                                    "copy another space's attachment with message.cross-post",
+                                ));
+                            }
+                            // The copy inherits its source's burn and retention classes.
+                            compose.derived_from.insert(message);
+                            endpoint
+                                .endpoint()
+                                .copy_stored_attachment(
+                                    message,
+                                    index as usize,
+                                    input.space,
+                                    attachment.name,
+                                    attachment.media_type,
+                                    MAX_ATTACHMENT_BYTES,
+                                    blobs.as_ref(),
+                                )
+                                .await
+                        }
                     };
-                    let reader = std::io::Cursor::new(zeroize::Zeroizing::new(data));
-                    compose.attachments.push(
-                        endpoint
-                            .endpoint()
-                            .prepare_attachment(
-                                input.space,
-                                reader,
-                                attachment.name,
-                                attachment.media_type,
-                                64 * 1024 * 1024,
-                                blobs.as_ref(),
-                            )
-                            .await
-                            .map_err(domain)?,
-                    );
+                    compose.attachments.push(prepared.map_err(domain)?);
                 }
             }
             compose.mentions = input.mentions;
@@ -245,6 +281,11 @@ pub async fn dispatch(
         ),
     }
 }
+
+/// The most attachments one message carries.
+const MAX_ATTACHMENTS: usize = 64;
+/// The largest attachment a local API send encrypts.
+const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Journal and deliver a franked report only to its declared moderator.
 async fn report_endpoint(

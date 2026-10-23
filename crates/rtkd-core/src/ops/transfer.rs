@@ -178,6 +178,33 @@ async fn read_range(path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The caller's completed staged upload, opened for reading. Only the authenticated caller's
+/// own namespace is searched; an incomplete or expired transfer is not available.
+pub(super) async fn staged(
+    context: &DispatchContext,
+    upload: TransferId,
+) -> Result<std::io::Take<std::fs::File>> {
+    let Some(meta) = load_meta(context, upload).await? else {
+        return Err(Error::refused(Outcome::NotFound, "transfer"));
+    };
+    if !meta.complete {
+        return Err(Error::refused(Outcome::PolicyDenied, "incomplete transfer"));
+    }
+    let (data, _) = paths(context, upload)?;
+    let file = tokio::fs::File::open(&data).await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Error::refused(Outcome::NotFound, "transfer")
+        } else {
+            Error::from(error)
+        }
+    })?;
+    if file.metadata().await?.len() < meta.size {
+        return Err(Error::refused(Outcome::NotFound, "transfer"));
+    }
+    // A crash may leave an uncommitted suffix; the committed size bounds what is read.
+    Ok(std::io::Read::take(file.into_std().await, meta.size))
+}
+
 pub async fn dispatch(
     operation: OperationId,
     request: Request,

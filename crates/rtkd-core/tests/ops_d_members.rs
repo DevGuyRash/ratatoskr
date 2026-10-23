@@ -1183,6 +1183,22 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
         }),
     );
     compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    // Forwarding is a checked cross-post, including of a message that carries a file (§6.10).
+    let file = b"forwarded attachment ".repeat(5000);
+    compose.attachments.push(
+        team.alice
+            .endpoint
+            .prepare_attachment(
+                team.space,
+                std::io::Cursor::new(file.clone()),
+                "forwarded.txt".into(),
+                "text/plain".into(),
+                file.len() as u64,
+                team.a.as_ref(),
+            )
+            .await
+            .unwrap(),
+    );
     let id = team.alice.endpoint.send(compose).await.unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
     let source = team.alice.endpoint.sent_ref(id).await.unwrap();
@@ -1363,6 +1379,25 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     assert_eq!(content.manifest.statement.selection.sources, vec![source]);
     assert!(
         matches!(&content.payloads[0], Payload::Text(text) if text.text == "explicitly selected source")
+    );
+    assert_eq!(content.manifest.statement.attachments.len(), 1);
+    let forwarded = completed(
+        b.call::<ops::AttachmentRead>(&AttachmentReadRequest {
+            message: copy,
+            index: 0,
+            offset: 0,
+            length: file.len() as u32,
+        })
+        .await,
+    );
+    assert_eq!(
+        forwarded.data, file,
+        "the forwarded file is readable in the destination"
+    );
+    assert_ne!(
+        content.manifest.statement.attachments[0].ciphertext_hash,
+        team.alice.endpoint.body(source).await.unwrap().attachments[0].ciphertext_hash,
+        "a forwarded file is never deduplicated across spaces"
     );
     a.close().await;
     b.close().await;
