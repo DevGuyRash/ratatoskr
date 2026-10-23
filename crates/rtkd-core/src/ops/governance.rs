@@ -753,3 +753,49 @@ async fn join_approve(
         .map_err(domain)?;
     crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None)
 }
+
+/// Publish the caller's broker-enforced consent subset (§12.9): the chosen manifest rules, each
+/// disclosed to host, journaled by the broker.
+pub async fn broker_consent(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let Request::ConsentBrokerFilter(input) = request else {
+        return Err(Error::malformed("consent operation mismatch"));
+    };
+    let endpoint = context.endpoint()?;
+    let client = endpoint.sequencer().await?;
+    let disclosure = endpoint
+        .endpoint()
+        .publish_broker_consent(
+            &client,
+            input
+                .rules
+                .iter()
+                .map(|rule| usize::try_from(*rule).map_err(|_| Error::malformed("rule")))
+                .collect::<Result<_>>()?,
+            input.rate_limit.map(|rate| (rate.maximum, rate.window)),
+        )
+        .await
+        .map_err(domain)?;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    crate::api::completed(
+        operation,
+        rtk_api::dto::BrokerConsentView {
+            version: disclosure.version,
+            manifest_version: disclosure.manifest_version,
+            disclosed_to_host: disclosure
+                .rules
+                .iter()
+                .map(rtk_api::dto::Rce::new)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| Error::malformed("disclosed rule"))?,
+            rate_limit: disclosure
+                .rate_limit
+                .map(|(maximum, window)| rtk_api::dto::BrokerConsentRate { maximum, window }),
+        },
+    )
+}

@@ -722,6 +722,35 @@ pub struct RoleView {
     pub authority_generation: Generation,
 }
 
+/// Opt chosen rules of the caller's consent manifest into the broker-enforced subset (§12.9),
+/// replacing any earlier selection; an empty selection removes it. Rules are named by their
+/// position in the current manifest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerConsentRequest {
+    pub rules: Vec<u32>,
+    pub rate_limit: Option<BrokerConsentRate>,
+}
+
+/// A rate limit the broker counts for the opted-in actions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerConsentRate {
+    pub maximum: u64,
+    #[schemars(with = "Via<DurationMs>")]
+    pub window: DurationMs,
+}
+
+/// What the broker now enforces and therefore knows: every listed rule is disclosed to host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BrokerConsentView {
+    pub version: u64,
+    pub manifest_version: u64,
+    #[schemars(description = "Canonical RCE artifacts: RuleRef, each a rule disclosed to host.")]
+    pub disclosed_to_host: Vec<Rce<rtk_policy::RuleRef>>,
+    pub rate_limit: Option<BrokerConsentRate>,
+}
+
 /// Apply a release signer's signed withdrawal of a broken mechanism (§23.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

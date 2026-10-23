@@ -353,7 +353,7 @@ simple_group!(RoleCommand { List => "list", Get => "get", Create => "create", Ed
 simple_group!(GrantCommand { Issue => "issue", Revoke => "revoke", List => "list" });
 simple_group!(AuthorityCommand { Get => "get" });
 simple_group!(CapabilityCommand { Withdraw => "withdraw" });
-simple_group!(ConsentCommand { List => "list", Narrow => "narrow", Loosen => "loosen", Replace => "replace", BridgeOptIn => "bridge-opt-in", Withdraw => "withdraw", Answer => "answer", DerivativeRelax => "derivative-relax" });
+simple_group!(ConsentCommand { BrokerFilter => "broker-filter", List => "list", Narrow => "narrow", Loosen => "loosen", Replace => "replace", BridgeOptIn => "bridge-opt-in", Withdraw => "withdraw", Answer => "answer", DerivativeRelax => "derivative-relax" });
 simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert", Object => "object" });
 simple_group!(StateCommand { Read => "read", Write => "write", History => "history", Watch => "watch" });
 simple_group!(WebhookCommand { Register => "register", Get => "get", List => "list", Remove => "remove", Challenge => "challenge", Verify => "verify", Rotate => "rotate", Redrive => "redrive" });
@@ -1087,6 +1087,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         .map(Some),
         Command::Consent { command } => match command {
+            ConsentCommand::BrokerFilter(a) => generic(OperationId::ConsentBrokerFilter, &a),
             ConsentCommand::List(a) => generic(OperationId::ConsentList, &a),
             ConsentCommand::Narrow(a) => generic(OperationId::ConsentNarrow, &a),
             ConsentCommand::Loosen(a) => generic(OperationId::ConsentLoosen, &a),
@@ -1296,6 +1297,7 @@ fn operation_hint(command: &Command) -> OperationId {
             CapabilityCommand::Withdraw(_) => OperationId::CapabilityWithdraw,
         },
         Command::Consent { command } => match command {
+            ConsentCommand::BrokerFilter(_) => OperationId::ConsentBrokerFilter,
             ConsentCommand::List(_) => OperationId::ConsentList,
             ConsentCommand::Narrow(_) => OperationId::ConsentNarrow,
             ConsentCommand::Loosen(_) => OperationId::ConsentLoosen,

@@ -680,6 +680,7 @@ catalogue! {
     CapabilityWithdraw: "capability.withdraw", 1, CapabilityWithdrawRequest => CapabilityWithdrawView, Identity, false, "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.";
     ConsentList: "consent.list", 2, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest.";
     ConsentNarrow: "consent.narrow", 4, ConsentNarrowRequest => Committed, Identity, false, "Ask the endpoint to sign and apply a monotone consent narrowing.";
+    ConsentBrokerFilter: "consent.broker-filter", 1, BrokerConsentRequest => BrokerConsentView, Identity, false, "Opt chosen manifest rules into the broker-enforced subset, each disclosed to host; an empty selection removes it.";
     ConsentLoosen: "consent.loosen", 3, ControllerStatementRequest => Committed, Identity, false, "Apply a controller-signed consent loosening through ceremony.";
     ConsentReplace: "consent.replace", 3, ControllerStatementRequest => Committed, Identity, false, "Compare-and-set a controller consent manifest.";
     ConsentBridgeOptIn: "consent.bridge-opt-in", 3, ControllerStatementRequest => Committed, Identity, false, "Opt into a named bridge under controller threshold and expiry rules.";

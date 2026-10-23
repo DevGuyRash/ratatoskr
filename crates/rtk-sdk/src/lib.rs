@@ -157,6 +157,7 @@ mod recovery_evidence;
 mod recovery_handoff;
 pub use identity_ticket::{FirstDeviceDecision, TicketPresented};
 pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
+mod broker_consent;
 mod reinitialize;
 mod rejoin;
 mod reporting;
@@ -175,6 +176,7 @@ mod store;
 mod trust;
 mod verification;
 mod withdrawal;
+pub use broker_consent::BrokerConsentDisclosure;
 mod wss;
 
 pub use admission_key::{

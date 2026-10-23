@@ -233,6 +233,12 @@
     "response": "b6fda2cc4dbcced6d84e1d43c34055a4c6292d7af9748a72aa230e4532cf47e7",
     "schema": "cli.json.consent.bridge-opt-in/3"
   },
+  "consent.broker-filter": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "8689d149e70be1082a17cd63680f16ebc53dec787437b9786f839b6f1e0c85bf",
+    "response": "444f228ae23f85ac80cf68de6d4f68dffbc90089fab1f42b8c92dd16ec2a655d",
+    "schema": "cli.json.consent.broker-filter/1"
+  },
   "consent.derivative-relax": {
     "outcomes": "93c0a6a74697f2dd5e0974c3cf1adcb6b9fd867487e1a894fa4561edf7bba420",
     "request": "87b75836ee54327eda8e16ce2dbed0fd62ff9cf5d4d9749d91a98b091e446b66",

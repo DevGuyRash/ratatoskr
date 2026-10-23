@@ -425,6 +425,7 @@ pub async fn dispatch_with_caller(
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
+        ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
         GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
             gateway::dispatch(operation, request, context).await
         }

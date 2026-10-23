@@ -115,6 +115,8 @@ pub fn responses() -> BTreeMap<String, Value> {
         let spec = rtk_api::operation(name).unwrap();
         rows.insert(name.into(),json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
     }
+    let spec = rtk_api::operation("consent.broker-filter").unwrap();
+    rows.insert("consent.broker-filter".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":{"version":2,"manifest_version":3,"disclosed_to_host":[],"rate_limit":{"maximum":10,"window":60000}}}}));
     let spec = rtk_api::operation("capability.withdraw").unwrap();
     rows.insert("capability.withdraw".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":{"capability":"secret.adapter.jwt","newly_withdrawn":true}}}));
     let spec = rtk_api::operation("interrupt.reports").unwrap();
@@ -127,6 +129,10 @@ pub fn requests() -> BTreeMap<String, Value> {
         serde_json::from_str(include_str!("../golden/requests.json")).unwrap();
     requests.get_mut("grant.revoke").unwrap()["capability_ref"] =
         json!(Rce::new(&rtk_proto::CapabilityRef(vec![1, 2, 3])).unwrap());
+    requests.insert(
+        "consent.broker-filter".into(),
+        json!({"rules": [0], "rate_limit": null}),
+    );
     requests.insert(
         "capability.withdraw".into(),
         json!({"statement": Rce::new(&rtk_proto::Signed {
