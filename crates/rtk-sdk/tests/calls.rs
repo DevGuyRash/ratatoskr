@@ -1049,6 +1049,19 @@ async fn a_device_admitted_with_no_call_running_takes_the_speaking_policy() {
     })
     .await;
     assert!(c.member.endpoint.call_sessions().await.unwrap().is_empty());
+    // Its label reflects the policy it was handed, as everyone else's does.
+    for endpoint in [&t.a.endpoint, &c.member.endpoint] {
+        assert!(
+            endpoint
+                .space_inventories(t.space)
+                .await
+                .unwrap()
+                .combinations
+                .reductions
+                .iter()
+                .any(|r| r.id.to_string() == "LR-17")
+        );
+    }
     // The next change compares against the generation everyone holds.
     t.command(
         &t.a,

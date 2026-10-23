@@ -198,8 +198,7 @@ pub(crate) fn admission_applied(
             admitted: admitted || earlier,
         },
     )?;
-    ctx.tx
-        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
+    Ok(())
 }
 
 /// The call and speaking policy as one device hands them over: everything that decides whether
@@ -282,9 +281,7 @@ pub(crate) fn receive_handoff(
     if open.admitted {
         adopt(ctx, space, handoff)?;
     }
-    ctx.tx.delete(WINDOW, space.as_bytes())?;
-    ctx.tx
-        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
+    ctx.tx.delete(WINDOW, space.as_bytes())
 }
 
 /// Take the call and policy a committer handed over as this device's own, once they are shown
@@ -328,7 +325,10 @@ fn adopt(ctx: &mut Ctx<'_>, space: SpaceId, handoff: Handoff) -> Result<()> {
             )?;
         }
     }
-    ctx.tx.put(MODE, space.as_bytes(), &handoff.policy)
+    ctx.tx.put(MODE, space.as_bytes(), &handoff.policy)?;
+    // The speaking policy and the call feed the space label.
+    ctx.tx
+        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
 }
 
 fn error(e: rtk_calls::Error) -> SdkError {
