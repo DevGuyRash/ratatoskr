@@ -22,7 +22,8 @@ use rtk_types::{
 };
 use rtk_wasm::{
     Budgets, Capability, Declaration, EffectContext, ExtensionPackage, Grant, InstanceCheckpoint,
-    InvocationScope, Manifest, NetworkRequest, OperationDescriptor, Runtime, Side,
+    InvocationScope, Manifest, NetworkRequest, OperationDescriptor, Runtime, Side, SwapReport,
+    SwapStatus,
     ipc::{Command, EffectAnswer, EffectCall, Response, decode_command, encode_response},
 };
 use rtkd_core::{endpoint::EndpointRuntime, process::ProcessRole, supervisor::RoleContext};
@@ -88,6 +89,12 @@ fn main() {
         "an_instance_with_the_most_unfinished_effects_begins_no_more",
         &mut |rt| rt.block_on(an_instance_with_the_most_unfinished_effects_begins_no_more()),
     );
+    run(
+        "a_swap_returns_only_after_the_requests_of_the_old_generation_have_ended",
+        &mut |rt| {
+            rt.block_on(a_swap_returns_only_after_the_requests_of_the_old_generation_have_ended())
+        },
+    );
     println!("test result: {}", if failed == 0 { "ok" } else { "FAILED" });
     std::process::exit(i32::from(failed != 0));
 }
@@ -99,6 +106,9 @@ fn main() {
 struct Script {
     /// The destination of the one effect it asks for on every request, whatever was granted.
     destination: String,
+    /// When above zero, a request is not collected for this long and then fails without any
+    /// effect: an invocation that is still running when a swap is asked for.
+    pending_ms: u64,
 }
 
 fn forged_process() {
@@ -134,6 +144,7 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
     let mut installed: Option<(RegistrationId, Generation, ExtensionPackage)> = None;
     let mut scopes = std::collections::BTreeMap::<RequestId, InvocationScope>::new();
     let mut asked = BTreeSet::new();
+    let mut began = std::collections::BTreeMap::<RequestId, std::time::Instant>::new();
     loop {
         let frame = tokio::select! {
             _ = context.cancellation.cancelled() => return Ok(()),
@@ -165,7 +176,18 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
             Command::Invoke { scope, .. } => {
                 let request = scope.request;
                 scopes.insert(request, scope);
+                began.insert(request, std::time::Instant::now());
                 Response::Started(request)
+            }
+            Command::Collect { request }
+                if script.pending_ms > 0
+                    && began[&request].elapsed()
+                        < std::time::Duration::from_millis(script.pending_ms) =>
+            {
+                Response::Pending(request)
+            }
+            Command::Collect { .. } if script.pending_ms > 0 => {
+                Response::Refused(rtk_wasm::Error::Refused(Outcome::Failed))
             }
             Command::Collect { request } => {
                 let (instance, generation, package) = installed.as_ref().expect("installed");
@@ -220,7 +242,17 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
             | Command::Revoke(_)
             | Command::RestoreCheckpoint(_)
             | Command::AcknowledgeEffect(_) => Response::Ok,
-            Command::Swap { .. } => Response::Refused(rtk_wasm::Error::Refused(Outcome::Failed)),
+            Command::Swap { package, .. } => {
+                let (instance, generation, _) = installed.take().expect("installed");
+                let next = generation.next().expect("generation");
+                installed = Some((instance, next, package));
+                Response::Swapped(SwapReport {
+                    old_generation: generation,
+                    generation: next,
+                    status: SwapStatus::Activated,
+                    effects: Vec::new(),
+                })
+            }
             Command::Shutdown => Response::Stopped,
         };
         let stopped = matches!(response, Response::Stopped);
@@ -276,7 +308,7 @@ fn origin_of(url: &str) -> String {
 }
 
 /// A module that is declared for these origins and never runs: the forged process answers for it.
-fn package(origins: &[String]) -> ExtensionPackage {
+fn package(origins: &[String], tag: u8) -> ExtensionPackage {
     let operation = OperationDescriptor {
         name: OPERATION.parse().unwrap(),
         export: "run".into(),
@@ -307,12 +339,14 @@ fn package(origins: &[String]) -> ExtensionPackage {
         output_destinations: BTreeSet::new(),
         log_destinations: BTreeSet::new(),
     };
-    let wasm = wat::parse_str(
+    let mut wasm = wat::parse_str(
         r#"(module (memory (export "memory") 1)
              (func (export "run") (result i32) i32.const 0)
              (func (export "health_check") (result i32) i32.const 0))"#,
     )
     .unwrap();
+    // A custom section gives each variant its own pinned bytes without changing behavior.
+    wasm.extend_from_slice(&[0, 2, 1, tag]);
     ExtensionPackage::sign(definition, wasm, &signer()).unwrap()
 }
 
@@ -324,15 +358,27 @@ struct Fixture {
     thread: ThreadId,
     principal: PrincipalId,
     installation: rtkd_core::extension::Installation,
+    /// The pinned hash of the provisioned module a swap can move to.
+    next_hash: [u8; 32],
 }
 
 impl Fixture {
     /// An endpoint whose one provisioned module is declared for `sinks`, the operator allowing
     /// each of them, with a forged process that asks for `destination` on every request.
     async fn start(sinks: &[&WebhookSink], ca: &TestCa, destination: &str) -> Self {
+        Self::start_with(sinks, ca, destination, 0).await
+    }
+    async fn start_with(
+        sinks: &[&WebhookSink],
+        ca: &TestCa,
+        destination: &str,
+        pending_ms: u64,
+    ) -> Self {
         let state = tempfile::tempdir().unwrap();
         let origins: Vec<String> = sinks.iter().map(|sink| origin_of(&sink.url())).collect();
-        let package = package(&origins);
+        let first = package(&origins, b'1');
+        let next = package(&origins, b'2');
+        let next_hash = rtk_crypto::sha256(&next.wasm);
         let provision = rtkd_core::extension::EndpointProvision {
             signer: signer().verifying_key(),
             runtime: Runtime::Wasmi,
@@ -343,10 +389,13 @@ impl Fixture {
                 budgets.invocation.wall_clock = DurationMs::from_secs(60);
                 budgets
             },
-            packages: vec![rtkd_core::extension::PinnedPackage {
-                pin: rtk_crypto::sha256(&package.wasm),
-                package,
-            }],
+            packages: [first, next]
+                .into_iter()
+                .map(|package| rtkd_core::extension::PinnedPackage {
+                    pin: rtk_crypto::sha256(&package.wasm),
+                    package,
+                })
+                .collect(),
             network: rtkd_core::extension::NetworkProvision {
                 ca: vec![ca.cert_der().to_vec()],
                 internal: origins
@@ -364,6 +413,7 @@ impl Fixture {
             state.path().join("hostile.json"),
             serde_json::to_vec(&Script {
                 destination: destination.to_owned(),
+                pending_ms,
             })
             .unwrap(),
         )
@@ -430,6 +480,7 @@ impl Fixture {
             thread: info.main_thread,
             principal,
             installation,
+            next_hash,
         }
     }
 
@@ -529,6 +580,24 @@ impl Fixture {
                 self.space,
                 request,
                 grants,
+            )
+            .await
+    }
+
+    async fn swap(&self) -> Result<rtkd_core::extension::Swapped, rtkd_core::Error> {
+        self.runtime
+            .extensions()
+            .unwrap()
+            .swap(
+                self.runtime.endpoint(),
+                &self.client,
+                self.principal,
+                rtkd_core::extension::SwapPlan {
+                    space: self.space,
+                    namespace: NAMESPACE.into(),
+                    module_hash: self.next_hash,
+                    grants: Vec::new(),
+                },
             )
             .await
     }
@@ -705,5 +774,38 @@ async fn an_instance_with_the_most_unfinished_effects_begins_no_more() {
         "no 65th effect is begun while 64 are unfinished"
     );
     assert_eq!(sink.deliveries().len(), 72, "and none was sent");
+    fixture.finish().await;
+}
+
+/// What only the generation being replaced could use is retired after its requests have ended,
+/// not when the swap stops waiting for them: a request that outlived the drain may still be
+/// exporting to a destination that generation declared. The forged process keeps one request
+/// running past the drain and answers the swap at once, so only the endpoint's own ordering
+/// can make the swap wait.
+async fn a_swap_returns_only_after_the_requests_of_the_old_generation_have_ended() {
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    let fixture = Fixture::start_with(&[&sink], &ca, &sink.url(), 14_000).await;
+    let request = fixture.operation(10).await;
+    let started = std::time::Instant::now();
+    let (ended, swapped) = tokio::join!(
+        async {
+            let _ = fixture.invoke(request, Vec::new()).await;
+            started.elapsed()
+        },
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            fixture.swap().await.expect("the swap completes");
+            started.elapsed()
+        }
+    );
+    assert!(
+        ended > Duration::from_secs(12),
+        "the request outlived the swap's drain: {ended:?}"
+    );
+    assert!(
+        swapped >= ended,
+        "the swap ended at {swapped:?}, before the old generation's request at {ended:?}"
+    );
     fixture.finish().await;
 }

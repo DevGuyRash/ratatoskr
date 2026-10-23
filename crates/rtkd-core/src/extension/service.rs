@@ -39,6 +39,9 @@ const POLL: Duration = Duration::from_millis(10);
 const MAX_GRANTS: usize = 64;
 /// How long shutdown waits for the broker to sequence the retirement of a declaration.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// How long a swap waits for the old generation's requests to end before it retires what only
+/// they could use.
+const SETTLE_WAIT: Duration = Duration::from_secs(15);
 /// How long the child may keep a grant that was presented for one request.
 const GRANT_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
 
@@ -212,6 +215,9 @@ pub struct Extensions {
     /// Held while one instance's durable record is read, changed and written, so concurrent
     /// invocations and lifecycle steps never overwrite one another's fields.
     records: tokio::sync::Mutex<()>,
+    /// Held while this device's declaration for a space is read, changed and published, so
+    /// lifecycle steps of different instances never overwrite one another's publication.
+    declaring: tokio::sync::Mutex<()>,
 }
 
 impl Extensions {
@@ -230,6 +236,7 @@ impl Extensions {
             instances: Default::default(),
             recovered: Default::default(),
             records: Default::default(),
+            declaring: Default::default(),
         })
     }
 
@@ -306,21 +313,97 @@ impl Extensions {
             .collect();
         let mut clean = true;
         for (space, id) in instances.into_iter().filter(|(_, id)| !owned.contains(id)) {
-            let item = async {
-                let State { declared, .. } = Self::state(endpoint, space, id).await?;
-                if declared.is_empty() {
-                    return Ok::<(), Error>(());
-                }
-                declare(endpoint, client, space, &declared, &[], false).await?;
-                self.update(endpoint, space, id, |state| state.declared.clear())
-                    .await
-            };
-            if let Err(error) = item.await {
+            if let Err(error) = self.settle(endpoint, client, space, id, &[]).await {
                 clean = false;
                 tracing::warn!(outcome = %error.outcome(), "extension declaration cleanup deferred");
             }
         }
         *recovered = clean;
+    }
+
+    /// Declare `added` for the instance before anything that needs it can run, and retire
+    /// nothing: what it declared stays declared. The record comes first, so a failure between
+    /// the record and the publication leaves a record that a later start retires and not a
+    /// declaration nobody owns.
+    async fn declare_added(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        instance: &Instance,
+        added: &[Destination],
+        persists_plaintext_to_disk: bool,
+    ) -> Result<()> {
+        let _declaring = self.declaring.lock().await;
+        self.update(endpoint, instance.space, instance.id, |state| {
+            state.declared = merged(&state.declared, added)
+        })
+        .await?;
+        declare(
+            endpoint,
+            client,
+            instance.space,
+            &[],
+            added,
+            persists_plaintext_to_disk,
+        )
+        .await
+    }
+
+    /// Settle the instance on exactly `keep`: retire what it declared beyond that.
+    async fn settle(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        space: SpaceId,
+        id: RegistrationId,
+        keep: &[Destination],
+    ) -> Result<()> {
+        let _declaring = self.declaring.lock().await;
+        let held = Self::state(endpoint, space, id).await?.declared;
+        let retire: Vec<Destination> = held
+            .into_iter()
+            .filter(|destination| !keep.iter().any(|kept| kept.id == destination.id))
+            .collect();
+        if !retire.is_empty() {
+            declare(endpoint, client, space, &retire, &[], false).await?;
+        }
+        self.update(endpoint, space, id, |state| state.declared = keep.to_vec())
+            .await
+    }
+
+    /// [`Self::settle`] for a caller that has already decided its outcome: a failure leaves the
+    /// declaration at the superset it is, to be retired by the next lifecycle step.
+    async fn retire_quietly(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        instance: &Instance,
+        keep: &[Destination],
+    ) {
+        if let Err(error) = self
+            .settle(endpoint, client, instance.space, instance.id, keep)
+            .await
+        {
+            tracing::warn!(outcome = %error.outcome(), "extension declaration cleanup deferred");
+        }
+    }
+
+    /// Wait for the requests running under the generation being replaced to end.
+    async fn wait_idle(&self, instance: &Instance) -> bool {
+        let until = tokio::time::Instant::now() + SETTLE_WAIT;
+        while tokio::time::Instant::now() < until {
+            if instance
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .requests
+                .is_empty()
+            {
+                return true;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        false
     }
 
     /// Install the namespace's initial module in `space`, or report the running installation.
@@ -377,16 +460,11 @@ impl Extensions {
     ) -> Result<Installation> {
         // The generation is durable before anything is installed under it, so a grant made
         // for an earlier incarnation can never match this one (PRD §16.4).
-        let (generation, module_hash, checkpoint, previous) = self
+        let (generation, module_hash, checkpoint) = self
             .update(endpoint, space, instance.id, |state| {
                 state.generation.next().map(|next| {
                     state.generation = next;
-                    (
-                        next,
-                        state.module_hash,
-                        state.checkpoint.clone(),
-                        state.declared.clone(),
-                    )
+                    (next, state.module_hash, state.checkpoint.clone())
                 })
             })
             .await?
@@ -426,26 +504,21 @@ impl Extensions {
                 .await?;
         }
         let added = destinations(space, &pinned.package, &declaration)?;
-        // Record what is about to be published before publishing it, so a failure between the
-        // two leaves a record that a later start retires and not a declaration nobody owns.
         self.update(endpoint, space, instance.id, |state| {
-            state.declared = merged(&previous, &added);
-            state.module_hash = Some(pinned.pin);
+            state.module_hash = Some(pinned.pin)
         })
         .await?;
-        declare(
+        self.declare_added(
             endpoint,
             client,
-            space,
-            &previous,
+            instance,
             &added,
             pinned.package.manifest.state.is_some(),
         )
         .await?;
-        self.update(endpoint, space, instance.id, |state| {
-            state.declared = added.clone()
-        })
-        .await?;
+        // What an earlier incarnation declared and this module does not is retired now.
+        self.settle(endpoint, client, space, instance.id, &added)
+            .await?;
         instance.unit(Command::Declare(declaration.clone())).await?;
         *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
             pid,
@@ -950,14 +1023,6 @@ impl Extensions {
                 return Err(Error::denied("extension capability expansion"));
             }
         }
-        // Validated. From here no new request may start under the generation being replaced
-        // (§16.5 step 2); the guard lets them start again however this ends.
-        instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .quiescing = true;
-        let _resume = Resume(&instance);
         let grants: Vec<(GrantAuthority, Grant)> = granted
             .into_iter()
             .map(|granted| (granted.authority, granted.grant))
@@ -976,25 +1041,25 @@ impl Extensions {
             state.generation = state.generation.max(rollback)
         })
         .await?;
-        // Declared before the new module can hold the capability that needs declaring, and
-        // recorded before it is declared.
-        self.update(endpoint, space, instance.id, |state| {
-            state.declared = merged(&old_destinations, &new_destinations)
-        })
-        .await?;
-        declare(
+        // Declared before the new module can hold the capability that needs declaring, and kept
+        // beside the old module's: the old generation is still running, and may still receive
+        // plaintext and export logs, until the swap has activated and its requests have ended.
+        self.declare_added(
             endpoint,
             client,
-            space,
-            &old_destinations,
+            &instance,
             &new_destinations,
             candidate.package.manifest.state.is_some(),
         )
         .await?;
-        self.update(endpoint, space, instance.id, |state| {
-            state.declared = new_destinations.clone()
-        })
-        .await?;
+        // Validated and declared. From here no new request may start under the generation being
+        // replaced (§16.5 step 2); the guard lets them start again however this ends.
+        instance
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiescing = true;
+        let _resume = Resume(&instance);
         let quiesce = self
             .catalog
             .provision()
@@ -1025,11 +1090,26 @@ impl Extensions {
                 // Whatever outlived the drain is cancelled promptly.
                 quiesce: rtk_types::DurationMs::from_secs(1),
             })
-            .await?
+            .await
         {
-            Response::Swapped(report) => report,
-            Response::Refused(error) => return Err(domain(error)),
-            _ => return Err(Error::malformed("extension swap reply")),
+            Ok(Response::Swapped(report)) => report,
+            Ok(Response::Refused(error)) => {
+                // Nothing changed in the process: the old module is still the one running, so
+                // the old declaration is what stands, and what only the candidate needed goes.
+                self.retire_quietly(endpoint, client, &instance, &old_destinations)
+                    .await;
+                return Err(domain(error));
+            }
+            other => {
+                // The process may or may not have swapped. It is never kept: its replacement
+                // starts from the record, which still names the module that was running.
+                let _ = instance.role.clone().stop().await;
+                *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(match other {
+                    Err(error) => error,
+                    Ok(_) => Error::malformed("extension swap reply"),
+                });
+            }
         };
         let finished = async {
             // Grants given to the swap prove the expansion was authorized; they do not stay live.
@@ -1072,28 +1152,25 @@ impl Extensions {
             // The running module, its migrated state and its declarations become durable in one
             // record, so a restart never pairs a module with another module's state.
             if !activated {
-                // The old module is back under a fresh generation with no grants; its own
-                // declaration is what the inventory must say again.
-                declare(
-                    endpoint,
-                    client,
-                    space,
-                    &new_destinations,
-                    &destinations_now,
-                    package.package.manifest.state.is_some(),
-                )
-                .await?;
+                // The old module is back under a fresh generation with no grants; the child
+                // takes its own declaration again, which the inventory already carries.
                 instance
                     .unit(Command::Declare(declaration_now.clone()))
                     .await?;
             }
             let checkpoint = Self::take_checkpoint(&instance).await?;
             self.update(endpoint, space, instance.id, |state| {
-                state.declared = destinations_now;
                 state.module_hash = Some(module_hash_now);
                 state.checkpoint = Some(checkpoint);
             })
             .await?;
+            // What only the generation that is gone could use is retired once its requests have
+            // ended. If one does not end in time the union stays declared, which says more than
+            // is needed and never less, and the next lifecycle step retires the excess.
+            if self.wait_idle(&instance).await {
+                self.retire_quietly(endpoint, client, &instance, &destinations_now)
+                    .await;
+            }
             *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
                 package,
                 declaration: declaration_now,
@@ -1240,15 +1317,10 @@ impl Extensions {
                 let _ = supervisor.shutdown().await;
             }
             if let Some(client) = client {
-                let retired = tokio::time::timeout(SHUTDOWN_WAIT, async {
-                    let State { declared, .. } =
-                        Self::state(endpoint, instance.space, instance.id).await?;
-                    declare(endpoint, client, instance.space, &declared, &[], false).await?;
-                    self.update(endpoint, instance.space, instance.id, |state| {
-                        state.declared.clear()
-                    })
-                    .await
-                })
+                let retired = tokio::time::timeout(
+                    SHUTDOWN_WAIT,
+                    self.settle(endpoint, client, instance.space, instance.id, &[]),
+                )
                 .await
                 .unwrap_or_else(|_| {
                     Err(Error::refused(
@@ -1396,6 +1468,7 @@ async fn declare(
             declaration.destinations.push(item.clone());
         }
     }
+    let published = declaration.clone();
     let outbox = endpoint
         .publish_egress_declaration(declaration, None)
         .await
@@ -1404,5 +1477,27 @@ async fn declare(
         .wait_accepted(outbox, BROKER_WAIT)
         .await
         .map_err(domain)?;
-    Ok(())
+    // The next declaration starts from this device's own view of this one, so the view must
+    // hold it first.
+    tokio::time::timeout(BROKER_WAIT, async {
+        loop {
+            let held = endpoint
+                .gateway_inventories(space)
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .any(|inventory| inventory.declaration.statement == published);
+            if held {
+                return Ok(());
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(Error::refused(
+            Outcome::TimedOut,
+            "extension declaration view",
+        ))
+    })
 }

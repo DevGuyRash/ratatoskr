@@ -2190,3 +2190,168 @@ async fn an_unfinished_effect_stays_reported_by_swaps_through_process_and_daemon
     // None of this ran either effect again.
     assert_eq!(n.sink.deliveries().len(), 2);
 }
+/// One version of a module for the declaration cases. Versions of a namespace share their
+/// operation and differ in what they declare: whether they may log to `tracing`, which extra
+/// log destination they name, and whether their code is a module at all.
+fn declared_version(
+    namespace: &str,
+    tag: u8,
+    log: bool,
+    extra_log_destination: Option<&str>,
+    wait_ms: u32,
+    valid: bool,
+) -> ExtensionPackage {
+    let mut capabilities = vec![Capability::Timer];
+    let mut log_destinations = BTreeSet::new();
+    if log {
+        capabilities.push(Capability::Log);
+        log_destinations.insert("tracing".to_owned());
+    }
+    log_destinations.extend(extra_log_destination.map(str::to_owned));
+    let mut definition = manifest(
+        Side::Endpoint,
+        capabilities,
+        vec![operation(&format!("{namespace}.run"), &["test:run"])],
+    );
+    definition.namespace = namespace.into();
+    definition.log_destinations = log_destinations;
+    if !valid {
+        return ExtensionPackage::sign(definition, b"not a module".to_vec(), &signer()).unwrap();
+    }
+    let imports = hosts(if log {
+        &["timer_new", "timer_wait", "log"][..]
+    } else {
+        &["timer_new", "timer_wait"][..]
+    });
+    let say = if log {
+        "i64.const 0 i64.const 5 i64.const 0 call $log drop"
+    } else {
+        ""
+    };
+    let mut wasm = wat::parse_str(format!(
+        r#"(module {imports} (memory (export "memory") 1) (data (i32.const 0) "hello")
+             (func (export "run") (result i32) {say}
+               i64.const {wait_ms} i64.const 0 i64.const 0 call $timer_new
+               i64.const 0 i64.const 0 call $timer_wait drop
+               i32.const 0)
+             (func (export "health_check") (result i32) i32.const 0))"#
+    ))
+    .unwrap();
+    wasm.extend_from_slice(&[0, 2, 1, tag]);
+    ExtensionPackage::sign(definition, wasm, &signer()).unwrap()
+}
+fn declared_names(declaration: &rtk_labels::inventory::EgressDeclaration) -> BTreeSet<String> {
+    declaration
+        .destinations
+        .iter()
+        .map(|destination| destination.name.clone())
+        .collect()
+}
+impl Endpoint {
+    async fn swap_namespace(
+        &self,
+        namespace: &str,
+        module: &ExtensionPackage,
+    ) -> Response<ExtensionSwap> {
+        self.daemon
+            .call::<ops::ExtSwap>(&ExtensionSwapRequest {
+                space: self.space,
+                namespace: namespace.into(),
+                module_hash: rtk_crypto::sha256(&module.wasm).to_vec(),
+                grants: Vec::new(),
+            })
+            .await
+    }
+}
+const DECLARATION_RIGHTS: [&str; 4] = [
+    "test:run",
+    "ext:install",
+    "ext:grant:timer",
+    "ext:grant:log",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_keeps_the_old_declaration_until_the_old_generation_is_done_and_restores_it_when_refused()
+ {
+    let first = declared_version("test.sw", b'1', true, None, 6000, true);
+    let second = declared_version("test.sw", b'2', false, None, 1, true);
+    // Its manifest asks for one more log destination and its code is not a module.
+    let broken = declared_version("test.sw", b'3', true, Some("audit-x"), 1, false);
+    let mut budgets = Budgets::default();
+    budgets.invocation.wall_clock = DurationMs::from_secs(15);
+    let e = endpoint(vec![first, second.clone(), broken.clone()], budgets).await;
+    e.authorize(&DECLARATION_RIGHTS).await;
+    let installation = e.install_namespace("test.sw").await;
+    assert!(declared_names(&e.declared().await).contains("tracing"));
+
+    // A module the extension process cannot load is refused before anything changes, and what
+    // it would have declared is not left behind: the running module's declaration stands.
+    assert_eq!(
+        outcome_of(e.swap_namespace("test.sw", &broken).await.reply),
+        Outcome::Malformed
+    );
+    let after = declared_names(&e.declared().await);
+    assert!(
+        after.contains("tracing"),
+        "the running module's log destination stands"
+    );
+    assert!(
+        !after.contains("audit-x"),
+        "the refused module's destination was retired again"
+    );
+
+    // While the old generation's invocation is still running it may log, so the destination
+    // it logs to stays declared for as long as it can, and is retired only afterwards.
+    let request = e.submit_to("test.sw.run", 10, serde_json::json!({})).await;
+    let grants = vec![
+        e.grant(e.grant_request_for(
+            "test.sw.run",
+            &installation,
+            14,
+            ExtensionCapability::Timer,
+            Some(request),
+        ))
+        .await,
+        e.grant(e.grant_request_for(
+            "test.sw.run",
+            &installation,
+            16,
+            ExtensionCapability::Log,
+            Some(request),
+        ))
+        .await,
+    ];
+    let swapped_at = std::sync::atomic::AtomicBool::new(false);
+    let (invoked, swapped, samples) = tokio::join!(
+        e.invoke(request, grants),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let swapped = e.swap_namespace("test.sw", &second).await;
+            swapped_at.store(true, std::sync::atomic::Ordering::SeqCst);
+            swapped
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            let mut samples = Vec::new();
+            while !swapped_at.load(std::sync::atomic::Ordering::SeqCst) {
+                samples.push(declared_names(&e.declared().await).contains("tracing"));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            samples
+        }
+    );
+    assert!(
+        matches!(invoked, Reply::Completed { .. }),
+        "the old generation finishes: {invoked:?}"
+    );
+    assert!(!completed(swapped).rolled_back);
+    assert!(samples.len() >= 2, "sampled during the swap: {samples:?}");
+    assert!(
+        samples.iter().all(|declared| *declared),
+        "the old destination stayed declared while the old generation could still use it: {samples:?}"
+    );
+    assert!(
+        !declared_names(&e.declared().await).contains("tracing"),
+        "and was retired once nothing could use it"
+    );
+}
