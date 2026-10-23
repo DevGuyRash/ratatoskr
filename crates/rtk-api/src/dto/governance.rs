@@ -722,6 +722,25 @@ pub struct RoleView {
     pub authority_generation: Generation,
 }
 
+/// Apply a release signer's signed withdrawal of a broken mechanism (§23.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityWithdrawRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<CapabilityWithdrawal>. The release signer's signature is verified by the executor."
+    )]
+    pub statement: Rce<rtk_proto::Signed<rtk_policy::CapabilityWithdrawal>>,
+}
+
+/// The mechanism a withdrawal names, and whether it was not withdrawn here before. Either way it
+/// is refused from now on, with `capability-withdrawn:<id>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CapabilityWithdrawView {
+    #[schemars(with = "Via<CapabilityId>")]
+    pub capability: CapabilityId,
+    pub newly_withdrawn: bool,
+}
+
 /// Read a member's effective authority in a space now, optionally with the decision for one
 /// registry operation, in the space or in one thread of it (§12.1, §12.3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

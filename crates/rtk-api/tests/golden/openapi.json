@@ -382,6 +382,16 @@
                 "type": "null"
               }
             ]
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -392,7 +402,7 @@
       },
       "AuthorityRequest": {
         "additionalProperties": false,
-        "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation (§12.1).",
+        "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation, in the space or in one thread of it (§12.1, §12.3).",
         "properties": {
           "operation": {
             "default": null,
@@ -406,6 +416,17 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -1216,6 +1237,36 @@
         "minLength": 1,
         "pattern": "^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$",
         "type": "string"
+      },
+      "CapabilityWithdrawRequest": {
+        "additionalProperties": false,
+        "description": "Apply a release signer's signed withdrawal of a broken mechanism (§23.4).",
+        "properties": {
+          "statement": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: Signed<CapabilityWithdrawal>. The release signer's signature is verified by the executor."
+          }
+        },
+        "required": [
+          "statement"
+        ],
+        "type": "object"
+      },
+      "CapabilityWithdrawView": {
+        "description": "The mechanism a withdrawal names, and whether it was not withdrawn here before. Either way it\nis refused from now on, with `capability-withdrawn:<id>`.",
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/CapabilityId"
+          },
+          "newly_withdrawn": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "capability",
+          "newly_withdrawn"
+        ],
+        "type": "object"
       },
       "CardResult": {
         "description": "Published card, using the canonical wire record.",
@@ -8183,6 +8234,79 @@
           }
         ]
       },
+      "Reply_CapabilityWithdrawView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CapabilityWithdrawView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CapabilityWithdrawView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_CheckpointResult": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -12883,6 +13007,26 @@
         ],
         "type": "object"
       },
+      "Response_CapabilityWithdrawView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CapabilityWithdrawView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_CheckpointResult": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -14329,20 +14473,21 @@
         "type": "object"
       },
       "RoleView": {
-        "description": "Effective role document and version, with who holds it and the editor, reason and authority\ngeneration of that version (absent for a version written before audited edits).",
+        "description": "Effective role document and version, with who holds it, the audited edit record and the\nauthority generation of that version.",
         "properties": {
           "authority_generation": {
             "$ref": "#/components/schemas/Generation"
           },
-          "editor": {
+          "edit": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/PrincipalId"
+                "$ref": "#/components/schemas/Rce"
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Canonical RCE artifact: RoleEditRecord, the editor, diff and reason of this version. Absent for a version written before audited edits."
           },
           "holders": {
             "items": {
@@ -14355,12 +14500,6 @@
               "type": "string"
             },
             "type": "array"
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "rights": {
             "items": {
@@ -21411,6 +21550,158 @@
           "declined-by-recipient-policy",
           "failed",
           "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/capability.withdraw": {
+      "post": {
+        "operationId": "capability.withdraw",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CapabilityWithdrawRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_CapabilityWithdrawView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "capability.withdraw"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.capability.withdraw/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.capability.withdraw/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
           "journal-unavailable",
           "leave-pending",
           "malformed",

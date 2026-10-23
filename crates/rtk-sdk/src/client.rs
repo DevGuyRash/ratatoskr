@@ -263,7 +263,8 @@ impl BrokerClient {
     /// Send a device-signed domain request inside the authenticated session. The domain
     /// owns its wire types and verifies the returned statement. No automatic retry occurs:
     /// after an ambiguous disconnect a caller must use its domain's idempotency contract.
-    /// Requests and pending responses share the bounded evidence window.
+    /// Requests and pending responses share the bounded evidence window. A request for a
+    /// withdrawn mechanism is refused here (§23.4).
     pub async fn domain_request<T>(
         &self,
         cap: rtk_types::CapabilityId,
@@ -276,9 +277,11 @@ impl BrokerClient {
         if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
             return Err(Outcome::Malformed.into());
         }
+        let used = cap.clone();
         let body = self
             .endpoint
             .run(move |ctx| {
+                crate::withdrawal::require_usable(ctx.tx, [&used])?;
                 let signed = Signed::sign(request, ctx.inner.keys().signing())?;
                 let bytes = rtk_codec::to_vec(&signed)?;
                 if bytes.len() > 1024 * 1024 {
@@ -1082,7 +1085,7 @@ async fn handshake<T: FrameTransport>(
         device: endpoint.device(),
         session_key: key.verifying_key(),
         nonce,
-        offer: CapabilityOffer::local(endpoint.inner.supported.iter().cloned())?,
+        offer: CapabilityOffer::local(endpoint.offered_capabilities().await?)?,
     };
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;

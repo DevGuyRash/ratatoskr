@@ -275,6 +275,15 @@ impl Fixture {
         drop(runtime);
         self.restart(None).await;
     }
+    /// The deployment's release signer, read while the daemon is stopped; the daemon is then
+    /// started again and reconnected. Only some tests that share this fixture withdraw.
+    #[allow(dead_code)]
+    pub async fn release_signer(&mut self) -> rtk_crypto::SigningKey {
+        drop(self.daemon.process.take());
+        let key = devices::release_signer(self.daemon.state.path());
+        self.restart(None).await;
+        key
+    }
     /// F1 (§12.9): the org's signed posture for each of the principal's devices, its controllers
     /// at CC-1 and off the agent host, as the deployment authority would record it; a team
     /// template's floor rights need it.

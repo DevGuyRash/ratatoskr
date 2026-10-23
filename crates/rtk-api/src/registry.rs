@@ -677,6 +677,7 @@ catalogue! {
     GrantRevoke: "grant.revoke", 3, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
     GrantList: "grant.list", 2, PageRequest => Page<GrantView>, Read, false, "List authorized grant metadata.";
     AuthorityGet: "authority.get", 1, AuthorityRequest => AuthorityView, Read, false, "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.";
+    CapabilityWithdraw: "capability.withdraw", 1, CapabilityWithdrawRequest => CapabilityWithdrawView, Identity, false, "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.";
     ConsentList: "consent.list", 2, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest.";
     ConsentNarrow: "consent.narrow", 4, ConsentNarrowRequest => Committed, Identity, false, "Ask the endpoint to sign and apply a monotone consent narrowing.";
     ConsentLoosen: "consent.loosen", 3, ControllerStatementRequest => Committed, Identity, false, "Apply a controller-signed consent loosening through ceremony.";

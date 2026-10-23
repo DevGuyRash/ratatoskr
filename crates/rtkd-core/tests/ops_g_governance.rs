@@ -1598,3 +1598,92 @@ async fn call_rights_are_conferred_scoped_and_revoked_through_the_api() {
     b.close().await;
     f.close().await;
 }
+
+/// PRD §23.4 through the local API: a release signer's withdrawal applied at one daemon reaches
+/// the other members of its spaces, and each refuses a space that requires the mechanism with
+/// `capability-withdrawn:<id>`. A statement no release signer of the deployment signed withdraws
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let release = &f
+        .shared_keys
+        .iter()
+        .find(|(name, _)| *name == "daemon-release-signer")
+        .unwrap()
+        .1;
+    let locator: rtk_types::CapabilityId = "locator".parse().unwrap();
+    let withdrawal = |key: &rtk_crypto::SigningKey| CapabilityWithdrawRequest {
+        statement: Rce::new(
+            &rtk_proto::Signed::sign(
+                rtk_policy::CapabilityWithdrawal {
+                    capability: locator.clone(),
+                    withdrawn_at: f.members[0].endpoint().now(),
+                    reason: "found broken".into(),
+                },
+                key,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    };
+    let stranger = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(8801),
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    reported(
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(&stranger))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    let applied = api::completed(
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+            .await,
+    );
+    assert_eq!(applied.capability, locator);
+    assert!(applied.newly_withdrawn);
+    assert!(
+        !api::completed(
+            a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+                .await
+        )
+        .newly_withdrawn
+    );
+    let requiring: SpaceCreateRequest = serde_json::from_value(serde_json::json!({
+        "name": "requires a withdrawn mechanism",
+        "template": "template.team",
+        "confidentiality": "sealed",
+        "discoverability": "private",
+        "required_capabilities": [locator.clone()],
+        "retention": null,
+        "policy": null,
+        "profile": "standard",
+        "history_policy": "none",
+        "archive_custodians": [],
+        "witnesses": null,
+        "kt_max_staleness": null
+    }))
+    .unwrap();
+    reported(
+        a.call::<ops::SpaceCreate>(&requiring).await,
+        Outcome::CapabilityWithdrawn {
+            id: locator.clone(),
+        },
+    );
+    // Bob's daemon learns it from the space they share.
+    until(async || {
+        matches!(
+            b.call::<ops::SpaceCreate>(&requiring).await.reply,
+            Reply::Reported {
+                outcome: Outcome::CapabilityWithdrawn { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}

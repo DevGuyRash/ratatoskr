@@ -185,6 +185,8 @@ fn plan_named(
     planned.group.history = options.group.history;
     planned.policy.policy.history_none =
         matches!(planned.group.history, rtk_mls::HistoryPolicy::None);
+    // A space never requires a mechanism withdrawn here (§23.4).
+    crate::withdrawal::require_usable(ctx.tx, &options.group.required)?;
     planned.group.required.extend(options.group.required);
     planned.group.witness_keys = options.group.witness_keys;
     if let Some(k) = options.witness_k {

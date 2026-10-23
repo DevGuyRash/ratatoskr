@@ -2,8 +2,9 @@
 //! approvals and enforcement classes.
 //!
 //! This crate implements the policy portions of PRD §6.4/§6.9/§6.15, §12, §13.2/§13.5–§13.6,
-//! §14.1/§14.9, §25 F1/F3 and the §4.10 capability-token contract. It is tier 1: every decision
-//! takes an explicit [`rtk_types::Timestamp`] and any randomness through [`rtk_crypto::Rng`].
+//! §14.1/§14.9, §23.4 (signed withdrawal), §25 F1/F3 and the §4.10 capability-token contract.
+//! It is tier 1: every decision takes an explicit [`rtk_types::Timestamp`] and any randomness
+//! through [`rtk_crypto::Rng`].
 //! No function reads a clock, performs I/O, or draws OS randomness.
 //!
 //! Downstream crates use [`effective_authority`] at every boundary, [`OperationRegistry`] for the
@@ -23,6 +24,7 @@ mod operation;
 mod roles;
 mod templates;
 mod token;
+mod withdrawal;
 
 pub use approval::{
     ApprovalContext, ApprovalDecision, ApprovalProfile, ApprovalRequirement, CeremonyRequired,
@@ -67,4 +69,8 @@ pub use token::{
     Attenuation, BearerClass, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
     MAX_FACTS, MAX_ITERATIONS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification,
     capability_constraints, verify_capability,
+};
+pub use withdrawal::{
+    ADAPTER_PREFIX, CAPABILITY_WITHDRAWAL, CapabilityWithdrawal, MAX_WITHDRAWAL_REASON,
+    MAX_WITHDRAWALS, Withdrawals, adapter_capability,
 };

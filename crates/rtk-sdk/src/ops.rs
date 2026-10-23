@@ -603,6 +603,11 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::withdrawal::CONTROL if !history_only => {
+                if let Err(error) = crate::withdrawal::receive(ctx, bytes) {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
                 if let Err(error) =
                     crate::governance::apply_grant_revocation(ctx, record, sender, bytes)

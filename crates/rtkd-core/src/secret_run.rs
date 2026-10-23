@@ -155,6 +155,11 @@ mod implementation {
                     "secret revoked",
                 ));
             }
+            // A withdrawn mechanism is refused at every use (§23.4).
+            self.endpoint
+                .require_mechanisms(crate::ops::withdrawal::use_mechanisms(&clause.form)?)
+                .await
+                .map_err(domain)?;
             let state = self
                 .endpoint
                 .secret_gate_state(self.record.space, "secret:use".into())

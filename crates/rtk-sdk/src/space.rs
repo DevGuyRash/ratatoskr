@@ -2446,6 +2446,8 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
     if invitation.statement.invitee != me {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
+    // A space that requires a mechanism withdrawn here is not joined (§23.4).
+    crate::withdrawal::require_usable(ctx.tx, &invitation.statement.group.required)?;
     if invitation.statement.revoked_grants.len() > 4096
         || invitation
             .statement

@@ -1,0 +1,221 @@
+//! Signed withdrawal at the endpoint (PRD §23.4; T-CN-7): a withdrawal a release signer signed
+//! is applied once and kept, reaches every member of the spaces its endpoint belongs to, and
+//! from then on each of them refuses the mechanism: no space that requires it is created or
+//! joined, and no use of it is admitted, locally or through the broker.
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{Member, WAIT, eventually, introduce, join};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_policy::{CapabilityWithdrawal, SpaceTemplate, adapter_capability};
+use rtk_proto::{PrincipalKind, Signed};
+use rtk_sdk::{BrokerClient, SpaceKind};
+use rtk_types::capabilities::CapabilityId;
+use rtk_types::{HasOutcome, Outcome};
+
+fn options(required: &[&CapabilityId]) -> rtk_sdk::space_management::CreationOptions {
+    rtk_sdk::space_management::CreationOptions {
+        name: "requires".into(),
+        policy: None,
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        discoverability: rtk_types::Discoverability::Private,
+        retention: None,
+        group: rtk_mls::GroupPolicy {
+            required: required.iter().map(|id| (*id).clone()).collect(),
+            ..Default::default()
+        },
+        witness_k: None,
+        kt_max_staleness: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9801, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9802, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9803, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let locator: CapabilityId = "locator".parse().unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    // A space that requires the mechanism, created before it is withdrawn.
+    let requiring = alice
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            options(&[&locator]),
+        )
+        .await
+        .unwrap();
+
+    let statement = |capability: &CapabilityId| CapabilityWithdrawal {
+        capability: capability.clone(),
+        withdrawn_at: pki.now(),
+        reason: "found broken".into(),
+    };
+    // Only the deployment's release signers withdraw.
+    let stranger = SigningKey::generate(&mut SeededRng::from_u64(9804), KeyClass::ReleaseSigner);
+    assert_eq!(
+        alice
+            .endpoint
+            .withdraw_capability(Signed::sign(statement(&locator), &stranger).unwrap())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    alice
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            options(&[&locator]),
+        )
+        .await
+        .expect("nothing is withdrawn by an untrusted statement");
+
+    let signed = Signed::sign(statement(&locator), &pki.release).unwrap();
+    assert!(
+        alice
+            .endpoint
+            .withdraw_capability(signed.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !alice
+            .endpoint
+            .withdraw_capability(signed.clone())
+            .await
+            .unwrap()
+    );
+    let withdrawn = Outcome::CapabilityWithdrawn {
+        id: locator.clone(),
+    };
+    assert_eq!(
+        alice
+            .endpoint
+            .create_named_space(
+                pki.template(SpaceTemplate::Team),
+                SpaceKind::Group,
+                options(&[&locator]),
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .require_mechanisms(vec![locator.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+    // A broker-routed use of it is refused before anything is sent.
+    assert_eq!(
+        a.domain_request(
+            locator.clone(),
+            "locator.resolve".into(),
+            statement(&locator)
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        withdrawn
+    );
+
+    // It reaches Bob through the space they share, and he refuses it too.
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.withdrawals().await.unwrap() == vec![signed.clone()]
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .create_named_space(
+                pki.template(SpaceTemplate::Team),
+                SpaceKind::Group,
+                options(&[&locator]),
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+
+    // Carol, told directly, does not join a space that requires it.
+    carol
+        .endpoint
+        .withdraw_capability(signed.clone())
+        .await
+        .unwrap();
+    let invitation = alice
+        .endpoint
+        .invite(requiring, carol.principal)
+        .await
+        .unwrap();
+    assert_eq!(
+        carol
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+
+    // A bound-use adapter is withdrawn by its identifier; others stay usable.
+    let jwt = adapter_capability("jwt").unwrap();
+    let sshsig = adapter_capability("sshsig").unwrap();
+    alice
+        .endpoint
+        .withdraw_capability(Signed::sign(statement(&jwt), &pki.release).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .require_mechanisms(vec![jwt.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityWithdrawn { id: jwt }
+    );
+    alice
+        .endpoint
+        .require_mechanisms(vec![sshsig])
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .withdrawals()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|signed| signed.statement.capability)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        2
+    );
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}

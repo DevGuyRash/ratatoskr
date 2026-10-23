@@ -40,6 +40,7 @@ pub mod space;
 pub mod thread;
 pub mod transfer;
 pub mod up;
+pub mod withdrawal;
 
 /// Shared state made available to every family module.
 #[derive(Clone)]
@@ -423,6 +424,7 @@ pub async fn dispatch_with_caller(
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
+        CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
             gateway::dispatch(operation, request, context).await
         }

@@ -1,0 +1,93 @@
+//! Signed withdrawal of broken mechanisms (PRD §23.4, spec 17 CN-11/CN-12): only a release
+//! signer of the deployment withdraws a mechanism, a withdrawal is kept for good, and the
+//! withdrawn mechanism is refused with its own outcome.
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_policy::{CapabilityWithdrawal, Withdrawals, adapter_capability};
+use rtk_proto::Signed;
+use rtk_types::capabilities::CapabilityId;
+use rtk_types::{Outcome, Timestamp};
+
+fn id(text: &str) -> CapabilityId {
+    text.parse().unwrap()
+}
+
+fn statement(capability: CapabilityId, at: u64, reason: &str) -> CapabilityWithdrawal {
+    CapabilityWithdrawal {
+        capability,
+        withdrawn_at: Timestamp::from_millis(at),
+        reason: reason.into(),
+    }
+}
+
+#[test]
+fn only_a_release_signer_withdraws_and_a_withdrawal_is_kept() {
+    let mut rng = SeededRng::from_u64(77);
+    let release = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let stranger = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let signers = [release.verifying_key()];
+    let now = Timestamp::from_millis(10_000);
+    let jwt = adapter_capability("jwt").unwrap();
+    let mut withdrawals = Withdrawals::default();
+    assert_eq!(withdrawals.check(&jwt), Ok(()));
+
+    // Another release signer's statement is not this deployment's.
+    let forged = Signed::sign(statement(jwt.clone(), 5_000, "reflects"), &stranger).unwrap();
+    assert!(withdrawals.apply(&forged, &signers, now).is_err());
+    assert_eq!(withdrawals.check(&jwt), Ok(()));
+
+    let signed = Signed::sign(statement(jwt.clone(), 5_000, "reflects"), &release).unwrap();
+    assert_eq!(withdrawals.apply(&signed, &signers, now), Ok(true));
+    assert_eq!(
+        withdrawals.check(&jwt),
+        Err(Outcome::CapabilityWithdrawn { id: jwt.clone() })
+    );
+    // Applying it again changes nothing; it stays withdrawn.
+    assert_eq!(withdrawals.apply(&signed, &signers, now), Ok(false));
+    assert_eq!(withdrawals.statements().count(), 1);
+    assert!(withdrawals.is_withdrawn(&jwt));
+    assert!(!withdrawals.is_withdrawn(&adapter_capability("sshsig").unwrap()));
+}
+
+#[test]
+fn a_withdrawal_names_a_withdrawable_mechanism_and_a_reason() {
+    let release = SigningKey::generate(&mut SeededRng::from_u64(78), KeyClass::ReleaseSigner);
+    let signers = [release.verifying_key()];
+    let now = Timestamp::from_millis(10_000);
+    let mut withdrawals = Withdrawals::default();
+    let refused = |withdrawals: &mut Withdrawals, statement| {
+        let signed = Signed::sign(statement, &release).unwrap();
+        withdrawals.apply(&signed, &signers, now).is_err()
+    };
+    // A mandatory-security capability cannot be negotiated away, so it is not withdrawn
+    // this way; an identifier the registry does not know is not a mechanism.
+    let mandatory = rtk_proto::mandatory().next().unwrap().capability_id();
+    assert!(refused(&mut withdrawals, statement(mandatory, 5_000, "x")));
+    assert!(refused(
+        &mut withdrawals,
+        statement(id("no.such.thing"), 5_000, "x")
+    ));
+    assert!(refused(
+        &mut withdrawals,
+        statement(id("secret.adapter"), 5_000, "x")
+    ));
+    // A reason is required, and a statement from the future is not yet in force.
+    assert!(refused(
+        &mut withdrawals,
+        statement(id("locator"), 5_000, " ")
+    ));
+    assert!(refused(
+        &mut withdrawals,
+        statement(id("locator"), 20_000, "x")
+    ));
+    assert_eq!(withdrawals.statements().count(), 0);
+    // A registered optional capability is withdrawable.
+    let signed = Signed::sign(statement(id("locator"), 5_000, "broken"), &release).unwrap();
+    assert_eq!(withdrawals.apply(&signed, &signers, now), Ok(true));
+    // The identifiers the registry withdrew are refused without any statement.
+    assert_eq!(
+        Withdrawals::default().check(&id("secret.s2")),
+        Err(Outcome::CapabilityWithdrawn {
+            id: id("secret.s2")
+        })
+    );
+}

@@ -174,6 +174,7 @@ pub mod space_management;
 mod store;
 mod trust;
 mod verification;
+mod withdrawal;
 mod wss;
 
 pub use admission_key::{
