@@ -103,7 +103,11 @@ impl CallDriver {
                         if changed.is_err() {
                             break;
                         }
-                        worker.sync().await;
+                        // Only a daemon that serves a call pays for a pass per change; what a
+                        // restart left behind is found by the first operation's own pass.
+                        if !worker.calls.is_empty() {
+                            worker.sync().await;
+                        }
                     }
                     _ = watchdog.tick() => {
                         if !worker.calls.is_empty() {
@@ -449,28 +453,42 @@ impl Worker {
     async fn start(&mut self, op: OperationId, input: dto::CallStartRequest) -> Result<Value> {
         let bandwidth = self.bandwidth()?;
         let mut forwarder = self.component("rtk-forwarder").await?;
-        let outcome = async {
-            let Response::Ready { local, .. } = forwarder
-                .control(Control::BindForwarder {
-                    bind: (self.config.bind_ip, 0).into(),
-                })
-                .await
-                .map_err(domain)?
-            else {
-                return Err(Error::malformed("forwarder ready"));
-            };
-            let announcement = self
-                .control(
-                    input.space,
-                    input.thread,
-                    CallCommand::Start {
-                        id: nonce(),
-                        forwarder: local,
-                        bandwidth,
-                        mode: mode(input.hidden_speaking),
-                    },
-                )
-                .await?;
+        let Response::Ready { local, .. } = (match forwarder
+            .control(Control::BindForwarder {
+                bind: (self.config.bind_ip, 0).into(),
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = forwarder.stop().await;
+                return Err(domain(error));
+            }
+        }) else {
+            let _ = forwarder.stop().await;
+            return Err(Error::malformed("forwarder ready"));
+        };
+        let announced = self
+            .control(
+                input.space,
+                input.thread,
+                CallCommand::Start {
+                    id: nonce(),
+                    forwarder: local,
+                    bandwidth,
+                    mode: mode(input.hidden_speaking),
+                },
+            )
+            .await;
+        let announcement = match announced {
+            Ok(announcement) => announcement,
+            Err(error) => {
+                // Unsequenced (or unknown): nobody dials a forwarder this daemon is dropping.
+                let _ = forwarder.stop().await;
+                return Err(error);
+            }
+        };
+        let served = async {
             let state = self.session(announcement).await?;
             forwarder
                 .control(Control::StartForwarder {
@@ -479,10 +497,10 @@ impl Worker {
                 })
                 .await
                 .map_err(domain)?;
-            Ok(state)
+            Ok::<_, Error>(state)
         }
         .await;
-        match outcome {
+        match served {
             Ok(state) => {
                 let mut live = LiveCall::new(state.call.id());
                 live.forwarder = Some(forwarder);
@@ -492,9 +510,12 @@ impl Worker {
                 crate::api::completed(op, view(&state))
             }
             Err(error) => {
-                // A start that was sequenced but could not be served is ended by the
-                // reconcile pass: this daemon owns it and has no forwarder for it.
+                // The call was announced but cannot be served: end it rather than leave a
+                // call whose forwarder is gone.
                 let _ = forwarder.stop().await;
+                let _ = self
+                    .control(input.space, input.thread, CallCommand::End { announcement })
+                    .await;
                 Err(error)
             }
         }
