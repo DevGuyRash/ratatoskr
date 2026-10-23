@@ -923,13 +923,18 @@ impl Worker {
                 stream: negotiated.stream,
                 sdp: negotiated.answer.clone(),
             };
-            self.runtime
+            match self
+                .runtime
                 .endpoint()
                 .call_command(state.call.space(), state.thread, command)
                 .await
-                .map_err(domain)?;
-            client.flush();
-            negotiated.sent = Some(Instant::now());
+            {
+                Ok(_) => {
+                    client.flush();
+                    negotiated.sent = Some(Instant::now());
+                }
+                Err(error) => hold(&mut refused, domain(error)),
+            }
         }
         refused.map_or(Ok(()), Err)
     }
