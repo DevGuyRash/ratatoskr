@@ -2016,3 +2016,65 @@ async fn a_grant_stops_authorizing_when_it_expires() {
         "an expired grant authorizes nothing"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_result() {
+    let mut slow = operation("test.conc.slow", &["test:run"]);
+    slow.export = "slow".into();
+    let mut fast = operation("test.conc.fast", &["test:run"]);
+    fast.export = "fast".into();
+    let mut definition = manifest(Side::Endpoint, [Capability::Timer], vec![slow, fast]);
+    definition.namespace = "test.conc".into();
+    let module = package(
+        definition,
+        r#"(module
+          (import "rtk" "timer_new" (func $new (param i64 i64 i64) (result i64)))
+          (import "rtk" "timer_wait" (func $wait (param i64 i64 i64) (result i64)))
+          (memory (export "memory") 1)
+          (func (export "slow") (result i32)
+            i64.const 1500 i64.const 0 i64.const 0 call $new
+            i64.const 0 i64.const 0 call $wait drop
+            i32.const 4)
+          (func (export "fast") (result i32) i32.const 3)
+          (func (export "health_check") (result i32) i32.const 0))"#,
+    );
+    let mut budgets = Budgets::default();
+    budgets.instance.concurrency = 4;
+    budgets.invocation.wall_clock = DurationMs::from_secs(8);
+    let e = endpoint(vec![module], budgets).await;
+    e.authorize(&["test:run", "ext:install", "ext:grant:timer"])
+        .await;
+    let installation = e.install_namespace("test.conc").await;
+    let long = e
+        .submit_to("test.conc.slow", 10, serde_json::json!({}))
+        .await;
+    let short = e
+        .submit_to("test.conc.fast", 20, serde_json::json!({}))
+        .await;
+    let timer = e
+        .grant(e.grant_request_for(
+            "test.conc.slow",
+            &installation,
+            30,
+            ExtensionCapability::Timer,
+            Some(long),
+        ))
+        .await;
+
+    // Both are within the instance's concurrency budget, so both succeed: the second one
+    // finishes while the first is still waiting, and that must not cost it its result.
+    let (first, second) = tokio::join!(e.invoke(long, vec![timer]), async {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        e.invoke(short, vec![]).await
+    });
+    let first = match first {
+        Reply::Completed { result } => result,
+        other => panic!("the long invocation must complete: {other:?}"),
+    };
+    let second = match second {
+        Reply::Completed { result } => result,
+        other => panic!("the short invocation must complete beside a running one: {other:?}"),
+    };
+    assert_eq!((first.value, second.value), (4, 3));
+    assert!(first.completion.is_some() && second.completion.is_some());
+}

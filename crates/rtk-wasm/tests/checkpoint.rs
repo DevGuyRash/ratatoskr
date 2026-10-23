@@ -115,3 +115,119 @@ fn state_recovers_only_in_a_fresh_unused_generation_of_the_exact_package_and_ins
         );
     }
 }
+
+/// A checkpoint is a snapshot of what has been committed: an invocation that is still running
+/// has committed nothing yet, and must not turn another invocation's successful result into a
+/// refusal when the owner persists its state (PRD §16.3: concurrency is metered, not forbidden).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_checkpoint_is_taken_while_another_invocation_is_still_running() {
+    use rtk_types::{PrincipalId, RequestId, SpaceId, Timestamp};
+    for host in runtimes() {
+        let mut definition = manifest([Capability::State, Capability::Timer]);
+        definition.state = Some(StateSchema {
+            name: "test.example.state".parse().unwrap(),
+            max_bytes: 16,
+        });
+        let mut slow = definition.operations[0].clone();
+        slow.name = "test.example.slow".parse().unwrap();
+        slow.export = "slow".into();
+        definition.operations.push(slow);
+        let module = compiled(
+            &*host,
+            definition,
+            r#"(module
+      (import "rtk" "timer_new" (func $new (param i64 i64 i64) (result i64)))
+      (import "rtk" "timer_wait" (func $wait (param i64 i64 i64) (result i64)))
+      (import "rtk" "state_write" (func $write (param i64 i64 i64) (result i64)))
+      (memory (export "memory") 1)
+      (func (export "run") (result i32)
+        i32.const 0 i32.const 7 i32.store8
+        i64.const 0 i64.const 1 i64.const 0 call $write drop i32.const 0)
+      (func (export "slow") (result i32)
+        i64.const 700 i64.const 0 i64.const 0 call $new i64.const 0 i64.const 0 call $wait drop
+        i32.const 0)
+      (func (export "health_check") (result i32) i32.const 0)
+      (func (export "export_state") (result i32) i32.const 0)
+      (func (export "migrate") (result i32) i32.const 0))"#,
+        );
+        let id = RegistrationId::from_bytes([4; 16]);
+        let instance = ExtensionInstance::install(
+            id,
+            module,
+            Placement::Endpoint,
+            Budgets::default(),
+            HostServices {
+                async_runtime: Some(tokio::runtime::Handle::current()),
+                ..HostServices::default()
+            },
+        )
+        .unwrap();
+        let (space, principal) = (
+            SpaceId::from_bytes([1; 16]),
+            PrincipalId::from_bytes([2; 16]),
+        );
+        let operations =
+            ["test.example.run", "test.example.slow"].map(|name| name.parse().unwrap());
+        let authority = GrantAuthority {
+            space,
+            principal,
+            operations: operations.iter().cloned().collect(),
+            capabilities: [Capability::State, Capability::Timer].into(),
+            expires_at: Timestamp::from_millis(u64::MAX),
+        };
+        for (operation, capability) in [
+            (&operations[0], Capability::State),
+            (&operations[1], Capability::Timer),
+        ] {
+            instance
+                .grant(
+                    &authority,
+                    Grant {
+                        instance: id,
+                        generation: instance.generation().unwrap(),
+                        space,
+                        principal,
+                        operation: operation.clone(),
+                        capability,
+                        invocation: None,
+                        expires_at: authority.expires_at,
+                    },
+                )
+                .unwrap();
+        }
+        let scope_of = |tag: u8, operation: &rtk_types::ExtensionKind| InvocationScope {
+            space,
+            principal,
+            request: RequestId::from_bytes([tag; 16]),
+            operation: operation.clone(),
+        };
+        let running = instance.clone();
+        let slow_scope = scope_of(10, &operations[1]);
+        let slow =
+            tokio::task::spawn_blocking(move || running.invoke(slow_scope, InvocationInput::Empty));
+        while instance.active_invocations().unwrap() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let fast = instance.clone();
+        let fast_scope = scope_of(11, &operations[0]);
+        tokio::task::spawn_blocking(move || fast.invoke(fast_scope, InvocationInput::Empty))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            instance.active_invocations().unwrap(),
+            1,
+            "the slow one is still running"
+        );
+        let snapshot = instance.checkpoint();
+        // Let the running invocation finish before judging, so a failure here is a failure
+        // of the assertion and not of a runtime torn down under a blocked host call.
+        slow.await.unwrap().unwrap();
+        let InstanceCheckpoint::V1 { state, .. } = snapshot.unwrap();
+        assert_eq!(
+            state.as_slice(),
+            [7],
+            "what the finished invocation committed"
+        );
+    }
+}

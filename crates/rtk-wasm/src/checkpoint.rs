@@ -17,10 +17,13 @@ pub enum InstanceCheckpoint {
     },
 }
 impl ExtensionInstance {
-    /// Snapshot only after invocations have terminalized. Handles and grants are never saved.
+    /// Snapshot what has been committed: the state and the unreconciled effects. An invocation
+    /// that is still running has committed nothing and saves nothing, so other invocations may
+    /// be running (its own finish is checkpointed in turn); only a stopping or swapping
+    /// instance refuses. Handles and grants are never saved.
     pub fn checkpoint(&self) -> Result<InstanceCheckpoint> {
         let control = self.inner.control.lock().map_err(|_| Error::Host)?;
-        if !control.active.is_empty() || control.quiescing || control.pending_effects != 0 {
+        if control.quiescing {
             return Err(Error::Quiescing);
         }
         Ok(InstanceCheckpoint::V1 {
