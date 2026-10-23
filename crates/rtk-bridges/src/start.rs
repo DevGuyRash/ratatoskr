@@ -200,12 +200,11 @@ impl<T: PlatformTransport> Bridge<T> {
             .map_err(|_| Error(Outcome::NotFound))?;
         let reachable = self
             .endpoint
-            .authority_view(space, principal)
+            .space_info(space)
             .await
             .map_err(mapped)?
-            .rights
-            .iter()
-            .any(|right| right.as_str() == "read");
+            .members
+            .contains(&principal);
         if reachable {
             Ok(principal)
         } else {

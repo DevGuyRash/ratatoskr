@@ -230,10 +230,36 @@ async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_create
     let starts = round.attachments[0].starts.as_ref().unwrap();
     assert_eq!(starts.refused, [Outcome::CapabilityAbsent]);
     assert_eq!(j.told("U-dan"), [PAIRING_UNAVAILABLE]);
-    // A handle nobody holds, and a member who is not in this space, read the same to the user.
-    for (index, handle) in ["nobody@test.example", "bob@elsewhere.example"]
-        .into_iter()
-        .enumerate()
+    // Someone the bridge knows by handle who is not a member of this space can be reached
+    // through it no more than a handle nobody holds: all three read the same to the user.
+    let dave =
+        j.s.world
+            .member(
+                9205,
+                rtk_proto::PrincipalKind::Human,
+                rtk_types::KeyCustody::PrincipalHeld,
+            )
+            .await;
+    let mut facts = dave.facts.clone();
+    facts.kt.push(
+        j.s.world.pki.kt_handle(
+            dave.endpoint
+                .identity()
+                .await
+                .unwrap()
+                .certificate
+                .statement,
+            "dave@test.example",
+        ),
+    );
+    j.s.member.endpoint.record_principal(facts).await.unwrap();
+    for (index, handle) in [
+        "nobody@test.example",
+        "bob@elsewhere.example",
+        "dave@test.example",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let round = j.talks("U-dan", handle).await;
         let starts = round.attachments[0].starts.as_ref().unwrap();
@@ -370,4 +396,54 @@ async fn says_first_world() {
     })
     .await;
     assert_eq!(report.offered.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_counterpart_can_decline_a_pair_made_for_it() {
+    Box::pin(only_the_counterpart_world()).await;
+}
+
+async fn only_the_counterpart_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let bridge = j.s.member.principal;
+    j.talks("U-dan", BOB_HANDLE).await;
+    let (registration, pair, _) = until(&j.s.carol.endpoint, || async {
+        principal::pair_invitations(&j.s.bob.endpoint, j.s.space, bridge)
+            .await
+            .unwrap()
+            .pop()
+    })
+    .await;
+    // Carol, who is not the counterpart, says Bob declined.
+    rtk_bridges::dialogue::send(
+        &j.s.carol.endpoint,
+        &j.s.c,
+        j.s.space,
+        &rtk_bridges::dialogue::Dialogue::PairDeclined {
+            registration,
+            space: pair,
+        },
+    )
+    .await
+    .unwrap();
+    let round = until(&j.s.member.endpoint, || async {
+        let round = j.service.round().await;
+        (!round.attachments[0]
+            .dialogue
+            .as_ref()
+            .unwrap()
+            .refused
+            .is_empty())
+        .then_some(round)
+    })
+    .await;
+    assert_eq!(
+        round.attachments[0].dialogue.as_ref().unwrap().refused,
+        [Outcome::PolicyDenied]
+    );
+    assert!(
+        !j.told("U-dan").contains(&UNREACHABLE.to_owned()),
+        "a stranger's word does not tell the user anything"
+    );
 }
