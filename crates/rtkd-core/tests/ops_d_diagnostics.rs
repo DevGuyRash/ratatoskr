@@ -38,8 +38,8 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     let mut bridge: BridgeAttachRequest = fixture("bridge.attach");
     bridge.space = space;
     let mut notify: NotifyAddRequest = fixture("notify.add");
-    // Discord's notify-egress evidence is not recorded, so its preflight stays unavailable.
-    notify.platform = Platform::Discord;
+    // Matrix is second-wave and gated: no notify-egress evidence is recorded for it.
+    notify.platform = Platform::Matrix;
     notify.destinations = vec![NotifySpace {
         space,
         space_alias: "solo".into(),
