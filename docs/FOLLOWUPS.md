@@ -152,6 +152,10 @@ Source review: `.git/review-c-calls-audio.md`, with fix dispositions in `.git/wo
 
 - **m1 allocation-guard evidence** (`src/signaling.rs`, `check_size`): the new ingress tests pin context binding and the SDP bounds, but do not independently prove the frame-size check's pre-decode allocation effect because the SDP bound rejects the same oversized inputs. Retain this as an accepted coverage gap; any future allocation probe must distinguish pre-decode rejection from the later SDP refusal.
 
+Source review: `.git/review1-gpt-w2-calls.md` (finding F4, left to the policy lane by the coordinator; F1–F3 are fixed on `feat/w2-calls`).
+
+- **F4 call rights cannot be conferred through the daemon, API or CLI** (owner: the policy/governance lane — `rtk-sdk` `governance.rs` and `authority.rs`, the `rtkd-core` role/grant operations; consumed by `rtkd-core` `calls.rs`, `rtk-cli` `rtk call …` and `crates/rtk-e2e/tests/calls.rs`): no built-in member, owner, solo or direct rights include `call:start` or `call:join`, and no daemon operation publishes the authority snapshot that `SpacePolicy::rights_of` reads. `role.create`/`role.edit`/`role.replace-authority` store named role documents, and `grant.issue` stores a Biscuit grant record; neither changes the effective rights, and call requests carry no capability token. The calls lane keeps its right checks as they are (PRD §6.14, §12.2) and does not grant the rights by default. Until the policy lane wires the authorized authority/grant surface to the effective call-rights decision, with revocation and scope, an ordinary deployment cannot authorize a call; the shipped-daemon e2e test (`confer_call_rights`) stops `rtkd`, publishes the snapshot through a Rust `EndpointRuntime` and restarts, and its first unmodified-user attempt is `policy-denied`. When that lands, replace the workaround with install, rights assignment, start and join through the shipped daemon, API and CLI alone.
+
 ## rtk-testkit
 
 Source review: `.git/verify-final-c-testkit-fakes.md`. The first review's major, minor and nit findings are resolved or accepted as documented scope; N1–N3 below are the final verification's non-blocking findings.
