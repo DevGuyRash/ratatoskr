@@ -1192,6 +1192,40 @@ impl Endpoint {
             .await
     }
 
+    /// The consent this principal gave in a ceremony to the invitation into `space`, as the offer
+    /// its inviter admits by: what [`accept_from_airlock`](Self::accept_from_airlock) made, for a
+    /// surface that did not receive it (a bridge's counterpart answers through the space, PRD
+    /// §17.6). `None` when no such acceptance waits for its Welcome.
+    pub async fn accepted_join_offer(&self, space: SpaceId) -> Result<Option<JoinOffer>> {
+        self.run(move |ctx| {
+            let waiting: Vec<(Vec<u8>, PendingJoin)> = ctx.tx.scan(kind::JOIN, &[])?;
+            let Some(pending) = waiting
+                .into_iter()
+                .map(|(_, pending)| pending)
+                .find(|pending| {
+                    pending.accepted_in_ceremony
+                        && pending
+                            .invitation
+                            .as_ref()
+                            .is_some_and(|invitation| invitation.statement.space == space)
+                })
+            else {
+                return Ok(None);
+            };
+            let Some(invitation) = pending.invitation else {
+                return Ok(None);
+            };
+            Ok(Some(JoinOffer {
+                egress: ctx.tx.get("prepared-join-egress", space.as_bytes())?,
+                invitation,
+                key_package: pending.key_package,
+                consent: pending.consent,
+                certificate: ctx.identity()?.certificate,
+            }))
+        })
+        .await
+    }
+
     /// Decline an airlock entry: it is burned, and its sender learns nothing more.
     pub async fn decline_from_airlock(&self, space: SpaceId) -> Result<()> {
         self.run_changed(move |ctx| {

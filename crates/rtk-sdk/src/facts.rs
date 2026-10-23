@@ -296,7 +296,12 @@ impl PrincipalFacts {
         let proof = self
             .kt
             .iter()
-            .filter(|p| p.lookup.entry.devices.contains(certificate))
+            .filter(|p| {
+                // Admission rests on the principal's own lookup. A handle's lookup (§13.9) is
+                // held beside it and is no evidence of a device.
+                matches!(p.lookup.identifier, rtk_kt::LookupIdentifier::Principal(_))
+                    && p.lookup.entry.devices.contains(certificate)
+            })
             .max_by_key(|p| p.lookup.head.size)
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         let freshness = rtk_kt::evaluate_freshness(
