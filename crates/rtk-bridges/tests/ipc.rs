@@ -1,4 +1,5 @@
 #![cfg(all(unix, feature = "slack"))]
+#[cfg(feature = "openpgp")]
 use rtk_bridges::Platform;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_custodian::protocol::{GateAnswer, GateCall, GateFacts, UseAnswer, UseCall};
