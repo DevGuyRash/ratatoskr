@@ -24,13 +24,9 @@ use rtk_sdk::{
     OutboxId,
     calls::{CallCommand, CallSession},
 };
-use rtk_types::{DeviceId, HasOutcome, MessageRef, Outcome, SpaceId};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
@@ -42,12 +38,13 @@ const SEQUENCING_DEADLINE: Duration = Duration::from_secs(10);
 const WATCHDOG: Duration = Duration::from_secs(2);
 /// A control this daemon sends on its own (an answer, a withdrawal, an end) is sent again after
 /// this long if the call still shows that it did not take effect: one that straddles a
-/// membership change is void at every member, and nothing tells its sender.
-const RESEND: Duration = Duration::from_secs(5);
+/// membership change is void at every member, and nothing tells its sender. The time is the
+/// endpoint's injected clock, like every other decision input; Tokio timers only wait.
+const RESEND: DurationMs = DurationMs::from_millis(5_000);
 
-/// Whether a control last sent at `sent` (never, if `None`) is due to be sent now.
-fn due(sent: Option<Instant>) -> bool {
-    sent.is_none_or(|at| at.elapsed() >= RESEND)
+/// Whether a control last sent at `sent` (never, if `None`) is due to be sent at `now`.
+fn due(sent: Option<Timestamp>, now: Timestamp) -> bool {
+    sent.is_none_or(|at| now.saturating_since(at) >= RESEND)
 }
 
 fn domain(e: impl HasOutcome) -> Error {
@@ -179,25 +176,26 @@ struct LiveCall {
     /// Devices whose offer the forwarder has answered.
     negotiated: BTreeMap<DeviceId, Negotiated>,
     /// The participation this daemon asked to withdraw, and when.
-    withdrawn: Option<(StreamInstance, Instant)>,
+    withdrawn: Option<(StreamInstance, Timestamp)>,
     /// When this daemon last asked to end a call it can no longer serve.
-    ended: Option<Instant>,
+    ended: Option<Timestamp>,
     held: Option<Outcome>,
 }
 /// The forwarder's answer to one participant's offer, and when it was last sequenced.
 struct Negotiated {
     stream: StreamInstance,
     answer: Sdp,
-    sent: Option<Instant>,
+    sent: Option<Timestamp>,
 }
 /// The participants whose answer the call does not show yet and that is due to be sent.
 fn unanswered(
     negotiated: &BTreeMap<DeviceId, Negotiated>,
     answers: &BTreeMap<DeviceId, Sdp>,
+    now: Timestamp,
 ) -> Vec<DeviceId> {
     negotiated
         .iter()
-        .filter(|(device, n)| answers.get(device) != Some(&n.answer) && due(n.sent))
+        .filter(|(device, n)| answers.get(device) != Some(&n.answer) && due(n.sent, now))
         .map(|(device, _)| *device)
         .collect()
 }
@@ -807,6 +805,7 @@ impl Worker {
     async fn reconcile(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
         let own = self.device();
         let mine = state.call.participants().get(&own).copied();
+        let now = self.runtime.endpoint().now();
         let mut held = None;
         // A media process outlives neither its participation nor its mode, nor itself.
         let dead = live
@@ -833,10 +832,12 @@ impl Worker {
         // gone, cannot be served: withdraw it, again if the call still shows it later.
         if let Some(stream) = mine
             && live.media.is_none()
-            && due(live
-                .withdrawn
-                .filter(|(s, _)| *s == stream)
-                .map(|(_, at)| at))
+            && due(
+                live.withdrawn
+                    .filter(|(s, _)| *s == stream)
+                    .map(|(_, at)| at),
+                now,
+            )
         {
             let leave = CallCommand::Leave {
                 announcement: state.announcement,
@@ -846,11 +847,11 @@ impl Worker {
                 .await
                 .map(|_| ());
             if sent.is_ok() {
-                live.withdrawn = Some((stream, Instant::now()));
+                live.withdrawn = Some((stream, now));
             }
             keep(&mut held, sent);
         }
-        if state.call.owner() == own && live.forwarder.is_none() && due(live.ended) {
+        if state.call.owner() == own && live.forwarder.is_none() && due(live.ended, now) {
             let end = CallCommand::End {
                 announcement: state.announcement,
             };
@@ -859,7 +860,7 @@ impl Worker {
                 .await
                 .map(|_| ());
             if sent.is_ok() {
-                live.ended = Some(Instant::now());
+                live.ended = Some(now);
             }
             keep(&mut held, sent);
             return held.map_or(Ok(()), Err);
@@ -923,7 +924,8 @@ impl Worker {
             }
         }
         let client = self.runtime.sequencer().await?;
-        for device in unanswered(&live.negotiated, &state.answers) {
+        let now = self.runtime.endpoint().now();
+        for device in unanswered(&live.negotiated, &state.answers, now) {
             let Some(negotiated) = live.negotiated.get_mut(&device) else {
                 continue;
             };
@@ -939,7 +941,7 @@ impl Worker {
                 .await
                 .map_err(domain)?;
             client.flush();
-            negotiated.sent = Some(Instant::now());
+            negotiated.sent = Some(now);
         }
         refused.map_or(Ok(()), Err)
     }
@@ -1033,6 +1035,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_control_is_due_when_never_sent_or_when_the_resend_time_has_passed_on_the_clock_it_is_given()
+     {
+        let sent = Timestamp::from_millis(1_000_000);
+        // The clock is a value the caller injects: no sleeping, only moving it.
+        assert!(due(None, sent));
+        assert!(!due(Some(sent), sent));
+        assert!(!due(
+            Some(sent),
+            sent.saturating_add(DurationMs::from_millis(4_999))
+        ));
+        assert!(due(Some(sent), sent.saturating_add(RESEND)));
+        assert!(due(
+            Some(sent),
+            sent.saturating_add(DurationMs::from_millis(60_000))
+        ));
+    }
+
+    #[test]
     fn an_answer_the_call_does_not_show_goes_out_again_only_when_it_is_due() {
         let (a, b, c) = (
             DeviceId::from_bytes([1; 16]),
@@ -1041,7 +1061,8 @@ mod tests {
         );
         let stream = StreamInstance::next(0).unwrap();
         let ours = Sdp::new("answer".into()).unwrap();
-        let long_ago = Instant::now().checked_sub(RESEND * 2).unwrap();
+        let now = Timestamp::from_millis(1_000_000);
+        let long_ago = Timestamp::from_millis(now.as_millis() - 2 * RESEND.as_millis());
         let negotiated = |sent| Negotiated {
             stream,
             answer: ours.clone(),
@@ -1049,13 +1070,16 @@ mod tests {
         };
         let held = BTreeMap::from([
             (a, negotiated(None)),
-            (b, negotiated(Some(Instant::now()))),
+            (b, negotiated(Some(now))),
             (c, negotiated(Some(long_ago))),
         ]);
         // Never sent, sent just now, sent long ago: the call shows none of them.
-        assert_eq!(unanswered(&held, &BTreeMap::new()), vec![a, c]);
+        assert_eq!(unanswered(&held, &BTreeMap::new(), now), vec![a, c]);
         // An answer the call shows is settled; a different one in its place is not.
         let shown = BTreeMap::from([(a, ours.clone()), (c, Sdp::new("other".into()).unwrap())]);
-        assert_eq!(unanswered(&held, &shown), vec![c]);
+        assert_eq!(unanswered(&held, &shown, now), vec![c]);
+        // Later on the injected clock, the one sent just now is due too.
+        let later = now.saturating_add(RESEND);
+        assert_eq!(unanswered(&held, &shown, later), vec![b, c]);
     }
 }
