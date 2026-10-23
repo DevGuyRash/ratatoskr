@@ -112,9 +112,12 @@ Source reviews: `.git/review-c-labels.md` and `.git/review-c-ipc-net.md`, “Wav
 
 ## rtk-authority
 
-Source review: `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
+The daemon role serves tickets, device codes, org-managed and first-human enrollment, the status monitor and OPAQUE through the local API (`POST /v1/authority`). What remains is the client side, which belongs to other crates:
 
-- **HTTPS monitor sources** (`monitor.rs`): explicitly check `Protocol::Https` for HTTPS-only status sources now that `Destination::parse` also accepts `smtp://` and `imap://`.
+- **`rtk enroll` and installation** (`rtk-api`, `rtk-cli`, `rtkd-core` ops, `rtk-sdk`): no surface yet takes a ticket or a device code, calls the authority, or installs the result with `Endpoint::install_identity`. The authority is reachable only through its owner's local API; an agent's own endpoint needs a broker route to the org's authority (a capability ID in `rtk-types`, a frame service in `rtk-broker`) before `rtk enroll` can drive the rendezvous from a headless machine (PRD §4.2; spec 02 T-ENR-5).
+- **Cross-principal first admission** (`rtk-identity` `DeviceSet`): a device-code or parent-ticket agent's first certificate is admitted by another principal's device, and `DeviceSet::from_initial` accepts only a self-admitted one. The authority records and publishes such a certificate in KT; an endpoint cannot yet build its device set from it (org-managed agents use `from_initial_org` and can).
+- **Handles, re-identification, approval service and verifier over the role** (`rtkd-core` `roles/authority`): the library implements them; the role's request set does not carry them yet.
+- **Legacy status watches** (`monitor.rs`): a watch registered by a build without the polling index is not enumerated by `monitor_page` until its binding is renewed. No shipped build stored one, because the role did not exist; renew any such binding with `register_monitor`.
 
 ## rtk-broker
 

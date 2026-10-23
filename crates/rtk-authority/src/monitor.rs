@@ -22,6 +22,16 @@ impl StatusSource {
             Self::OpenPgp { url } | Self::SshForge { url } | Self::PublishedDocument { url } => url,
         }
     }
+    /// Status documents travel over HTTPS only; `Destination::parse` also accepts mail and
+    /// database schemes, which a status monitor must never dial.
+    fn destination(&self) -> Result<rtk_net::Destination> {
+        let destination = rtk_net::Destination::parse(self.url())?;
+        if destination.protocol() == rtk_net::Protocol::Https {
+            Ok(destination)
+        } else {
+            Err(denied())
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorRegistration {
@@ -170,7 +180,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         for source in &registration.sources {
-            rtk_net::Destination::parse(source.url())?;
+            source.destination()?;
         }
         let id = registration.key.id()?;
         let index_key = key("monitor-index-position", &(binding.principal(), id))?;
@@ -483,7 +493,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         for source in &initial.registration.sources {
             let request = rtk_net::HttpRequest::new(
                 http::Method::GET,
-                rtk_net::Destination::parse(source.url())?,
+                source.destination()?,
                 zeroize::Zeroizing::new(vec![]),
             );
             let result = network

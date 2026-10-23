@@ -138,6 +138,39 @@ async fn evidence_is_verified_before_a_binding_is_registered() {
         .await
         .is_err()
     );
+    // A status source must be an HTTPS document: a mail or database address is refused even
+    // when the controller set authorized it, and nothing is registered.
+    let smtp = "smtp://keys.example.org/status".to_owned();
+    let mut for_smtp = statement.clone();
+    let ControllerStatementBody::RoleBinding(body) = &mut for_smtp.body else {
+        unreachable!("a role binding")
+    };
+    body.status_sources = vec![smtp.clone()];
+    assert_eq!(
+        a.register_monitor(
+            f.command(MonitorRegistration::new(
+                principal,
+                key.clone(),
+                vec![StatusSource::PublishedDocument { url: smtp }]
+            )),
+            ExternalBindingEvidence {
+                controller_signature: controller_signature.clone(),
+                external_signature: external_signature.clone(),
+                authorization: BindingAuthorization::Controllers(
+                    SignedControllerStatement::sign_ed25519(
+                        for_smtp,
+                        &controllers.iter().collect::<Vec<_>>()
+                    )
+                    .unwrap()
+                ),
+                openpgp_certificate: None,
+            },
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
     // A certificate has no meaning for a key that is not OpenPGP.
     assert!(
         a.register_monitor(

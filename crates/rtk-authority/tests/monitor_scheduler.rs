@@ -206,3 +206,51 @@ async fn a_damaged_item_is_skipped_without_stopping_the_page() {
     assert_eq!(page.due, vec![(principal, third)]);
     assert_eq!(page.skipped, 2);
 }
+
+#[tokio::test]
+async fn a_watch_stored_before_the_index_existed_still_decodes_and_is_armed_by_renewal() {
+    let mut fixture = Fixture::new();
+    let primary = Arc::new(SqlitePrimaryStore::in_memory().unwrap());
+    let journal = Arc::new(SqliteJournalStore::in_memory().unwrap());
+    let authority = fixture.open(primary.clone(), journal.clone()).await;
+    let (human, _) = fixture.enroll(&authority, 2, PrincipalKind::Human).await;
+    let principal = human.credential.statement.principal_id;
+    let (id, key) = register(&mut fixture, &authority, principal).await;
+    // The state an earlier build left: the watch and its journal entries, with no index.
+    let mut tx = primary
+        .begin_apply(
+            JournalKind::Authority,
+            Scope::Org(fixture.config.statement.org),
+            None,
+        )
+        .await
+        .unwrap();
+    for storage in [
+        tagged_digest("ratatoskr.authority.monitor-index-count", &()).unwrap(),
+        tagged_digest("ratatoskr.authority.monitor-index", &0u64).unwrap(),
+        tagged_digest(
+            "ratatoskr.authority.monitor-index-position",
+            &(principal, id),
+        )
+        .unwrap(),
+    ] {
+        tx.delete(DedupKey(storage)).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let page = authority.monitor_page(0, 128).await.unwrap();
+    assert!(page.due.is_empty() && page.skipped == 0);
+    // The watch itself reads as before, and explicit polling is unaffected.
+    assert!(
+        authority
+            .external_status(principal, id)
+            .await
+            .unwrap()
+            .stale
+    );
+    // Renewing the binding, as every binding must be before its expiry, arms it.
+    assert_eq!(bind(&mut fixture, &authority, principal, &key).await, id);
+    assert_eq!(
+        authority.monitor_page(0, 128).await.unwrap().due,
+        vec![(principal, id)]
+    );
+}
