@@ -1009,12 +1009,13 @@ async fn native_open(
     if url.verify_final_origin().is_err() {
         eprintln!("{}", rtk_net::fetch::DIRECT_FETCH_DISCLOSURE);
     }
+    let fetch = &fetcher;
     let ciphertext = rtk_links::client::fetch_box_with(
         &network,
         &mut url,
         native.redeem,
-        async |request, limits| {
-            fetcher
+        |request, limits| async move {
+            fetch
                 .send(request, limits, |notice| {
                     eprintln!("{}", notice.text());
                     Ok(notice.displayed())
