@@ -490,6 +490,16 @@ impl EffectCall<'_> {
             .map_err(|e| Error::new(e.outcome(), "shortener attempt gate"))
     }
 }
+/// The alias a custodian-held shlink binding derives from the journaled external key of one
+/// effect (§10.6): a retry of the same effect asks for the same alias, and no other effect can.
+/// The endpoint checks that a released short URL ends in exactly this alias.
+pub fn custody_alias(ext_key: &rtk_proto::ExtKey) -> String {
+    let mut bytes = b"ratatoskr.shlink.custody-alias/1".to_vec();
+    bytes.extend_from_slice(&ext_key.0);
+    data_encoding::BASE32_NOPAD
+        .encode(&rtk_crypto::sha256(&bytes))
+        .to_ascii_lowercase()
+}
 pub fn slug(effect: EffectId) -> String {
     let mut bytes = b"ratatoskr.shlink.slug/1".to_vec();
     bytes.extend_from_slice(effect.as_bytes());
