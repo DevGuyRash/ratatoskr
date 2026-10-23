@@ -17,8 +17,6 @@ use zeroize::Zeroizing;
 pub struct EnrollmentBearer(Zeroizing<[u8; 32]>);
 
 impl EnrollmentBearer {
-    pub const LEN: usize = 32;
-
     pub fn generate(rng: &mut dyn Rng) -> Self {
         let mut seed = Zeroizing::new([0; 32]);
         rng.fill_bytes(seed.as_mut());
