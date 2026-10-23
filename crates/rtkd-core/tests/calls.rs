@@ -54,6 +54,20 @@ impl Socket {
         pki: &common::Pki,
         downlink: u64,
     ) -> Self {
+        Self::provisioned(member, broker, pki, |components| {
+            format!(
+                "[calls]\nmeasured_downlink_bps={downlink}\ncomponent_directory={components:?}\n"
+            )
+        })
+        .await
+    }
+    /// A daemon whose `[calls]` section is `calls(directory the built components are in)`.
+    async fn provisioned(
+        member: &common::Member,
+        broker: Arc<rtk_sdk::BrokerClient>,
+        pki: &common::Pki,
+        calls: impl FnOnce(&std::path::Path) -> String,
+    ) -> Self {
         let media =
             tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-calls-media"))
                 .await
@@ -74,11 +88,8 @@ impl Socket {
             .await
             .unwrap(),
         );
-        let config = rtkd_core::config::DaemonConfig::from_toml(&format!(
-            "[calls]\nmeasured_downlink_bps={downlink}\ncomponent_directory={:?}\n",
-            media.parent().unwrap()
-        ))
-        .unwrap();
+        let config =
+            rtkd_core::config::DaemonConfig::from_toml(&calls(media.parent().unwrap())).unwrap();
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rand_core::OsRng).unwrap();
         let (changes, _) = tokio::sync::watch::channel(0);
@@ -301,6 +312,18 @@ async fn api_delivers_real_opus_records_only_after_ledgered_consent_and_removes_
         .await;
     let committed = completed(accepted);
     assert!(committed.seq.0 > 0);
+    // Every participant sees who records, from the same announcement.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let seen = completed(b.call::<api_ops::CallMediaStatus>(&request).await).recorders;
+            if seen == vec![t.a.device] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B learns that A is recording");
     let recorded = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let status = completed(a.call::<api_ops::CallMediaStatus>(&request).await);
@@ -735,5 +758,29 @@ async fn a_restarted_participant_is_withdrawn_while_the_call_goes_on() {
     completed(a.call::<api_ops::CallEnd>(&request).await);
     a.close().await;
     second.close().await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_components_are_unavailable_not_a_failed_start() {
+    let t = Team::new().await;
+    let a = Socket::provisioned(&t.a, t.ac.clone(), &t.pki, |_| {
+        "[calls]\nmeasured_downlink_bps=160000\ncomponent_directory=\"/nonexistent/rtk\"\n".into()
+    })
+    .await;
+    let reply = a
+        .call::<api_ops::CallStart>(&CallStartRequest {
+            space: t.space,
+            thread: t.thread,
+            hidden_speaking: true,
+        })
+        .await;
+    assert!(
+        matches!(&reply.reply, Reply::Reported { outcome: Outcome::TargetUnavailable, reason: Some(reason), .. } if reason.contains("not installed")),
+        "{reply:?}"
+    );
+    // Nothing was announced: the space has no call.
+    assert!(t.a.endpoint.call_sessions().await.unwrap().is_empty());
+    a.close().await;
     t.close().await;
 }

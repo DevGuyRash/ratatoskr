@@ -1864,7 +1864,14 @@ async fn both_media_executables_require_a_control_bootstrap() {
     let captures = tempfile::tempdir().unwrap();
     for name in ["rtk-calls-media", "rtk-forwarder"] {
         let binary = support::binary("rtk-calls", name).await;
-        for args in [Vec::new(), vec!["--media-test"], vec!["--synthetic-test"]] {
+        // Only `--control SOCKET UID` starts a component; the retired test entry point with a
+        // complete argument list reaches no socket.
+        for args in [
+            Vec::new(),
+            vec!["--media-test"],
+            vec!["--synthetic-test"],
+            vec!["--media-test", "/nonexistent/control.sock", "0"],
+        ] {
             let mut command = Command::new(&binary);
             command.args(args).env_clear();
             let mut process = Process::spawn(command, captures.path(), name);
