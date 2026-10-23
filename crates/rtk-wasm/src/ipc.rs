@@ -407,6 +407,10 @@ impl HostGateway for SupervisorGateway {
                 // A credential is used through the gate, never handed to an extension (§16.1).
                 return Err(Error::Refused(Outcome::CapabilityAbsent));
             };
+            // The call travels in one frame to the supervisor.
+            if network.body.len() + network.destination.len() > rtk_ipc::MAX_FRAME_SIZE / 2 {
+                return Err(Error::Invalid(Invalid::Limits));
+            }
             let (reply, answer) = tokio::sync::oneshot::channel();
             {
                 let mut waiting = self.0.map();

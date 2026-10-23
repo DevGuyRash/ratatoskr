@@ -984,36 +984,49 @@ impl Extensions {
             &package.package.manifest,
             package.pin,
         );
-        if !activated {
-            // The old module is back under a fresh generation with no grants; its own
-            // declaration is what the inventory must say again.
-            declare(
-                endpoint,
-                client,
-                space,
-                &new_destinations,
-                &destinations_now,
-                package.package.manifest.state.is_some(),
-            )
-            .await?;
-            instance
-                .unit(Command::Declare(declaration_now.clone()))
+        // The running module, its migrated state and its declarations become durable in one
+        // record, so a restart never pairs a module with another module's state.
+        let settled = async {
+            if !activated {
+                // The old module is back under a fresh generation with no grants; its own
+                // declaration is what the inventory must say again.
+                declare(
+                    endpoint,
+                    client,
+                    space,
+                    &new_destinations,
+                    &destinations_now,
+                    package.package.manifest.state.is_some(),
+                )
                 .await?;
+                instance
+                    .unit(Command::Declare(declaration_now.clone()))
+                    .await?;
+            }
+            let checkpoint = Self::take_checkpoint(&instance).await?;
+            let mut record = Self::record(endpoint, space, instance.id).await?;
+            let Record::V1 {
+                declared,
+                module_hash,
+                checkpoint: saved,
+                ..
+            } = &mut record;
+            (*declared, *module_hash, *saved) =
+                (destinations_now, Some(module_hash_now), Some(checkpoint));
+            Self::save(endpoint, space, instance.id, &record).await
         }
-        let mut record = Self::record(endpoint, space, instance.id).await?;
-        let Record::V1 {
-            declared,
-            module_hash,
-            ..
-        } = &mut record;
-        (*declared, *module_hash) = (destinations_now, Some(module_hash_now));
-        Self::save(endpoint, space, instance.id, &record).await?;
+        .await;
+        if let Err(error) = settled {
+            // The child runs a module this process could not make durable: never keep it.
+            let _ = instance.role.clone().stop().await;
+            *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(error);
+        }
         *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
             package,
             declaration: declaration_now,
             ..live
         });
-        self.checkpoint(endpoint, &instance).await?;
         Ok(Swapped {
             old_generation: report.old_generation,
             generation: report.generation,
@@ -1029,13 +1042,18 @@ impl Extensions {
         })
     }
 
+    /// What the guest has committed, once no invocation is running.
+    async fn take_checkpoint(instance: &Instance) -> Result<InstanceCheckpoint> {
+        match instance.exchange(Command::Checkpoint).await? {
+            Response::Checkpoint(checkpoint) => Ok(checkpoint),
+            Response::Refused(error) => Err(domain(error)),
+            _ => Err(Error::malformed("extension checkpoint reply")),
+        }
+    }
+
     /// Record what the guest committed so a restarted process resumes from it.
     async fn checkpoint(&self, endpoint: &Endpoint, instance: &Instance) -> Result<()> {
-        let checkpoint = match instance.exchange(Command::Checkpoint).await? {
-            Response::Checkpoint(checkpoint) => checkpoint,
-            Response::Refused(error) => return Err(domain(error)),
-            _ => return Err(Error::malformed("extension checkpoint reply")),
-        };
+        let checkpoint = Self::take_checkpoint(instance).await?;
         let mut record = Self::record(endpoint, instance.space, instance.id).await?;
         let Record::V1 {
             checkpoint: saved, ..

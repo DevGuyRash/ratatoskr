@@ -155,11 +155,12 @@ fn main() {
     };
     std::process::exit(code);
 }
-/// Logs go to stderr. Nothing secret is ever logged; the default shows warnings and the logs an
-/// operator's extension module declared for export (PRD §16.2d).
+/// Logs go to stderr. Nothing secret is ever logged. Unless `RUST_LOG` says otherwise only the
+/// logs an extension module declared for export are shown (PRD §16.2d): no other output of the
+/// daemon changes.
 fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,rtk_extension=info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off,rtk_extension=info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

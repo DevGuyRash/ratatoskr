@@ -1251,6 +1251,12 @@ async fn a_swap_migrates_state_ends_every_old_grant_and_rolls_back_under_a_fresh
     let again = e.install().await;
     assert_eq!(again.module_hash, rtk_crypto::sha256(&v2.wasm).to_vec());
     assert!(again.generation > restored);
+    let fresh = e.generation_grants(&again, again.generation, 90).await;
+    assert_eq!(
+        counter(e.run_counter(94, fresh).await),
+        5,
+        "the swapped module resumes the state it migrated"
+    );
 }
 fn counter(reply: Reply<ExtensionInvocation>) -> u8 {
     match reply {

@@ -11,7 +11,7 @@ use crate::{Endpoint, Result, SdkError};
 use rtk_proto::Payload;
 use rtk_types::{
     E3Stance, EffectClass, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, SpaceId,
-    ThreadId, Timestamp,
+    ThreadId,
 };
 use zeroize::Zeroizing;
 
@@ -25,7 +25,6 @@ pub struct VerifiedRequest {
     pub thread: ThreadId,
     pub requester: PrincipalId,
     pub operation: String,
-    pub deadline: Timestamp,
     pub effect_class: EffectClass,
     pub e3_stance: E3Stance,
     pub arguments: Zeroizing<Vec<u8>>,
@@ -81,7 +80,6 @@ fn verify(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedR
         thread: held.header.statement.thread,
         requester: held.requester,
         operation: payload.op.clone(),
-        deadline: held.deadline,
         effect_class: descriptor.effect_class,
         e3_stance: descriptor.e3_stance,
         arguments: Zeroizing::new(payload.args.clone()),
