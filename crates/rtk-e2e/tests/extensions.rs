@@ -638,6 +638,47 @@ async fn a_grant_needs_the_matching_grant_right_of_its_sender() {
         .await
         .reply;
     assert_eq!(outcome_of(denied), Outcome::PolicyDenied);
+
+    // Extension rights are the only rights this operation can add: it is not a way to widen a
+    // member's authority over the space.
+    let widened = e
+        .daemon
+        .call::<ops::ExtAuthorize>(&ExtensionAuthorizeRequest {
+            space: e.space,
+            principal: e.principal,
+            rights: vec!["space:admin".parse().unwrap()],
+        })
+        .await
+        .reply;
+    assert_eq!(outcome_of(widened), Outcome::PolicyDenied);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provision_that_anyone_else_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().unwrap();
+    provision(
+        state.path(),
+        vec![package(state_and_output(), ECHO)],
+        Budgets::default(),
+    );
+    let file = state.path().join("extensions.rce");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let opened = rtkd_core::endpoint::EndpointRuntime::open(state.path()).await;
+    assert_eq!(
+        opened
+            .err()
+            .map(|error| rtk_types::HasOutcome::outcome(&error)),
+        Some(Outcome::Malformed),
+        "the key that code is trusted under must not be writable by others"
+    );
+    // Closed to others it loads.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        rtkd_core::endpoint::EndpointRuntime::open(state.path())
+            .await
+            .is_ok()
+    );
 }
 
 impl Endpoint {
