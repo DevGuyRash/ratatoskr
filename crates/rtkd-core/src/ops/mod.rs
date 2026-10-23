@@ -33,7 +33,7 @@ mod labels;
 pub mod link;
 pub mod message;
 pub mod notification;
-mod notify;
+pub(crate) mod notify;
 pub mod request;
 pub mod secret;
 pub mod space;

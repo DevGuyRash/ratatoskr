@@ -73,6 +73,24 @@ pub(super) async fn diagnostic(
     }
 }
 
+/// What the recipient's own endpoint knows about delivery: activity held for the next notice,
+/// a notice in flight, and the last refusal with its backoff. Operational state only; no
+/// notice content or platform credential is part of it.
+pub(super) async fn delivery(
+    context: &DispatchContext,
+    view: &rtk_api::dto::NotifyView,
+) -> serde_json::Value {
+    #[cfg(feature = "notify")]
+    {
+        enabled::delivery(context, view).await
+    }
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = (context, view);
+        serde_json::Value::Null
+    }
+}
+
 #[cfg(feature = "notify")]
 fn milestones() -> Result<rtk_bridges::platform::Milestones> {
     let records: Vec<rtk_bridges::platform::Milestone> =
@@ -86,20 +104,22 @@ fn milestones() -> Result<rtk_bridges::platform::Milestones> {
 }
 
 #[cfg(feature = "notify")]
-mod enabled {
+pub(crate) mod enabled {
     use super::*;
     use rtk_api::dto::{NotifyAddRequest, NotifyView, PageRequest, Platform};
-    use rtk_bridges::registration::{Config, Mode, Registration, RegistrationChecks};
+    use rtk_bridges::registration::{
+        Config, Mode, NotifyJournal, Registration, RegistrationChecks,
+    };
     use rtk_bridges::store::BridgeStore;
     use rtk_env::Clock;
     use rtk_types::{Generation, PrincipalId, RegistrationId};
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Serialize, Deserialize)]
-    struct Record {
-        owner: PrincipalId,
-        view: NotifyView,
-        removed: bool,
+    pub(crate) struct Record {
+        pub(crate) owner: PrincipalId,
+        pub(crate) view: NotifyView,
+        pub(crate) removed: bool,
     }
     pub(super) fn platform(platform: Platform) -> rtk_bridges::Platform {
         match platform {
@@ -114,7 +134,7 @@ mod enabled {
             Platform::Telegram => rtk_bridges::Platform::Telegram,
         }
     }
-    async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
+    pub(crate) async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
         match tokio::fs::read(context.state_dir.join("notify/index.rce")).await {
             Ok(bytes) => {
                 rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("notify index"))
@@ -122,6 +142,32 @@ mod enabled {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.into()),
         }
+    }
+    pub(super) async fn delivery(
+        context: &DispatchContext,
+        view: &NotifyView,
+    ) -> serde_json::Value {
+        let mut spaces = Vec::new();
+        for destination in &view.destinations {
+            let status = async {
+                let registration =
+                    Registration::open(store(context, destination.space).ok()?, view.registration)
+                        .await
+                        .ok()?;
+                let retry = registration.retry().await.ok()?;
+                Some(serde_json::json!({
+                    "space": destination.space,
+                    "pending": registration.pending().await.ok()?.len(),
+                    "in_flight": registration.flight().await.ok()?.is_some(),
+                    "failures": retry.failures,
+                    "last_refusal": retry.last.map(|outcome| outcome.to_string()),
+                    "retry_after": retry.until,
+                }))
+            }
+            .await;
+            spaces.push(status.unwrap_or(serde_json::Value::Null));
+        }
+        serde_json::Value::Array(spaces)
     }
     pub(super) async fn diagnostic(
         context: &DispatchContext,
@@ -168,7 +214,10 @@ mod enabled {
         tokio::fs::rename(temporary, directory.join("index.rce")).await?;
         Ok(())
     }
-    fn store(context: &DispatchContext, space: rtk_types::SpaceId) -> Result<BridgeStore> {
+    pub(crate) fn store(
+        context: &DispatchContext,
+        space: rtk_types::SpaceId,
+    ) -> Result<BridgeStore> {
         let directory = context.state_dir.join("notify");
         rtk_ipc::ensure_secure_socket_dir(&directory)?;
         let pool = Arc::new(
@@ -185,91 +234,6 @@ mod enabled {
                 .map_err(domain)?,
             pool,
         ))
-    }
-
-    struct Journal<'a> {
-        endpoint: &'a rtk_sdk::Endpoint,
-        client: &'a rtk_sdk::BrokerClient,
-        space: rtk_types::SpaceId,
-        registration: RegistrationId,
-    }
-    impl rtk_webhooks::registration::RegistrationJournal for Journal<'_> {
-        async fn declare(
-            &self,
-            declaration: &rtk_proto::ControlPayload,
-        ) -> rtk_webhooks::Result<()> {
-            let convert = |error: rtk_sdk::SdkError| {
-                rtk_webhooks::Error::new(error.outcome(), "notify publication")
-            };
-            let _: rtk_broker::wire::AuthorityAck = self
-                .client
-                .request(
-                    &rtk_broker::wire::NotifyDeclare {
-                        space: self.space,
-                        registration: self.registration,
-                    },
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(convert)?;
-            let publisher = rtk_bridges::registration::EndpointPublisher {
-                endpoint: self.endpoint,
-                client: self.client,
-            };
-            use rtk_broker::registration::DeclarationPublisher;
-            publisher
-                .publish(self.space, declaration)
-                .await
-                .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "notify declaration"))?;
-            let rtk_proto::ControlPayload::Domain { body, .. } = declaration else {
-                return Err(rtk_webhooks::Error::new(
-                    Outcome::Malformed,
-                    "notify declaration",
-                ));
-            };
-            let declaration: rtk_bridges::registration::Declaration = rtk_codec::from_slice(body)
-                .map_err(|_| {
-                rtk_webhooks::Error::new(Outcome::Malformed, "notify declaration")
-            })?;
-            let id = self
-                .endpoint
-                .publish_notify_destination(self.space, declaration.destination, false)
-                .await
-                .map_err(convert)?;
-            self.client
-                .wait_accepted(id, std::time::Duration::from_secs(30))
-                .await
-                .map_err(convert)?;
-            Ok(())
-        }
-        async fn remove(&self, event: &rtk_proto::AuthorityEvent) -> rtk_webhooks::Result<()> {
-            if event
-                != &(rtk_proto::AuthorityEvent::RegistrationRemoved {
-                    space: self.space,
-                    registration: self.registration,
-                    kind: rtk_proto::RegistrationKind::Notify,
-                })
-            {
-                return Err(rtk_webhooks::Error::new(
-                    Outcome::PolicyDenied,
-                    "notify removal binding",
-                ));
-            }
-            let _: rtk_broker::wire::NotifyRemoved = self
-                .client
-                .request(
-                    &rtk_broker::wire::NotifyRemove {
-                        space: self.space,
-                        registration: self.registration,
-                    },
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(|error| {
-                    rtk_webhooks::Error::new(error.outcome(), "notify removal journal")
-                })?;
-            Ok(())
-        }
     }
 
     pub(super) async fn dispatch(
@@ -308,7 +272,7 @@ mod enabled {
                             .await
                             .map_err(domain)?;
                     registration
-                        .remove(&Journal {
+                        .remove(&NotifyJournal {
                             endpoint,
                             client: &client,
                             space: destination.space,
@@ -463,7 +427,7 @@ mod enabled {
                 credential: Some(credential),
                 destination_name: platform.display_name().into(),
                 namespace: format!("notify-{id}"),
-                target: owner.to_string(),
+                target: input.target.clone(),
                 placement: rtk_labels::inventory::Placement::EndpointLocal,
                 expires: identity.credential.statement.expiry,
             };
@@ -480,7 +444,7 @@ mod enabled {
                 },
                 &milestones()?,
                 store(context, destination.space)?,
-                &Journal {
+                &NotifyJournal {
                     endpoint,
                     client: &client,
                     space: destination.space,

@@ -25,6 +25,8 @@ mod identity_authority;
 pub mod lan;
 #[cfg(unix)]
 pub mod monitoring;
+#[cfg(all(unix, feature = "notify"))]
+pub mod notify_worker;
 #[cfg(unix)]
 pub mod ops;
 pub mod platform;

@@ -14,7 +14,15 @@ acme = ["rtk-broker/acme"]
 ohttp = ["rtk-sdk/ohttp", "rtk-broker/ohttp"]
 lan = ["dep:mdns-sd"]
 postgres = ["rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres"]
-notify = ["dep:rtk-bridges", "rtk-bridges/email"]
+notify = [
+    "dep:rtk-bridges",
+    "rtk-bridges/email",
+    "rtk-bridges/slack",
+    "rtk-bridges/github",
+    "rtk-bridges/discord",
+    "rtk-bridges/sms",
+    "rtk-bridges/teams",
+]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]
 adapter-cloud = ["rtk-custodian/adapter-cloud"]

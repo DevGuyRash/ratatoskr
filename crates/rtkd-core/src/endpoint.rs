@@ -183,6 +183,19 @@ impl EndpointRuntime {
                 release_signers: local_trust.release_signers.clone(),
             },
         );
+        #[allow(unused_mut)]
+        let mut operations = OperationRegistry::core();
+        // Notify and bridge deliveries are typed requests like every other external effect;
+        // their operations, with each platform's declared E3 stance, must be registered
+        // before the endpoint opens (PRD §10.6).
+        #[cfg(feature = "notify")]
+        for platform in rtk_bridges::Platform::ORDER {
+            for descriptor in
+                rtk_bridges::outbound::operation_descriptors(platform).map_err(domain)?
+            {
+                operations.register(descriptor).map_err(domain)?;
+            }
+        }
         let endpoint = Endpoint::open_or_create(
             EndpointStore::open(state_dir.join("endpoint.db")).map_err(domain)?,
             EndpointConfig {
@@ -192,7 +205,7 @@ impl EndpointRuntime {
                 pool,
                 profiles: approved_profiles(&release)?,
                 trust,
-                operations: OperationRegistry::core(),
+                operations,
                 wake: rtk_sdk::WakeLimits::default(),
             },
         )

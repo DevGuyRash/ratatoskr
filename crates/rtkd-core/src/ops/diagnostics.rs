@@ -329,7 +329,9 @@ async fn explain(
         rtk_api::dto::ExplainTarget::Notify(id) => {
             let (view, revoked) = super::notify::diagnostic(context, *id).await?;
             let mut result = metadata_result(input.target.clone());
-            result.detail = Some(serde_json::json!({"notify": view, "revoked": revoked}));
+            let delivery = super::notify::delivery(context, &view).await;
+            result.detail =
+                Some(serde_json::json!({"notify": view, "revoked": revoked, "delivery": delivery}));
             result.registration = Some(rtk_api::dto::RegistrationTrace {
                 level: None,
                 kind: Some(rtk_api::dto::RegistrationKind::Notify),

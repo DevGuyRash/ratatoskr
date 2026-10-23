@@ -616,7 +616,7 @@ async fn run(
                 rtk_api::dto::DaemonRole::Custodian,
             ],
             peers: vec![(ProcessRole::Custodian, custodian)],
-            custodian: Some(custodian_peer),
+            custodian: Some(custodian_peer.clone()),
             state_dir: state_dir.clone(),
             embedded_broker: false,
             gateway: Default::default(),
@@ -633,6 +633,12 @@ async fn run(
             .configure_operational_defaults(config.operational())
             .await?;
         context.resume_joins().await;
+        // The recipient's own endpoint delivers its notify registrations (PRD §17.6).
+        #[cfg(feature = "notify")]
+        let notify =
+            rtkd_core::notify_worker::NotifyWorker::start(context.clone(), custodian_peer);
+        #[cfg(not(feature = "notify"))]
+        drop(custodian_peer);
         let executor = Arc::new(Control {
             context: context.clone(),
         });
@@ -701,6 +707,8 @@ async fn run(
                 }
             })
             .await;
+        #[cfg(feature = "notify")]
+        notify.shutdown().await;
         context.close_joins().await;
         context.gateway.shutdown().await;
         context.endpoint()?.stop_monitoring().await;
