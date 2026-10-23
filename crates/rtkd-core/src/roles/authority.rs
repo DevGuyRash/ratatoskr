@@ -191,38 +191,31 @@ pub fn authority_provisioning(state: &Path) -> Result<AuthorityRoleConfiguration
     Ok(configuration)
 }
 
-/// Contested attempts to take the fence before giving up. Each lost round means another start
-/// took a generation in between, so a handful is far more than any real contention needs.
-const LEASE_ATTEMPTS: usize = 8;
-
 /// Move the org scope's fence to the next generation, held by this incarnation alone.
 ///
 /// The holder is drawn fresh, because the stores treat an equal generation with an equal holder as
 /// the same lease: a holder derived from the long-lived key would let two starts that read the
 /// same head both be granted the same generation. With distinct holders the stores grant a
-/// generation to one of them and refuse the other as fenced; the loser reads the head the winner
-/// left and takes the next generation, which fences the winner in turn.
+/// generation to one of them and refuse the other as fenced. The loser's start fails; the
+/// supervisor restarts it, and it then reads the head the winner left and takes the next
+/// generation, which fences the winner in turn. Either way exactly one incarnation can write.
 async fn acquire_lease<J: JournalStore>(journal: &J, org: OrgId) -> Result<SequencerLease> {
     let scope = rtk_store::Scope::Org(org);
     let mut holder = [0; 32];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
     let holder = BrokerId::from_bytes(holder);
-    for _ in 0..LEASE_ATTEMPTS {
-        let head = journal.head(scope).await.map_err(domain)?;
-        let generation = head
-            .generation
-            .next()
-            .ok_or_else(|| Error::refused(Outcome::Fenced, "authority journal generation"))?;
-        match journal.advance_generation(scope, generation, holder).await {
-            Ok(()) => return Ok(SequencerLease::new(generation, holder)),
-            Err(rtk_store::StoreError::Fenced) => {}
-            Err(error) => return Err(domain(error)),
-        }
-    }
-    Err(Error::refused(
-        Outcome::Fenced,
-        "authority journal generation contested",
-    ))
+    let generation = journal
+        .head(scope)
+        .await
+        .map_err(domain)?
+        .generation
+        .next()
+        .ok_or_else(|| Error::refused(Outcome::Fenced, "authority journal generation"))?;
+    journal
+        .advance_generation(scope, generation, holder)
+        .await
+        .map_err(domain)?;
+    Ok(SequencerLease::new(generation, holder))
 }
 
 #[cfg(feature = "postgres")]
