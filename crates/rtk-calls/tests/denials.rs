@@ -444,3 +444,38 @@ proptest::proptest! {
         let _ = crypto.decrypt(&bytes);
     }
 }
+
+#[test]
+fn offers_and_answers_must_parse_before_they_are_admitted() {
+    let mut fixture = CallFixture::new();
+    let forwarder_at = "127.0.0.1:45300".parse().unwrap();
+    let (_, offer, _) = Endpoint::new(
+        fixture.keys(0),
+        3,
+        SpeakingMode::Hidden,
+        "127.0.0.1:45301".parse().unwrap(),
+        forwarder_at,
+        Instant::now(),
+    )
+    .unwrap();
+    let device = fixture.devices[0].certificate.device;
+    // The payload type is out of range: every line the join profile counts is intact, but the
+    // adopted SDP parser refuses it, so a receiver that stopped at the profile would admit an
+    // offer its forwarder can never answer.
+    let poisoned = |sdp: &str| sdp.replace("UDP/TLS/RTP/SAVPF 111", "UDP/TLS/RTP/SAVPF 99999");
+    assert!(matches!(
+        validate_offer(&poisoned(&offer), 3, SpeakingMode::Hidden),
+        Err(Error::Malformed)
+    ));
+    validate_offer(&offer, 3, SpeakingMode::Hidden).unwrap();
+    // The answer a forwarder gives is admitted; the same answer with the same defect is not.
+    let mut forwarder = Forwarder::new(&fixture.call, forwarder_at, Instant::now()).unwrap();
+    let (answer, _) = forwarder
+        .join(&fixture.call, device, &offer, Instant::now())
+        .unwrap();
+    validate_answer(&answer, forwarder_at).unwrap();
+    assert!(matches!(
+        validate_answer(&poisoned(&answer), forwarder_at),
+        Err(Error::Malformed)
+    ));
+}

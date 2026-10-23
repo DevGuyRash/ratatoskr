@@ -304,9 +304,7 @@ impl Endpoint {
     pub fn accept_answer(&mut self, answer: &str, now: Instant) -> Result<EndpointOutput, Error> {
         let result = (|| {
             self.check_time(now)?;
-            validate_answer(answer, self.forwarder)?;
-            let answer =
-                guarded(|| SdpAnswer::from_sdp_string(answer).map_err(|_| Error::Malformed))?;
+            let answer = parse_answer(answer, self.forwarder)?;
             let pending = self.pending.take().ok_or(Error::Conflict)?;
             let session = self.session.as_mut().ok_or(Error::Inactive)?;
             guarded(|| {
@@ -680,8 +678,7 @@ impl Forwarder {
         if self.legs.keys().filter(|id| **id != device).count() >= self.cap {
             return Err(Error::ParticipantCap);
         }
-        validate_offer(offer, self.cap, self.mode)?;
-        let offer = guarded(|| SdpOffer::from_sdp_string(offer).map_err(|_| Error::Malformed))?;
+        let (_, offer) = parse_offer(offer, self.cap, self.mode)?;
         let (mut session, mut batch) = Session::new(now, self.local, true, self.mode)?;
         let answer = guarded(|| {
             session
@@ -895,9 +892,23 @@ fn mark_cbr(sdp: &str) -> String {
         .collect()
 }
 
-/// Bounded join-profile parser, followed by str0m's SDP parser. Hidden offers must
-/// declare CBR/no DTX and cannot negotiate voice extensions, video or data channels.
+/// Everything a receiver can check about an offer without a live session: the bounded
+/// join-profile parser, then str0m's own SDP parser, so an offer that admission accepts is
+/// one the forwarder can parse. Hidden offers must declare CBR/no DTX and cannot negotiate
+/// voice extensions, video or data channels.
 pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<SendProfile, Error> {
+    parse_offer(sdp, cap, mode).map(|(profile, _)| profile)
+}
+fn parse_offer(
+    sdp: &str,
+    cap: usize,
+    mode: SpeakingMode,
+) -> Result<(SendProfile, SdpOffer), Error> {
+    let profile = check_offer_profile(sdp, cap, mode)?;
+    let offer = guarded(|| SdpOffer::from_sdp_string(sdp).map_err(|_| Error::Malformed))?;
+    Ok((profile, offer))
+}
+fn check_offer_profile(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<SendProfile, Error> {
     if sdp.len() > MAX_SDP_BYTES || !(2..=MAX_PARTICIPANTS).contains(&cap) {
         return Err(Error::Malformed);
     }
@@ -951,7 +962,16 @@ pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<SendP
     profile.check(mode)?;
     Ok(profile)
 }
-fn validate_answer(sdp: &str, forwarder: SocketAddr) -> Result<(), Error> {
+/// An answer is admitted only when it names the call's forwarder as its single ICE-lite
+/// candidate and str0m's SDP parser accepts it.
+pub fn validate_answer(sdp: &str, forwarder: SocketAddr) -> Result<(), Error> {
+    parse_answer(sdp, forwarder).map(|_| ())
+}
+fn parse_answer(sdp: &str, forwarder: SocketAddr) -> Result<SdpAnswer, Error> {
+    check_answer_profile(sdp, forwarder)?;
+    guarded(|| SdpAnswer::from_sdp_string(sdp).map_err(|_| Error::Malformed))
+}
+fn check_answer_profile(sdp: &str, forwarder: SocketAddr) -> Result<(), Error> {
     if sdp.len() > MAX_SDP_BYTES || !sdp.lines().any(|l| l == "a=ice-lite") {
         return Err(Error::Malformed);
     }
