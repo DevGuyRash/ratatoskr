@@ -657,10 +657,20 @@ impl Endpoint {
         let (policy, retention) = self
             .run(move |ctx| {
                 let record = space::load(ctx.tx, space)?;
-                Ok((
-                    crate::local_broker::initial_policy(&record)?,
-                    record.policy.envelope()?.retention,
-                ))
+                let stored = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
+                let mut policy = crate::local_broker::initial_policy(&record)?;
+                crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
+                // The broker fences on its own generation, which a listing or floor change
+                // advances without a sealed policy revision: publish its successor.
+                if let Some(stored) = &stored {
+                    policy.generation = stored
+                        .generation
+                        .next()
+                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                }
+                Ok((policy, record.policy.envelope()?.retention))
             })
             .await?;
         let generation = policy.generation;

@@ -449,6 +449,110 @@ impl Endpoint {
     }
 }
 
+/// The broker space policy this endpoint last saw, from the broker's authenticated notices.
+pub(crate) const BROKER_POLICY: &str = "native-broker-policy";
+
+/// Whether the card a requester would read differs from the one the current admission key needs
+/// (§13.9): a Listed space lists a card carrying exactly the key every current holder shares, and
+/// lists nothing while no such key exists.
+pub(crate) fn card_stale(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    stored: Option<&rtk_broker::SpacePolicy>,
+) -> Result<bool> {
+    let listed = stored.is_some_and(|p| p.visibility == rtk_types::Discoverability::Listed);
+    if record.policy.policy.discoverability != rtk_types::Discoverability::Listed {
+        return Ok(listed);
+    }
+    let Some(key) = crate::admission_key::current_key(ctx, record.space)? else {
+        return Ok(listed);
+    };
+    Ok(!stored
+        .and_then(|policy| policy.card.as_ref())
+        .is_some_and(|card| card_current(card, record, &key)))
+}
+
+/// Whether `principal` may list the space's card: the broker's `list` right, which the broker
+/// checks for every listing step (§13.9).
+pub(crate) fn may_list(stored: Option<&rtk_broker::SpacePolicy>, principal: PrincipalId) -> bool {
+    stored.is_some_and(|policy| {
+        rtk_broker::policy::holds(
+            &policy.rights_of(principal),
+            rtk_broker::policy::rights::LIST,
+        )
+    })
+}
+
+fn card_current(
+    card: &Signed<rtk_proto::Card>,
+    record: &crate::space::SpaceRecord,
+    key: &crate::AdmissionPublicKey,
+) -> bool {
+    let card = &card.statement;
+    card.subject == rtk_proto::CardSubject::Space(record.space)
+        && card.admission_key == Some(key.public)
+        && card.version == key.generation.0
+        && card.name == record.policy.name
+        && card.join_mode == Some(record.policy.policy.join_mode)
+}
+
+/// Set the listing fields of the broker policy this endpoint publishes for `record` (§13.1,
+/// §13.9). The sealed discoverability is published as is, except that a Listed space stays
+/// Unlisted at the broker until its card can carry the admission key every current holder shares;
+/// the current card is reused, or a holder of `list` signs one for the current key.
+pub(crate) fn apply_listing(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    stored: Option<&rtk_broker::SpacePolicy>,
+    policy: &mut rtk_broker::SpacePolicy,
+) -> Result<()> {
+    policy.join_mode = record.policy.policy.join_mode;
+    policy.card = None;
+    if record.policy.policy.discoverability != rtk_types::Discoverability::Listed {
+        return Ok(());
+    }
+    policy.visibility = rtk_types::Discoverability::Unlisted;
+    let Some(key) = crate::admission_key::current_key(ctx, record.space)? else {
+        return Ok(());
+    };
+    if let Some(card) = stored
+        .and_then(|policy| policy.card.as_ref())
+        .filter(|card| card_current(card, record, &key))
+    {
+        policy.card = Some(card.clone());
+    } else if may_list(stored, ctx.principal()?) {
+        let description = stored
+            .and_then(|policy| policy.card.as_ref())
+            .map(|card| card.statement.description.clone())
+            .unwrap_or_default();
+        policy.card = Some(Signed::sign(
+            rtk_proto::Card {
+                subject: rtk_proto::CardSubject::Space(record.space),
+                version: key.generation.0,
+                name: record.policy.name.clone(),
+                description,
+                capabilities: Vec::new(),
+                accepted_operations: Vec::new(),
+                join_mode: Some(record.policy.policy.join_mode),
+                admission_key: Some(key.public),
+                label: record.policy.label,
+                label_history: "admission key publication".into(),
+                owner: ctx.principal()?,
+                egress: Default::default(),
+                availability: None,
+                gateway: None,
+                handle: None,
+                issued_at: ctx.now,
+            },
+            ctx.inner.keys().signing(),
+        )?);
+    }
+    if policy.card.is_some() {
+        policy.visibility = rtk_types::Discoverability::Listed;
+    }
+    Ok(())
+}
+
 impl Endpoint {
     /// Publish a prepared admission card through the broker's sequenced listing operation.
     pub async fn publish_admission_card(

@@ -26,6 +26,8 @@ mod identity_authority;
 #[cfg(feature = "lan")]
 pub mod lan;
 #[cfg(unix)]
+pub mod maintenance;
+#[cfg(unix)]
 pub mod monitoring;
 #[cfg(unix)]
 pub mod ops;

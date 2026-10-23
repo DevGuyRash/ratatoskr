@@ -194,6 +194,16 @@ impl AgentDirectory {
         }
         failure.map_or(Ok(()), Err)
     }
+    /// Every persisted agent endpoint, including those whose client credential is revoked.
+    pub async fn endpoints(&self) -> Vec<Arc<crate::endpoint::EndpointRuntime>> {
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, _)| endpoint.clone())
+            .collect()
+    }
     pub async fn disclosure_retirement_overdue(&self) -> bool {
         self.0
             .lock()

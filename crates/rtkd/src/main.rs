@@ -645,6 +645,11 @@ async fn run(
                 context.lifecycle.shutdown.clone(),
             ))
         });
+        // Endpoint upkeep no caller drives: admission keys and cards (§13.9).
+        let upkeep = tokio::spawn(rtkd_core::maintenance::run(
+            context.clone(),
+            context.lifecycle.shutdown.clone(),
+        ));
         let executor = Arc::new(Control {
             context: context.clone(),
         });
@@ -718,6 +723,7 @@ async fn run(
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }
+        let _ = upkeep.await;
         context.gateway.shutdown().await;
         context.endpoint()?.stop_monitoring().await;
         api_result?;

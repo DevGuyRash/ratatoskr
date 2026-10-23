@@ -96,6 +96,10 @@ impl Api {
             task: Some(task),
         }
     }
+    /// The dispatch context the daemon's background owners run against.
+    pub fn context(&self) -> Arc<DispatchContext> {
+        self.context.clone()
+    }
     pub fn another_client(&self) -> LocalClient {
         let token = self.tokens.mint(&mut rand_core::OsRng).unwrap();
         let mut client = LocalClient::new(&self.socket, nix::unistd::geteuid().as_raw());
