@@ -1,5 +1,5 @@
 //! The daemon's owner of endpoint upkeep that no caller drives (PRD §13.9 admission keys, §6.10
-//! endpoint-local reminders).
+//! endpoint-local reminders, §4.6 safe rejoin and readmission).
 //!
 //! One task per daemon runs a pass over the daemon's endpoint and every managed agent endpoint
 //! whenever the daemon's endpoint changes, when a reminder comes due, and at least every
@@ -93,11 +93,19 @@ pub async fn pass(runtime: &EndpointRuntime) -> Upkeep {
             false
         }
     };
-    // Admission keys and cards need the sequencer; without one there is nothing to publish yet.
-    if let Ok(client) = runtime.sequencer().await
-        && let Err(error) = endpoint.maintain_admission_keys(&client).await
-    {
-        tracing::warn!(outcome = %error.outcome(), "admission key upkeep deferred");
+    // Everything below needs the sequencer; without one there is nothing to exchange yet.
+    if let Ok(client) = runtime.sequencer().await {
+        // Safe rejoin (§4.6): a restored endpoint asks to be readmitted with fresh leaves and
+        // then resynchronizes; an `invite` holder readmits the restored devices that asked it.
+        if let Err(error) = endpoint.drive_rejoin(&client).await {
+            tracing::warn!(outcome = %error.outcome(), "safe rejoin continues at the next pass");
+        }
+        if let Err(error) = endpoint.drive_readmissions(&client).await {
+            tracing::warn!(outcome = %error.outcome(), "readmission continues at the next pass");
+        }
+        if let Err(error) = endpoint.maintain_admission_keys(&client).await {
+            tracing::warn!(outcome = %error.outcome(), "admission key upkeep deferred");
+        }
     }
     Upkeep {
         fired,

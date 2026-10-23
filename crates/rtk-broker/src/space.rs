@@ -3535,7 +3535,16 @@ where
         self.shared.journals.require_not_fail_closed()?;
         let max_pending = self.shared.limits.space_mailbox.min(1024);
         let now = self.now();
-        if !self.exists() || self.policy.visibility == Discoverability::Private {
+        // A device the roster still holds asks to be readmitted with a fresh leaf after its
+        // state was restored (§4.6): its space need not be listed, and its principal is already
+        // a member. Its readmitter answers through the same handoff.
+        let rejoining = self.member(&caller).is_ok();
+        if !self.exists()
+            || (self.policy.visibility == Discoverability::Private
+                && !rejoining
+                && response.is_none()
+                && !sealed.is_empty())
+        {
             return Err(BrokerError::not_found());
         }
         if response.is_none() && sealed.is_empty() {
@@ -3684,8 +3693,9 @@ where
             }
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
-        if self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
-            || self.roster.principals().contains(&caller.principal)
+        if (!rejoining
+            && (self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
+                || self.roster.principals().contains(&caller.principal)))
             || !self.shared.limiter.allow_identity(
                 "join-request",
                 &caller,

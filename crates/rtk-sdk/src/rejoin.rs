@@ -488,3 +488,290 @@ impl Endpoint {
         .await
     }
 }
+
+/// A restored device's readmission in progress for one space (§4.6 step 4), kept so a restart
+/// resumes the same request instead of making another KeyPackage.
+const FLOW: &str = "rejoin-flow";
+/// A readmission this device was asked to perform, keyed by space and request.
+const READMIT: &str = "readmission-pending";
+/// How long a restored device waits for one readmitter before it asks another.
+const REJOIN_WAIT: DurationMs = DurationMs::from_hours(1);
+/// How long each readmission commit is awaited in one pass.
+const COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RejoinFlow {
+    request: rtk_types::RequestId,
+    readmitter: PrincipalId,
+    /// The exact sealed submission, so a retry repeats it byte for byte.
+    #[serde(with = "serde_bytes")]
+    submission: Vec<u8>,
+    expires: Timestamp,
+}
+
+/// The payload of a readmission request in the broker's admission handoff. It is a distinct
+/// shape from a join request, so neither decodes as the other.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RejoinSubmission {
+    pub rejoin: RejoinRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum ReadmitPhase {
+    /// Commit the removal of the old leaf.
+    Remove,
+    /// Wait for that removal.
+    Removing(OutboxId),
+    /// Add the fresh leaf.
+    Add,
+    /// Wait for the addition, then hand over its Welcome.
+    Adding(PendingAdmission),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingReadmission {
+    request: rtk_types::RequestId,
+    requester: PrincipalId,
+    rejoin: RejoinRequest,
+    phase: ReadmitPhase,
+}
+
+fn readmit_key(space: SpaceId, request: rtk_types::RequestId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat()
+}
+
+/// The principal a restored device asks to readmit it: a holder of `invite`, preferring another
+/// principal over this device's own (whose other devices may hold the space). The restored
+/// device has no group state, so the space's policy is what it knows of the holders.
+fn readmitter(ctx: &mut crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<PrincipalId> {
+    let record = space::load(ctx.tx, space)?;
+    let me = ctx.principal()?;
+    let mut holders: Vec<PrincipalId> = record
+        .policy
+        .rights
+        .keys()
+        .copied()
+        .filter(|principal| record.policy.holds(*principal, "invite"))
+        .collect();
+    holders.sort_by_key(|principal| (*principal == me, *principal));
+    holders
+        .into_iter()
+        .next()
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+}
+
+/// Record a restored device's request to be readmitted, when this endpoint is the readmitter it
+/// names (§4.6 step 4). Returns false for a payload that is not a readmission request.
+pub(crate) fn receive_rejoin_notice(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    requester: PrincipalId,
+    request: rtk_types::RequestId,
+    sealed: &[u8],
+) -> Result<bool> {
+    let Ok(submission) = rtk_codec::from_slice::<RejoinSubmission>(sealed) else {
+        return Ok(false);
+    };
+    let rejoin = submission.rejoin;
+    let me = ctx.principal()?;
+    let consent = &rejoin.consent.statement;
+    let certificate = &rejoin.certificate.statement;
+    if consent.inviter_principal != me {
+        return Ok(true);
+    }
+    let record = space::load(ctx.tx, space)?;
+    if !record.policy.holds(me, "invite")
+        || rejoin.space != space
+        || consent.space != space
+        || certificate.principal != requester
+        || consent.expiry <= ctx.now
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    // The device's current certificate key signed the consent, and the device still holds its
+    // old leaf: this is a restore of a member device, not an admission of a new one.
+    let key = facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        requester,
+        certificate.device,
+    )?;
+    if key != certificate.device_key {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    rejoin.consent.verify(&key)?;
+    if !space::roster(ctx, space)?
+        .iter()
+        .any(|member| member.device == certificate.device)
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let at = readmit_key(space, request);
+    if !ctx.tx.exists(READMIT, &at)? {
+        ctx.tx.put(
+            READMIT,
+            &at,
+            &PendingReadmission {
+                request,
+                requester,
+                rejoin,
+                phase: ReadmitPhase::Remove,
+            },
+        )?;
+    }
+    Ok(true)
+}
+
+impl Endpoint {
+    /// Drive safe rejoin (§4.6 steps 4–5) on the restored device's side: ask an `invite` holder
+    /// to readmit each rejoining space with a fresh leaf through the broker's admission handoff,
+    /// join through the Welcome it returns, and once no space is still rejoining and the burn
+    /// and revocation feeds are current, end the hold on E2/E3 work. One space's fault never
+    /// stops the others; the first fault is returned after the pass.
+    pub async fn drive_rejoin(&self, client: &crate::BrokerClient) -> Result<()> {
+        let rejoining: Vec<SpaceId> = self
+            .run(|ctx| {
+                Ok(space::all(ctx.tx)?
+                    .into_iter()
+                    .filter(|record| record.state == SpaceState::Rejoining)
+                    .map(|record| record.space)
+                    .collect())
+            })
+            .await?;
+        let mut failure = None;
+        for space in &rejoining {
+            if let Err(error) = self.rejoin_space(client, *space).await {
+                failure.get_or_insert(error);
+            }
+        }
+        // Resynchronizing the feeds and the execution evidence ends the hold (step 5).
+        if rejoining.is_empty()
+            && self.startup_state() == StartupState::Restored
+            && self.resync_pending().await?
+        {
+            client.refresh_authority().await?;
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn rejoin_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
+        let flow = self
+            .run(move |ctx| {
+                Ok(ctx
+                    .tx
+                    .get::<RejoinFlow>(FLOW, space.as_bytes())?
+                    .filter(|flow| flow.expires > ctx.now))
+            })
+            .await?;
+        let flow = match flow {
+            Some(flow) => flow,
+            None => {
+                let (readmitter, request) = self
+                    .run(move |ctx| {
+                        Ok((
+                            readmitter(ctx, space)?,
+                            rtk_types::RequestId::from_bytes(ctx.random()),
+                        ))
+                    })
+                    .await?;
+                let rejoin = self.rejoin_request(space, readmitter).await?;
+                let submission = rtk_codec::to_vec(&RejoinSubmission { rejoin })?;
+                self.run_changed(move |ctx| {
+                    let flow = RejoinFlow {
+                        request,
+                        readmitter,
+                        submission,
+                        expires: ctx.now.saturating_add(REJOIN_WAIT),
+                    };
+                    ctx.tx.put(FLOW, space.as_bytes(), &flow)?;
+                    Ok(flow)
+                })
+                .await?
+            }
+        };
+        // Submitting again repeats the same request; the broker sequences it once.
+        client
+            .join_request(
+                space,
+                flow.request,
+                flow.submission.clone(),
+                None,
+                None,
+                COMMIT_WAIT,
+            )
+            .await?;
+        let Some(welcome) = client
+            .join_request(space, flow.request, Vec::new(), None, None, COMMIT_WAIT)
+            .await?
+        else {
+            return Ok(());
+        };
+        let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
+        self.accept_welcome(welcome).await?;
+        self.run_changed(move |ctx| ctx.tx.delete(FLOW, space.as_bytes()))
+            .await
+    }
+
+    /// Perform the readmissions this device was asked for (§4.6 step 4): commit the removal of
+    /// each restored device's old leaf, add its fresh leaf through the consent-gated admission
+    /// path, and hand it the Welcome. Progress is durable, so a restart resumes each one.
+    pub async fn drive_readmissions(&self, client: &crate::BrokerClient) -> Result<()> {
+        let pending = self
+            .run(|ctx| ctx.tx.scan::<PendingReadmission>(READMIT, &[]))
+            .await?;
+        let mut failure = None;
+        for (key, readmission) in pending {
+            if let Err(error) = self.readmit(client, key, readmission).await {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn readmit(
+        &self,
+        client: &crate::BrokerClient,
+        key: Vec<u8>,
+        mut readmission: PendingReadmission,
+    ) -> Result<()> {
+        let space = readmission.rejoin.space;
+        loop {
+            readmission.phase = match readmission.phase {
+                ReadmitPhase::Remove => {
+                    let removal = self.readmit_remove(&readmission.rejoin).await?;
+                    ReadmitPhase::Removing(removal)
+                }
+                ReadmitPhase::Removing(removal) => {
+                    client.wait_accepted(removal, COMMIT_WAIT).await?;
+                    ReadmitPhase::Add
+                }
+                ReadmitPhase::Add => {
+                    let pending = self.readmit_add(readmission.rejoin.clone()).await?;
+                    ReadmitPhase::Adding(pending)
+                }
+                ReadmitPhase::Adding(pending) => {
+                    client.wait_accepted(pending.commit, COMMIT_WAIT).await?;
+                    let welcome = self.welcome(pending).await?;
+                    client
+                        .join_request(
+                            space,
+                            readmission.request,
+                            Vec::new(),
+                            Some(rtk_codec::to_vec(&welcome)?),
+                            Some(readmission.requester),
+                            COMMIT_WAIT,
+                        )
+                        .await?;
+                    return self
+                        .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
+                        .await;
+                }
+            };
+            let (at, value) = (key.clone(), readmission.clone());
+            self.run_changed(move |ctx| ctx.tx.put(READMIT, &at, &value))
+                .await?;
+        }
+    }
+}

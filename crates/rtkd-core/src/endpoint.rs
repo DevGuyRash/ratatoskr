@@ -694,13 +694,18 @@ impl EndpointRuntime {
                 .synchronize_endpoint()
                 .await
                 .map_err(|error| assembly(error, "endpoint startup comparison"))?;
-            if state != rtk_sdk::StartupState::Normal {
+            // A restored endpoint stays attached: it has discarded its group state and keeps
+            // E2/E3 work held while the upkeep task drives its readmission and resync (§4.6).
+            if !matches!(
+                state,
+                rtk_sdk::StartupState::Normal | rtk_sdk::StartupState::Restored
+            ) {
                 return Err(Error::refused(
                     Outcome::PolicyInputStale,
                     if state == rtk_sdk::StartupState::Synchronizing {
                         "broker endpoint record regressed"
                     } else {
-                        "endpoint requires safe rejoin"
+                        "endpoint requires device readmission"
                     },
                 ));
             }
