@@ -803,6 +803,7 @@ impl Worker {
     /// and the others still run, so one participant's bad negotiation can never keep this
     /// device's media from the current epoch.
     async fn reconcile(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
+        tracing::debug!(space = %state.call.space(), "call pass");
         let own = self.device();
         let mine = state.call.participants().get(&own).copied();
         let now = self.runtime.endpoint().now();
@@ -878,6 +879,7 @@ impl Worker {
     /// refuses is that participant's failure alone: the others are still answered, and the
     /// pass reports the refusal on the call.
     async fn reconcile_forwarder(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
+        tracing::debug!(space = %state.call.space(), "call negotiation");
         let forwarder = live
             .forwarder
             .as_mut()
@@ -961,6 +963,7 @@ impl Worker {
             .await
             .map_err(domain)?;
         media.epoch = epoch;
+        tracing::debug!(space = %state.call.space(), epoch, "call epoch keys installed");
         Ok(())
     }
 
