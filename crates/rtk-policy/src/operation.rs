@@ -200,14 +200,6 @@ struct CoreSpec {
 
 const CORE_SPECS: &[CoreSpec] = &[
     CoreSpec {
-        op: "ext:install",
-        rights: &["ext:install"],
-        class: OpClass::Act,
-        effect: EffectClass::E1,
-        approval: false,
-        ceremony: false,
-    },
-    CoreSpec {
         op: "ext:grant:metadata",
         rights: &["ext:grant:metadata"],
         class: OpClass::Act,

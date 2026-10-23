@@ -2319,24 +2319,20 @@ fn within_space_derivatives_accept_the_default_and_preserve_author_denial() {
 }
 
 #[test]
-fn extension_installation_and_each_capability_grant_are_separate_operations_with_their_own_right() {
-    // PRD §16.4: `ext:install` installs code without authority, and every capability is a
-    // separate grant made under the matching grant right.
+fn each_extension_capability_has_its_own_grant_operation_under_its_own_right() {
+    // PRD §16.4: every capability is a separate grant, made under the matching grant right.
     let registry = OperationRegistry::core();
-    let mut operations = vec!["ext:install".to_owned()];
-    operations.extend(
-        [
-            "metadata",
-            "plaintext",
-            "output",
-            "log",
-            "state",
-            "resources",
-            "timer",
-            "network",
-        ]
-        .map(|capability| format!("ext:grant:{capability}")),
-    );
+    let operations = [
+        "metadata",
+        "plaintext",
+        "output",
+        "log",
+        "state",
+        "resources",
+        "timer",
+        "network",
+    ]
+    .map(|capability| format!("ext:grant:{capability}"));
     let mut rights = BTreeSet::new();
     for operation in &operations {
         let descriptor = registry.resolve(operation);

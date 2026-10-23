@@ -1517,9 +1517,9 @@ where
         let now = self.now();
         let retention_next = self.retention_deadline(&header, now)?;
         // An operator-installed policy sees the public header and nothing else (§16.1). It runs
-        // before the transaction opens so that a slow policy never holds the store's writer.
-        // Its verdict is a deterministic function of the header, so a retry that the broker
-        // already accepted meets the same verdict.
+        // before the transaction opens, on the compute pool, so that a slow policy never holds
+        // the store's writer. It judges every submission, including the retry of one the broker
+        // already accepted; the policy is the operator's and changes only when they change it.
         if let Some(extension) = shared.metadata.clone() {
             let public = header.clone();
             run_compute(&shared, move || {

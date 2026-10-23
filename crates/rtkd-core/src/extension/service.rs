@@ -37,6 +37,8 @@ const BROKER_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
 /// More grants than this are not one invocation's authority.
 const MAX_GRANTS: usize = 64;
+/// How long shutdown waits for the broker to sequence the retirement of a declaration.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// How long the child may keep a grant that was presented for one request.
 const GRANT_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
 
@@ -1053,7 +1055,7 @@ impl Extensions {
                 let _ = supervisor.shutdown().await;
             }
             if let Some(client) = client {
-                let retired = async {
+                let retired = tokio::time::timeout(SHUTDOWN_WAIT, async {
                     let Record::V1 { declared, .. } =
                         Self::record(endpoint, instance.space, instance.id).await?;
                     declare(endpoint, client, instance.space, &declared, &[], false).await?;
@@ -1061,8 +1063,15 @@ impl Extensions {
                     let Record::V1 { declared, .. } = &mut record;
                     declared.clear();
                     Self::save(endpoint, instance.space, instance.id, &record).await
-                };
-                if let Err(error) = retired.await {
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::refused(
+                        Outcome::TimedOut,
+                        "extension declaration cleanup",
+                    ))
+                });
+                if let Err(error) = retired {
                     tracing::warn!(outcome = %error.outcome(), "extension declaration retained for cleanup");
                 }
             }

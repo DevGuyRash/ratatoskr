@@ -24,9 +24,9 @@ use zeroize::Zeroizing;
 /// A provision holds one package of at most 512 KiB plus its manifest.
 const MAX_PROVISION: usize = 1024 * 1024;
 
-/// Read an operator-owned provision file. Absence is `None`; a file that is not private to its
-/// owner, is not a regular file, is oversized, or does not decode is refused, because it names
-/// the keys that code is trusted under.
+/// Read an operator-owned provision file. Absence is `None`; a file that is not a regular file
+/// owned by this user and closed to writes by anyone else, is oversized, or does not decode is
+/// refused, because it names the keys that code is trusted under.
 pub(crate) fn read_provision<T: Serialize + for<'de> Deserialize<'de>>(
     path: &Path,
 ) -> Result<Option<T>> {
@@ -35,7 +35,10 @@ pub(crate) fn read_provision<T: Serialize + for<'de> Deserialize<'de>>(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if !metadata.is_file() || metadata.len() > MAX_PROVISION as u64 || metadata.mode() & 0o022 != 0
+    if !metadata.is_file()
+        || metadata.len() > MAX_PROVISION as u64
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
     {
         return Err(Error::malformed("extension provision file"));
     }

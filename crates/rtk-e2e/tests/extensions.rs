@@ -918,10 +918,18 @@ async fn every_budget_reaches_the_isolated_process_and_a_fault_stops_nothing_els
             };
             // The same typed outcome twice: the faulted instance is still serving.
             assert_eq!(
-                outcome_of(e.invoke(request, grants).await),
+                outcome_of(e.invoke(request, grants.clone()).await),
                 Outcome::ExtensionBudgetExceeded { axis: *axis },
                 "{namespace} attempt {attempt}"
             );
+            if !grants.is_empty() {
+                // A grant spent by an invocation that trapped authorizes nothing again.
+                assert_eq!(
+                    outcome_of(e.invoke(request, grants).await),
+                    Outcome::PolicyDenied,
+                    "{namespace} replay"
+                );
+            }
         }
     }
     let installation = e.install_namespace("test.ok").await;
@@ -1678,10 +1686,26 @@ async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unk
     n.sink
         .set_reply(SinkReply::Delay(std::time::Duration::from_secs(2)));
     let (request, grants) = n.call(10).await;
-    let (invoked, swapped) = tokio::join!(n.e.invoke(request, grants), async {
-        n.sink.wait_for(1, std::time::Duration::from_secs(20)).await;
-        n.swap_to(&n.second).await
-    });
+    let (late, late_grants) = n.call(60).await;
+    let (invoked, swapped, refused) = tokio::join!(
+        n.e.invoke(request, grants),
+        async {
+            n.sink.wait_for(1, std::time::Duration::from_secs(20)).await;
+            n.swap_to(&n.second).await
+        },
+        async {
+            n.sink.wait_for(1, std::time::Duration::from_secs(20)).await;
+            // The swap is waiting for the call in flight: nothing new may start under the
+            // generation it is about to revoke.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            n.e.invoke(late, late_grants).await
+        }
+    );
+    assert_eq!(
+        outcome_of(refused),
+        Outcome::Overloaded,
+        "a request that arrives during the drain is refused"
+    );
     let Reply::Completed { result } = invoked else {
         panic!("the in-flight call must finish: {invoked:?}")
     };
@@ -1823,4 +1847,73 @@ async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
         })
         .await;
     assert_eq!(outcome_of(installed.reply), Outcome::CapabilityAbsent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declaration() {
+    use rtk_labels::inventory::DestinationKind;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let first_space = e.space;
+    e.authorize(&ALL_RIGHTS).await;
+    let first = e.install().await;
+    let grants = e.generation_grants(&first, first.generation, 10).await;
+    assert_eq!(counter(e.run_counter(20, grants).await), 1);
+
+    // A second space is a separate privacy domain: its own process, its own state.
+    let second_space = completed(
+        e.daemon
+            .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                name: "second".into(),
+                template: "template.solo".parse().unwrap(),
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                required_capabilities: Vec::new(),
+                retention: None,
+                policy: None,
+                profile: Default::default(),
+                history_policy: Default::default(),
+                archive_custodians: Vec::new(),
+                witnesses: None,
+                kt_max_staleness: None,
+            })
+            .await,
+    )
+    .space;
+    e.space = second_space;
+    e.thread = main_thread(&e.daemon, second_space).await;
+    e.authorize(&ALL_RIGHTS).await;
+    let second = e.install().await;
+    assert_ne!(second.instance, first.instance);
+    let grants = e.generation_grants(&second, second.generation, 30).await;
+    assert_eq!(
+        counter(e.run_counter(40, grants).await),
+        1,
+        "the other space's state is not shared"
+    );
+    let daemon = e.daemon.process.as_ref().unwrap().child.id();
+    let hosts = children_of(daemon)
+        .into_iter()
+        .filter(|pid| command_line(*pid).contains("ext-host"))
+        .count();
+    assert_eq!(hosts, 2, "one process for each space");
+
+    // A clean shutdown takes the extension out of the member's declaration; a restart does not
+    // find it declared before it is installed again.
+    e.daemon
+        .process
+        .as_ref()
+        .unwrap()
+        .signal(nix::sys::signal::Signal::SIGTERM);
+    assert!(e.daemon.process.as_mut().unwrap().wait().await.success());
+    e.daemon.restart().await;
+    assert_eq!(up(&e.daemon).await.solo.space, first_space);
+    e.space = first_space;
+    assert!(
+        !e.declared()
+            .await
+            .destinations
+            .iter()
+            .any(|d| d.kind == DestinationKind::PlaintextExtension),
+        "the retired recipient is no longer declared"
+    );
 }
