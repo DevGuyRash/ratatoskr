@@ -63,6 +63,8 @@
 mod accept;
 pub mod adapter;
 mod authority;
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+pub mod cell_guest;
 pub mod cells;
 mod commit;
 pub mod conformance;
@@ -71,6 +73,8 @@ mod entropy;
 mod envelope;
 mod error;
 mod grant;
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+mod hypervisor;
 pub mod ingest;
 mod issuer;
 pub mod keys;

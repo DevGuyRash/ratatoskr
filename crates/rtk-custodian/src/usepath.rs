@@ -311,7 +311,7 @@ impl Custodian {
         let needs_release = record.bundle.policy.high_value
             || record.bundle.policy.require_charged
             || prepared.clause.charged
-            || matches!(prepared.clause.form, UseForm::Veiled { .. })
+            || prepared.clause.form.is_veiled()
             || prepared.operation.is_some_and(|op| op.predicate.is_some())
             || prepared
                 .adapter
@@ -942,7 +942,7 @@ impl Custodian {
                         "Tier-L cryptographic output stays at the gate",
                     ));
                 }
-                if admitted.charged() && !matches!(prepared.clause.form, UseForm::Veiled { .. }) {
+                if admitted.charged() && !prepared.clause.form.is_veiled() {
                     let required = prepared
                         .operation
                         .ok_or_else(|| {
@@ -1095,21 +1095,24 @@ impl Custodian {
         let class = admitted.class();
         // Veiled local execution: provision the value into a fresh L cell and release one
         // charged C1 symbol (T-CELL).
-        if let UseForm::Veiled { .. } = prepared.clause.form {
+        if prepared.clause.form.is_veiled() {
             let Destination::Executable { digest, arguments } = &prepared.clause.destination else {
                 return Err(Error::denied("veiled use needs an executable destination"));
             };
             let symbols = admitted.response_alphabet().factor();
+            let backend = self.inner.cells.clone();
             let channel = channel(
                 ObservationClass::C1Declassified,
                 symbols,
                 now,
-                crate::cells::VEILED_RUN_BUDGET_MS,
+                backend.run_budget_ms(),
             )?;
-            let backend = self.inner.cells.clone();
+            let placement = crate::cells::Placement::of(&prepared.clause.form);
             let observable = self
                 .veiled_run(record, &admitted, channel, async move {
-                    backend.run(digest, &value, arguments, symbols)
+                    backend
+                        .run(digest, &value, placement, arguments, symbols)
+                        .await
                 })
                 .await?;
             return self

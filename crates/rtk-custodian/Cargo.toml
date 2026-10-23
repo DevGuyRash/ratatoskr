@@ -49,6 +49,9 @@ postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
 # contract for tests. It is not T-CELL: hosts without a supported hypervisor report veiled use
 # unavailable, and rtkd never enables this.
 cell-test-backend = []
+# T-CELL on Linux KVM hosts: a fresh QEMU/KVM virtual machine per veiled run, with the
+# `rtk-cell-init` guest (§7.11). Hosts without KVM, QEMU or a kernel image report it unavailable.
+cell-hypervisor = ["dep:nix", "dep:tempfile"]
 
 [dependencies]
 rtk-types.workspace = true
@@ -82,6 +85,7 @@ hyper-util = { workspace = true, optional = true, features = ["tokio"] }
 http-body-util = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+nix = { workspace = true, optional = true, features = ["sched", "term"] }
 russh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -117,6 +121,11 @@ hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
 bytes.workspace = true
 
+[[bin]]
+name = "rtk-cell-init"
+path = "src/bin/rtk-cell-init.rs"
+required-features = ["cell-hypervisor"]
+
 [[test]]
 name = "http_use"
 required-features = ["adapter-reference"]
@@ -136,6 +145,10 @@ required-features = ["postgres"]
 [[test]]
 name = "cells"
 required-features = ["cell-test-backend"]
+
+[[test]]
+name = "tcell"
+required-features = ["cell-hypervisor"]
 
 [[test]]
 name = "pass2"

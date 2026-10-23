@@ -1,0 +1,430 @@
+//! T-CELL on a Linux KVM host (PRD §7.11 T-CELL, CI-1′, CI-2, CI-5; spec 06 §2.5).
+//!
+//! Each veiled run gets a fresh virtual machine under KVM (QEMU's `q35` machine): no network
+//! device, no shared filesystem, no inherited descriptors besides its one channel, a fixed one-CPU
+//! and fixed-memory allotment, its memory its own. Its root filesystem is an in-memory
+//! initramfs holding only the cell's init (`rtk-cell-init`) and the veiled program the policy
+//! names by digest, so nothing it writes persists. The one channel is the machine's serial
+//! line: the value goes in once, one symbol comes out. The custodian destroys the machine at the
+//! end of the run budget whatever happened inside it, and the agent sees only the symbol, at the
+//! scheduled slot (C4). The machine is pinned to the host's last core, away from other work;
+//! physical and microarchitectural channels remain T-SIDE.
+//!
+//! A host without a usable `/dev/kvm`, QEMU, its kernel image or the cell init reports T-CELL
+//! unavailable, and veiled uses stay `capability-absent`.
+use crate::cell_guest::{
+    DELIVERY, Delivery, ERROR_SYMBOL, MAX_HEADER_BYTES, MAX_VALUE_BYTES, READY, SYMBOL,
+};
+use crate::cells::Placement;
+use crate::value::SecretValue;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// QEMU, the hypervisor's user-space half.
+const QEMU: &str = "/usr/bin/qemu-system-x86_64";
+/// Lists the cell init's shared libraries once, when the backend is set up.
+const LDD: &str = "/usr/bin/ldd";
+/// A cell's fixed memory.
+const MEMORY: &str = "256";
+/// How long a cell may run, from admission to its symbol (boot included).
+pub(crate) const RUN_BUDGET_MS: u64 = 15_000;
+/// The largest veiled program directory packed into a cell.
+const MAX_PROGRAM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The KVM cell backend.
+pub struct Hypervisor {
+    kernel: PathBuf,
+    programs: PathBuf,
+    /// The initramfs entries of the cell init and its libraries, without the trailer.
+    base: Vec<u8>,
+    /// The directories those entries create.
+    directories: BTreeSet<String>,
+    /// The core cells run on.
+    core: Option<usize>,
+}
+
+impl Hypervisor {
+    /// The backend this host can construct, or why it cannot. `init` is the `rtk-cell-init`
+    /// binary; `programs` holds each veiled program in a directory named by its SHA-256, as
+    /// `program` plus any files it needs at their absolute paths.
+    pub fn detect(init: &Path, programs: &Path) -> Result<Self, &'static str> {
+        if !cfg!(target_arch = "x86_64") {
+            return Err("T-CELL is built for x86-64 KVM hosts only");
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .map_err(|_| "no usable /dev/kvm on this host")?;
+        if !Path::new(QEMU).is_file() {
+            return Err("QEMU is not installed");
+        }
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map_err(|_| "the host kernel release is unknown")?;
+        let release = release.trim();
+        let kernel = [
+            PathBuf::from(format!("/usr/lib/modules/{release}/vmlinuz")),
+            PathBuf::from(format!("/boot/vmlinuz-{release}")),
+        ]
+        .into_iter()
+        .find(|path| std::fs::File::open(path).is_ok())
+        .ok_or("no readable kernel image for the cell")?;
+        if !init.is_file() {
+            return Err("the cell init is not installed");
+        }
+        let mut base = Cpio::default();
+        for (path, mode) in [("dev", 0o040755), ("cell", 0o040755), ("tmp", 0o041777)] {
+            base.directory(path, mode);
+        }
+        // The cell's devices: its one channel, the console and null.
+        base.device("dev/ttyS0", 4, 64);
+        base.device("dev/console", 5, 1);
+        base.device("dev/null", 1, 3);
+        base.file(
+            "init",
+            0o100755,
+            &std::fs::read(init).map_err(|_| "the cell init is unreadable")?,
+        );
+        for library in libraries(init)? {
+            let bytes = std::fs::read(&library).map_err(|_| "a cell init library is unreadable")?;
+            base.file(
+                library
+                    .to_str()
+                    .ok_or("a cell init library path")?
+                    .trim_start_matches('/'),
+                0o100755,
+                &bytes,
+            );
+        }
+        let core = std::thread::available_parallelism()
+            .ok()
+            .map(|n| n.get())
+            .filter(|n| *n > 1)
+            .map(|n| n - 1);
+        Ok(Self {
+            kernel,
+            programs: programs.to_owned(),
+            base: base.bytes,
+            directories: base.directories,
+            core,
+        })
+    }
+
+    /// What the custodian reports as the construction.
+    pub(crate) fn construction(&self) -> String {
+        "T-CELL: a fresh KVM virtual machine per run, no network device, no shared filesystem, one serial channel, destroyed at its run budget".to_owned()
+    }
+
+    /// Run the program named by `digest` once in a fresh cell. Every failure, and every answer
+    /// outside the declared alphabet, is the error symbol. The cell is destroyed by the end of
+    /// the run budget.
+    pub(crate) async fn run(
+        &self,
+        digest: &[u8; 32],
+        value: &SecretValue,
+        placement: Placement,
+        args: &[String],
+        symbols: u64,
+    ) -> u64 {
+        let budget = Duration::from_millis(RUN_BUDGET_MS);
+        match tokio::time::timeout(
+            budget,
+            self.run_cell(digest, value, placement, args, symbols),
+        )
+        .await
+        {
+            Ok(Ok(symbol)) if (2..symbols).contains(&symbol) => symbol,
+            Ok(Err(reason)) => {
+                tracing::warn!(reason, "veiled cell answered the error symbol");
+                ERROR_SYMBOL
+            }
+            _ => ERROR_SYMBOL,
+        }
+    }
+
+    async fn run_cell(
+        &self,
+        digest: &[u8; 32],
+        value: &SecretValue,
+        placement: Placement,
+        args: &[String],
+        symbols: u64,
+    ) -> Result<u64, &'static str> {
+        let initramfs = self.initramfs(digest)?;
+        let mut command = tokio::process::Command::new(QEMU);
+        command
+            .args([
+                "-machine",
+                "q35,accel=kvm",
+                "-cpu",
+                "host",
+                "-smp",
+                "1",
+                "-m",
+                MEMORY,
+                "-nodefaults",
+                "-no-user-config",
+                "-display",
+                "none",
+                "-vga",
+                "none",
+                "-monitor",
+                "none",
+                "-parallel",
+                "none",
+                "-serial",
+                "stdio",
+                "-nic",
+                "none",
+                "-no-reboot",
+                "-sandbox",
+                "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+                "-kernel",
+            ])
+            .arg(&self.kernel)
+            .arg("-initrd")
+            .arg(initramfs.path())
+            .args(["-append", "rdinit=/init quiet loglevel=0 panic=-1"])
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            // Cancelling the run destroys the cell (CI-2).
+            .kill_on_drop(true);
+        let mut cell = command.spawn().map_err(|_| "the cell did not start")?;
+        let result = async {
+            if let (Some(core), Some(pid)) = (self.core, cell.id()) {
+                let mut cpus = nix::sched::CpuSet::new();
+                if cpus.set(core).is_ok() {
+                    let _ = nix::sched::sched_setaffinity(
+                        nix::unistd::Pid::from_raw(pid as i32),
+                        &cpus,
+                    );
+                }
+            }
+            let mut input = cell.stdin.take().ok_or("the cell channel")?;
+            let mut output = cell.stdout.take().ok_or("the cell channel")?;
+            expect(&mut output, READY).await?;
+            let header = rtk_codec::to_vec(&Delivery {
+                placement,
+                args: args.to_vec(),
+                symbols,
+            })
+            .map_err(|_| "the cell delivery")?;
+            let value = value.expose();
+            if header.len() > MAX_HEADER_BYTES as usize || value.len() > MAX_VALUE_BYTES as usize {
+                return Err("the cell delivery is too large");
+            }
+            // The value goes into the cell once, on its one channel.
+            input
+                .write_all(DELIVERY)
+                .await
+                .map_err(|_| "the cell channel")?;
+            input
+                .write_all(&(header.len() as u32).to_be_bytes())
+                .await
+                .map_err(|_| "the cell channel")?;
+            input
+                .write_all(&header)
+                .await
+                .map_err(|_| "the cell channel")?;
+            input
+                .write_all(&(value.len() as u32).to_be_bytes())
+                .await
+                .map_err(|_| "the cell channel")?;
+            input
+                .write_all(value)
+                .await
+                .map_err(|_| "the cell channel")?;
+            input.flush().await.map_err(|_| "the cell channel")?;
+            expect(&mut output, SYMBOL).await?;
+            let mut symbol = [0u8; 8];
+            output
+                .read_exact(&mut symbol)
+                .await
+                .map_err(|_| "the cell ended without its symbol")?;
+            Ok(u64::from_be_bytes(symbol))
+        }
+        .await;
+        // Destroyed at the end of its run, whatever it answered (CI-2).
+        let _ = cell.kill().await;
+        drop(initramfs);
+        result
+    }
+
+    /// The cell's initramfs: its init, and the veiled program's directory with `program`
+    /// placed at `/cell/program`. The program's SHA-256 must be the digest the policy names.
+    fn initramfs(&self, digest: &[u8; 32]) -> Result<tempfile::NamedTempFile, &'static str> {
+        let directory = self.programs.join(data_encoding::HEXLOWER.encode(digest));
+        let program = std::fs::read(directory.join("program"))
+            .map_err(|_| "the veiled program is not provisioned")?;
+        if rtk_crypto::sha256(&program) != *digest {
+            return Err("the provisioned program is not the policy's");
+        }
+        let mut cpio = Cpio {
+            bytes: self.base.clone(),
+            directories: self.directories.clone(),
+            inode: 1 << 20,
+        };
+        let mut total = program.len() as u64;
+        for entry in walk(&directory)? {
+            let relative = entry
+                .strip_prefix(&directory)
+                .map_err(|_| "a veiled program path")?;
+            if relative == Path::new("program") {
+                continue;
+            }
+            let bytes = std::fs::read(&entry).map_err(|_| "a veiled program file")?;
+            total = total.saturating_add(bytes.len() as u64);
+            if total > MAX_PROGRAM_BYTES {
+                return Err("the veiled program is too large");
+            }
+            cpio.file(
+                relative.to_str().ok_or("a veiled program path")?,
+                0o100755,
+                &bytes,
+            );
+        }
+        cpio.file("cell/program", 0o100755, &program);
+        let bytes = cpio.finish();
+        let mut file = tempfile::NamedTempFile::new().map_err(|_| "the cell initramfs")?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(|_| "the cell initramfs")?;
+        Ok(file)
+    }
+}
+
+/// Read the cell's channel until `magic`.
+async fn expect(
+    output: &mut tokio::process::ChildStdout,
+    magic: &[u8; 4],
+) -> Result<(), &'static str> {
+    let mut window = [0u8; 4];
+    loop {
+        let byte = output.read_u8().await.map_err(|_| "the cell ended early")?;
+        window.rotate_left(1);
+        window[3] = byte;
+        if &window == magic {
+            return Ok(());
+        }
+    }
+}
+
+/// Every regular file under `directory`, bounded in number.
+fn walk(directory: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_owned()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).map_err(|_| "the veiled program directory")? {
+            let entry = entry.map_err(|_| "the veiled program directory")?;
+            let kind = entry
+                .file_type()
+                .map_err(|_| "the veiled program directory")?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+            if files.len() + pending.len() > 4096 {
+                return Err("the veiled program directory is too large");
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The shared libraries `ldd` lists for the cell init, its own trusted binary: each path it
+/// names, the dynamic loader under every name it gives.
+fn libraries(init: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let listing = std::process::Command::new(LDD)
+        .arg(init)
+        .env_clear()
+        .output()
+        .map_err(|_| "ldd is not installed")?;
+    if !listing.status.success() {
+        return Err("the cell init's libraries are unknown");
+    }
+    let text = String::from_utf8(listing.stdout).map_err(|_| "the cell init's libraries")?;
+    let mut paths = BTreeSet::new();
+    for word in text.split_whitespace() {
+        if word.starts_with('/') {
+            paths.insert(PathBuf::from(word));
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// A newc (`070701`) cpio archive, as the kernel unpacks an initramfs.
+#[derive(Default)]
+struct Cpio {
+    bytes: Vec<u8>,
+    directories: BTreeSet<String>,
+    inode: u32,
+}
+
+impl Cpio {
+    fn entry(&mut self, name: &str, mode: u32, (major, minor): (u32, u32), data: &[u8]) {
+        self.inode = self.inode.wrapping_add(1);
+        let fields = [
+            self.inode,
+            mode,
+            0,
+            0,
+            if mode & 0o170000 == 0o040000 { 2 } else { 1 },
+            0,
+            data.len() as u32,
+            0,
+            0,
+            major,
+            minor,
+            name.len() as u32 + 1,
+            0,
+        ];
+        self.bytes.extend_from_slice(b"070701");
+        for field in fields {
+            self.bytes
+                .extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        self.bytes.extend_from_slice(name.as_bytes());
+        self.bytes.push(0);
+        self.pad();
+        self.bytes.extend_from_slice(data);
+        self.pad();
+    }
+    fn pad(&mut self) {
+        while !self.bytes.len().is_multiple_of(4) {
+            self.bytes.push(0);
+        }
+    }
+    fn directory(&mut self, path: &str, mode: u32) {
+        if self.directories.insert(path.to_owned()) {
+            self.entry(path, mode, (0, 0), &[]);
+        }
+    }
+    /// Every directory a path lies in, outermost first.
+    fn parents(&mut self, path: &str) {
+        let mut at = String::new();
+        let parts: Vec<_> = path.split('/').collect();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(part);
+            self.directory(&at.clone(), 0o040755);
+        }
+    }
+    fn file(&mut self, path: &str, mode: u32, data: &[u8]) {
+        self.parents(path);
+        self.entry(path, mode, (0, 0), data);
+    }
+    fn device(&mut self, path: &str, major: u32, minor: u32) {
+        self.parents(path);
+        self.entry(path, 0o020600, (major, minor), &[]);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        self.entry("TRAILER!!!", 0, (0, 0), &[]);
+        self.bytes
+    }
+}
