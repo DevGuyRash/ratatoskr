@@ -406,6 +406,10 @@ fn apply(
                     {
                         return Err(Outcome::PolicyDenied.into());
                     }
+                    // Stored only when the joiner's endpoint can parse it, so a poisoned
+                    // answer never reaches a process that would fail on it.
+                    rtk_calls::media::validate_answer(sdp.as_str(), state.forwarder)
+                        .map_err(error)?;
                     state.answers.insert(target, sdp);
                 }
                 CallCommand::Leave { announcement } => {

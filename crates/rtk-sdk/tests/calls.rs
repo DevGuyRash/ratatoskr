@@ -192,6 +192,24 @@ async fn raw_join_rechecks_rights_sdp_epoch_reference_and_stream_replay() {
         Outcome::PolicyDenied,
     )
     .await;
+    // An offer that keeps the profile but that the adopted SDP parser refuses is void at every
+    // receiver, so it can never reach the owner's forwarder.
+    let unparseable = offer
+        .as_str()
+        .replace("UDP/TLS/RTP/SAVPF 111", "UDP/TLS/RTP/SAVPF 99999");
+    assert_ne!(unparseable, offer.as_str());
+    t.raw(
+        &t.b,
+        &t.bc,
+        CallCommand::Join {
+            announcement: message,
+            epoch,
+            stream,
+            offer: Sdp::new(unparseable).unwrap(),
+        },
+        Outcome::Malformed,
+    )
+    .await;
     t.command(&t.b, &t.bc, command.clone()).await;
     assert_eq!(
         t.a.endpoint
@@ -724,7 +742,7 @@ async fn answers_belong_to_the_owner_and_to_the_devices_current_stream() {
         .await;
     let current = t.a.endpoint.call_session(message).await.unwrap();
     let stream = *current.call.participants().get(&t.b.device).unwrap();
-    let sdp = Sdp::new("v=0".into()).unwrap();
+    let sdp = t.forwarder_answer(message, t.b.device).await;
     let answer = |stream| CallCommand::Answer {
         announcement: message,
         device: t.b.device,
@@ -741,6 +759,26 @@ async fn answers_belong_to_the_owner_and_to_the_devices_current_stream() {
         Outcome::PolicyDenied,
     )
     .await;
+    // An answer is stored only when the joiner's endpoint can take it: it must parse, and
+    // name the call's forwarder, or it would poison the joiner's media process.
+    let poisoned = |text: String| CallCommand::Answer {
+        announcement: message,
+        device: t.b.device,
+        stream,
+        sdp: Sdp::new(text).unwrap(),
+    };
+    let unparseable = sdp
+        .as_str()
+        .replace("UDP/TLS/RTP/SAVPF 111", "UDP/TLS/RTP/SAVPF 99999");
+    assert_ne!(unparseable, sdp.as_str());
+    t.raw(&t.a, &t.ac, poisoned(unparseable), Outcome::Malformed)
+        .await;
+    t.raw(&t.a, &t.ac, poisoned("v=0".into()), Outcome::Malformed)
+        .await;
+    let elsewhere = sdp.as_str().replace("41001", "41999");
+    assert_ne!(elsewhere, sdp.as_str());
+    t.raw(&t.a, &t.ac, poisoned(elsewhere), Outcome::PolicyDenied)
+        .await;
     t.command(&t.a, &t.ac, answer(stream)).await;
     assert_eq!(
         t.b.endpoint.call_session(message).await.unwrap().answers,

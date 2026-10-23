@@ -19,7 +19,71 @@ pub struct Team {
     pub space: SpaceId,
     pub thread: ThreadId,
 }
+/// A member admitted to the team's space after it was created, with its broker connection.
+pub struct Guest {
+    pub member: Member,
+    pub client: std::sync::Arc<BrokerClient>,
+}
+impl Guest {
+    pub async fn close(self) {
+        stop(self.client).await;
+    }
+}
 impl Team {
+    /// Enroll a human member as `seed`, introduce it to every member (the team and the guests
+    /// admitted before it) and admit it through the ordinary invite / commit / welcome flow,
+    /// which commits a new MLS epoch.
+    pub async fn admit(&self, seed: u64, earlier: &[&Guest]) -> Guest {
+        let member = Member::enroll(&self.pki, seed, PrincipalKind::Human).await;
+        introduce(&self.a, &member).await;
+        introduce(&self.b, &member).await;
+        for guest in earlier {
+            introduce(&guest.member, &member).await;
+        }
+        let client = std::sync::Arc::new(BrokerClient::start(
+            member.endpoint.clone(),
+            self._broker.connector(),
+        ));
+        client.connected(WAIT).await.unwrap();
+        join(&self.pki, &self.a, &self.ac, &member, self.space).await;
+        // The other existing member applies the commit; its human confirms the larger audience
+        // (§4.3), after which its controls address the newcomer.
+        let epoch = self.a.endpoint.space_info(self.space).await.unwrap().epoch;
+        eventually(&self.b.endpoint, || async {
+            self.b.endpoint.space_info(self.space).await.unwrap().epoch == epoch
+        })
+        .await;
+        let changes = self
+            .b
+            .endpoint
+            .membership_changes(self.space)
+            .await
+            .unwrap();
+        if let Some(proposal) = changes.proposal {
+            let key = rtk_crypto::KeyStore::signing_key(&*self.b.keystore, rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap();
+            let confirmation = rtk_proto::Signed::sign(
+                rtk_proto::CeremonyConfirmation {
+                    proposal: proposal.id,
+                    class: rtk_proto::CeremonyClass::DestinationGrowth,
+                    decision: rtk_proto::CeremonyDecision::Confirm,
+                    rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
+                    channel: rtk_proto::CeremonyChannel::SeparateDevice,
+                    device: self.b.device,
+                    confirmed_at: self.b.endpoint.now(),
+                },
+                &key,
+            )
+            .unwrap();
+            self.b
+                .endpoint
+                .acknowledge_membership(self.space, Some(confirmation))
+                .await
+                .unwrap();
+        }
+        Guest { member, client }
+    }
     pub async fn new() -> Self {
         let pki = common::system_pki();
         let broker = pki.sqlite_broker();
@@ -204,6 +268,17 @@ impl Team {
             stream,
             offer: Sdp::new(offer).unwrap(),
         }
+    }
+    /// The answer the call's forwarder gives `device` for the offer sequenced for it.
+    pub async fn forwarder_answer(&self, message: MessageRef, device: rtk_types::DeviceId) -> Sdp {
+        let state = self.a.endpoint.call_session(message).await.unwrap();
+        let now = std::time::Instant::now();
+        let mut forwarder =
+            rtk_calls::media::Forwarder::new(&state.call, state.forwarder, now).unwrap();
+        let (answer, _) = forwarder
+            .join(&state.call, device, state.offers[&device].as_str(), now)
+            .unwrap();
+        Sdp::new(answer).unwrap()
     }
     pub async fn close(self) {
         stop(self.ac).await;
