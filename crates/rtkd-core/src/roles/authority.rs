@@ -6,7 +6,7 @@
 //! the broker's single-node coordinator does, so an earlier instance is fenced from writing. A
 //! restored or unproven journal leaves it serving authenticated reads only.
 use crate::{Error, Result, supervisor::RoleContext};
-use protocol::{AuthorityFailure, MAX_FRAME, Reply, Secret, frame, unframe};
+use protocol::{AuthorityFailure, MAX_FRAME, Reply, Secret, reply_frame, unframe};
 use rtk_authority::{Authority, EnrollmentBearer, RequesterKey, STORAGE_KEY};
 use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey, X25519Secret};
 use rtk_proto::{BrokerId, Signed};
@@ -377,7 +377,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
             () = context.cancellation.cancelled() => break Ok(()),
             reply = answer(&service, &mut sessions, requester, request) => reply,
         };
-        let sent = match frame(&reply.0, reply.1.as_deref().map(|secret| secret.as_slice())) {
+        let sent = match reply_frame(&reply.0, reply.1.as_deref().map(|secret| secret.as_slice())) {
             Ok(bytes) => context.channel.send(&bytes).await.map_err(Error::from),
             Err(error) => Err(error),
         };

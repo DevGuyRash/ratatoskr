@@ -17,7 +17,8 @@ use std::{collections::BTreeMap, net::IpAddr, path::Path, sync::Arc, time::Durat
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-const TICK: Duration = Duration::from_secs(1);
+/// Polling intervals are hours; a coarse tick keeps an idle authority from rereading its index.
+const TICK: Duration = Duration::from_secs(5);
 const PAGE: usize = 128;
 /// Concurrent polls. Each is bounded by `rtk-net`'s size and time caps.
 const CONCURRENT_POLLS: usize = 4;

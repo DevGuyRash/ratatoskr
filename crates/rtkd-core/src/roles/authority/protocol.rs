@@ -192,21 +192,36 @@ fn bounds(error: impl HasOutcome) -> Error {
 }
 
 pub(super) fn frame<T: Serialize>(value: &T, secret: Option<&[u8]>) -> Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(Vec::new());
+    let encoded = rtk_codec::to_vec(value).map_err(bounds)?;
+    let secret = match secret {
+        Some(secret) if secret.len() > MAX_SECRET => {
+            return Err(Error::malformed("authority private payload"));
+        }
+        secret => secret,
+    };
+    let size = 1 + secret.map_or(0, |secret| 4 + secret.len()) + encoded.len();
+    if size > MAX_FRAME {
+        return Err(Error::refused(Outcome::Overloaded, "authority frame size"));
+    }
+    // One allocation of the final size, so no earlier copy of the secret is left behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(size));
     match secret {
         None => bytes.push(0),
-        Some(secret) if secret.len() <= MAX_SECRET => {
+        Some(secret) => {
             bytes.push(1);
             bytes.extend_from_slice(&(secret.len() as u32).to_be_bytes());
             bytes.extend_from_slice(secret);
         }
-        Some(_) => return Err(Error::malformed("authority private payload")),
     }
-    bytes.extend_from_slice(&rtk_codec::to_vec(value).map_err(bounds)?);
-    if bytes.len() > MAX_FRAME {
-        return Err(Error::refused(Outcome::Overloaded, "authority frame size"));
-    }
+    bytes.extend_from_slice(&encoded);
     Ok(bytes)
+}
+
+/// The answer to one request. A reply too large for a frame is that request's refusal; it never
+/// ends the role.
+pub(super) fn reply_frame(reply: &Reply, secret: Option<&[u8]>) -> Result<Zeroizing<Vec<u8>>> {
+    frame(reply, secret)
+        .or_else(|error| frame(&Reply::Refused(AuthorityFailure::from(error)), None))
 }
 
 pub(super) fn unframe<T: DeserializeOwned + Serialize>(
@@ -237,7 +252,7 @@ pub(super) fn unframe<T: DeserializeOwned + Serialize>(
 }
 
 /// The service's reply as a caller reads it: the response with its secret, or the refusal.
-pub fn decode_reply(
+fn decode_reply(
     bytes: &[u8],
 ) -> std::result::Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
     match unframe::<Reply>(bytes)? {
@@ -286,6 +301,21 @@ mod tests {
     //! panic, and accept only the canonical encoding.
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_reply_too_large_for_a_frame_becomes_a_refusal() {
+        let reply = Reply::Completed(AuthorityResponse::OpaqueMessage {
+            login: None,
+            response: vec![0; MAX_FRAME],
+            label: String::new(),
+        });
+        let bytes = reply_frame(&reply, None).unwrap();
+        assert!(bytes.len() < 256);
+        let Err(refusal) = decode_reply(&bytes) else {
+            panic!("a refusal")
+        };
+        assert_eq!(refusal.outcome(), Outcome::Overloaded);
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig {
