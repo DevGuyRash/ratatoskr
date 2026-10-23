@@ -155,7 +155,7 @@ async fn deliver<G: Gate + 'static>(
         .config()
         .credential
         .ok_or_else(|| Error::refused(Outcome::CapabilityAbsent, "notify credential handle"))?;
-    let (profile, origin) = profile(&secret_state::load(&context.state_dir, handle)?)?;
+    let (profile, origin) = profile(&secret_state::load(&context.state_dir, handle)?, "notify")?;
     let sender = Sender::new(
         runtime.endpoint().clone(),
         client,
@@ -180,14 +180,17 @@ async fn deliver<G: Gate + 'static>(
 
 /// The creator-fixed routing facts of a platform credential: the exact values its policy
 /// allows for the `notify` use, and the origin it may reach.
-fn profile(record: &secret_state::Record) -> Result<(Profile, rtk_net::Origin)> {
-    let name = format!("{CLAUSE}notify");
+pub(crate) fn profile(
+    record: &secret_state::Record,
+    use_name: &str,
+) -> Result<(Profile, rtk_net::Origin)> {
+    let name = format!("{CLAUSE}{use_name}");
     let clause = record
         .policy
         .uses
         .iter()
         .find(|clause| clause.name == name)
-        .ok_or_else(|| Error::denied("credential has no notify use"))?;
+        .ok_or_else(|| Error::denied("credential has no such use"))?;
     let fixed = |parameter: &str| -> Result<String> {
         match clause.parameters.get(parameter) {
             Some(ParameterRule::Enumeration(values)) if values.len() == 1 => values
@@ -229,14 +232,14 @@ struct Cell {
 /// The endpoint side of a bound use (PRD §7.11): a passport signed by the endpoint's own
 /// execution cell, the creator-policy token held for this endpoint, and the gate facts as the
 /// endpoint's SDK states them. The custodian decides; this never sees the credential.
-struct SecretUse<G> {
+pub(crate) struct SecretUse<G> {
     context: Arc<DispatchContext>,
-    gate: Arc<G>,
+    pub(crate) gate: Arc<G>,
     cell: tokio::sync::Mutex<Option<Cell>>,
     recorded: std::sync::Mutex<BTreeSet<(SecretHandleId, String)>>,
 }
 impl<G: Gate> SecretUse<G> {
-    fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
+    pub(crate) fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
         Self {
             context,
             gate,

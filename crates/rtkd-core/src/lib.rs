@@ -9,6 +9,8 @@
 #[cfg(unix)]
 pub mod api;
 #[cfg(all(unix, feature = "notify"))]
+pub mod bridge_role;
+#[cfg(all(unix, feature = "notify"))]
 pub mod bridge_worker;
 pub mod ceremony;
 pub mod config;

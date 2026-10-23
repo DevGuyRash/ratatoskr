@@ -107,9 +107,25 @@ impl Drop for BrokerSession {
     }
 }
 
+/// Who the endpoint is when it first enrolls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnrollAs {
+    /// A local agent whose keys it holds itself.
+    Agent,
+    /// A bridge: a service whose device keys a named operator holds (PRD §17.6, §4.1), so it can
+    /// never be a member of a direct or note-to-self space.
+    Bridge(rtk_types::OperatingParty),
+}
+
 impl EndpointRuntime {
     /// Open or create the endpoint in `state_dir`, then ensure a local agent identity exists.
     pub async fn open(state_dir: &Path) -> Result<Self> {
+        Self::open_as(state_dir, &EnrollAs::Agent).await
+    }
+
+    /// As [`Self::open`], enrolling as `identity` on first use. An identity that already exists
+    /// is never changed by a later call.
+    pub async fn open_as(state_dir: &Path, who: &EnrollAs) -> Result<Self> {
         let monitoring = crate::monitoring::load(state_dir)?;
         std::fs::create_dir_all(state_dir)?;
         let key_dir = state_dir.join("endpoint");
@@ -233,7 +249,10 @@ impl EndpointRuntime {
                     &claim,
                     principal,
                     ClientClass::Native,
-                    KeyCustody::PrincipalHeld,
+                    match who {
+                        EnrollAs::Agent => KeyCustody::PrincipalHeld,
+                        EnrollAs::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
+                    },
                     now,
                     Some(endpoint.device()),
                 )
@@ -242,7 +261,10 @@ impl EndpointRuntime {
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
-                    kind: PrincipalKind::Agent,
+                    kind: match who {
+                        EnrollAs::Agent => PrincipalKind::Agent,
+                        EnrollAs::Bridge(_) => PrincipalKind::Service,
+                    },
                     org,
                     handle: None,
                     controller_set: Some(
@@ -341,6 +363,20 @@ impl EndpointRuntime {
             monitor: Default::default(),
             identity_authority: Default::default(),
         })
+    }
+
+    /// The key a bridge signs its inbound handoffs with. It is made once and kept in the key
+    /// store, because the endpoint binds an attachment's route to it and cannot rebind it.
+    pub fn bridge_signer(&self) -> Result<Arc<SigningKey>> {
+        let store = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "endpoint key store"))?;
+        Ok(Arc::new(signing_key(
+            store.as_ref(),
+            "bridge-ingest-signer",
+            KeyClass::Device,
+        )?))
     }
 
     pub fn endpoint(&self) -> &Endpoint {
