@@ -280,7 +280,7 @@ pub async fn call_local_authority(
         token,
         "/v1/authority",
         "application/octet-stream",
-        frame.to_vec(),
+        frame,
         MAX_FRAME,
     )
     .await?;

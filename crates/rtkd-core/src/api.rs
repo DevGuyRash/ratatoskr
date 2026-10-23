@@ -436,26 +436,35 @@ async fn local_agent_control(
     path: &str,
     payload: Vec<u8>,
 ) -> Result<Value> {
-    let (status, _, body) =
-        local_post(socket, uid, token, path, "application/json", payload, 1024).await?;
+    let (status, _, body) = local_post(
+        socket,
+        uid,
+        token,
+        path,
+        "application/json",
+        zeroize::Zeroizing::new(payload),
+        1024,
+    )
+    .await?;
     if !status.is_success() {
         return Err(Error::denied("agent token administration"));
     }
     serde_json::from_slice(&body).map_err(|_| Error::malformed("agent token response"))
 }
 
-/// One POST over the UID-checked local socket. The reply body is bounded and zeroizing; the flag
-/// says whether the daemon answered with a binary frame rather than a JSON document.
+/// One POST over the UID-checked local socket. The request body is the caller's zeroizing buffer
+/// itself and the reply is read into one; the flag says whether the daemon answered with a binary
+/// frame rather than a JSON document. (The HTTP library's own read and write buffers lie outside
+/// this function, as they do for every local API call.)
 pub(crate) async fn local_post(
     socket: &FsPath,
     uid: u32,
     token: &rtk_ipc::BearerToken,
     path: &str,
     content_type: &'static str,
-    payload: Vec<u8>,
+    payload: zeroize::Zeroizing<Vec<u8>>,
     limit: usize,
 ) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
-    let payload = zeroize::Zeroizing::new(payload);
     tokio::time::timeout(REQUEST_DEADLINE, async {
         let socket = tokio::net::UnixStream::connect(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
@@ -470,7 +479,7 @@ pub(crate) async fn local_post(
             .header(header::HOST, "localhost")
             .header(header::AUTHORIZATION, token.as_str())
             .header(header::CONTENT_TYPE, content_type)
-            .body(Body::from(payload.to_vec()))
+            .body(Body::from(Bytes::from_owner(payload)))
             .map_err(|_| Error::malformed("local API request"))?;
         let exchange = async {
             let response = sender.send_request(request).await.map_err(|_| {
@@ -485,16 +494,44 @@ pub(crate) async fn local_post(
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .is_some_and(|value| value == "application/octet-stream");
-            let bytes = to_bytes(Body::new(response.into_body()), limit)
+            let expected = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse().ok());
+            let body = read_private(Body::new(response.into_body()), limit, expected)
                 .await
-                .map_err(|_| Error::malformed("local API reply bounds"))?;
-            Ok((status, binary, zeroize::Zeroizing::new(bytes.to_vec())))
+                .ok_or_else(|| Error::malformed("local API reply bounds"))?;
+            Ok((status, binary, body))
         };
         tokio::pin!(exchange, driver);
         tokio::select! { biased; value = &mut exchange => value, _ = &mut driver => exchange.await }
     })
     .await
     .map_err(|_| Error::refused(Outcome::TimedOut, "local API deadline"))?
+}
+
+/// Read a bounded body straight into one zeroizing allocation of the announced length (or of the
+/// limit when none is announced), so no earlier, smaller copy of a private frame is left behind
+/// by growth. `None` when it exceeds `limit` or the transport fails.
+async fn read_private(
+    mut body: Body,
+    limit: usize,
+    announced: Option<usize>,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    use http_body_util::BodyExt;
+    if announced.is_some_and(|length| length > limit) {
+        return None;
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(announced.unwrap_or(limit)));
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.ok()?.into_data() {
+            if bytes.len() + data.len() > limit {
+                return None;
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Some(bytes)
 }
 
 impl crate::ops::DispatchContext {
@@ -1176,13 +1213,25 @@ async fn authority_call<E: ApiExecutor>(
     if state.guard.is_some() || caller.frontend.is_some() {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // The frame is read once into its own zeroizing allocation, whose size the sender announces.
+    let announced = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
+    let Some(announced) = announced else {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    };
     let frame = match tokio::time::timeout(
         REQUEST_DEADLINE,
-        to_bytes(request.into_body(), rtk_ipc::MAX_FRAME_SIZE),
+        read_private(
+            request.into_body(),
+            rtk_ipc::MAX_FRAME_SIZE,
+            Some(announced),
+        ),
     )
     .await
     {
-        Ok(Ok(bytes)) => zeroize::Zeroizing::new(bytes.to_vec()),
+        Ok(Some(bytes)) => bytes,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     match state.shared.executor.authority_call(caller, frame).await {
@@ -1191,9 +1240,49 @@ async fn authority_call<E: ApiExecutor>(
                 (header::CONTENT_TYPE, "application/octet-stream"),
                 (header::CACHE_CONTROL, "no-store"),
             ],
-            reply.to_vec(),
+            Bytes::from_owner(reply),
         )
             .into_response(),
         Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
+    }
+}
+
+#[cfg(test)]
+mod private_body_tests {
+    use super::*;
+    use futures::stream;
+
+    fn chunked(total: usize, chunk: usize) -> Body {
+        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
+            (0..total / chunk).map(|_| Ok(vec![7; chunk])).collect();
+        Body::from_stream(stream::iter(chunks))
+    }
+
+    #[tokio::test]
+    async fn a_private_body_is_read_into_one_allocation_of_its_announced_size() {
+        // Growing a buffer would leave each smaller, unwiped copy behind; the read never grows.
+        let bytes = read_private(chunked(100 * 1024, 1024), 1024 * 1024, Some(100 * 1024))
+            .await
+            .unwrap();
+        assert_eq!((bytes.len(), bytes.capacity()), (100 * 1024, 100 * 1024));
+    }
+
+    #[tokio::test]
+    async fn a_private_body_over_its_bound_or_its_announcement_is_refused() {
+        assert!(
+            read_private(chunked(4000, 1000), 3999, Some(1))
+                .await
+                .is_none()
+        );
+        assert!(
+            read_private(chunked(4000, 1000), 8000, Some(8001))
+                .await
+                .is_none()
+        );
+        assert!(
+            read_private(chunked(4000, 1000), 4000, None)
+                .await
+                .is_some()
+        );
     }
 }

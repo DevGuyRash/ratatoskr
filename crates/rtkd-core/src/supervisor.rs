@@ -297,7 +297,7 @@ mod unix {
 
     struct Call {
         payload: Zeroizing<Vec<u8>>,
-        reply: oneshot::Sender<Result<Vec<u8>>>,
+        reply: oneshot::Sender<Result<Zeroizing<Vec<u8>>>>,
     }
     #[derive(Clone)]
     pub struct RoleHandle {
@@ -377,7 +377,15 @@ mod unix {
         /// A lost reply after admission is `outcome-unknown`; requests are never resent on restart.
         pub async fn call(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
             // A call frame can carry a credential seed; it is zeroized on every path.
-            let payload = Zeroizing::new(payload);
+            let mut reply = self.call_private(Zeroizing::new(payload)).await?;
+            Ok(std::mem::take(&mut *reply))
+        }
+        /// [`Self::call`] for frames that carry secrets in either direction: the request and the
+        /// reply stay in zeroizing allocations from the caller to the role and back.
+        pub async fn call_private(
+            &self,
+            payload: Zeroizing<Vec<u8>>,
+        ) -> Result<Zeroizing<Vec<u8>>> {
             self.check()?;
             if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
                 return Err(Error::malformed("role frame size"));
@@ -735,7 +743,7 @@ mod unix {
                         call=calls.recv()=>{
                             let Some(call)=call else {break};
                             let request=async {
-                                let exchange=async {session.application.send(&call.payload).await?;session.application.recv().await};
+                                let exchange=async {session.application.send(&call.payload).await?;session.application.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await};
                                 exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
                             };
                             let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(restart.call_timeout,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};

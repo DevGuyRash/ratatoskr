@@ -573,7 +573,7 @@ impl rtkd_core::api::ApiExecutor for Control {
                     "authority role is not configured",
                 )
             })?;
-        role.call(frame.to_vec()).await.map(zeroize::Zeroizing::new)
+        role.call_private(frame).await
     }
     async fn apply_authority_feeds(
         &self,
