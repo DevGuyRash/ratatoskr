@@ -62,6 +62,7 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
         source: Connection(platform.clone()),
         files: NoFiles,
         spaces: vec![s.space],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
     };
     // The bridge answers the invitation it finds at the broker.
     let first = service.round().await;

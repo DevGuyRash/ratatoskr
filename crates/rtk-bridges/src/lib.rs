@@ -24,6 +24,7 @@ pub mod principal;
 pub mod registration;
 pub mod sender;
 pub mod service;
+pub mod start;
 pub mod store;
 #[cfg(all(unix, feature = "custodian-http"))]
 pub mod transport;

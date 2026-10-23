@@ -77,6 +77,9 @@ pub struct MirrorBoundary {
     /// Whether the delivery carries the author's content. A placeholder names only the fact
     /// of a message and a locator, so it needs no author consent.
     pub content: bool,
+    /// Whether the delivery is the bridge's own statement to a platform user. It carries no
+    /// author's words, and what it is "about" may be a stand-in for something never sealed.
+    pub statement: bool,
 }
 impl BoundaryChecks for MirrorBoundary {
     async fn check(
@@ -120,6 +123,9 @@ impl BoundaryChecks for MirrorBoundary {
             }
         }
         if kind == OutboundKind::BurnDeletion {
+            return Ok(());
+        }
+        if self.statement {
             return Ok(());
         }
         // A burned message is never posted, not even as a placeholder.
@@ -453,6 +459,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     endpoint: self.endpoint.clone(),
                     client: self.client.clone(),
                     content: delivery.carries_content(),
+                    statement: delivery.is_statement(),
                 },
                 &self.workers,
                 self.clock.clone(),

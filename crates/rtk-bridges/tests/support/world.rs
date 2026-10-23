@@ -31,6 +31,8 @@ use std::{collections::BTreeSet, sync::Arc};
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub const OPERATOR: &str = "Acme Bridges";
+pub const BOB_HANDLE: &str = "bob@test.example";
+pub const CAROL_HANDLE: &str = "carol@test.example";
 
 pub fn milestones() -> Milestones {
     let mut milestones = Milestones::default();
@@ -452,7 +454,7 @@ impl Base {
             world.register(&member).await;
             member
         };
-        let bob = {
+        let mut bob = {
             let member = enrollment::enroll_with(
                 pki,
                 9202,
@@ -464,9 +466,20 @@ impl Base {
             world.register(&member).await;
             member
         };
-        let carol = world
+        let mut carol = world
             .member(9203, PrincipalKind::Human, KeyCustody::PrincipalHeld)
             .await;
+        // Bob and Carol can be reached by handle: what a peer holds of them proves it.
+        for (member, handle) in [(&mut bob, BOB_HANDLE), (&mut carol, CAROL_HANDLE)] {
+            let device = member
+                .endpoint
+                .identity()
+                .await
+                .unwrap()
+                .certificate
+                .statement;
+            member.facts.kt.push(pki.kt_handle(device, handle));
+        }
         let member = world
             .member(
                 9204,

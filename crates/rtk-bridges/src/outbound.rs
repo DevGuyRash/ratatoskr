@@ -339,6 +339,10 @@ impl Delivery {
             .await
             .map_err(mapped)
     }
+    /// Whether this is the bridge's own statement to a platform user, not a mirrored message.
+    pub fn is_statement(&self) -> bool {
+        matches!(self.body, Body::Direct { .. })
+    }
     /// Whether the author's own content is in this delivery, rather than a placeholder.
     pub fn carries_content(&self) -> bool {
         self.content_allowed

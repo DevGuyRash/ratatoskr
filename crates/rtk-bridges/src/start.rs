@@ -1,0 +1,215 @@
+//! Starting a conversation from a platform (PRD §17.6 "Start talking", §6.11, §13.9).
+//!
+//! A platform user messages the bridge's own account with `talk <handle>`, a typed command like any
+//! other, authenticated by the platform's signature on the event that carries it. The bridge does
+//! not run it as that user's operation: it is a request to the bridge itself, which says what it
+//! would create before it creates anything, and then asks the counterpart through the same dialogue
+//! every member of the space reads. A user whose linked principal has an enrolled device is first
+//! offered a direct space, and keeps to the platform by saying `talk <handle> here`. A pairing code
+//! needs the key exchange this build does not have, so it is refused with its exact outcome.
+use crate::bridge::{Bridge, transient};
+use crate::error::mapped;
+use crate::identity::{Account, StartOffer};
+use crate::outbound::PlatformTransport;
+use crate::registration::Registration;
+use crate::store::{get, key, put};
+use crate::{Error, Result};
+use rtk_types::{Outcome, PrincipalId, SpaceId};
+use serde::{Deserialize, Serialize};
+
+/// The command a platform user sends the bridge to start a conversation.
+pub const START: &str = "talk";
+/// What a user who got the command wrong is told.
+pub const USAGE: &str = "Say `talk name@org` to start a conversation with someone, or `talk name@org here` to keep it on this platform.";
+/// What a user who offered a pairing code is told. Pairing needs a key exchange this build lacks.
+pub const PAIRING_UNAVAILABLE: &str =
+    "Pairing codes are not available in this build. Use a handle: `talk name@org`.";
+/// What a user is told when the person cannot be reached this way, whatever the reason.
+pub const UNREACHABLE: &str = "That person cannot be reached from here.";
+
+/// Requests kept at once for one attachment; more wait on the platform's own retry.
+const PENDING: usize = 64;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Start {
+    event: String,
+    account: Account,
+    text: String,
+}
+
+/// What a pass over the start requests of one attachment did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartReport {
+    /// Requests answered to a conclusion: the user was told, and a conversation was created where
+    /// the user asked for one.
+    pub handled: usize,
+    /// Requests refused for good, each with the typed reason; the user was told.
+    pub refused: Vec<Outcome>,
+    /// Why the pass stopped early.
+    pub deferred: Option<Outcome>,
+}
+
+impl<T> Bridge<T> {
+    /// Keep an authenticated start request for the next serving pass. The platform's own retry of
+    /// the same event is kept once.
+    pub(crate) async fn record_start(
+        &self,
+        registration: &Registration,
+        event: &str,
+        account: Account,
+        text: String,
+    ) -> Result<()> {
+        let config = registration.config();
+        if account.platform != config.platform || account.workspace != config.namespace {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let seen = key("start-seen", &(config.id, event))?;
+        let pending = key("start-pending", &config.id)?;
+        let start = Start {
+            event: event.to_owned(),
+            account,
+            text,
+        };
+        self.store
+            .transaction(move |tx| {
+                if get::<bool>(tx, &seen)?.is_some() {
+                    return Ok(());
+                }
+                let mut all: Vec<Start> = get(tx, &pending)?.unwrap_or_default();
+                if all.len() >= PENDING {
+                    return Err(Outcome::Overloaded.into());
+                }
+                all.push(start);
+                put(tx, &pending, &all)?;
+                put(tx, &seen, &true)
+            })
+            .await
+    }
+}
+
+impl<T: PlatformTransport> Bridge<T> {
+    /// Answer the start requests waiting for this attachment: tell each user what the bridge would
+    /// create, and create it unless the user must first choose. A fault in one request never
+    /// stops the pass: a definite refusal is told to the user, and only a transient fault ends the
+    /// pass before that request.
+    pub async fn serve_starts(
+        &self,
+        registration: &Registration,
+        template: &rtk_policy::TemplateDocument,
+    ) -> Result<StartReport> {
+        let config = registration.config();
+        let mut report = StartReport::default();
+        self.sync(registration).await?;
+        drop(registration.admit(self.clock.now()).await?);
+        if !self.ready(config.id).await? {
+            return Ok(report);
+        }
+        let pending = key("start-pending", &config.id)?;
+        let all: Vec<Start> = self.store.get(pending.clone()).await?.unwrap_or_default();
+        for start in all {
+            match self.start_one(registration, &start, template).await {
+                Ok(()) => report.handled += 1,
+                Err(error) if transient(&error.0) => {
+                    report.deferred = Some(error.0);
+                    break;
+                }
+                Err(error) => report.refused.push(error.0),
+            }
+            let event = start.event;
+            let pending = pending.clone();
+            self.store
+                .transaction(move |tx| {
+                    let mut all: Vec<Start> = get(tx, &pending)?.unwrap_or_default();
+                    all.retain(|start| start.event != event);
+                    put(tx, &pending, &all)
+                })
+                .await?;
+        }
+        Ok(report)
+    }
+
+    async fn start_one(
+        &self,
+        registration: &Registration,
+        start: &Start,
+        template: &rtk_policy::TemplateDocument,
+    ) -> Result<()> {
+        let config = registration.config();
+        let user = &start.account.user;
+        let about = crate::dialogue::statement_about(config.space, &("start", &start.event))?;
+        let tell = |text: &'static str| {
+            self.deliver_direct(registration, about, user, Some(text.to_owned()))
+        };
+        let mut words = start.text.split_whitespace();
+        let target = words.next();
+        let keep = match (words.next(), words.next()) {
+            (None, _) => Some(false),
+            (Some("here"), None) => Some(true),
+            _ => None,
+        };
+        let (Some(target), Some(keep)) = (target, keep) else {
+            tell(USAGE).await?;
+            return Err(Outcome::Malformed.into());
+        };
+        let counterpart = match self.counterpart(target, config.space).await {
+            Ok(counterpart) => counterpart,
+            Err(error) if transient(&error.0) => return Err(error),
+            Err(error) => {
+                tell(if error.0 == Outcome::CapabilityAbsent {
+                    PAIRING_UNAVAILABLE
+                } else {
+                    UNREACHABLE
+                })
+                .await?;
+                return Err(error);
+            }
+        };
+        // Said first, once: what the bridge would create, before it creates anything.
+        let (_, offer, said) = self.start_plan(&start.account, keep).await?;
+        self.deliver_direct(registration, about, user, Some(said))
+            .await?;
+        // A configured failpoint stands for the process stopping here: told, and nothing created.
+        rtk_env::failpoint!("bridge.start.said").map_err(|_| Error(Outcome::JournalUnavailable))?;
+        if matches!(offer, StartOffer::NativeOrBridged { .. }) && !keep {
+            return Ok(());
+        }
+        self.start_talking(
+            registration,
+            start.account.clone(),
+            counterpart,
+            template.clone(),
+            keep,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// The principal a start request names: a handle resolved from authenticated, current identity
+    /// facts, who is a member of the attachment's space (the dialogue that reaches them is read
+    /// there). A pairing code is not a handle and this build has no key exchange to check one with.
+    async fn counterpart(&self, target: &str, space: SpaceId) -> Result<PrincipalId> {
+        if !target.contains('@') {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        // A handle this endpoint cannot resolve from what it holds is one it cannot reach, which
+        // is all the user is told, whether the handle exists or not (§13.9).
+        let principal = self
+            .endpoint
+            .resolve_known_handle(target.to_owned())
+            .await
+            .map_err(|_| Error(Outcome::NotFound))?;
+        let reachable = self
+            .endpoint
+            .authority_view(space, principal)
+            .await
+            .map_err(mapped)?
+            .rights
+            .iter()
+            .any(|right| right.as_str() == "read");
+        if reachable {
+            Ok(principal)
+        } else {
+            Err(Error(Outcome::NotFound))
+        }
+    }
+}

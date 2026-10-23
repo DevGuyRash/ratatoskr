@@ -2,7 +2,7 @@
 //!
 //! Each round serves the admission handoffs of the spaces its operator names, adopts newly
 //! announced attachments, and for each attachment mirrors outbound, takes inbound events and
-//! answers the dialogue of its members. A fault in any one step is recorded in the round's
+//! answers the dialogue of its members and the requests of platform users to start talking. A fault in any one step is recorded in the round's
 //! report and never stops another step, another attachment or the next round.
 use crate::Result;
 use crate::bridge::{Adoption, Bridge, Handoffs};
@@ -11,6 +11,7 @@ use crate::inbound::{InboundReport, InboundSource};
 use crate::ingest::AttachmentSource;
 use crate::mirror::MirrorReport;
 use crate::outbound::PlatformTransport;
+use crate::start::StartReport;
 use rtk_types::{RegistrationId, SpaceId};
 use std::sync::Arc;
 
@@ -23,6 +24,8 @@ pub struct Service<T, S, F> {
     /// Spaces whose invitations this bridge answers: the operator names them, because a bridge
     /// that is not yet a member can see nothing of a space.
     pub spaces: Vec<SpaceId>,
+    /// The template a bridged pair space is made from when a platform user starts talking.
+    pub pair_template: rtk_policy::TemplateDocument,
 }
 
 /// What a round did for one attachment. Each step's fault is its own `Err`.
@@ -32,6 +35,7 @@ pub struct AttachmentRound {
     pub mirror: Result<MirrorReport>,
     pub inbound: Result<InboundReport>,
     pub dialogue: Result<DialogueReport>,
+    pub starts: Result<StartReport>,
 }
 
 /// What a round did.
@@ -68,6 +72,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                         mirror: Err(error),
                         inbound: Ok(InboundReport::default()),
                         dialogue: Ok(DialogueReport::default()),
+                        starts: Ok(StartReport::default()),
                     });
                     continue;
                 }
@@ -87,11 +92,18 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                 )
                 .await;
             let dialogue = self.bridge.serve_dialogue(&registration).await;
+            // Platform users' requests to start talking were taken by the inbound pass; they are
+            // answered once the attachment is ready, in order.
+            let starts = self
+                .bridge
+                .serve_starts(&registration, &self.pair_template)
+                .await;
             round.attachments.push(AttachmentRound {
                 registration: id,
                 mirror,
                 inbound,
                 dialogue,
+                starts,
             });
         }
         round

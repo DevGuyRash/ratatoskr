@@ -5,7 +5,7 @@
 //! published consent in line with the bridges their own manifest opts into. A fault in one
 //! attachment or space is logged and never stops the pass, the daemon or another attachment.
 use crate::{Error, Result, ops::DispatchContext, ops::bridge::enabled};
-use rtk_bridges::{attach, registration::Registration};
+use rtk_bridges::{attach, principal, registration::Registration};
 use rtk_types::HasOutcome;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -105,13 +105,35 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
         if stop.is_cancelled() {
             break;
         }
-        let candidates = match enabled::visible(&runtime, Some(space)).await {
-            Ok(views) => views.iter().map(enabled::candidate).collect(),
+        let views = match enabled::visible(&runtime, Some(space)).await {
+            Ok(views) => views,
             Err(error) => {
                 tracing::debug!(outcome = %error.outcome(), "bridge attachments not readable");
                 continue;
             }
         };
+        // Platform users who started talking to this principal through an attached bridge: each
+        // invitation is judged once by this principal's own consent, an accepted one is answered,
+        // and the Welcome of an admitted one is joined (PRD §6.11, §17.6 "Start talking").
+        for view in &views {
+            match principal::serve_pairs(endpoint, &client, &store, space, view.principal).await {
+                Ok(report) => {
+                    if !(report.offered.is_empty()
+                        && report.declined.is_empty()
+                        && report.joined.is_empty())
+                    {
+                        client.flush();
+                        context
+                            .changes
+                            .send_modify(|value| *value = value.wrapping_add(1));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(outcome = %error.0, "bridged pair invitations not served");
+                }
+            }
+        }
+        let candidates = views.iter().map(enabled::candidate).collect();
         match endpoint.sync_bridge_consent(space, candidates).await {
             Ok(Some(_)) => client.flush(),
             Ok(None) => {}

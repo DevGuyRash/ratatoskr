@@ -90,6 +90,15 @@ impl<T> Bridge<T> {
         };
         let (outbox, replay, typed) = match inbound {
             Inbound::Event(event) => {
+                // A request to start talking is addressed to the bridge itself. It enters no
+                // space as a message: the bridge answers it, and nothing a platform user typed
+                // is run as anyone's operation.
+                if let Ok(message) = event.message()
+                    && let Some(operation) = &message.operation
+                    && operation.name == crate::start::START
+                {
+                    return self.accept_start(registration, &event, message).await;
+                }
                 let id = event.event_id().to_owned();
                 let typed = event
                     .message()
@@ -128,6 +137,30 @@ impl<T> Bridge<T> {
                 .await?;
         }
         Ok(!replay)
+    }
+
+    /// An authenticated request to start talking, kept for the bridge's serving pass.
+    async fn accept_start(
+        &self,
+        registration: &Registration,
+        event: &VerifiedEvent,
+        message: crate::ingest::InboundMessage,
+    ) -> Result<bool> {
+        let config = registration.config();
+        drop(registration.admit_ingest(self.clock.now()).await?);
+        if event.platform() != config.platform {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let text = message
+            .operation
+            .as_ref()
+            .and_then(|operation| operation.args.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        self.record_start(registration, event.event_id(), message.account, text)
+            .await?;
+        Ok(true)
     }
 
     async fn propose_operation(

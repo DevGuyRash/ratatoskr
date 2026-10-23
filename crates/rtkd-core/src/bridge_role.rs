@@ -276,6 +276,7 @@ async fn round<G: Gate + 'static>(
             credential: handle,
         },
         spaces: role.config.spaces.clone(),
+        pair_template: runtime.release_template(rtk_policy::SpaceTemplate::Team)?,
     };
     let report = service.round().await;
     for (space, handoff) in &report.handoffs {
@@ -301,6 +302,9 @@ async fn round<G: Gate + 'static>(
         }
         if let Err(error) = &attachment.dialogue {
             tracing::warn!(registration = %attachment.registration, outcome = %error.0, "dialogue pass failed");
+        }
+        if let Err(error) = &attachment.starts {
+            tracing::warn!(registration = %attachment.registration, outcome = %error.0, "start pass failed");
         }
     }
     Ok(())

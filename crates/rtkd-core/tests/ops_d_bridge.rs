@@ -62,6 +62,14 @@ struct Daemon {
 }
 impl Daemon {
     async fn start(base: &Base) -> Self {
+        Self::start_for(base, &base.alice, base.a.clone()).await
+    }
+    /// The daemon of `member`, whose messages reach the broker through `client`.
+    async fn start_for(
+        base: &Base,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("api.sock");
         let pki = &base.world.pki;
@@ -70,11 +78,11 @@ impl Daemon {
         let (changes, _) = watch::channel(0);
         let runtime = Arc::new(
             rtkd_core::endpoint::EndpointRuntime::from_endpoint(
-                base.alice.endpoint.clone(),
+                member.endpoint.clone(),
                 pki.release.clone(),
                 pki.root.verifying_key(),
                 directory.path().to_owned(),
-                Some(base.a.clone()),
+                Some(client),
             )
             .await
             .unwrap(),
@@ -694,4 +702,76 @@ where
     Fut: std::future::Future<Output = Option<T>>,
 {
     world::until(&base.member.endpoint, step).await
+}
+
+/// Hands over the events it is given, once.
+#[derive(Default)]
+struct Events(std::sync::Mutex<Vec<rtk_bridges::ingest::VerifiedEvent>>);
+struct Connection(Arc<Events>);
+impl rtk_bridges::inbound::InboundSource for Connection {
+    type Ack = ();
+    async fn next(
+        &self,
+        _: &rtk_bridges::registration::Registration,
+    ) -> rtk_bridges::Result<Vec<(rtk_bridges::Result<Inbound>, ())>> {
+        Ok(std::mem::take(&mut *self.0.0.lock().unwrap())
+            .into_iter()
+            .map(|event| (Ok(Inbound::Event(event)), ()))
+            .collect())
+    }
+    async fn commit(
+        &self,
+        _: &rtk_bridges::registration::Registration,
+        _: Vec<()>,
+    ) -> rtk_bridges::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_platform_users_request_reaches_the_counterparts_daemon_and_is_answered_by_its_worker() {
+    Box::pin(start_talking()).await;
+}
+
+async fn start_talking() {
+    let _serial = SERIAL.lock().await;
+    let s = world::Scenario::new().await;
+    s.adopted().await;
+    // Bob's daemon runs its worker as `rtkd run` does; the bridge runs its service rounds as
+    // `rtkd bridge` does. Neither calls the other's helpers.
+    let daemon = Daemon::start_for(&s, &s.bob, s.b.clone()).await;
+    let events = Arc::new(Events::default());
+    let service = rtk_bridges::service::Service {
+        bridge: s.bridge.clone(),
+        source: Connection(events.clone()),
+        files: NoFiles,
+        spaces: vec![s.space],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    let command = s.slack_command("U-dan", "/talk", world::BOB_HANDLE).await;
+    events.0.lock().unwrap().push(command);
+    service.round().await;
+    let bob = s.bob.principal;
+    let pair = sdk_until(&s, || async {
+        service.round().await;
+        daemon.worker_pass().await;
+        for space in s.bob.endpoint.spaces().await.unwrap() {
+            let info = s.bob.endpoint.space_info(space).await.unwrap();
+            if matches!(
+                info.kind,
+                rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } if counterpart == bob
+            ) {
+                return Some(info);
+            }
+        }
+        None
+    })
+    .await;
+    assert!(
+        pair.label_text
+            .contains("The bridge operator and slack read everything here."),
+        "{}",
+        pair.label_text
+    );
+    daemon.close().await;
 }

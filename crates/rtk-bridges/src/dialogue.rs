@@ -81,6 +81,12 @@ pub enum Dialogue {
         space: SpaceId,
         welcome: rtk_sdk::Welcome,
     },
+    /// Counterpart to bridge: its own consent declined the conversation. The platform user is told
+    /// only that the person cannot be reached this way (`declined-by-recipient-policy`).
+    PairDeclined {
+        registration: RegistrationId,
+        space: SpaceId,
+    },
 }
 
 /// Seal `dialogue` into `space`.
@@ -189,7 +195,8 @@ impl Dialogue {
             | Self::OperationProposal { registration, .. }
             | Self::PairInvitation { registration, .. }
             | Self::PairOffer { registration, .. }
-            | Self::PairWelcome { registration, .. } => *registration,
+            | Self::PairWelcome { registration, .. }
+            | Self::PairDeclined { registration, .. } => *registration,
         }
     }
 }
@@ -289,6 +296,10 @@ impl<T: PlatformTransport> Bridge<T> {
                     self.pair_offer(registration, &record, pair, space, offer)
                         .await
                 }
+                Some(Dialogue::PairDeclined {
+                    registration: pair,
+                    space,
+                }) => self.pair_declined(&record, pair, space).await,
                 _ => Ok(()),
             };
             match verdict {
@@ -339,6 +350,35 @@ impl<T: PlatformTransport> Bridge<T> {
         )
         .await?;
         self.store.put(done, true).await
+    }
+
+    /// The counterpart's consent declined a pair this bridge opened: the platform user is told,
+    /// once, in words that say nothing of why. Only the counterpart the pair names can decline it.
+    async fn pair_declined(
+        &self,
+        record: &ControlRecord,
+        pair: RegistrationId,
+        space: SpaceId,
+    ) -> Result<()> {
+        let held = Registration::open(self.store.clone(), pair).await?;
+        let info = self.endpoint.space_info(space).await.map_err(mapped)?;
+        if !held.is_pair().await?
+            || held.config().space != space
+            || !matches!(
+                info.kind,
+                rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } if counterpart == record.sender
+            )
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let about = statement_about(held.config().space, &("pair-declined", pair))?;
+        self.deliver_direct(
+            &held,
+            about,
+            &held.config().target,
+            Some(crate::start::UNREACHABLE.into()),
+        )
+        .await
     }
 
     async fn link_request(
@@ -564,6 +604,23 @@ impl<T: PlatformTransport> Bridge<T> {
     }
 }
 
+/// A stand-in for the message a statement to a platform user is about when it answers something
+/// never sealed into the space (a request to start talking, a counterpart's decline). It names the
+/// statement in the ledger, once, and refers to no author's message.
+pub(crate) fn statement_about(
+    space: SpaceId,
+    what: &(impl Serialize + ?Sized),
+) -> Result<MessageRef> {
+    let digest = rtk_crypto::sha256(
+        &rtk_codec::to_vec(&("rtk-bridges.statement", what)).map_err(malformed)?,
+    );
+    Ok(MessageRef {
+        space,
+        seq: Seq(0),
+        header_digest: rtk_types::HeaderDigest::from_bytes(digest),
+    })
+}
+
 /// What a bridge says about a conversation a platform user started, before and after it makes
 /// anything (PRD §6.11, §17.6 "Start talking").
 pub const BRIDGED_LABEL: &str = "Bridged conversation with {user} through {bridge} on {platform}. The bridge operator and {platform} read everything here.";
@@ -610,16 +667,7 @@ impl<T: PlatformTransport> Bridge<T> {
         if account.platform != config.platform || account.workspace != config.namespace {
             return Err(Outcome::PolicyDenied.into());
         }
-        let link = self.identities().linked(&account).await?;
-        let has_device = match &link {
-            Some(link) => self
-                .endpoint
-                .principal_device(link.principal, link.device)
-                .await
-                .is_ok(),
-            None => false,
-        };
-        let offer = crate::identity::start_offer(link.as_ref(), has_device);
+        let (link, offer, said) = self.start_plan(&account, keep_on_platform).await?;
         let me = self.principal().await?;
         if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. }) && !keep_on_platform
         {
@@ -627,7 +675,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 offer,
                 space: None,
                 registration: None,
-                statement: format!("{NATIVE_OFFER} {}", crate::identity::BRIDGED_OFFER),
+                statement: said,
             });
         }
         let once = key(
@@ -653,7 +701,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 offer,
                 space: Some(space),
                 registration: Some(id),
-                statement: bridged_label(&account.user, me, account.platform),
+                statement: said,
             });
         }
         let linked = link.map(|link| link.principal);
@@ -710,7 +758,39 @@ impl<T: PlatformTransport> Bridge<T> {
             offer,
             space: Some(space),
             registration: Some(id),
-            statement: bridged_label(&account.user, me, account.platform),
+            statement: said,
         })
+    }
+
+    /// What starting a conversation from `account` offers, and the words the bridge says about it
+    /// before it creates anything (PRD §17.6): the link the account holds, what that earns, and
+    /// the statement for the platform user.
+    pub(crate) async fn start_plan(
+        &self,
+        account: &Account,
+        keep_on_platform: bool,
+    ) -> Result<(
+        Option<crate::identity::LinkedAccount>,
+        crate::identity::StartOffer,
+        String,
+    )> {
+        let link = self.identities().linked(account).await?;
+        let has_device = match &link {
+            Some(link) => self
+                .endpoint
+                .principal_device(link.principal, link.device)
+                .await
+                .is_ok(),
+            None => false,
+        };
+        let offer = crate::identity::start_offer(link.as_ref(), has_device);
+        let said = if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. })
+            && !keep_on_platform
+        {
+            format!("{NATIVE_OFFER} {}", crate::identity::BRIDGED_OFFER)
+        } else {
+            bridged_label(&account.user, self.principal().await?, account.platform)
+        };
+        Ok((link, offer, said))
     }
 }

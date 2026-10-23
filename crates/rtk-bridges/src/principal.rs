@@ -386,6 +386,101 @@ pub async fn send_pair_offer(
     .await
 }
 
+/// What this endpoint did with one bridged pair invitation, kept so it is considered once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum Considered {
+    /// The consent was sent to the bridge.
+    Offered,
+    /// Held in the airlock until this principal decides in a ceremony.
+    Held,
+    /// Nothing more to do: declined by this principal's consent or in the airlock.
+    Closed,
+}
+
+/// What serving the bridged pairs a space's bridge offers this principal did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairReport {
+    /// Invitations whose consent was sent to the bridge.
+    pub offered: Vec<RegistrationId>,
+    /// Invitations now waiting in the airlock for this principal's ceremony.
+    pub held: Vec<RegistrationId>,
+    /// Invitations this principal's consent declined, which the bridge was told.
+    pub declined: Vec<RegistrationId>,
+    /// Pair spaces joined.
+    pub joined: Vec<SpaceId>,
+}
+
+/// Serve the bridged pairs `bridge` offers this principal in `space` (PRD §6.11, §17.6 "Start
+/// talking"): each new invitation is judged once by this principal's own `via-bridge` contact
+/// consent, an invitation held in the airlock is answered when the principal has accepted it in a
+/// ceremony, and every Welcome the bridge left is joined. The consent is the principal's, never
+/// the bridge's; a decline reaches the platform user only as "cannot be reached".
+pub async fn serve_pairs(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    store: &BridgeStore,
+    space: SpaceId,
+    bridge: PrincipalId,
+) -> Result<PairReport> {
+    let mut report = PairReport::default();
+    for (registration, pair, invitation) in pair_invitations(endpoint, space, bridge).await? {
+        let seen = key("pair-considered", &registration)?;
+        let before: Option<Considered> = store.get(seen.clone()).await?;
+        let now = match before {
+            Some(Considered::Held) => {
+                // The airlock holds it until the ceremony; once it is gone, either the principal
+                // accepted it (an offer waits to be sent) or it was declined or lapsed.
+                let waiting = endpoint
+                    .airlock()
+                    .await
+                    .map_err(mapped)?
+                    .iter()
+                    .any(|item| item.space == pair);
+                if waiting {
+                    continue;
+                }
+                match endpoint.accepted_join_offer(pair).await.map_err(mapped)? {
+                    Some(offer) => {
+                        send_pair_offer(endpoint, client, space, registration, pair, offer).await?;
+                        report.offered.push(registration);
+                        Considered::Offered
+                    }
+                    None => Considered::Closed,
+                }
+            }
+            Some(_) => continue,
+            None => match answer_pair(endpoint, client, space, registration, invitation).await {
+                Ok(PairAnswer::Offered(_)) => {
+                    report.offered.push(registration);
+                    Considered::Offered
+                }
+                Ok(PairAnswer::Held) => {
+                    report.held.push(registration);
+                    Considered::Held
+                }
+                Err(Error(Outcome::DeclinedByRecipientPolicy)) => {
+                    send(
+                        endpoint,
+                        client,
+                        space,
+                        &Dialogue::PairDeclined {
+                            registration,
+                            space: pair,
+                        },
+                    )
+                    .await?;
+                    report.declined.push(registration);
+                    Considered::Closed
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        store.put(seen, now).await?;
+    }
+    report.joined = accept_pair_welcomes(endpoint, space, bridge).await?;
+    Ok(report)
+}
+
 /// Join every bridged pair `bridge` has admitted this principal to and this endpoint has not
 /// yet joined. Returns the pair spaces joined.
 pub async fn accept_pair_welcomes(
