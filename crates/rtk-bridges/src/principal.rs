@@ -373,3 +373,21 @@ pub async fn accept_pair_welcomes(
     }
     Ok(joined)
 }
+
+/// The link proposal `bridge` issued under `proposal`, for rendering or to show what was linked.
+pub async fn proposal(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    bridge: PrincipalId,
+    proposal: ProposalId,
+) -> Result<Option<Proposal>> {
+    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
+        if let Some(Dialogue::LinkChallenge { proposal: held, .. }) = dialogue
+            && held.id == proposal
+            && only_bridge(record.sender, bridge).is_ok()
+        {
+            return Ok(Some(held));
+        }
+    }
+    Ok(None)
+}

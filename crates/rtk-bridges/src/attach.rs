@@ -246,6 +246,27 @@ pub struct BridgeJournal<'a> {
     pub client: &'a rtk_sdk::BrokerClient,
     pub space: SpaceId,
     pub registration: RegistrationId,
+    removed: std::sync::Mutex<Option<rtk_proto::JournalHead>>,
+}
+impl<'a> BridgeJournal<'a> {
+    pub fn new(
+        endpoint: &'a rtk_sdk::Endpoint,
+        client: &'a rtk_sdk::BrokerClient,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> Self {
+        Self {
+            endpoint,
+            client,
+            space,
+            registration,
+            removed: Default::default(),
+        }
+    }
+    /// The authority journal head that recorded the removal, once there is one.
+    pub fn removal(&self) -> Option<rtk_proto::JournalHead> {
+        self.removed.lock().ok().and_then(|held| *held)
+    }
 }
 impl RegistrationJournal for BridgeJournal<'_> {
     async fn declare(&self, _declaration: &ControlPayload) -> rtk_webhooks::Result<()> {
@@ -277,7 +298,7 @@ impl RegistrationJournal for BridgeJournal<'_> {
                 "bridge removal binding",
             ));
         }
-        let _: rtk_broker::wire::BridgeRemoved = self
+        let removed: rtk_broker::wire::BridgeRemoved = self
             .client
             .request(
                 &rtk_broker::wire::BridgeRemove {
@@ -288,6 +309,9 @@ impl RegistrationJournal for BridgeJournal<'_> {
             )
             .await
             .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "bridge removal journal"))?;
+        if let Ok(mut held) = self.removed.lock() {
+            *held = Some(removed.head);
+        }
         Ok(())
     }
 }
@@ -343,12 +367,7 @@ pub async fn begin(
         checks,
         milestones,
         store,
-        &BridgeJournal {
-            endpoint,
-            client,
-            space: plan.space,
-            registration: plan.registration,
-        },
+        &BridgeJournal::new(endpoint, client, plan.space, plan.registration),
         now,
     )
     .await
@@ -467,15 +486,15 @@ pub async fn detach(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
     registration: &Registration,
-) -> Result<()> {
-    registration
-        .remove(&BridgeJournal {
-            endpoint,
-            client,
-            space: registration.config().space,
-            registration: registration.config().id,
-        })
-        .await
+) -> Result<rtk_proto::JournalHead> {
+    let journal = BridgeJournal::new(
+        endpoint,
+        client,
+        registration.config().space,
+        registration.config().id,
+    );
+    registration.remove(&journal).await?;
+    journal.removal().ok_or(Error(Outcome::JournalUnavailable))
 }
 
 /// Admit the bridge endpoint through the SDK's ordinary admission and sequenced membership

@@ -380,3 +380,160 @@ async fn registration_of(s: &Scenario) -> Registration {
         .await
         .unwrap()
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_ledger_entry_resumes_the_same_post_without_a_duplicate() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "survive a crash").await;
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let interrupted = s.bridge.mirror_pass(&registration).await.unwrap();
+    rtk_env::failpoints::remove("executor.pb2");
+    assert_eq!(interrupted.posted, 0, "{interrupted:?}");
+    assert!(interrupted.deferred.is_some());
+    assert_eq!(
+        s.fake.count(),
+        0,
+        "the ledger entry and attempt record exist, but nothing was sent"
+    );
+    let ledger = s
+        .member
+        .endpoint
+        .disclosures(s.bridge_carrier(), None, 16)
+        .await
+        .unwrap();
+    assert_eq!(ledger.len(), 1, "the disclosure intent is already durable");
+    // The next pass resumes that very request from its attempt log.
+    let resumed = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(resumed.posted, 1, "{resumed:?}");
+    assert_eq!(s.texts(), ["survive a crash"]);
+    let requests = s
+        .member
+        .endpoint
+        .history(s.bridge_carrier())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.kind == rtk_types::Kind::Request)
+        .count();
+    assert_eq!(requests, 1, "the interrupted request itself was resumed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attachment_approval_is_a_single_use_ceremony_that_a_shell_cannot_confirm() {
+    use rtk_proto::{CeremonyConfirmation, CeremonyDecision, Signed};
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let approvals = rtk_bridges::attach::Approvals::new(s.attacher_store.clone());
+    let plan = AttachPlan {
+        registration: RegistrationId::from_bytes([77; 16]),
+        space: s.space,
+        bridge: s.member.principal,
+        platform: Platform::Slack,
+        mode: BridgeMode::Mirror,
+        operator: OPERATOR.into(),
+        infrastructure: "Acme Cloud".into(),
+        stance: Platform::Slack.outbound_kind().default_stance(),
+        expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
+    };
+    let proposal = approvals
+        .propose(
+            plan.clone(),
+            s.alice.principal,
+            s.world.pki.now(),
+            &mut rtk_crypto::OsRng,
+        )
+        .await
+        .unwrap();
+    // The ceremony text names the platform, the operator, and what the platform keeps.
+    let rendered = rtk_bridges::identity::render(&proposal).unwrap();
+    assert!(rendered.contains("Slack: this platform keeps what it receives."));
+    assert!(rendered.contains(OPERATOR));
+    let confirmation = |channel| {
+        let key = rtk_crypto::KeyStore::signing_key(&*s.alice.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rtk_proto::rendered_digest(&proposal, &rendered).unwrap(),
+                channel,
+                device: s.alice.device,
+                confirmed_at: s.alice.endpoint.now(),
+            },
+            &key,
+        )
+        .unwrap()
+    };
+    let (key, valid_until) = s
+        .alice
+        .endpoint
+        .principal_device(s.alice.principal, s.alice.device)
+        .await
+        .unwrap();
+    let device = rtk_bridges::identity::EnrolledDevice {
+        principal: s.alice.principal,
+        device: s.alice.device,
+        key,
+        valid_until,
+    };
+    // Nothing is attached until a device confirms.
+    assert_eq!(
+        approvals
+            .consume(proposal.id, s.alice.principal, s.world.pki.now())
+            .await
+            .unwrap_err()
+            .0,
+        rtk_types::Outcome::CeremonyRequired
+    );
+    assert_eq!(
+        approvals
+            .confirm(
+                proposal.id,
+                Some(&confirmation(rtk_proto::CeremonyChannel::SharedShell)),
+                &device,
+                s.alice.endpoint.now(),
+            )
+            .await
+            .unwrap_err()
+            .0,
+        rtk_types::Outcome::SeparationRequired
+    );
+    approvals
+        .confirm(
+            proposal.id,
+            Some(&confirmation(rtk_proto::CeremonyChannel::SeparateDevice)),
+            &device,
+            s.alice.endpoint.now(),
+        )
+        .await
+        .unwrap();
+    // Only the approving principal consumes it, and only once.
+    assert_eq!(
+        approvals
+            .consume(proposal.id, s.bob.principal, s.world.pki.now())
+            .await
+            .unwrap_err()
+            .0,
+        rtk_types::Outcome::PolicyDenied
+    );
+    assert_eq!(
+        approvals
+            .consume(proposal.id, s.alice.principal, s.world.pki.now())
+            .await
+            .unwrap(),
+        plan
+    );
+    assert_eq!(
+        approvals
+            .consume(proposal.id, s.alice.principal, s.world.pki.now())
+            .await
+            .unwrap_err()
+            .0,
+        rtk_types::Outcome::PolicyDenied
+    );
+}

@@ -166,6 +166,16 @@ impl<T: PlatformTransport> Bridge<T> {
         if !self.ready(id).await? {
             return Ok(report);
         }
+        // Relay-sealed mail is encrypted to the recipient's own bound OpenPGP or S/MIME key
+        // (PRD §17.6). This build has no verified source for that key, so nothing is posted and
+        // nothing is skipped: the attachment reports the exact typed refusal.
+        if matches!(
+            registration.config().mode,
+            crate::registration::Mode::RelaySealed
+        ) {
+            report.deferred = Some(Outcome::CapabilityAbsent);
+            return Ok(report);
+        }
         if let Some(flight) = self.flight(id).await? {
             match self.resume(registration, flight, &mut report).await {
                 Ok(true) => {}

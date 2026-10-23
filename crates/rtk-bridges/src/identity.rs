@@ -206,6 +206,11 @@ pub fn render(proposal: &Proposal) -> Result<String> {
                 serde_json::to_string(&p.args).map_err(malformed)?
             ))
         }
+        CeremonyClass::HumanApproval => {
+            let plan: crate::attach::AttachPlan =
+                rtk_codec::from_slice(&proposal.decision).map_err(malformed)?;
+            plan.render(proposal.principal)
+        }
         _ => Err(Outcome::PolicyDenied.into()),
     }
 }

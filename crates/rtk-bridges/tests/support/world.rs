@@ -137,9 +137,11 @@ pub struct Scenario {
     pub c: Arc<BrokerClient>,
     pub m: Arc<BrokerClient>,
     pub space: SpaceId,
+    /// The bridge's own ledger space, where its post requests and attempts are journaled.
+    pub carrier: SpaceId,
     pub id: RegistrationId,
     pub fake: HttpsFake,
-    pub bridge: Bridge<FakeTransport>,
+    pub bridge: Arc<Bridge<FakeTransport>>,
     pub store: BridgeStore,
     pub attacher: Registration,
     pub attacher_store: BridgeStore,
@@ -147,11 +149,24 @@ pub struct Scenario {
 }
 impl Scenario {
     /// Alice (owner) attaches the bridge; Bob has opted in; Carol has not.
-    pub async fn new() -> Self {
+    pub async fn new() -> Box<Self> {
         Self::with_clock(Arc::new(rtk_env::SystemClock)).await
     }
     /// As [`Self::new`], with the clock the bridge itself reads.
-    pub async fn with_clock(clock: Arc<dyn rtk_env::Clock>) -> Self {
+    ///
+    /// The world is large and so are the futures that build it; both live on the heap so a
+    /// test thread's stack holds neither.
+    pub async fn with_clock(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        let s = Self::invited(clock).await;
+        Box::pin(s.admitted()).await;
+        s
+    }
+    /// The attachment declared and the bridge invited, with nothing yet done on the bridge's
+    /// side: a bridge process's own rounds take it from here.
+    pub async fn invited(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        Box::pin(Self::build(clock)).await
+    }
+    async fn build(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
         let world = deployment::Deployment::start().await;
         let pki = &world.pki;
         let alice = {
@@ -232,7 +247,7 @@ impl Scenario {
             rtk_store::EndpointStore::open(bridge_dir.path().join("bridge.db")).unwrap(),
             pki.pool.clone(),
         );
-        let bridge = Bridge::new(
+        let bridge = Arc::new(Bridge::new(
             member.endpoint.clone(),
             m.clone(),
             store.clone(),
@@ -254,7 +269,7 @@ impl Scenario {
                 rtk_crypto::KeyClass::Device,
             )),
             milestones(),
-        );
+        ));
         let attacher_dir = tempfile::tempdir().unwrap();
         let attacher_store = BridgeStore::new(
             rtk_store::EndpointStore::open(attacher_dir.path().join("attacher.db")).unwrap(),
@@ -328,23 +343,7 @@ impl Scenario {
         attach::invite(&alice.endpoint, &a, &attacher)
             .await
             .unwrap();
-        assert_eq!(bridge.serve_handoffs(space).await.unwrap().answered, [id]);
-        assert_eq!(
-            attach::admit_offers(&alice.endpoint, &a, &attacher_store, space)
-                .await
-                .unwrap(),
-            [id]
-        );
-        assert!(bridge.serve_handoffs(space).await.unwrap().joined);
-        // The pre-send rule: each human confirms, on a separate device, that what they send
-        // now also reaches a bridge operated by a third party (PRD §4.3, §20.1).
-        for human in [&bob, &carol] {
-            acknowledge_growth(human, space, member.principal).await;
-        }
-        attach::publish(&alice.endpoint, &a, &attacher)
-            .await
-            .unwrap();
-        Self {
+        Box::new(Self {
             world,
             alice,
             bob,
@@ -355,6 +354,7 @@ impl Scenario {
             c,
             m,
             space,
+            carrier,
             id,
             fake,
             bridge,
@@ -362,9 +362,40 @@ impl Scenario {
             attacher,
             attacher_store,
             _dirs: vec![bridge_dir, attacher_dir],
-        }
+        })
     }
     /// The bridge reads the declaration from the space and takes the attachment.
+    /// The remaining steps of admission, driven by hand: the bridge answers, the attacher
+    /// admits, the bridge joins, the humans acknowledge the growth, the attachment is announced.
+    pub async fn admitted(&self) {
+        let (space, id) = (self.space, self.id);
+        assert_eq!(
+            self.bridge.serve_handoffs(space).await.unwrap().answered,
+            [id]
+        );
+        assert_eq!(
+            attach::admit_offers(&self.alice.endpoint, &self.a, &self.attacher_store, space)
+                .await
+                .unwrap(),
+            [id]
+        );
+        assert!(self.bridge.serve_handoffs(space).await.unwrap().joined);
+        self.settled().await;
+    }
+    /// The humans acknowledge the growth and the attachment is announced.
+    pub async fn settled(&self) {
+        // The pre-send rule: each human confirms, on a separate device, that what they send
+        // now also reaches a bridge operated by a third party (PRD §4.3, §20.1).
+        for human in [&self.bob, &self.carol] {
+            acknowledge_growth(human, self.space, self.member.principal).await;
+        }
+        attach::publish(&self.alice.endpoint, &self.a, &self.attacher)
+            .await
+            .unwrap();
+    }
+    pub fn bridge_carrier(&self) -> SpaceId {
+        self.carrier
+    }
     pub async fn adopted(&self) -> Registration {
         if let Ok(held) = self.bridge.registration(self.id).await {
             return held;
