@@ -367,7 +367,7 @@ impl Custodian {
                     }
                     // AF5 admission comes first: a credential the custodian cannot watch within
                     // the cadence changes nothing.
-                    let others = txn.watched_targets(&policy.handle);
+                    let others = txn.watched_targets(&policy.handle, now);
                     let watch = Self::accepted_watch(
                         txn.authority_watch(&policy.handle),
                         others,

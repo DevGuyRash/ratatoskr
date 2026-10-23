@@ -2504,6 +2504,81 @@ async fn af5_refuses_more_destinations_than_it_can_list_within_the_cadence() {
     assert!(world.custodian.explain(handle).await.is_err());
 }
 
+/// SEC-7.11-ORP-AF: the limit is on the destinations the monitor lists, not on how many
+/// credentials a custodian ever held. A revoked, burned or expired credential is never listed
+/// again, so its destinations are free for a new credential at once; the live ones stay capped.
+#[tokio::test]
+async fn af5_frees_the_destinations_of_a_revoked_burned_or_expired_credential() {
+    let world = World::start(true).await;
+    let destination = |index: usize| Destination::Origin {
+        origin: format!("https://issuer-{index}.test"),
+        identity_pin: [9; 32],
+    };
+    let accept = |index: usize, lifetime: DurationMs| {
+        let world = &world;
+        async move {
+            let mut policy = policy(
+                &world.creator,
+                world.key(),
+                SecretKind::Token,
+                vec![
+                    create_order(destination(2 * index)),
+                    get_order(destination(2 * index + 1), MraClass::Mra3, None),
+                ],
+                Some(5),
+                world.env.now(),
+            );
+            policy.expires = world.env.now().saturating_add(lifetime);
+            let request = world.creator.request(
+                &policy,
+                IngestOrigin::Generate,
+                world.key(),
+                0,
+                world.env.now(),
+            );
+            let payload = sealed(
+                world
+                    .custodian
+                    .generate(
+                        &world.creator.context(),
+                        request,
+                        rtk_custodian::protocol::GenerateSpec::Token { bytes: 32 },
+                    )
+                    .await,
+            );
+            world
+                .custodian
+                .accept(payload, world.creator.facts(IngestOrigin::Generate))
+                .await
+                .map(|_| policy.handle)
+                .map_err(|error| error.outcome)
+        }
+    };
+    let day = DurationMs::from_days(1);
+    // 64 credentials, two destinations each, fill the 128; one of them expires within the hour.
+    let mut held = Vec::new();
+    for index in 0..63 {
+        held.push(accept(index, day).await.unwrap());
+    }
+    accept(63, DurationMs::from_mins(60)).await.unwrap();
+    assert_eq!(accept(64, day).await, Err(Outcome::Overloaded));
+    world.custodian.revoke(held[0]).await.unwrap();
+    accept(65, day)
+        .await
+        .expect("a revoked credential frees its destinations");
+    assert_eq!(accept(66, day).await, Err(Outcome::Overloaded));
+    world.custodian.burn(held[1]).await.unwrap();
+    accept(67, day)
+        .await
+        .expect("a burned credential frees its destinations");
+    assert_eq!(accept(68, day).await, Err(Outcome::Overloaded));
+    world.env.clock.advance(DurationMs::from_mins(61));
+    accept(69, day)
+        .await
+        .expect("an expired credential frees its destinations");
+    assert_eq!(accept(70, day).await, Err(Outcome::Overloaded));
+}
+
 /// Run `pass` with the injected clock following real time, as the monitor's driver lives it.
 async fn in_real_time<T>(
     clock: &rtk_env::ManualClock,

@@ -25,7 +25,7 @@
 use crate::adapter::{AuthorityListing, HttpPlan};
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
-use crate::state::{AuthorityWatch, LedgerEvent, UseLedgerEntry};
+use crate::state::{AuthorityWatch, HandleRecord, LedgerEvent, UseLedgerEntry};
 use crate::value::SecretValue;
 use rtk_secrets::issuance::{AuthorityMonitor, Intent};
 use rtk_secrets::policy::{Destination, UseForm, UsePolicy};
@@ -207,10 +207,7 @@ impl Custodian {
             .read(|state, _| {
                 let mut due = Vec::new();
                 for (handle, record) in &state.handles {
-                    if record.revoked
-                        || record.envelope.is_none()
-                        || record.state.live(&record.bundle.policy, now, now).is_err()
-                    {
+                    if !monitored(record, now) {
                         continue;
                     }
                     let watch = state.authority.get(handle);
@@ -393,6 +390,15 @@ impl Custodian {
         })
         .await
     }
+}
+
+/// Whether the monitor lists `record`'s targets at `now`: a live credential this custodian
+/// holds. Only these count against `MAX_TARGETS`; a revoked, burned or expired credential is
+/// never listed again, and its targets are free for another.
+pub(crate) fn monitored(record: &HandleRecord, now: Timestamp) -> bool {
+    !record.revoked
+        && record.envelope.is_some()
+        && record.state.live(&record.bundle.policy, now, now).is_ok()
 }
 
 /// The identifiers an authority listing answered, bounded in count and size. An answer that

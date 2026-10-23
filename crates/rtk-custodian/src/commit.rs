@@ -220,20 +220,26 @@ impl<'s> Txn<'s> {
         (releases, registry.ledgers_mut())
     }
 
-    /// How many AF5 targets the staged state watches for handles other than `except`.
-    pub(crate) fn watched_targets(&self, except: &SecretHandleId) -> usize {
-        let base = self
-            .base
-            .authority
-            .iter()
-            .filter(|(id, _)| *id != except && !self.authority.contains_key(*id))
-            .map(|(_, watch)| watch.targets.len());
-        let staged = self
-            .authority
-            .iter()
-            .filter(|(id, _)| *id != except)
-            .filter_map(|(_, watch)| watch.as_ref().map(|watch| watch.targets.len()));
-        base.chain(staged).sum()
+    /// How many AF5 targets the monitor lists at `now`, as staged, for handles other than
+    /// `except`: only a live credential's count, so a revoked, burned or expired one frees its
+    /// targets in the same transaction that ends it.
+    pub(crate) fn watched_targets(
+        &self,
+        except: &SecretHandleId,
+        now: rtk_types::Timestamp,
+    ) -> usize {
+        let mut watched: BTreeSet<&SecretHandleId> = self.base.authority.keys().collect();
+        watched.extend(self.authority.keys());
+        watched
+            .into_iter()
+            .filter(|id| *id != except)
+            .filter(|id| {
+                self.handle(id)
+                    .is_some_and(|record| crate::authority::monitored(record, now))
+            })
+            .filter_map(|id| self.authority_watch(id))
+            .map(|watch| watch.targets.len())
+            .sum()
     }
 
     /// Every handle as staged.
