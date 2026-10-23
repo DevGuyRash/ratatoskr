@@ -2078,3 +2078,29 @@ async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_resu
     assert_eq!((first.value, second.value), (4, 3));
     assert!(first.completion.is_some() && second.completion.is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_that_answers_late_costs_the_invocation_no_more_than_its_wall_clock() {
+    use rtk_testkit::Reply as SinkReply;
+    let mut budgets = Budgets::default();
+    budgets.invocation.wall_clock = DurationMs::from_millis(600);
+    let n = networked(budgets).await;
+    n.sink
+        .set_reply(SinkReply::Delay(std::time::Duration::from_secs(6)));
+    let (request, grants) = n.call(10).await;
+    let started = std::time::Instant::now();
+    let outcome = outcome_of(n.e.invoke(request, grants).await);
+    let elapsed = started.elapsed();
+    // Time blocked in a host call counts against the wall clock (§16.3): the endpoint stops
+    // waiting for the remote end when the budget is spent, instead of when the remote answers.
+    assert_eq!(
+        outcome,
+        Outcome::ExtensionBudgetExceeded {
+            axis: rtk_types::MeterAxis::WallClock
+        }
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "the invocation ended after {elapsed:?}, not when the remote answered"
+    );
+}

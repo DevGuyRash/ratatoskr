@@ -716,6 +716,18 @@ impl Extensions {
             _ => return Err(Error::malformed("extension invoke reply")),
         }
         let mut performed = false;
+        // The invocation's wall clock covers the time it is blocked in a host call (§16.3). The
+        // child enforces it on the guest; this is the same bound on the work done for the guest
+        // here, which would otherwise outlive the invocation by as long as the remote end takes.
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(
+                self.catalog
+                    .provision()
+                    .budgets
+                    .invocation
+                    .wall_clock
+                    .as_millis(),
+            );
         let collecting = async {
             loop {
                 match instance.exchange(Command::Collect { request }).await? {
@@ -724,7 +736,24 @@ impl Extensions {
                         let answer = if std::mem::replace(&mut performed, true) {
                             EffectAnswer::Refused(Outcome::PolicyDenied)
                         } else {
-                            perform(endpoint, client, &self.network, &admitted, call).await
+                            // An effect cut off here stays in the journal as it stood: the
+                            // attempt is acknowledged before the first byte, and its outcome is
+                            // unknown until it is reconciled.
+                            tokio::select! {
+                                biased;
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    EffectAnswer::Refused(Outcome::ExtensionBudgetExceeded {
+                                        axis: rtk_types::MeterAxis::WallClock,
+                                    })
+                                }
+                                answer = perform(
+                                    endpoint,
+                                    client,
+                                    &self.network,
+                                    &admitted,
+                                    call,
+                                ) => answer,
+                            }
                         };
                         instance.unit(Command::Effect { request, answer }).await?;
                     }
