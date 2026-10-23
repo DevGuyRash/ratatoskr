@@ -205,6 +205,11 @@ impl Custodian {
                         }
                     }
                 }
+                // Only a retry under a bound key answers without its code; a first redemption
+                // needs one.
+                if spec.code.is_empty() {
+                    return Err(Error::malformed("an exchange needs its authorization code"));
+                }
                 txn.put_attempt(
                     spec.ext_key.0,
                     crate::state::AttemptBinding {

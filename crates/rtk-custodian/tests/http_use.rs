@@ -2345,6 +2345,16 @@ async fn an_exchange_is_bound_before_the_issuer_is_called_and_never_redeemed_twi
         0,
         "never redeemed under a key that may have been sent"
     );
+    // A first redemption under a fresh key needs its code; without one nothing is sent.
+    let mut codeless = spec(random32());
+    codeless.code.clear();
+    assert_eq!(
+        custodian
+            .exchange(&creator.context(), request.clone(), codeless)
+            .await,
+        IngestAnswer::Refused(Outcome::Malformed)
+    );
+    assert_eq!(tokens(), 0);
     let answer = custodian
         .exchange(&creator.context(), request, spec(random32()))
         .await;
