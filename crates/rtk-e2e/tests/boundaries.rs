@@ -1626,15 +1626,13 @@ async fn generated_key(backend: common::Backend) {
     use ed25519_dalek::Verifier;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
-    // A token generator cannot create a signing key: nothing is proposed.
-    let golden: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
-    let mut metadata = golden["secret.put"]["metadata"].clone();
-    metadata["space"] = serde_json::json!(fixture.up.solo.space);
-    metadata["recipients"] = serde_json::json!([fixture.up.principal]);
-    metadata["origin"] = "generate".into();
-    metadata["value_len"] = 0.into();
-    jwt_signing(&mut metadata);
+    // A token generator cannot create a signing key: nothing is proposed for metadata that is
+    // otherwise exactly what the signing key below is generated with.
+    let metadata = fixture.metadata(0, |metadata| {
+        metadata["origin"] = "generate".into();
+        metadata["declared_entropy_bits"] = serde_json::Value::Null;
+        jwt_signing(metadata);
+    });
     let refused = fixture
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {

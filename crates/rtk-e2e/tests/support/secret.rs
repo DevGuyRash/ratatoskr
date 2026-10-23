@@ -522,7 +522,7 @@ impl Fixture {
         (policy.handle, proposal)
     }
     /// The fixture's import metadata for a value of `value_len` bytes, adjusted by `adjust`.
-    fn metadata(
+    pub fn metadata(
         &self,
         value_len: usize,
         adjust: impl FnOnce(&mut serde_json::Value),
