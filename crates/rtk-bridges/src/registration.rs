@@ -123,6 +123,15 @@ impl Config {
         }
     }
 }
+/// Whether relay-sealed mode can run for `platform` in this build. It is OpenPGP or S/MIME mail
+/// encrypted to a key bound to the recipient's principal (PRD §17.6, §4.11), and this build has no
+/// verified source for such a key: nothing here can read the principal's external-key role
+/// binding together with its certificate. Its exact refusal is `capability-absent` (§22.8), at
+/// the ceremony and again at the attachment, so no destination grows for a bridge that cannot
+/// send.
+pub fn relay_sealed_built(_: Platform) -> bool {
+    false
+}
 pub const RELAY_LABEL: &str =
     "encrypted from the bridge to your key; the bridge operator can read it,";
 pub const UNPROTECTED_FIELDS: &str = "envelope and header sender and recipient addresses; Date; message size; outer MIME structure (one encrypted part); Message-ID; In-Reply-To; References; transport path; timing";
@@ -234,9 +243,7 @@ impl Registration {
         ) {
             return Err(Outcome::CapabilityAbsent.into());
         }
-        if matches!(config.mode, Mode::RelaySealed)
-            && (config.platform != Platform::Email || !cfg!(feature = "openpgp"))
-        {
+        if matches!(config.mode, Mode::RelaySealed) && !relay_sealed_built(config.platform) {
             return Err(Outcome::CapabilityAbsent.into());
         }
         let lock = store.gate(config.id, false)?;
@@ -334,9 +341,7 @@ impl Registration {
         if !milestones.has(platform, Stage::IngestMirror) {
             return Err(Outcome::CapabilityAbsent.into());
         }
-        if matches!(config.mode, Mode::RelaySealed)
-            && (platform != Platform::Email || !cfg!(feature = "openpgp"))
-        {
+        if matches!(config.mode, Mode::RelaySealed) && !relay_sealed_built(platform) {
             return Err(Outcome::CapabilityAbsent.into());
         }
         Self::persisted(config, store).await

@@ -376,9 +376,7 @@ impl Scenario {
         .unwrap();
         // The invitation and the bridge's consent cross the broker; the bridge is not yet a
         // member and the operator names the space it serves.
-        attach::invite(&alice.endpoint, a, &attacher)
-            .await
-            .unwrap();
+        attach::invite(&alice.endpoint, a, &attacher).await.unwrap();
         Box::new(Self {
             base: *base,
             id,

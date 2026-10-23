@@ -305,6 +305,55 @@ async fn an_attachment_by_a_member_without_the_attach_right_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_sealed_mode_is_refused_as_absent_where_no_bound_key_can_be_verified() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    // Alice holds `bridge:attach`; the mode is the only thing wrong with this plan.
+    let plan = |mode| AttachPlan {
+        registration: RegistrationId::from_bytes([33; 16]),
+        space: s.space,
+        bridge: s.member.principal,
+        platform: Platform::Email,
+        mode,
+        operator: OPERATOR.into(),
+        infrastructure: "Acme Cloud".into(),
+        stance: Platform::Email.outbound_kind().default_stance(),
+        expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
+    };
+    assert!(
+        attach::check(&s.alice.endpoint, &plan(BridgeMode::Mirror))
+            .await
+            .is_ok()
+    );
+    let refused = attach::check(&s.alice.endpoint, &plan(BridgeMode::RelaySealed)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(rtk_bridges::Error(rtk_types::Outcome::CapabilityAbsent))
+        ),
+        "relay-sealed mail needs a verified bound key: {refused:?}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("relay.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    );
+    let refused = attach::begin(
+        &s.alice.endpoint,
+        &s.a,
+        store,
+        &milestones(),
+        &plan(BridgeMode::RelaySealed),
+        s.world.pki.now(),
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Err(rtk_bridges::Error(rtk_types::Outcome::CapabilityAbsent))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_admission_handoff_belongs_to_the_registrant_and_the_named_bridge_alone() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;

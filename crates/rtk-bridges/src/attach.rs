@@ -326,6 +326,11 @@ async fn guards(
     if plan.stance != plan.platform.outbound_kind().default_stance() {
         return Err(Outcome::PolicyDenied.into());
     }
+    if plan.mode == BridgeMode::RelaySealed
+        && !crate::registration::relay_sealed_built(plan.platform)
+    {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
     let identity = endpoint.identity().await.map_err(mapped)?;
     let me = identity.certificate.statement.principal;
     let info = endpoint.space_info(plan.space).await.map_err(mapped)?;
