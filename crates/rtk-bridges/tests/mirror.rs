@@ -676,18 +676,10 @@ async fn an_opt_in_withdrawn_after_the_ledger_entry_stops_the_resumed_post() {
     rtk_env::failpoints::remove("executor.pb2");
     assert!(interrupted.deferred.is_some(), "{interrupted:?}");
     assert_eq!(s.fake.count(), 0);
-    // Bob publishes a projection that no longer names this attachment, and the bridge holds it.
-    let outbox = s
-        .bob
-        .endpoint
-        .publish_derivative_consent_for_bridges(
-            s.space,
-            rtk_proto::DerivativeValue::Allow,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+    // Bob withdraws the opt-in from his manifest; his endpoint publishes the narrower
+    // projection, and the bridge holds it.
+    s.withdraw_opt_ins(&s.bob).await;
+    assert!(s.sync(&s.bob, &s.b).await);
     let (who, id) = (s.bob.principal, s.id);
     sdk::eventually(&s.member.endpoint, || async {
         s.member
@@ -714,6 +706,137 @@ async fn an_opt_in_withdrawn_after_the_ledger_entry_stops_the_resumed_post() {
         0,
         "a withdrawn opt-in is honored at the send"
     );
+}
+
+/// What the bridge's endpoint would decide for each kind of export of one of `author`'s messages
+/// that its own policy allows everywhere.
+async fn exports(
+    s: &Scenario,
+    author: &sdk::Member,
+) -> std::collections::BTreeMap<&'static str, rtk_policy::DerivativeExportDecision> {
+    use rtk_policy::{DerivativeKind, evaluate_derivative_export_kind};
+    let store = s
+        .member
+        .endpoint
+        .consent_projections(s.space, [author.principal].into())
+        .await
+        .unwrap();
+    let policy = DerivativePolicy {
+        quote: DerivativeValue::Allow,
+        cross_post: DerivativeValue::Allow,
+        snapshot: DerivativeValue::Allow,
+        webhook: DerivativeValue::Allow,
+        project: DerivativeValue::Allow,
+        bridge_platforms: BTreeSet::from(["slack".to_owned()]),
+    };
+    let decide = |kind, attachment| {
+        evaluate_derivative_export_kind(
+            s.world.pki.now(),
+            author.principal,
+            s.space,
+            &policy,
+            &store,
+            kind,
+            attachment,
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )
+        .unwrap()
+    };
+    [
+        ("quote", decide(DerivativeKind::Quote, None)),
+        ("cross-post", decide(DerivativeKind::CrossPost, None)),
+        ("snapshot", decide(DerivativeKind::Snapshot, None)),
+        ("webhook", decide(DerivativeKind::Webhook, None)),
+        ("project", decide(DerivativeKind::Project, None)),
+        (
+            "bridge",
+            decide(
+                DerivativeKind::Bridge {
+                    platform: "slack".into(),
+                },
+                Some(s.id),
+            ),
+        ),
+    ]
+    .into()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_opt_in_never_widens_the_general_derivative_decision_and_withdrawal_restores_it() {
+    use rtk_policy::DerivativeExportDecision::{Allowed, Denied, Withheld};
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    // Bob narrows his general decision to within-space: others may not export his messages.
+    let outbox = s
+        .bob
+        .endpoint
+        .publish_derivative_consent(s.space, DerivativeValue::WithinSpace)
+        .await
+        .unwrap();
+    s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+    let (who, id) = (s.bob.principal, s.id);
+    // The projection the bridge holds carries Bob's general decision and, apart from it, the
+    // bridge grants his manifest names.
+    let holds = |value, granted: bool| {
+        let s = &s;
+        async move {
+            sdk::eventually(&s.member.endpoint, || async move {
+                s.member
+                    .endpoint
+                    .consent_projections(s.space, [who].into())
+                    .await
+                    .unwrap()
+                    .fresh(
+                        who,
+                        s.space,
+                        s.world.pki.now(),
+                        rtk_types::defaults::CONSENT_FRESHNESS,
+                    )
+                    .is_some_and(|p| {
+                        p.value == value && p.bridge_attachments.contains(&id) == granted
+                    })
+            })
+            .await
+        }
+    };
+    holds(DerivativeValue::WithinSpace, false).await;
+    for (kind, decision) in exports(&s, &s.bob).await {
+        assert_ne!(decision, Allowed, "{kind} before any bridge opt-in");
+    }
+    // Opting in to this one bridge changes the bridge's answer and nothing else's.
+    s.bob_opts_in().await;
+    holds(DerivativeValue::WithinSpace, true).await;
+    let during = exports(&s, &s.bob).await;
+    assert_eq!(during["bridge"], Allowed, "the named bridge");
+    for kind in ["quote", "cross-post", "snapshot", "webhook", "project"] {
+        assert_eq!(
+            during[kind], Denied,
+            "{kind} stays as narrow as Bob made it"
+        );
+    }
+    s.says(&s.bob, &s.b, "only the named bridge sees this")
+        .await;
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
+    // Narrowing the general decision further does not drop the scoped grant.
+    let outbox = s
+        .bob
+        .endpoint
+        .publish_derivative_consent(s.space, DerivativeValue::Deny)
+        .await
+        .unwrap();
+    s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+    holds(DerivativeValue::Deny, true).await;
+    assert_eq!(exports(&s, &s.bob).await["bridge"], Allowed);
+    // Withdrawing the opt-in leaves exactly the narrower decision Bob had.
+    s.withdraw_opt_ins(&s.bob).await;
+    assert!(s.sync(&s.bob, &s.b).await);
+    holds(DerivativeValue::Deny, false).await;
+    let after = exports(&s, &s.bob).await;
+    assert_eq!(after["bridge"], Withheld, "the bridge is withheld again");
+    for kind in ["quote", "cross-post", "snapshot", "webhook", "project"] {
+        assert_eq!(after[kind], Denied, "{kind} after the withdrawal");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -192,11 +192,17 @@ impl Endpoint {
                 principal: me,
                 space,
                 cg: old
+                    .as_ref()
                     .map_or(0, |p| p.cg)
                     .checked_add(1)
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?,
                 value,
-                bridge_attachments: BTreeSet::new(),
+                // The general decision is not a bridge decision: the attachments the author's
+                // manifest names stay named, and only their own sync changes them.
+                bridge_attachments: old
+                    .as_ref()
+                    .map(|p| p.bridge_attachments.clone())
+                    .unwrap_or_default(),
                 published_at: ctx.now,
             };
             crate::outbox::queue(

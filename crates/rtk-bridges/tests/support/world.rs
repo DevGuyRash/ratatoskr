@@ -460,19 +460,10 @@ impl Scenario {
             operator: OPERATOR.into(),
         }
     }
-    /// The author publishes the projection that carries their bridge opt-in, and the bridge
-    /// holds it.
+    /// The author's endpoint publishes the projection that carries their bridge opt-in (the
+    /// daemon's bridge worker does this on every pass), and the bridge holds it.
     pub async fn opts_in(&self, author: &sdk::Member, client: &BrokerClient) {
-        let outbox = author
-            .endpoint
-            .publish_derivative_consent_for_bridges(
-                self.space,
-                DerivativeValue::Allow,
-                vec![self.candidate()],
-            )
-            .await
-            .unwrap();
-        client.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+        self.sync(author, client).await;
         let (who, id) = (author.principal, self.id);
         sdk::eventually(&self.member.endpoint, || async {
             self.member
@@ -491,6 +482,63 @@ impl Scenario {
                 })
         })
         .await;
+    }
+    /// One pass of the author's consent synchronization, accepted by the broker.
+    pub async fn sync(&self, author: &sdk::Member, client: &BrokerClient) -> bool {
+        match author
+            .endpoint
+            .sync_bridge_consent(self.space, vec![self.candidate()])
+            .await
+            .unwrap()
+        {
+            Some(outbox) => {
+                client.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+                true
+            }
+            None => false,
+        }
+    }
+    /// The author withdraws every bridge opt-in from their manifest: a monotone narrowing that
+    /// turns each into a denial of the same bridge.
+    pub async fn withdraw_opt_ins(&self, author: &sdk::Member) {
+        let held = author
+            .endpoint
+            .consent_manifest(author.principal)
+            .await
+            .unwrap()
+            .unwrap()
+            .statement;
+        let denied = |rule: &ConsentRule| {
+            ConsentRule::new(
+                rule.subject().clone(),
+                rule.action(),
+                ConsentDecision::Deny,
+                rule.ceiling(),
+                rule.scope(),
+                rule.expiry(),
+                false,
+                rule.bridge().cloned(),
+                None,
+            )
+            .unwrap()
+        };
+        let narrowed = rtk_proto::ConsentManifest {
+            version: held.version + 1,
+            base_version: Some(held.version),
+            rules: held
+                .rules
+                .iter()
+                .map(|rule| {
+                    if rule.bridge().is_some() {
+                        denied(rule)
+                    } else {
+                        rule.clone()
+                    }
+                })
+                .collect(),
+            ..held
+        };
+        author.endpoint.narrow_consent(narrowed).await.unwrap();
     }
     pub async fn bob_opts_in(&self) {
         self.opts_in(&self.bob, &self.b).await;

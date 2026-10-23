@@ -150,9 +150,8 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     let outbox = s
         .bob
         .endpoint
-        .publish_derivative_consent_for_bridges(
+        .sync_bridge_consent(
             pair,
-            rtk_proto::DerivativeValue::Allow,
             vec![rtk_sdk::BridgeCandidate {
                 registration: pair_registration.config().id,
                 platform: "slack".into(),
@@ -160,7 +159,8 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
             }],
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the opt-in is published");
     s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
     let thread = s.bob.endpoint.space_info(pair).await.unwrap().main_thread;
     let mut compose = rtk_sdk::Compose::new(
