@@ -22,6 +22,8 @@ async fn link_service_absence_is_target_unavailable_over_the_real_api() {
     outcome(
         daemon
             .call::<ops::LinkOpen>(&LinkOpenRequest {
+                credential_transfer: None,
+                passphrase_transfer: None,
                 link,
                 capability_ref: None,
             })
@@ -31,6 +33,8 @@ async fn link_service_absence_is_target_unavailable_over_the_real_api() {
     outcome(
         daemon
             .call::<ops::LinkRedeem>(&LinkOpenRequest {
+                credential_transfer: None,
+                passphrase_transfer: None,
                 link,
                 capability_ref: None,
             })

@@ -178,6 +178,81 @@ async fn read_range(path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The complete contents of a transfer the caller staged, at most `max` bytes, in a buffer that
+/// is erased when dropped. Used for private factors (a passphrase, a link's holder credential)
+/// that must not travel as JSON fields.
+pub(super) async fn read_completed(
+    context: &DispatchContext,
+    id: TransferId,
+    max: u64,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let Some(meta) = load_meta(context, id).await? else {
+        return Err(Error::refused(Outcome::NotFound, "transfer"));
+    };
+    if !meta.complete {
+        return Err(Error::refused(Outcome::PolicyDenied, "incomplete transfer"));
+    }
+    if meta.size > max {
+        return Err(Error::refused(
+            Outcome::Overloaded,
+            "private transfer bound",
+        ));
+    }
+    let (data, _) = paths(context, id)?;
+    let bytes = tokio::fs::read(&data).await?;
+    if bytes.len() as u64 != meta.size {
+        return Err(Error::malformed("transfer size"));
+    }
+    Ok(zeroize::Zeroizing::new(bytes))
+}
+
+/// A completed transfer opened for streaming, so a large staged file is never held in memory.
+pub(super) async fn open_completed(
+    context: &DispatchContext,
+    id: TransferId,
+) -> Result<tokio::fs::File> {
+    let Some(meta) = load_meta(context, id).await? else {
+        return Err(Error::refused(Outcome::NotFound, "transfer"));
+    };
+    if !meta.complete {
+        return Err(Error::refused(Outcome::PolicyDenied, "incomplete transfer"));
+    }
+    let (data, _) = paths(context, id)?;
+    Ok(tokio::fs::File::open(data).await?)
+}
+
+/// Stage `bytes` as a completed transfer in the caller's own namespace, for the caller to read
+/// once and remove. Nothing else can address it: the namespace is the authenticated caller's.
+pub(super) async fn stage_bytes(context: &DispatchContext, bytes: &[u8]) -> Result<TransferId> {
+    let mut id = [0_u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
+    let id = TransferId(id);
+    let owner = namespace(context)?;
+    tokio::fs::create_dir_all(&owner).await?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).await?;
+    }
+    quota(context, 1, bytes.len() as u64).await?;
+    let (data, _) = paths(context, id)?;
+    let dir = data
+        .parent()
+        .ok_or_else(|| Error::malformed("transfer path"))?;
+    tokio::fs::create_dir_all(dir).await?;
+    tokio::fs::write(&data, bytes).await?;
+    write_meta(
+        context,
+        id,
+        &TransferMeta {
+            size: bytes.len() as u64,
+            complete: true,
+            created_at: created_at(),
+        },
+    )
+    .await?;
+    Ok(id)
+}
+
 pub async fn dispatch(
     operation: OperationId,
     request: Request,

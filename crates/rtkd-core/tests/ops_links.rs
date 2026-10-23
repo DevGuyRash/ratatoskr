@@ -1,0 +1,332 @@
+#![cfg(unix)]
+//! Links and pastes through the daemon's local API (PRD §13.4–13.10): the creator receives its
+//! shareable URL only as a private handoff in its own transfer namespace, a holder opens the
+//! served box with the URL alone, and the lifecycle (read, list, revoke) is the broker's own.
+#[path = "support/ops_l_api.rs"]
+mod support;
+
+use rtk_api::{dto::*, ops};
+use rtk_links::{linkbox, snapshot::Snapshot, urls::OpenUrl};
+use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
+use rtk_types::{HasOutcome, LinkLevel, Outcome};
+use std::sync::Arc;
+use std::time::Duration;
+use support::{Api, completed};
+
+/// A holder's network: only the broker's own pinned certificate is trusted.
+fn holder(state: &std::path::Path, origin: &str) -> Network {
+    let destination = Destination::parse(origin).unwrap();
+    let mut policy = NetworkPolicy::default();
+    policy.allowed_origins.insert(destination.origin().clone());
+    policy
+        .allowed_ports
+        .insert((Protocol::Https, destination.port()));
+    policy.internal_destinations.push(InternalDestination {
+        origin: destination.origin().clone(),
+        addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
+    });
+    let ca = std::fs::read(state.join("broker/tls.der")).unwrap();
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
+        None,
+        None,
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
+}
+
+/// Read a completed transfer the way a client does, then remove it.
+async fn take(api: &Api, upload: TransferId, size: u32) -> Vec<u8> {
+    let chunk = completed(
+        api.call::<ops::BlobRead>(&BlobReadRequest {
+            upload,
+            offset: 0,
+            length: size,
+        })
+        .await,
+    );
+    assert!(chunk.complete);
+    let bytes = chunk.data;
+    completed(api.call::<ops::BlobRemove>(&BlobRequest { upload }).await);
+    bytes
+}
+
+async fn stage(api: &Api, upload: TransferId, bytes: &[u8]) {
+    completed(
+        api.call::<ops::BlobWrite>(&BlobWriteRequest {
+            upload,
+            offset: 0,
+            data: bytes.to_vec(),
+            complete: true,
+        })
+        .await,
+    );
+}
+
+async fn open(
+    state: &std::path::Path,
+    runtime: &rtkd_core::endpoint::EndpointRuntime,
+    url: &str,
+    redeem: bool,
+    pass: Option<&str>,
+) -> Result<Vec<u8>, Outcome> {
+    let mut open = OpenUrl::parse(url).unwrap();
+    let network = holder(state, open.fragment.origin().as_str());
+    let boxed = rtk_links::client::fetch_box(&network, &mut open, redeem)
+        .await
+        .map_err(|error| error.outcome())?;
+    let pass = pass.map(|p| rtk_crypto::Passphrase::new(p.to_owned()));
+    let unverified =
+        linkbox::decrypt(&boxed, &open.fragment, pass.as_ref()).map_err(|error| error.outcome())?;
+    let certificate = runtime.endpoint().identity().await.unwrap().certificate;
+    let opened = unverified
+        .verify(
+            &certificate.statement,
+            rtk_links::urls::PublicLinkUrl::parse(open.destination().url())
+                .unwrap()
+                .id(),
+        )
+        .map_err(|error| error.outcome())?;
+    Ok(opened.content.to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api() {
+    let (state, runtime, server, space, info) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let text = "the numbers of the quarter";
+    let client = runtime.sequencer().await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let id = runtime.endpoint().send(compose).await.unwrap();
+    client
+        .wait_accepted(id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let sent = runtime.endpoint().sent_ref(id).await.unwrap();
+    runtime
+        .endpoint()
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let expiry = runtime
+        .endpoint()
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_hours(2));
+    let request = LinkCreateRequest {
+        passphrase_transfer: None,
+        shortener: None,
+        space,
+        level: LinkLevel::L1,
+        verb: rtk_policy::LinkVerb::View,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![sent],
+        expiry,
+        rights: vec![],
+        gateway: None,
+        approval: None,
+    };
+    // The author's published consent is applied when the broker's delivery reaches the endpoint.
+    let mut created = None;
+    for _ in 0..200 {
+        let response = api.call::<ops::LinkCreate>(&request).await;
+        if let rtk_api::dto::Reply::Completed { result } = response.reply {
+            created = Some(result);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let created = created.expect("the link was created");
+    assert_eq!(created.level, LinkLevel::L1);
+    assert!(!created.revoked);
+    assert!(
+        !created.public_url.contains('#'),
+        "the key never appears in the metadata"
+    );
+    let transfer = created
+        .credential_transfer
+        .expect("the creator's factor is a private handoff");
+    // Another client of the same daemon cannot read it: transfers are scoped by caller.
+    let stranger = api.another_client();
+    let denied = stranger
+        .call::<ops::BlobRead>(
+            &BlobReadRequest {
+                upload: transfer,
+                offset: 0,
+                length: 16,
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        denied.reply,
+        rtk_api::dto::Reply::Reported {
+            outcome: Outcome::NotFound,
+            ..
+        }
+    ));
+    let credential = take(&api, transfer, created.credential_size.unwrap()).await;
+    let credential = rtk_sdk::links::LinkCredential::parse(&credential).unwrap();
+    let url = credential.share_url().unwrap().to_string();
+    let content = open(state.path(), &runtime, &url, false, None)
+        .await
+        .unwrap();
+    let snapshot = Snapshot::decode(&content).unwrap();
+    assert!(matches!(
+        &snapshot.messages[0].payload,
+        rtk_proto::Payload::Text(t) if t.text == text
+    ));
+
+    let view = completed(
+        api.call::<ops::LinkGet>(&LinkRequest { link: created.link })
+            .await,
+    );
+    assert_eq!(view.link, created.link);
+    assert!(view.credential_transfer.is_none());
+    let page = completed(
+        api.call::<ops::LinkList>(&PageRequest {
+            space: Some(space),
+            cursor: None,
+            limit: 10,
+        })
+        .await,
+    );
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].link, created.link);
+
+    let revoked = completed(
+        api.call::<ops::LinkRevoke>(&LinkRequest { link: created.link })
+            .await,
+    );
+    assert!(revoked.seq.0 > 0);
+    assert_eq!(
+        open(state.path(), &runtime, &url, false, None)
+            .await
+            .unwrap_err(),
+        Outcome::NotFound
+    );
+    let view = completed(
+        api.call::<ops::LinkGet>(&LinkRequest { link: created.link })
+            .await,
+    );
+    assert!(view.revoked);
+    api.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read() {
+    let (state, runtime, server, _space, _info) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let pasted = b"paste me exactly\n\xff\x00 bytes".to_vec();
+    let request = PasteRequest {
+        passphrase_transfer: None,
+        content: AttachmentInput {
+            name: "note.bin".into(),
+            media_type: "application/octet-stream".into(),
+            source: AttachmentSource::Inline {
+                data: pasted.clone(),
+            },
+        },
+        once: true,
+        expiry: runtime
+            .endpoint()
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_hours(2)),
+        passphrase_proposal: None,
+    };
+    let created = completed(api.call::<ops::Paste>(&request).await);
+    assert_eq!(created.level, LinkLevel::L1);
+    assert_eq!(created.mode, rtk_policy::RetrievalMode::Once);
+    let credential = take(
+        &api,
+        created.credential_transfer.unwrap(),
+        created.credential_size.unwrap(),
+    )
+    .await;
+    let url = rtk_sdk::links::LinkCredential::parse(&credential)
+        .unwrap()
+        .share_url()
+        .unwrap()
+        .to_string();
+    // A preview GET consumes nothing; the one POST returns exactly the pasted bytes.
+    assert!(
+        open(state.path(), &runtime, &url, false, None)
+            .await
+            .is_err()
+    );
+    let content = open(state.path(), &runtime, &url, true, None)
+        .await
+        .unwrap();
+    assert_eq!(content, pasted);
+    assert_eq!(
+        open(state.path(), &runtime, &url, true, None)
+            .await
+            .unwrap_err(),
+        Outcome::NotFound,
+        "the box is deleted after the first confirmed redemption"
+    );
+    // Asking again with the identical paste is the same link, not a second disclosure.
+    let again = completed(api.call::<ops::Paste>(&request).await);
+    assert_eq!(again.link, created.link);
+
+    // A passphrase makes it L2: the fragment alone opens nothing.
+    let pass = TransferId([71; 16]);
+    stage(&api, pass, b"correct horse battery staple").await;
+    let secured = completed(
+        api.call::<ops::Paste>(&PasteRequest {
+            passphrase_transfer: Some(pass),
+            content: AttachmentInput {
+                name: "secret.txt".into(),
+                media_type: "text/plain".into(),
+                source: AttachmentSource::Inline {
+                    data: b"second paste".to_vec(),
+                },
+            },
+            once: false,
+            expiry: request.expiry,
+            passphrase_proposal: None,
+        })
+        .await,
+    );
+    assert_eq!(secured.level, LinkLevel::L2);
+    let credential = take(
+        &api,
+        secured.credential_transfer.unwrap(),
+        secured.credential_size.unwrap(),
+    )
+    .await;
+    let url = rtk_sdk::links::LinkCredential::parse(&credential)
+        .unwrap()
+        .share_url()
+        .unwrap()
+        .to_string();
+    assert!(
+        open(state.path(), &runtime, &url, false, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        open(
+            state.path(),
+            &runtime,
+            &url,
+            false,
+            Some("correct horse battery staple")
+        )
+        .await
+        .unwrap(),
+        b"second paste"
+    );
+    api.close().await;
+    server.shutdown().await;
+}
