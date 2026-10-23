@@ -418,7 +418,3 @@ pub async fn start_bridged(
     let invitation = endpoint.invite(space, counterpart).await.map_err(mapped)?;
     Ok((space, invitation))
 }
-/// Approval buttons are navigation only; a platform account cannot answer a decision.
-pub fn approve_on_platform() -> Result<()> {
-    Err(Outcome::CeremonyRequired.into())
-}

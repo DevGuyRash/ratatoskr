@@ -121,10 +121,6 @@ fn absent_credentials_and_deferred_platforms_are_exact_refusals() {
             p.compiled()
         );
     }
-    assert_eq!(
-        approve_on_platform().unwrap_err().outcome(),
-        Outcome::CeremonyRequired
-    );
 }
 #[test]
 fn every_platform_declares_the_prd_e3_stance() {
