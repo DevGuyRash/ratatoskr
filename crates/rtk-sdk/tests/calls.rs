@@ -96,6 +96,35 @@ async fn raw_start_needs_the_sequenced_right_and_reused_nonces_cannot_reuse_call
 }
 
 #[tokio::test]
+async fn a_start_must_name_a_concrete_unicast_forwarder() {
+    let t = Team::new().await;
+    let start = |forwarder: &str| CallCommand::Start {
+        id: CallId([6; 16]),
+        forwarder: forwarder.parse().unwrap(),
+        bandwidth: Bandwidth {
+            downlink_bps: 160_000,
+            stream_bps: 80_000,
+        },
+        mode: SpeakingMode::Hidden,
+    };
+    // Endpoints dial this address, so a start that cannot be dialled is void for everyone.
+    for forwarder in ["127.0.0.1:0", "0.0.0.0:41001", "224.0.0.1:41001"] {
+        assert_eq!(
+            t.a.endpoint
+                .call_command(t.space, t.thread, start(forwarder))
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::Malformed,
+            "{forwarder}"
+        );
+    }
+    t.command(&t.a, &t.ac, start("127.0.0.1:41001")).await;
+    t.close().await;
+}
+
+#[tokio::test]
 async fn raw_join_rechecks_rights_sdp_epoch_reference_and_stream_replay() {
     let t = Team::new().await;
     let message = t.start().await;
