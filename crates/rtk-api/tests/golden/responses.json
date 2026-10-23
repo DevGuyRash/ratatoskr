@@ -151,7 +151,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.link/2"
+    "schema": "cli.json.bridge.link/3"
   },
   "bridge.list": {
     "operation": "bridge.list",

@@ -719,7 +719,7 @@ catalogue! {
     BridgeAttach: "bridge.attach", 2, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
     BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";
     BridgeList: "bridge.list", 2, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients.";
-    BridgeLink: "bridge.link", 2, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
+    BridgeLink: "bridge.link", 3, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
     BridgeConfirm: "bridge.confirm", 3, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
     NotifyAdd: "notify.add", 3, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
     NotifyRemove: "notify.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a notification registration journal-first.";

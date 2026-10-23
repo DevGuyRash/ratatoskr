@@ -79,9 +79,9 @@
   },
   "bridge.link": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
-    "request": "8688598ca26e7f9be6f8b972686ab1f3acea13c052398fb643cde23d9751b806",
-    "response": "dae373bdf64891deb795aea907a59219acbc76da04d7859cb5e75a1fa1b09fd8",
-    "schema": "cli.json.bridge.link/2"
+    "request": "e083f367b833f8711182ce385e5c9da70874174f5798f4c919c089d7cd5b9279",
+    "response": "8b938ecd2fc9cb9986d56343424f87f91d133b9338a3178318a0a21be9700ed6",
+    "schema": "cli.json.bridge.link/3"
   },
   "bridge.list": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",

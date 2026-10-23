@@ -333,6 +333,17 @@ pub struct BridgeLinkRequest {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub platform_account: String,
+    /// Second phase: the proposal the first phase returned. Absent in the first phase, which
+    /// asks the bridge to post a one-time code to the platform account.
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
+    /// Second phase: the one-time code the platform account received.
+    pub code: Option<String>,
+    /// Second phase: the confirmation an enrolled device signed over the rendered proposal.
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
+    )]
+    pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
 }
 
 /// Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.
