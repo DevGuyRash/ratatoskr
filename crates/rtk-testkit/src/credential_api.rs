@@ -20,6 +20,10 @@ struct ApiState {
     redeemed: AtomicUsize,
     /// The `max_tokens` of every chat completion asked for, in order.
     completions: std::sync::Mutex<Vec<u64>>,
+    /// While set, an accepted chat completion's answer waits until the test releases it.
+    hold: std::sync::atomic::AtomicBool,
+    accepted: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 /// The one authorization code the token endpoint redeems, once (RFC 6749 §4.1.3).
@@ -38,6 +42,9 @@ impl CredentialApi {
             refused: AtomicUsize::new(0),
             redeemed: AtomicUsize::new(0),
             completions: std::sync::Mutex::new(Vec::new()),
+            hold: std::sync::atomic::AtomicBool::new(false),
+            accepted: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
         });
         let router = Router::new()
             .route("/resource", get(resource))
@@ -75,6 +82,20 @@ impl CredentialApi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+    /// Hold the answer of the next accepted chat completion: the provider has done the work,
+    /// and the caller hears of it only after [`Self::release_completion`].
+    pub fn hold_completion(&self) {
+        self.state.hold.store(true, Ordering::SeqCst);
+    }
+    /// Wait until a held chat completion has been accepted.
+    pub async fn completion_accepted(&self) {
+        self.state.accepted.notified().await;
+    }
+    /// Let the held chat completion answer.
+    pub fn release_completion(&self) {
+        self.state.hold.store(false, Ordering::SeqCst);
+        self.state.release.notify_one();
+    }
     /// How many authorization-code redemptions issued a credential.
     pub fn redeemed(&self) -> usize {
         self.state.redeemed.load(Ordering::SeqCst)
@@ -92,7 +113,7 @@ async fn chat_completion(
     headers: HeaderMap,
     body: String,
 ) -> Json {
-    acme(&state, &headers, || {
+    let answer = acme(&state, &headers, || {
         let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
         let Some(limit) = request["max_tokens"].as_u64() else {
             return (StatusCode::BAD_REQUEST, "{}".into());
@@ -107,7 +128,12 @@ async fn chat_completion(
             "usage": {"prompt_tokens": PROMPT_TOKENS, "completion_tokens": COMPLETION_TOKENS.min(limit)}
         });
         (StatusCode::OK, body.to_string())
-    })
+    });
+    if answer.0 == StatusCode::OK && state.hold.load(Ordering::SeqCst) {
+        state.accepted.notify_one();
+        state.release.notified().await;
+    }
+    answer
 }
 
 /// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,

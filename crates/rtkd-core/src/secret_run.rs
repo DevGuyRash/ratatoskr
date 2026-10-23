@@ -582,6 +582,26 @@ mod implementation {
                 }
                 None => None,
             };
+            // From here on a provider call is marked started: every way out settles it on the
+            // usage the custodian reports, or holds its reserved maximum disputed (§14.3).
+            let (result, answer) = self.send_use(permit, model_reservation).await;
+            if let Some((ledger, _)) = provider {
+                self.settle(ledger, permit.request, answer.as_ref()).await;
+            }
+            result
+        }
+        async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
+            LookupAnswer::Unknown
+        }
+    }
+    impl ProxyEffect<'_> {
+        /// Ask the custodian to perform the use and publish its use ledger. Returns the effect's
+        /// result and the custodian's answer, when one arrived.
+        async fn send_use(
+            &self,
+            permit: &EffectPermit,
+            model_reservation: Option<rtk_custodian::ModelReservation>,
+        ) -> (CallResult, Option<UseAnswer>) {
             let call = match self
                 .binding
                 .call(
@@ -595,7 +615,7 @@ mod implementation {
                 .await
             {
                 Ok(call) => call,
-                Err(error) => return self.not_sent(error).await,
+                Err(error) => return (self.not_sent(error).await, None),
             };
             // A sequenced use wins its slot before the tool's pending request gets its one
             // decision: the custodian's use, or this refusal.
@@ -603,61 +623,64 @@ mod implementation {
             {
                 match self.binding.reserve(&call, &self.proxy, self.client).await {
                     Ok(None) => {}
-                    Ok(Some(answer)) => return self.refused_use(answer).await,
-                    Err(error) => return self.not_sent(error).await,
+                    Ok(Some(answer)) => {
+                        let refusal = answer.clone();
+                        return (self.refused_use(answer).await, Some(refusal));
+                    }
+                    Err(error) => return (self.not_sent(error).await, None),
                 }
             }
             self.decided.store(true, Ordering::SeqCst);
-            let reply = self.proxy.authorize(call).await;
-            let answer = match reply {
+            let answer = match self.proxy.authorize(call).await {
                 Ok(answer) => answer,
+                // The custodian's reply was lost: whether it reached the provider is unknown.
                 Err(_) => {
-                    return CallResult::Ambiguous(ExternalResponse {
-                        status: None,
-                        body: Vec::new(),
-                    });
+                    return (
+                        CallResult::Ambiguous(ExternalResponse {
+                            status: None,
+                            body: Vec::new(),
+                        }),
+                        None,
+                    );
                 }
             };
             if let Some(ledger) = answer.ledger.clone()
                 && self.binding.ledger(ledger, self.client).await.is_err()
             {
-                return CallResult::Ambiguous(ExternalResponse {
-                    status: None,
-                    body: Vec::new(),
-                });
-            }
-            if let Some((ledger, _)) = provider {
-                self.settle(ledger, permit.request, &answer).await;
+                return (
+                    CallResult::Ambiguous(ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    }),
+                    Some(answer),
+                );
             }
             let response = ExternalResponse {
                 status: None,
                 body: rtk_codec::to_vec(&answer).unwrap_or_default(),
             };
-            match answer.result {
+            let result = match answer.result {
                 UseResult::Done { .. } => CallResult::Done(response),
                 UseResult::Refused(Outcome::OutcomeUnknown { .. } | Outcome::TimedOut) => {
                     CallResult::Ambiguous(response)
                 }
                 _ => CallResult::Refused(response),
-            }
+            };
+            (result, Some(answer))
         }
-        async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-            LookupAnswer::Unknown
-        }
-    }
-    impl ProxyEffect<'_> {
         /// Settle a provider call's reservation on the provider's usage, as the custodian
-        /// received it over its authenticated channel; anything else, a refusal included, is
-        /// held at the reserved maximum, disputed until usage reports reconcile it (§14.3).
+        /// received it over its authenticated channel; anything else, a refusal or a lost
+        /// answer included, is held at the reserved maximum, disputed until usage reports
+        /// reconcile it (§14.3). Settlement does not wait on the use ledger's publication.
         async fn settle(
             &self,
             ledger: rtk_delivery::BudgetId,
             request: RequestId,
-            answer: &UseAnswer,
+            answer: Option<&UseAnswer>,
         ) {
             let endpoint = &self.binding.endpoint;
-            let usage = match &answer.result {
-                UseResult::Done { output, .. } => {
+            let usage = match answer.map(|answer| &answer.result) {
+                Some(UseResult::Done { output, .. }) => {
                     serde_json::from_slice::<serde_json::Value>(output)
                         .ok()
                         .and_then(|usage| {
@@ -667,7 +690,7 @@ mod implementation {
                             ))
                         })
                 }
-                UseResult::Refused(_) => None,
+                Some(UseResult::Refused(_)) | None => None,
             };
             let settled = match usage {
                 Some((input, output)) => endpoint
