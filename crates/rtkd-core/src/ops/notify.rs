@@ -1,20 +1,11 @@
 //! Recipient-owned registration assembly (§17.6, §25 E3).
 use super::*;
 
-pub(super) fn bridge_milestone_present() -> bool {
-    #[cfg(feature = "notify")]
-    {
-        milestones().is_ok_and(|records| {
-            records
-                .records()
-                .iter()
-                .any(|record| record.stage == rtk_bridges::platform::Stage::IngestMirror)
-        })
-    }
-    #[cfg(not(feature = "notify"))]
-    {
-        false
-    }
+/// Whether `platform`'s ingest and mirror stage has its recorded evidence (PRD §25 E3).
+#[cfg(feature = "notify")]
+pub(super) fn bridge_milestone_present(platform: rtk_bridges::Platform) -> bool {
+    milestones()
+        .is_ok_and(|records| records.has(platform, rtk_bridges::platform::Stage::IngestMirror))
 }
 
 pub(super) fn notify_milestone_present(platform: rtk_api::dto::Platform) -> bool {
@@ -92,7 +83,7 @@ pub(super) async fn delivery(
 }
 
 #[cfg(feature = "notify")]
-fn milestones() -> Result<rtk_bridges::platform::Milestones> {
+pub(crate) fn milestones() -> Result<rtk_bridges::platform::Milestones> {
     let records: Vec<rtk_bridges::platform::Milestone> =
         serde_json::from_str(include_str!("../../bridge-milestones.json"))
             .map_err(|_| Error::malformed("bridge milestone evidence"))?;
@@ -121,7 +112,7 @@ pub(crate) mod enabled {
         pub(crate) view: NotifyView,
         pub(crate) removed: bool,
     }
-    pub(super) fn platform(platform: Platform) -> rtk_bridges::Platform {
+    pub(crate) fn platform(platform: Platform) -> rtk_bridges::Platform {
         match platform {
             Platform::Email => rtk_bridges::Platform::Email,
             Platform::Slack => rtk_bridges::Platform::Slack,

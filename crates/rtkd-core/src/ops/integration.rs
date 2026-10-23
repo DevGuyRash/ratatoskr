@@ -25,52 +25,23 @@ pub async fn dispatch(
             super::thread::offset(&request.page)?;
             directory(operation, request, &context).await
         }
+        request @ (Request::BridgeAttach(_)
+        | Request::BridgeDetach(_)
+        | Request::BridgeList(_)
+        | Request::BridgeLink(_)
+        | Request::BridgeConfirm(_)) => super::bridge::dispatch(operation, request, context).await,
         Request::WebhookRegister(_)
         | Request::WebhookGet(_)
         | Request::WebhookList(_)
         | Request::WebhookRemove(_)
         | Request::WebhookVerify(_)
         | Request::WebhookRotate(_)
-        | Request::WebhookRedrive(_)
-        | Request::BridgeAttach(_)
-        | Request::BridgeDetach(_)
-        | Request::BridgeList(_)
-        | Request::BridgeLink(_)
-        | Request::BridgeConfirm(_) => {
-            let (outcome, reason) = match operation {
-                OperationId::WebhookRegister
-                | OperationId::WebhookGet
-                | OperationId::WebhookList
-                | OperationId::WebhookRemove
-                | OperationId::WebhookVerify
-                | OperationId::WebhookRotate
-                | OperationId::WebhookRedrive => (
-                    Outcome::TargetUnavailable,
-                    "webhook registration service assembly",
-                ),
-                OperationId::BridgeAttach
-                | OperationId::BridgeDetach
-                | OperationId::BridgeList
-                | OperationId::BridgeLink
-                | OperationId::BridgeConfirm => {
-                    if !super::notify::bridge_milestone_present() {
-                        (
-                            // PRD §25 E3: no ingest/mirror milestone is assembled in this daemon
-                            // build. A library's platform tests alone do not ship that milestone.
-                            Outcome::CapabilityAbsent,
-                            "bridge milestone not present in this build",
-                        )
-                    } else {
-                        (
-                            Outcome::TargetUnavailable,
-                            "bridge runtime is not configured",
-                        )
-                    }
-                }
-                _ => return Err(Error::malformed("integration operation mismatch")),
-            };
-            crate::api::reported(operation, outcome, None, Some(reason))
-        }
+        | Request::WebhookRedrive(_) => crate::api::reported(
+            operation,
+            Outcome::TargetUnavailable,
+            None,
+            Some("webhook registration service assembly"),
+        ),
         _ => Err(Error::malformed("integration operation mismatch")),
     }
 }

@@ -19,6 +19,7 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+pub(crate) mod bridge;
 pub mod call;
 pub mod config;
 pub mod daemon;
@@ -250,6 +251,11 @@ pub async fn dispatch_with_caller(
     use OperationId::*;
     if matches!(operation, ProposalGet | Confirm)
         && let Some(answer) = secret::ceremony(operation, &request, context.clone()).await?
+    {
+        return Ok(answer);
+    }
+    if matches!(operation, ProposalGet | Confirm)
+        && let Some(answer) = bridge::ceremony(operation, &request, context.clone()).await?
     {
         return Ok(answer);
     }

@@ -38,7 +38,8 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     let mut bridge: BridgeAttachRequest = fixture("bridge.attach");
     bridge.space = space;
     let mut notify: NotifyAddRequest = fixture("notify.add");
-    notify.platform = Platform::Slack;
+    // Discord's notify-egress evidence is not recorded, so its preflight stays unavailable.
+    notify.platform = Platform::Discord;
     notify.destinations = vec![NotifySpace {
         space,
         space_alias: "solo".into(),
@@ -99,9 +100,28 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
             })
             .await;
         match action {
-            PreflightAction::Bridge(_) => assert!(matches!(response.reply, Reply::Reported {
-                outcome: Outcome::CapabilityAbsent, reason: Some(reason), ..
-            } if reason.contains("§25 E3"))),
+            PreflightAction::Bridge(_) if !cfg!(feature = "notify") => assert!(matches!(
+                response.reply,
+                Reply::Reported {
+                    outcome: Outcome::CapabilityAbsent,
+                    ..
+                }
+            )),
+            PreflightAction::Bridge(_) => {
+                // The fixture asks a solo space to attach a notify-mode bridge, which is not an
+                // attachment: the prediction says so, and a ceremony would be required.
+                let result = completed(response);
+                let registration = result.registration.unwrap();
+                assert_eq!(registration.kind, Some(RegistrationKind::Bridge));
+                assert!(result.approval_required && result.ceremony_required);
+                assert_eq!(result.effect, EffectClass::E3);
+                assert!(
+                    result
+                        .unavailable
+                        .iter()
+                        .any(|guarantee| guarantee.outcome == Outcome::PolicyDenied)
+                );
+            }
             PreflightAction::Notify(_) => assert!(matches!(
                 response.reply,
                 Reply::Reported {
@@ -272,9 +292,14 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
             diagram: false,
         })
         .await;
+    let expected = if cfg!(feature = "notify") {
+        Outcome::NotFound
+    } else {
+        Outcome::CapabilityAbsent
+    };
     assert!(
-        matches!(bridge.reply, Reply::Reported { outcome: Outcome::CapabilityAbsent,
-        reason: Some(reason), .. } if reason.contains("§25 E3"))
+        matches!(&bridge.reply, Reply::Reported { outcome, .. } if *outcome == expected),
+        "{bridge:?}"
     );
     assert_eq!(runtime.endpoint().spaces().await.unwrap(), vec![space]);
     api.close().await;

@@ -1,0 +1,853 @@
+//! Mirror and relay-sealed bridge attachments, from the member's own endpoint (PRD §17.6 "What a
+//! bridge is, by mode", §6.9 approvals, §19 authority events, §25 E3).
+//!
+//! The daemon is the attaching principal's side: it proposes the attachment for a ceremony on a
+//! device, records it in the authority journal, invites the bridge through the broker, admits the
+//! bridge's answer, announces the attachment in the space and, for every author, publishes the
+//! consent projection their own manifest opts into. The bridge is a separate member endpoint; it
+//! never acts under this principal's authority.
+use super::*;
+
+/// What a build without bridges says (PRD §22.8: an optional capability is `capability-absent`).
+#[cfg(not(feature = "notify"))]
+const ABSENT: &str = "bridges are not built into this daemon (PRD §22.8)";
+
+pub(super) async fn dispatch(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    if operation != request.operation() {
+        return Err(Error::malformed("bridge operation mismatch"));
+    }
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = (request, context);
+        crate::api::reported(operation, Outcome::CapabilityAbsent, None, Some(ABSENT))
+    }
+    #[cfg(feature = "notify")]
+    {
+        enabled::dispatch(operation, request, context).await
+    }
+}
+
+/// The attachment approval's ceremony: `proposal.get` renders it and `confirm` takes the
+/// signature of an enrolled device. `None` when the proposal is not an attachment's.
+pub(super) async fn ceremony(
+    operation: OperationId,
+    request: &Request,
+    context: Arc<DispatchContext>,
+) -> Result<Option<Value>> {
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = (operation, request, context);
+        Ok(None)
+    }
+    #[cfg(feature = "notify")]
+    {
+        enabled::ceremony(operation, request, context).await
+    }
+}
+
+/// One attachment as an explain trace shows it: the attachment this endpoint can see (or made
+/// and removed), and whether it was removed.
+pub(super) async fn diagnostic(
+    context: &DispatchContext,
+    id: rtk_types::RegistrationId,
+) -> Result<(rtk_api::dto::BridgeView, bool)> {
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = (context, id);
+        Err(Error::absent(ABSENT))
+    }
+    #[cfg(feature = "notify")]
+    {
+        enabled::diagnostic(context, id).await
+    }
+}
+
+/// What a preflight of an attachment decides: the delivery crate's authorization for it, and
+/// whether it would be relay-sealed.
+pub(super) async fn preflight(
+    context: &DispatchContext,
+    input: &rtk_api::dto::BridgeAttachRequest,
+) -> Result<(rtk_delivery::BridgeAuthorization, bool)> {
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = (context, input);
+        Err(Error::absent(ABSENT))
+    }
+    #[cfg(feature = "notify")]
+    {
+        enabled::preflight(context, input).await
+    }
+}
+
+#[cfg(feature = "notify")]
+pub(crate) mod enabled {
+    use super::*;
+    use rtk_api::dto::{BridgeView, Committed, PageRequest, Platform, ProposalView, Rce};
+    use rtk_bridges::{
+        attach::{self, Approvals, AttachPlan},
+        identity::{Account, EnrolledDevice},
+        principal,
+        registration::Registration,
+        store::BridgeStore,
+    };
+    use rtk_env::Clock;
+    use rtk_types::{PrincipalId, RegistrationId, SpaceId};
+    use serde::{Deserialize, Serialize};
+    use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+
+    /// How long the member waits for the bridge to answer a link request or a confirmation:
+    /// the bridge serves its dialogue every few seconds.
+    const DIALOGUE_WAIT: Duration = Duration::from_secs(40);
+    const POLL: Duration = Duration::from_millis(250);
+
+    /// An attachment this endpoint made, as the daemon keeps it between calls.
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(crate) struct Record {
+        pub(crate) owner: PrincipalId,
+        pub(crate) view: BridgeView,
+        pub(crate) removed: bool,
+        /// The bridge's offer was admitted and its Welcome left for it.
+        pub(crate) admitted: bool,
+        /// The attachment's announcement was sealed into the space.
+        pub(crate) announced: bool,
+    }
+
+    pub(crate) async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
+        match tokio::fs::read(context.state_dir.join("bridge/index.rce")).await {
+            Ok(bytes) => {
+                rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("bridge index"))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    pub(crate) async fn save(context: &DispatchContext, records: &[Record]) -> Result<()> {
+        let directory = context.state_dir.join("bridge");
+        rtk_ipc::ensure_secure_socket_dir(&directory)?;
+        let bytes = rtk_codec::to_vec(records).map_err(|_| Error::malformed("bridge index"))?;
+        use tokio::io::AsyncWriteExt;
+        let temporary = directory.join("index.partial");
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)
+            .await?;
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+        tokio::fs::rename(temporary, directory.join("index.rce")).await?;
+        Ok(())
+    }
+
+    /// One store per state directory: every registration gate lives in it, so detaching waits
+    /// for calls admitted through any caller of the same store.
+    pub(crate) fn store(context: &DispatchContext) -> Result<BridgeStore> {
+        static STORES: std::sync::OnceLock<Mutex<BTreeMap<std::path::PathBuf, BridgeStore>>> =
+            std::sync::OnceLock::new();
+        let directory = context.state_dir.join("bridge");
+        let mut stores = STORES
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| Error::refused(Outcome::Failed, "bridge stores"))?;
+        if let Some(store) = stores.get(&directory) {
+            return Ok(store.clone());
+        }
+        rtk_ipc::ensure_secure_socket_dir(&directory)?;
+        let pool = Arc::new(
+            rtk_crypto::ComputePool::new(
+                1.try_into()
+                    .map_err(|_| Error::malformed("bridge worker"))?,
+                16.try_into()
+                    .map_err(|_| Error::malformed("bridge queue"))?,
+            )
+            .map_err(domain)?,
+        );
+        let store = BridgeStore::new(
+            rtk_store::EndpointStore::open(directory.join("bridge.db")).map_err(domain)?,
+            pool,
+        );
+        stores.insert(directory, store.clone());
+        Ok(store)
+    }
+
+    fn platform(platform: &str) -> Result<Platform> {
+        serde_json::from_value(Value::String(platform.into()))
+            .map_err(|_| Error::malformed("bridge platform"))
+    }
+    fn party(value: &Option<rtk_types::OperatingParty>) -> String {
+        value.as_ref().map(ToString::to_string).unwrap_or_default()
+    }
+    pub(crate) fn view(attachment: &rtk_bridges::registration::Attachment) -> Result<BridgeView> {
+        let declaration = &attachment.declaration;
+        let rtk_labels::inventory::DestinationKind::Bridge {
+            platform: name,
+            mode,
+        } = &declaration.destination.kind
+        else {
+            return Err(Error::malformed("bridge destination"));
+        };
+        let (operator, infrastructure) = match &declaration.destination.placement {
+            rtk_labels::inventory::Placement::Service {
+                operator,
+                infrastructure,
+            } => (party(operator), party(infrastructure)),
+            rtk_labels::inventory::Placement::EndpointLocal => Default::default(),
+        };
+        Ok(BridgeView {
+            registration: declaration.registration,
+            space: declaration.space,
+            principal: attachment.bridge,
+            platform: platform(name)?,
+            mode: *mode,
+            operator,
+            infrastructure,
+        })
+    }
+    /// The consent candidate a visible attachment is to the authors of its space.
+    pub(crate) fn candidate(view: &BridgeView) -> rtk_sdk::BridgeCandidate {
+        rtk_sdk::BridgeCandidate {
+            registration: view.registration,
+            platform: serde_json::to_value(view.platform)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            operator: if view.operator.is_empty() {
+                "host-operated".into()
+            } else {
+                view.operator.clone()
+            },
+        }
+    }
+    /// Every live attachment this endpoint can see, optionally in one space.
+    pub(crate) async fn visible(
+        runtime: &EndpointRuntime,
+        only: Option<SpaceId>,
+    ) -> Result<Vec<BridgeView>> {
+        let client = runtime.sequencer().await?;
+        let endpoint = runtime.endpoint();
+        let spaces = match only {
+            Some(space) => vec![space],
+            None => endpoint.spaces().await.map_err(domain)?,
+        };
+        let mut views = Vec::new();
+        for space in spaces {
+            if endpoint.space_info(space).await.map_err(domain)?.state
+                != rtk_sdk::SpaceState::Active
+            {
+                continue;
+            }
+            for (attachment, live) in principal::attachments(endpoint, &client, space)
+                .await
+                .map_err(domain)?
+            {
+                if live {
+                    views.push(view(&attachment)?);
+                }
+            }
+        }
+        Ok(views)
+    }
+
+    pub(super) async fn diagnostic(
+        context: &DispatchContext,
+        id: RegistrationId,
+    ) -> Result<(BridgeView, bool)> {
+        let runtime = context.endpoint()?;
+        if let Some(view) = visible(&runtime, None)
+            .await?
+            .into_iter()
+            .find(|view| view.registration == id)
+        {
+            return Ok((view, false));
+        }
+        let record = records(context)
+            .await?
+            .into_iter()
+            .find(|record| record.owner == runtime.principal() && record.view.registration == id)
+            .filter(|record| record.removed)
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
+        Ok((record.view, true))
+    }
+
+    pub(super) async fn preflight(
+        context: &DispatchContext,
+        input: &rtk_api::dto::BridgeAttachRequest,
+    ) -> Result<(rtk_delivery::BridgeAuthorization, bool)> {
+        let platform = super::super::notify::enabled::platform(input.platform);
+        if !super::super::notify::bridge_milestone_present(platform) {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "bridge milestone not present in this build (PRD §25 E3)",
+            ));
+        }
+        let runtime = context.endpoint()?;
+        let endpoint = runtime.endpoint();
+        let identity = endpoint.identity().await.map_err(domain)?;
+        let plan = AttachPlan {
+            registration: RegistrationId::from_bytes([0; 16]),
+            space: input.space,
+            bridge: input.principal,
+            platform,
+            mode: input.mode,
+            operator: input.operator.clone(),
+            infrastructure: input.infrastructure.clone(),
+            stance: input.stance,
+            expires: rtk_env::SystemClock
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_days(30))
+                .min(identity.credential.statement.expiry),
+        };
+        let direct = !matches!(
+            endpoint.space_info(input.space).await.map_err(domain)?.kind,
+            rtk_sdk::SpaceKind::Group
+        );
+        Ok((
+            rtk_delivery::BridgeAuthorization {
+                attachment: attach::check(endpoint, &plan)
+                    .await
+                    .map_err(|error| error.0),
+                // The approval is a ceremony on an enrolled device; without one this is where
+                // the attachment would stop.
+                approval: if input.approval.is_some() {
+                    Ok(())
+                } else {
+                    Err(Outcome::CeremonyRequired)
+                },
+                operator_declared: !input.operator.trim().is_empty(),
+                direct_space: direct,
+                secret: false,
+                per_principal_burn: false,
+                consent: Ok(()),
+                burn: Ok(()),
+                authority: Ok(()),
+                network: Ok(()),
+                relay_header_protection: true,
+            },
+            matches!(input.mode, rtk_proto::BridgeMode::RelaySealed),
+        ))
+    }
+
+    /// Attachments change one at a time: two calls must not both consume one approval, and the
+    /// worker that admits and announces them rewrites the same index.
+    pub(crate) static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    pub(super) async fn dispatch(
+        operation: OperationId,
+        request: Request,
+        context: Arc<DispatchContext>,
+    ) -> Result<Value> {
+        let _changes = CHANGES.lock().await;
+        let runtime = context.endpoint()?;
+        match request {
+            Request::BridgeAttach(input) => attach(operation, input, &context, &runtime).await,
+            Request::BridgeDetach(input) => {
+                detach(operation, input.registration, &context, &runtime).await
+            }
+            Request::BridgeList(page) => list(operation, page, &runtime).await,
+            Request::BridgeLink(input) => link(operation, input, &runtime).await,
+            Request::BridgeConfirm(input) => confirm(operation, input, &context, &runtime).await,
+            _ => Err(Error::malformed("bridge operation mismatch")),
+        }
+    }
+
+    async fn attach(
+        operation: OperationId,
+        input: rtk_api::dto::BridgeAttachRequest,
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+    ) -> Result<Value> {
+        let platform = super::super::notify::enabled::platform(input.platform);
+        // PRD §25 E3: a platform's ingest/mirror stays unavailable until its notify-egress
+        // milestone and its own conformance evidence are recorded.
+        if !super::super::notify::bridge_milestone_present(platform) {
+            return crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some("bridge milestone not present in this build (PRD §25 E3)"),
+            );
+        }
+        if matches!(input.mode, rtk_proto::BridgeMode::Notify) {
+            // Notify is the recipient's own registration, never an attachment.
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "notify is not a bridge attachment",
+            ));
+        }
+        let me = runtime.principal();
+        let endpoint = runtime.endpoint();
+        let store = store(context)?;
+        let approvals = Approvals::new(store.clone());
+        let now = rtk_env::SystemClock.now();
+        let identity = endpoint.identity().await.map_err(domain)?;
+        let mut registration = [0u8; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut registration);
+        let plan = AttachPlan {
+            registration: RegistrationId::from_bytes(registration),
+            space: input.space,
+            bridge: input.principal,
+            platform,
+            mode: input.mode,
+            operator: input.operator.clone(),
+            infrastructure: input.infrastructure.clone(),
+            stance: input.stance,
+            expires: now
+                .saturating_add(rtk_types::DurationMs::from_days(30))
+                .min(identity.credential.statement.expiry),
+        };
+        let Some(approval) = input.approval else {
+            // The approval names the platform and states what it keeps (PRD §17.6), and is
+            // decided in a ceremony on an enrolled device before anything is attached.
+            plan.render(me).map_err(domain)?;
+            // No ceremony is offered for an attachment the guards would refuse.
+            attach::check(endpoint, &plan).await.map_err(domain)?;
+            let proposal = approvals
+                .propose(plan, me, now, &mut rand_core::OsRng)
+                .await
+                .map_err(domain)?;
+            return crate::api::reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal.id),
+                Some("this platform keeps what it receives."),
+            );
+        };
+        let held = match approvals.consume(approval, me, now).await {
+            Ok(held) => held,
+            // An approval nobody has confirmed on an enrolled device attaches nothing.
+            Err(error) if error.0 == Outcome::CeremonyRequired => {
+                return crate::api::reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(approval),
+                    Some("confirm on an enrolled device"),
+                );
+            }
+            Err(error) => return Err(domain(error)),
+        };
+        if held.space != input.space
+            || held.bridge != input.principal
+            || held.platform != platform
+            || held.mode != input.mode
+            || held.operator != input.operator
+            || held.infrastructure != input.infrastructure
+            || held.stance != input.stance
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "the request is not the one approved",
+            ));
+        }
+        let client = runtime.sequencer().await?;
+        let registration = attach::begin(
+            endpoint,
+            &client,
+            store,
+            &super::super::notify::milestones()?,
+            &held,
+            now,
+        )
+        .await
+        .map_err(domain)?;
+        attach::invite(endpoint, &client, &registration)
+            .await
+            .map_err(domain)?;
+        let view = BridgeView {
+            registration: held.registration,
+            space: held.space,
+            principal: held.bridge,
+            platform: input.platform,
+            mode: held.mode,
+            operator: held.operator,
+            infrastructure: held.infrastructure,
+        };
+        let mut records = records(context).await?;
+        records.push(Record {
+            owner: me,
+            view: view.clone(),
+            removed: false,
+            admitted: false,
+            announced: false,
+        });
+        save(context, &records).await?;
+        context
+            .changes
+            .send_modify(|value| *value = value.wrapping_add(1));
+        crate::api::completed(operation, view)
+    }
+
+    async fn detach(
+        operation: OperationId,
+        id: RegistrationId,
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+    ) -> Result<Value> {
+        let mut records = records(context).await?;
+        let record = records
+            .iter_mut()
+            .find(|record| record.view.registration == id && record.owner == runtime.principal())
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
+        let client = runtime.sequencer().await?;
+        let registration = Registration::open(store(context)?, id)
+            .await
+            .map_err(domain)?;
+        // Journal-first: once this returns the authority journal records the removal and the
+        // bridge applies it before its next post (PRD §19).
+        let head = attach::detach(runtime.endpoint(), &client, &registration)
+            .await
+            .map_err(domain)?;
+        record.removed = true;
+        save(context, &records).await?;
+        context
+            .changes
+            .send_modify(|value| *value = value.wrapping_add(1));
+        crate::api::completed(
+            operation,
+            Committed {
+                generation: head.generation,
+                seq: rtk_types::Seq(head.position),
+            },
+        )
+    }
+
+    async fn list(
+        operation: OperationId,
+        page: PageRequest,
+        runtime: &EndpointRuntime,
+    ) -> Result<Value> {
+        super::super::thread::offset(&page)?;
+        let items = visible(runtime, page.space).await?;
+        crate::api::completed(operation, super::super::thread::page(items, &page)?)
+    }
+
+    /// The attachment `registration` names, among those this endpoint can see.
+    async fn find(runtime: &EndpointRuntime, registration: RegistrationId) -> Result<BridgeView> {
+        visible(runtime, None)
+            .await?
+            .into_iter()
+            .find(|view| view.registration == registration)
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))
+    }
+
+    fn account(view: &BridgeView, text: &str) -> Result<Account> {
+        let (workspace, user) = text
+            .split_once('/')
+            .ok_or_else(|| Error::malformed("platform account (workspace/user)"))?;
+        Ok(Account {
+            platform: super::super::notify::enabled::platform(view.platform),
+            workspace: workspace.into(),
+            user: user.into(),
+        })
+    }
+
+    async fn link(
+        operation: OperationId,
+        input: rtk_api::dto::BridgeLinkRequest,
+        runtime: &EndpointRuntime,
+    ) -> Result<Value> {
+        // A link binds the platform account to the caller's own principal, never another's.
+        if input.principal != runtime.principal() {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "a link binds the caller's own principal",
+            ));
+        }
+        let attachment = find(runtime, input.registration).await?;
+        let account = account(&attachment, &input.platform_account)?;
+        let endpoint = runtime.endpoint();
+        let client = runtime.sequencer().await?;
+        let (space, bridge) = (attachment.space, attachment.principal);
+        match (input.proposal, input.code, input.confirmation) {
+            (None, None, None) => {
+                let request = principal::request_link(
+                    endpoint,
+                    &client,
+                    space,
+                    attachment.registration,
+                    account,
+                )
+                .await
+                .map_err(domain)?;
+                let proposal = wait(|| async {
+                    principal::challenge(endpoint, space, bridge, request)
+                        .await
+                        .map_err(domain)
+                })
+                .await?;
+                match proposal {
+                    Some(proposal) => crate::api::completed(operation, proposal_view(&proposal)?),
+                    None => crate::api::reported(
+                        operation,
+                        Outcome::TargetUnavailable,
+                        None,
+                        Some("the bridge has not delivered the code"),
+                    ),
+                }
+            }
+            (Some(proposal), Some(code), Some(confirmation)) => {
+                let confirmation = confirmation
+                    .decode()
+                    .map_err(|_| Error::malformed("ceremony confirmation"))?;
+                let sent = principal::confirm_link(
+                    endpoint,
+                    &client,
+                    space,
+                    attachment.registration,
+                    proposal,
+                    code,
+                    confirmation,
+                )
+                .await
+                .map_err(domain)?;
+                let verdict = wait(|| async {
+                    principal::link_result(endpoint, space, bridge, sent)
+                        .await
+                        .map_err(domain)
+                })
+                .await?;
+                match verdict {
+                    Some(None) => {
+                        let held = principal::proposal(endpoint, space, bridge, proposal)
+                            .await
+                            .map_err(domain)?
+                            .ok_or_else(|| Error::refused(Outcome::NotFound, "link proposal"))?;
+                        crate::api::completed(operation, proposal_view(&held)?)
+                    }
+                    Some(Some(outcome)) => crate::api::reported(
+                        operation,
+                        outcome,
+                        Some(proposal),
+                        Some("the bridge refused the confirmation"),
+                    ),
+                    None => crate::api::reported(
+                        operation,
+                        Outcome::TargetUnavailable,
+                        Some(proposal),
+                        Some("the bridge has not answered"),
+                    ),
+                }
+            }
+            // The two phases are all or nothing: a proposal, its code and its confirmation.
+            _ => Err(Error::malformed("link confirmation")),
+        }
+    }
+
+    fn proposal_view(proposal: &rtk_proto::Proposal) -> Result<ProposalView> {
+        Ok(ProposalView {
+            proposal: Rce::new(proposal).map_err(|_| Error::malformed("proposal"))?,
+        })
+    }
+
+    /// Poll `step` until it yields or the dialogue deadline passes.
+    async fn wait<T, F, Fut>(mut step: F) -> Result<Option<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<T>>>,
+    {
+        let deadline = tokio::time::Instant::now() + DIALOGUE_WAIT;
+        loop {
+            if let Some(found) = step().await? {
+                return Ok(Some(found));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Confirm a typed operation a linked platform account proposed. It runs under this
+    /// principal's own authority and only if this endpoint can mint the capability for it (it
+    /// created the space); the bridge's authority is never used (PRD §17.6).
+    async fn confirm(
+        operation: OperationId,
+        input: rtk_api::dto::ConfirmRequest,
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+    ) -> Result<Value> {
+        let endpoint = runtime.endpoint();
+        let store = store(context)?;
+        let mut found = None;
+        for view in visible(runtime, None).await? {
+            for (proposal, _) in
+                principal::operation_proposals(endpoint, &store, view.space, view.principal)
+                    .await
+                    .map_err(domain)?
+            {
+                if proposal.id == input.proposal {
+                    found = Some((view.clone(), proposal));
+                }
+            }
+        }
+        let Some((view, proposal)) = found else {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "bridge-proposed operation",
+            ));
+        };
+        let Some(confirmation) = input.confirmation else {
+            return crate::api::reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal.id),
+                Some("confirm on an enrolled device"),
+            );
+        };
+        let confirmation = confirmation
+            .decode()
+            .map_err(|_| Error::malformed("ceremony confirmation"))?;
+        let confirmed = principal::confirm_operation(
+            endpoint,
+            &store,
+            view.space,
+            view.principal,
+            proposal.id,
+            Some(&confirmation),
+            rtk_env::SystemClock.now(),
+        )
+        .await
+        .map_err(domain)?;
+        let name = confirmed.operation().name.clone();
+        let info = endpoint.space_info(view.space).await.map_err(domain)?;
+        let capability = endpoint
+            .grant_capability(
+                view.space,
+                endpoint.device_key(),
+                [rtk_policy::Right::new(&name).map_err(domain)?].into(),
+                rtk_types::DurationMs::from_mins(30),
+            )
+            .await
+            .map_err(domain)?;
+        let now = rtk_env::SystemClock.now();
+        let (outbox, _) = confirmed
+            .submit(
+                endpoint,
+                rtk_sdk::RequestSpec {
+                    space: view.space,
+                    thread: info.main_thread,
+                    op: name,
+                    args: Vec::new(),
+                    capability,
+                    deadline: now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                    parent: None,
+                    audience: rtk_proto::Audience::ThreadSubscribers,
+                    wake: rtk_types::WakeLevel::None,
+                    wake_targets: Default::default(),
+                },
+            )
+            .await
+            .map_err(domain)?;
+        let client = runtime.sequencer().await?;
+        let seq = client
+            .wait_accepted(outbox, Duration::from_secs(30))
+            .await
+            .map_err(domain)?;
+        crate::api::completed(
+            operation,
+            Committed {
+                generation: info.policy_generation,
+                seq,
+            },
+        )
+    }
+
+    pub(super) async fn ceremony(
+        operation: OperationId,
+        request: &Request,
+        context: Arc<DispatchContext>,
+    ) -> Result<Option<Value>> {
+        match ceremony_inner(operation, request, context).await {
+            Ok(reply) => Ok(reply),
+            // A refusal is the typed reply of the operation; an unconfirmed approval names the
+            // proposal that still needs its ceremony.
+            Err(error) => {
+                let proposal = match request {
+                    Request::Confirm(input) if error.outcome() == Outcome::CeremonyRequired => {
+                        Some(input.proposal)
+                    }
+                    _ => None,
+                };
+                crate::api::reported(operation, error.outcome(), proposal, error.context())
+                    .map(Some)
+            }
+        }
+    }
+
+    async fn ceremony_inner(
+        operation: OperationId,
+        request: &Request,
+        context: Arc<DispatchContext>,
+    ) -> Result<Option<Value>> {
+        let id = match request {
+            Request::ProposalGet(input) => input.proposal,
+            Request::Confirm(input) => input.proposal,
+            _ => return Ok(None),
+        };
+        let runtime = context.endpoint()?;
+        let approvals = Approvals::new(store(&context)?);
+        let Ok(proposal) = approvals.proposal(id).await else {
+            return Ok(None);
+        };
+        if proposal.principal != runtime.principal() {
+            return Err(Error::refused(Outcome::NotVisible, "attachment approval"));
+        }
+        match request {
+            Request::Confirm(input) => {
+                let Some(confirmation) = &input.confirmation else {
+                    return crate::api::reported(
+                        operation,
+                        Outcome::CeremonyRequired,
+                        Some(id),
+                        Some("confirm on an enrolled device"),
+                    )
+                    .map(Some);
+                };
+                let confirmation = confirmation
+                    .decode()
+                    .map_err(|_| Error::malformed("ceremony confirmation"))?;
+                let (key, valid_until) = runtime
+                    .endpoint()
+                    .principal_device(proposal.principal, confirmation.statement.device)
+                    .await
+                    .map_err(domain)?;
+                approvals
+                    .confirm(
+                        id,
+                        Some(&confirmation),
+                        &EnrolledDevice {
+                            principal: proposal.principal,
+                            device: confirmation.statement.device,
+                            key,
+                            valid_until,
+                        },
+                        rtk_env::SystemClock.now(),
+                    )
+                    .await
+                    .map_err(domain)?;
+                // The approval is recorded for the attachment that consumes it; nothing is
+                // sequenced yet, so the answer is where the space stands.
+                let plan: AttachPlan = rtk_codec::from_slice(&proposal.decision)
+                    .map_err(|_| Error::malformed("attachment approval"))?;
+                let info = runtime
+                    .endpoint()
+                    .space_info(plan.space)
+                    .await
+                    .map_err(domain)?;
+                crate::api::completed(
+                    operation,
+                    Committed {
+                        generation: info.policy_generation,
+                        seq: info.cursor,
+                    },
+                )
+                .map(Some)
+            }
+            _ => crate::api::completed(operation, proposal_view(&proposal)?).map(Some),
+        }
+    }
+}

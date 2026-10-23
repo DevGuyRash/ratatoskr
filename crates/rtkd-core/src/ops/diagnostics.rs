@@ -261,13 +261,47 @@ async fn explain(
             }
         }
 
-        rtk_api::dto::ExplainTarget::Bridge(_) => {
-            return crate::api::reported(
-                operation,
-                Outcome::CapabilityAbsent,
-                None,
-                Some("ingest/mirror milestone absent (PRD §25 E3)"),
-            );
+        rtk_api::dto::ExplainTarget::Bridge(id) => {
+            let (view, revoked) = super::bridge::diagnostic(context, *id).await?;
+            let mut result = metadata_result(input.target.clone());
+            result.detail = Some(serde_json::json!({
+                "bridge": view,
+                "plaintext_recipient": format!(
+                    "{} (operated by {}) and {} read what crosses; the platform keeps what it receives",
+                    view.principal,
+                    if view.operator.is_empty() { "an undeclared operator, counted as host-operated" } else { view.operator.as_str() },
+                    format!("{:?}", view.platform).to_lowercase(),
+                ),
+                "removed": revoked,
+                "opt_in": "attaching approves the bridge; each author opts in separately",
+            }));
+            result.registration = Some(rtk_api::dto::RegistrationTrace {
+                level: None,
+                kind: Some(rtk_api::dto::RegistrationKind::Bridge),
+                mode: Some(rtk_api::dto::RegistrationMode::Bridge(view.mode)),
+                declaration: format!(
+                    "the bridge member {} is a declared plaintext recipient; the {:?} platform keeps what it receives",
+                    view.principal, view.platform
+                ),
+                deliveries: vec![],
+                notices: vec![],
+                redemptions: 0,
+                fetches: 0,
+                coarse_ip_classes: vec![],
+                revoked,
+            });
+            let item = rtk_explain::explain::Item::Bridge(rtk_explain::explain::BridgeReport {
+                id: *id,
+                mode: view.mode,
+                registration: registration_report(revoked),
+            });
+            if input.diagram {
+                result.mermaid = Some(
+                    rtk_explain::diagram::mermaid(&assemble_metadata(endpoint, &item)?)
+                        .map_err(domain)?,
+                );
+            }
+            crate::api::completed(operation, result)?
         }
         rtk_api::dto::ExplainTarget::Revocation(id) => {
             let client = runtime.sequencer().await?;
@@ -1583,13 +1617,27 @@ async fn preflight_other(
                 }),
             )
         }
-        PreflightAction::Bridge(_) => {
-            return crate::api::reported(
-                operation,
-                Outcome::CapabilityAbsent,
-                None,
-                Some("ingest/mirror milestone absent (PRD §25 E3)"),
-            );
+        PreflightAction::Bridge(bridge) => {
+            let (authorization, relay_sealed) = super::bridge::preflight(context, bridge).await?;
+            registration = Some(RegistrationPrediction {
+                level: None,
+                kind: Some(RegistrationKind::Bridge),
+                mode: Some(RegistrationMode::Bridge(bridge.mode)),
+                readers: vec![bridge.principal],
+                disclosure: "the bridge member and its platform read what an opted-in author's message carries; attaching opts no author in".into(),
+                // Attaching approves the bridge; every author is withheld until their own
+                // manifest names it (PRD §12.9).
+                withheld_authors: info.members.iter().copied().collect(),
+                forbidding_rule: None,
+            });
+            (
+                "bridge:attach".into(),
+                rtk_codec::to_vec(bridge),
+                ActionKind::Bridge {
+                    authorization,
+                    relay_sealed,
+                },
+            )
         }
         PreflightAction::Webhook(webhook) => {
             let right = match webhook.kind {

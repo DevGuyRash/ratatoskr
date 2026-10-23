@@ -2,7 +2,25 @@
   {
     "platform": "email",
     "stage": "NotifyEgress",
-    "test_record": "Email registration: rtkd-core tests/ops_d_notify.rs. Slack library egress: rtk-bridges tests/pipeline.rs notify_through_effect_runner_tls_and_{sqlite,postgres}. No email egress test; daemon notice sender unassembled.",
+    "test_record": "rtk-bridges tests/sender.rs (notice pipeline through the EffectRunner: ledger before send, fixed schema, resume); rtkd-core ops_d_notify.rs (registration)",
     "at": 1791716400000
+  },
+  {
+    "platform": "slack",
+    "stage": "NotifyEgress",
+    "test_record": "rtk-bridges tests/sender.rs (notice pipeline) and tests/pipeline.rs notify_through_effect_runner_tls_and_sqlite (Slack TLS fake)",
+    "at": 1791716460000
+  },
+  {
+    "platform": "email",
+    "stage": "IngestMirror",
+    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,service}.rs (member bridge against a real broker); tests/ipc.rs mail receipts; rtkd-core ops_d_bridge.rs (attach ceremony, admission, link, confirm, detach)",
+    "at": 1791716760000
+  },
+  {
+    "platform": "slack",
+    "stage": "IngestMirror",
+    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,service}.rs (member bridge against a real broker, Slack TLS fake); tests/ingest.rs Slack signatures; rtkd-core ops_d_bridge.rs (attach ceremony, admission, link, confirm, detach)",
+    "at": 1791716820000
   }
 ]
