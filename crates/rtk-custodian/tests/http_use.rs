@@ -2504,6 +2504,147 @@ async fn af5_refuses_more_destinations_than_it_can_list_within_the_cadence() {
     assert!(world.custodian.explain(handle).await.is_err());
 }
 
+/// Run `pass` with the injected clock following real time, as the monitor's driver lives it.
+async fn in_real_time<T>(
+    clock: &rtk_env::ManualClock,
+    pass: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(pass);
+    let started = Instant::now();
+    let mut followed = 0;
+    let mut follow = || {
+        let elapsed = started.elapsed().as_millis() as u64;
+        clock.advance(DurationMs::from_millis(elapsed - followed));
+        followed = elapsed;
+    };
+    loop {
+        tokio::select! {
+            output = &mut pass => {
+                follow();
+                return output;
+            }
+            () = tokio::time::sleep(Duration::from_millis(20)) => follow(),
+        }
+    }
+}
+
+/// SEC-7.11-ORP-AF (AF5): every destination is listed "at least every `orp-monitor-cadence`",
+/// whatever the passes around it do. A pass lists what is due when it starts. Here a healthy
+/// destination falls due just after one starts, behind passes as long as they can be: 127
+/// issuers that never answer within the listing deadline, the healthy one last in every pass,
+/// and the driver's wake-up interval between passes. It is still listed within its cadence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn af5_lists_a_healthy_destination_within_its_cadence_behind_the_longest_passes() {
+    let mut env = Env::new();
+    env.key_store = key_file(env.dir.path());
+    let ca = rtk_testkit::TestCa::new();
+    // An issuer that answers no listing within the deadline once the credentials are held.
+    let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow = Fake::start(&ca, {
+        let stalled = stalled.clone();
+        move |_: &Seen| {
+            let reply = Reply::Json(503, json!({"error": "unavailable"}));
+            if stalled.load(std::sync::atomic::Ordering::SeqCst) {
+                Reply::Delayed(15_000, Box::new(reply))
+            } else {
+                reply
+            }
+        }
+    })
+    .await;
+    // A healthy issuer, which notes on the custodian's clock when it is asked.
+    let healthy = Arc::new(Mutex::new(Acme::default()));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let fast = Fake::start(&ca, {
+        let (answer, asked, clock) = (acme(healthy.clone()), asked.clone(), env.clock.clone());
+        move |seen: &Seen| {
+            if seen.path == "/v1/keys" {
+                asked
+                    .lock()
+                    .unwrap()
+                    .push(rtk_env::Clock::now(clock.as_ref()));
+            }
+            answer(seen)
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[fast.origin.as_str(), slow.origin.as_str()],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+    let custodian = Custodian::open(config).await.unwrap();
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    // 127 credentials for the stalled issuer, generated in custody.
+    for _ in 0..127 {
+        let policy = policy(
+            &creator,
+            key,
+            SecretKind::Token,
+            vec![create_order(slow.destination())],
+            Some(5),
+            env.now(),
+        );
+        let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+        let payload = sealed(
+            custodian
+                .generate(
+                    &creator.context(),
+                    request,
+                    rtk_custodian::protocol::GenerateSpec::Token { bytes: 32 },
+                )
+                .await,
+        );
+        custodian
+            .accept(payload, creator.facts(IngestOrigin::Generate))
+            .await
+            .unwrap();
+    }
+    // 61 s later the healthy credential, with the last handle: every pass lists it last.
+    env.clock.advance(DurationMs::from_secs(61));
+    let value = bearer();
+    healthy
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let mut last = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![create_order(fast.destination())],
+        Some(5),
+        env.now(),
+    );
+    last.handle = rtk_types::SecretHandleId::from_bytes([0xff; 16]);
+    import(&custodian, &creator, &last, &value, env.now()).await;
+    assert_eq!(asked.lock().unwrap().len(), 1, "listed at acceptance");
+    // The stalled credentials fall due, and a pass starts while the healthy one is 239 s old.
+    stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    env.clock.advance(DurationMs::from_secs(239));
+    in_real_time(&env.clock, custodian.monitor_authority())
+        .await
+        .unwrap();
+    // The driver sleeps its 20 s wake-up interval, then runs its next pass.
+    env.clock.advance(DurationMs::from_secs(20));
+    in_real_time(&env.clock, custodian.monitor_authority())
+        .await
+        .unwrap();
+    let mut times = asked.lock().unwrap().clone();
+    times.push(env.now());
+    for pair in times.windows(2) {
+        let waited = pair[1].checked_since(pair[0]).unwrap();
+        assert!(
+            waited <= rtk_types::defaults::ORP_MONITOR_CADENCE,
+            "the healthy destination went {} ms without a listing: {times:?}",
+            waited.as_millis()
+        );
+    }
+}
+
 /// SEC-7.11-ROTATE: a rotation is the creator's own. A newer generation of a held handle that is
 /// signed under another root than the held generation's replaces nothing: it is refused, and
 /// the held generation keeps working.

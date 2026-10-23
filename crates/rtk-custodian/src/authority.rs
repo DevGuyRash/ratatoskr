@@ -46,14 +46,18 @@ const LISTING_DEADLINE: Duration = Duration::from_secs(10);
 const CONCURRENT_LISTINGS: usize = 32;
 /// How often the monitor wakes to list what is due.
 const TICK: Duration = Duration::from_secs(20);
-/// The most targets this custodian watches. When every listing takes its whole deadline, a pass
-/// over all of them takes `MAX_TARGETS / CONCURRENT_LISTINGS` deadlines (40 s).
+/// The most targets this custodian watches.
 pub(crate) const MAX_TARGETS: usize = 128;
-/// How long before its cadence runs out a target is listed again: a wake-up interval plus the
-/// longest pass, so even the slowest pass lists it within the cadence.
-const MARGIN: DurationMs = DurationMs::from_secs(
-    TICK.as_secs() + (MAX_TARGETS / CONCURRENT_LISTINGS) as u64 * LISTING_DEADLINE.as_secs(),
-);
+/// The longest pass: every listing takes its whole deadline, `CONCURRENT_LISTINGS` at a time,
+/// so a pass over `MAX_TARGETS` takes `MAX_TARGETS / CONCURRENT_LISTINGS` deadlines (40 s).
+const PASS: u64 = (MAX_TARGETS / CONCURRENT_LISTINGS) as u64 * LISTING_DEADLINE.as_secs();
+/// How long before its cadence runs out a target is listed again. A pass lists what is due when
+/// it starts, so a target that falls due just after waits out the rest of that pass and the
+/// wake-up interval, then the whole next pass behind every other target in it: two of the
+/// longest passes and a tick, plus one listing deadline for each pass's own reading and
+/// scheduling. Even then it is listed within the cadence.
+const MARGIN: DurationMs =
+    DurationMs::from_secs(TICK.as_secs() + 2 * PASS + LISTING_DEADLINE.as_secs());
 
 /// One watched destination of a credential: an adapter that lists its issuer's authority, at a
 /// pinned origin the credential's policy names.
