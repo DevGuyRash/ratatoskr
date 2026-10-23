@@ -1,4 +1,6 @@
-//! Endpoint-local declared PCM recording (PRD §6.14). Never linked into the forwarder engine.
+//! Endpoint-local declared PCM recording (PRD §6.14): only a member's media process opens a sink,
+//! and only on the daemon's command after the recording is declared, ledgered and announced. The
+//! forwarder process refuses that command, so no forwarder ever records.
 use crate::{Error, audio::ReceivedAudio};
 use rtk_types::DeviceId;
 use std::{

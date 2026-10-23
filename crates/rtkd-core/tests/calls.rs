@@ -682,11 +682,58 @@ async fn an_epoch_change_reaches_every_live_media_process() {
         })
         .await;
     }
+    // Each daemon reports its media on the call's current keys, and audio flows both ways.
+    for socket in [&a, &b] {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let status = completed(socket.call::<api_ops::CallMediaStatus>(&request).await);
+                if status.connected && status.held.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("media follows the new epoch");
+    }
     assert!(hears(&a, &b, &request, t.a.device).await);
     assert!(hears(&b, &a, &request, t.b.device).await);
     completed(a.call::<api_ops::CallEnd>(&request).await);
     client.stop().await.unwrap();
     a.close().await;
     b.close().await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_participant_is_withdrawn_while_the_call_goes_on() {
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    let first = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let request = call_of(&a, &t, true).await;
+    completed(a.call::<api_ops::CallJoin>(&request).await);
+    completed(first.call::<api_ops::CallJoin>(&request).await);
+    first.close().await;
+    // B's media died with its daemon; the call, run by A's daemon, is unaffected.
+    let second = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let status = completed(second.call::<api_ops::CallMediaStatus>(&request).await);
+            if status.call.participants == vec![t.a.device] {
+                assert!(status.call.active);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B's participation is withdrawn");
+    // It may join again with fresh media.
+    completed(second.call::<api_ops::CallJoin>(&request).await);
+    assert!(hears(&a, &second, &request, t.a.device).await);
+    completed(a.call::<api_ops::CallEnd>(&request).await);
+    a.close().await;
+    second.close().await;
     t.close().await;
 }

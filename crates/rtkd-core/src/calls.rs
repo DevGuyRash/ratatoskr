@@ -599,12 +599,9 @@ impl Worker {
             .control(announcement.space, state.thread, command)
             .await
         {
-            // Not yet sequenced: keep the media, the next pass reconciles either outcome.
-            Ok(_)
-            | Err(Error::Refused {
-                outcome: Outcome::TimedOut,
-                ..
-            }) => {}
+            Ok(_) => {}
+            // Not yet sequenced: the media stays and a later pass reconciles either outcome.
+            Err(error) if error.outcome() == Outcome::TimedOut => return Err(error),
             Err(error) => {
                 if let Some(live) = self.calls.get_mut(&announcement.space) {
                     live.stop_media().await;
@@ -636,6 +633,10 @@ impl Worker {
             held = live.held.clone();
             match live.media.as_mut() {
                 Some(media) => {
+                    // Keys behind the call's epoch are stale until the pass installs the next.
+                    if media.epoch != state.call.epoch() {
+                        held = held.or(Some(Outcome::EpochStale));
+                    }
                     match media.component.control(Control::Stats).await {
                         Ok(Response::Stats(stats)) => connected = stats.connected,
                         Ok(_) => held = Some(Outcome::Failed),
@@ -716,7 +717,14 @@ impl Worker {
                 }
                 live.held = held;
             }
-            self.calls.insert(space, live);
+            // Only a call this daemon serves, or has withdrawn from, is worth remembering.
+            if live.media.is_some()
+                || live.forwarder.is_some()
+                || live.withdrawn.is_some()
+                || live.ended
+            {
+                self.calls.insert(space, live);
+            }
         }
         // A space whose call record is gone has nothing left to serve.
         let gone: Vec<SpaceId> = self
