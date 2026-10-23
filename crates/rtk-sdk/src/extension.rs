@@ -1,0 +1,196 @@
+//! Authority for WASM extension execution (PRD §16.4; spec 12 §16.4).
+//!
+//! An extension is driven by held, signed requests: the request for one of its operations, and
+//! the separate `ext:grant:<capability>` requests that confer each capability. This module is
+//! the only place that turns such a request into authority. It re-validates the held copy,
+//! decides retention now, and verifies the sender's capability token for exactly that operation
+//! and those arguments at the tool-call boundary, so a sender who no longer holds the matching
+//! right confers nothing.
+use crate::endpoint::Ctx;
+use crate::{Endpoint, Result, SdkError};
+use rtk_proto::Payload;
+use rtk_types::{
+    E3Stance, EffectClass, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, SpaceId,
+    ThreadId, Timestamp,
+};
+use zeroize::Zeroizing;
+
+const CONSUMED: &str = "extension-grant-consumed";
+const INSTANCE: &str = "extension-instance";
+
+/// A held, still-open request whose sender's authority has been verified now. Verification
+/// consumes no approval; the executor's commit point does ([`Endpoint::authorize_tool`]).
+pub struct VerifiedRequest {
+    pub message: MessageRef,
+    pub thread: ThreadId,
+    pub requester: PrincipalId,
+    pub operation: String,
+    pub deadline: Timestamp,
+    pub effect_class: EffectClass,
+    pub e3_stance: E3Stance,
+    pub arguments: Zeroizing<Vec<u8>>,
+}
+
+/// A refusal is a result, not a rollback: the retention decisions made on the way (a burn of
+/// the held copy) are committed with it.
+fn commit_refusal<T>(result: Result<T>) -> Result<Result<T>> {
+    match result {
+        Err(error @ SdkError::Outcome(_)) => Ok(Err(error)),
+        Err(error) => Err(error),
+        Ok(value) => Ok(Ok(value)),
+    }
+}
+
+fn verify(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedRequest> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let held = crate::request::require(ctx.tx, space, request)?;
+    if held.history_only || held.result.is_some() || ctx.now >= held.deadline {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let message = held.message();
+    let record = crate::space::load(ctx.tx, space)?;
+    if crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
+        || crate::andon::in_force(ctx.tx, space, ctx.principal()?)?.stop_execution
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
+    let validated =
+        crate::dispatch::revalidate(ctx, &record, message).map_err(SdkError::Outcome)?;
+    let Payload::Request(payload) = &validated.body().payload else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    let sender = crate::receive::message(ctx.tx, space, message.seq)?
+        .and_then(|held| held.sender_certificate)
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    crate::receive::authority(
+        ctx,
+        &record,
+        &validated.header().statement,
+        &sender,
+        &payload.op,
+        &payload.args,
+        rtk_policy::Boundary::ToolCall,
+    )
+    .map_err(SdkError::Outcome)?;
+    crate::approval::plan(ctx, &record, &held, &payload.op, &payload.args)?;
+    let descriptor = ctx.inner.registry.resolve(&payload.op);
+    Ok(VerifiedRequest {
+        message,
+        thread: held.header.statement.thread,
+        requester: held.requester,
+        operation: payload.op.clone(),
+        deadline: held.deadline,
+        effect_class: descriptor.effect_class,
+        e3_stance: descriptor.e3_stance,
+        arguments: Zeroizing::new(payload.args.clone()),
+    })
+}
+
+impl Endpoint {
+    /// Re-authorize a held request now, without executing it, and return what an executor of
+    /// it may use: the sender, the operation and its exact arguments (PRD §6.4, §16.4).
+    pub async fn verified_request(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<VerifiedRequest> {
+        self.run_changed(move |ctx| commit_refusal(verify(ctx, space, request)))
+            .await?
+    }
+
+    /// Spend a one-invocation grant on `invocation`, durably and at most once: a grant bound to
+    /// one request can authorize that request's execution once, even if the first execution
+    /// trapped or the process restarted (PRD §16.4).
+    pub async fn consume_extension_grant(
+        &self,
+        space: SpaceId,
+        grant: RequestId,
+        invocation: RequestId,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let key = crate::request::key(space, grant);
+            if ctx.tx.exists(CONSUMED, &key)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            ctx.tx.put(CONSUMED, &key, &invocation)
+        })
+        .await
+    }
+}
+
+fn instance_key(space: SpaceId, instance: RegistrationId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), instance.as_bytes()].concat()
+}
+
+impl Endpoint {
+    /// The daemon's durable record of one extension instance: its generation, its committed
+    /// state and the destinations it declared. The bytes are opaque here and sit in the
+    /// endpoint database's secret column, because the state may hold plaintext.
+    pub async fn extension_record(
+        &self,
+        space: SpaceId,
+        instance: RegistrationId,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.run(move |ctx| ctx.tx.get_secret(INSTANCE, &instance_key(space, instance)))
+            .await
+    }
+
+    /// Every extension instance this endpoint holds a record for, so that what a previous
+    /// process left behind can be retired whatever the operator provisions now.
+    pub async fn extension_instances(&self) -> Result<Vec<(SpaceId, RegistrationId)>> {
+        self.run(move |ctx| {
+            ctx.tx
+                .scan::<()>(INSTANCE, &[])?
+                .into_iter()
+                .map(|(key, ())| match (key.get(..16), key.get(16..)) {
+                    (Some(space), Some(instance)) => Ok((
+                        SpaceId::from_bytes(space.try_into().map_err(|_| Outcome::Malformed)?),
+                        RegistrationId::from_bytes(
+                            instance.try_into().map_err(|_| Outcome::Malformed)?,
+                        ),
+                    )),
+                    _ => Err(Outcome::Malformed.into()),
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Replace the record of one extension instance.
+    pub async fn store_extension_record(
+        &self,
+        space: SpaceId,
+        instance: RegistrationId,
+        record: Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            ctx.tx
+                .put_with_secret(INSTANCE, &instance_key(space, instance), &(), Some(&record))
+        })
+        .await
+    }
+}
+
+impl Endpoint {
+    /// Operator action: let this endpoint's executor dispatch `operations`, keeping everything
+    /// else in its consent policy. Provisioning an extension module is that decision for the
+    /// module's operations and for the grants that confer its capabilities (PRD §12.9, §16.4).
+    pub async fn allow_operations(
+        &self,
+        operations: std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let (_, policy) = crate::ops::consent_config(ctx.tx)?;
+            let mut policy = policy.unwrap_or_default();
+            policy.operation_allow_list.extend(operations);
+            ctx.tx.put(
+                crate::store::kind::SINGLETON,
+                crate::ops::AGENT_POLICY,
+                &policy,
+            )
+        })
+        .await
+    }
+}

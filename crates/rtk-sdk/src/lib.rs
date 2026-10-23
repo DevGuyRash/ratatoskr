@@ -106,6 +106,7 @@ mod egress;
 mod endpoint;
 mod error;
 mod evidence;
+mod extension;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
@@ -197,6 +198,7 @@ pub use effect::{
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
 pub use evidence::EvidenceHead;
+pub use extension::VerifiedRequest;
 pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
     RecoveryBinding, RecoveryChange,
