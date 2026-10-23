@@ -131,8 +131,7 @@ impl Custodian {
             .read(|state, _| {
                 let (kept, retired): (Vec<_>, Vec<_>) =
                     state.handles.values().cloned().partition(|record| {
-                        !record.revoked
-                            && record.envelope.is_some()
+                        record.envelope.is_some()
                             && record.bundle.policy.budget.mode != BudgetMode::Partitioned
                             && record.state.live(&record.bundle.policy, now, now).is_ok()
                     });

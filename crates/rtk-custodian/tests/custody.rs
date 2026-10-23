@@ -1301,7 +1301,8 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
 /// budget slice is never in it. A new custodian on another host that adopts it is the same
 /// custodian, holds the backed-up secret and uses it, gets no charged-channel budget for it
 /// (a restore never re-mints leakage), and never accepts the left-out partitioned secret again,
-/// so no restore re-spends its count. A custodian with state adopts no backup.
+/// so no restore re-spends its count, nor a revoked secret, so none is revived. A custodian with
+/// state adopts no backup.
 #[tokio::test]
 async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slice() {
     let env = Env::new();
@@ -1326,14 +1327,24 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
         Some(3),
         env.now(),
     );
+    let revoked = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        None,
+        env.now(),
+    );
     let payload = import_payload(&custodian, &creator, &sliced, &bearer(), env.now()).await;
     let kept = import_payload(&custodian, &creator, &uncounted, &bearer(), env.now()).await;
-    for message in [&kept, &payload] {
+    let gone = import_payload(&custodian, &creator, &revoked, &bearer(), env.now()).await;
+    for message in [&kept, &payload, &gone] {
         custodian
             .accept(message.clone(), creator.facts(IngestOrigin::Import))
             .await
             .unwrap();
     }
+    custodian.revoke(revoked.handle).await.unwrap();
     let seed = [42u8; 32];
     let recovery = rtk_custodian::backup::recovery_key(&seed).public_key();
     assert_eq!(
@@ -1354,7 +1365,7 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
             .map(|(handle, _)| *handle)
             .collect::<Vec<_>>(),
         vec![uncounted.handle],
-        "the partitioned secret is left out"
+        "the partitioned and the revoked secrets are left out"
     );
     let elsewhere = Env::new();
     let other = rtk_crypto::MemoryKeyStore::new();
@@ -1426,4 +1437,12 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
             .is_err()
     );
     assert!(adopted.explain(sliced.handle).await.is_err());
+    // Nor is the revoked one revived.
+    assert!(
+        adopted
+            .accept(gone, creator.facts(IngestOrigin::Import))
+            .await
+            .is_err()
+    );
+    assert!(adopted.explain(revoked.handle).await.is_err());
 }
