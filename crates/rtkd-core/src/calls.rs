@@ -761,9 +761,13 @@ impl Worker {
         }
     }
 
+    /// One pass over one call. Each step is its own fault domain: a step that fails is held
+    /// and the others still run, so one participant's bad negotiation can never keep this
+    /// device's media from the current epoch.
     async fn reconcile(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
         let own = self.device();
         let mine = state.call.participants().get(&own).copied();
+        let mut held = None;
         // A media process outlives neither its participation nor its mode, nor itself.
         let dead = live
             .media
@@ -775,6 +779,16 @@ impl Worker {
         if live.forwarder.as_mut().is_some_and(Component::has_exited) {
             live.stop().await;
         }
+        // The current epoch's keys come before anything else and fail closed: a process on
+        // keys behind the group would keep sending under an epoch the group has left, so one
+        // that cannot take the current keys is stopped, not left running.
+        if let Some(media) = live.media.as_mut()
+            && media.epoch != state.call.epoch()
+            && let Err(error) = self.install_epoch(state, media).await
+        {
+            live.stop_media().await;
+            hold(&mut held, error);
+        }
         // Participation without media, or a call whose forwarder lived in a daemon that is
         // gone, cannot be served: withdraw it once.
         if let Some(stream) = mine
@@ -782,37 +796,39 @@ impl Worker {
             && live.withdrawn != Some(stream)
         {
             live.withdrawn = Some(stream);
-            self.control(
-                state.call.space(),
-                state.thread,
-                CallCommand::Leave {
-                    announcement: state.announcement,
-                },
-            )
-            .await?;
+            let leave = CallCommand::Leave {
+                announcement: state.announcement,
+            };
+            let sent = self
+                .control(state.call.space(), state.thread, leave)
+                .await
+                .map(|_| ());
+            keep(&mut held, sent);
         }
         if state.call.owner() == own && live.forwarder.is_none() && !live.ended {
             live.ended = true;
-            self.control(
-                state.call.space(),
-                state.thread,
-                CallCommand::End {
-                    announcement: state.announcement,
-                },
-            )
-            .await?;
-            return Ok(());
+            let end = CallCommand::End {
+                announcement: state.announcement,
+            };
+            let sent = self
+                .control(state.call.space(), state.thread, end)
+                .await
+                .map(|_| ());
+            keep(&mut held, sent);
+            return held.map_or(Ok(()), Err);
         }
         if live.forwarder.is_some() {
-            self.reconcile_forwarder(state, live).await?;
+            keep(&mut held, self.reconcile_forwarder(state, live).await);
         }
         if let Some(media) = live.media.as_mut() {
-            self.reconcile_media(state, media).await?;
+            keep(&mut held, self.reconcile_media(state, media).await);
         }
-        Ok(())
+        held.map_or(Ok(()), Err)
     }
 
-    /// The forwarder follows the call snapshot and answers each new offer once.
+    /// The forwarder follows the call snapshot and answers each new offer once. An offer it
+    /// refuses is that participant's failure alone: the others are still answered, and the
+    /// pass reports the refusal on the call.
     async fn reconcile_forwarder(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
         let forwarder = live
             .forwarder
@@ -827,6 +843,7 @@ impl Worker {
             .retain(|d, s| participants.get(d) == Some(s));
         live.unsent
             .retain(|d, (s, _)| participants.get(d) == Some(s));
+        let mut refused = None;
         for (device, offer) in &state.offers {
             let Some(stream) = participants.get(device).copied() else {
                 continue;
@@ -834,20 +851,25 @@ impl Worker {
             if live.negotiated.get(device) == Some(&stream) {
                 continue;
             }
-            let Response::Answer(sdp) = forwarder
+            let answered = forwarder
                 .control(Control::Join {
                     call: state.call.clone(),
                     device: *device,
                     offer: offer.as_str().to_owned(),
                 })
-                .await
-                .map_err(domain)?
-            else {
-                return Err(Error::malformed("forwarder answer"));
+                .await;
+            let answer = match answered {
+                Ok(Response::Answer(sdp)) => Sdp::new(sdp).map_err(domain),
+                Ok(_) => Err(Error::malformed("forwarder answer")),
+                Err(error) => Err(domain(error)),
             };
-            live.negotiated.insert(*device, stream);
-            live.unsent
-                .insert(*device, (stream, Sdp::new(sdp).map_err(domain)?));
+            match answer {
+                Ok(sdp) => {
+                    live.negotiated.insert(*device, stream);
+                    live.unsent.insert(*device, (stream, sdp));
+                }
+                Err(error) => hold(&mut refused, error),
+            }
         }
         let client = self.runtime.sequencer().await?;
         for (device, (stream, sdp)) in live.unsent.clone() {
@@ -865,26 +887,29 @@ impl Worker {
             client.flush();
             live.unsent.remove(&device);
         }
+        refused.map_or(Ok(()), Err)
+    }
+
+    /// Take the exporter keys of the call's current epoch into the media process.
+    async fn install_epoch(&self, state: &CallSession, media: &mut Media) -> Result<()> {
+        let keys = self
+            .runtime
+            .endpoint()
+            .call_epoch_keys(state.announcement)
+            .await
+            .map_err(domain)?;
+        let epoch = keys.context().epoch;
+        media
+            .component
+            .request(Command::InstallEpoch(keys))
+            .await
+            .map_err(domain)?;
+        media.epoch = epoch;
         Ok(())
     }
 
     async fn reconcile_media(&self, state: &CallSession, media: &mut Media) -> Result<()> {
         let own = self.device();
-        if media.epoch != state.call.epoch() {
-            let keys = self
-                .runtime
-                .endpoint()
-                .call_epoch_keys(state.announcement)
-                .await
-                .map_err(domain)?;
-            let epoch = keys.context().epoch;
-            media
-                .component
-                .request(Command::InstallEpoch(keys))
-                .await
-                .map_err(domain)?;
-            media.epoch = epoch;
-        }
         if !media.answered
             && let Some(sdp) = state.answers.get(&own)
         {
@@ -920,6 +945,16 @@ impl Worker {
             media.recording = Some(ledger);
         }
         Ok(())
+    }
+}
+
+/// Remember the first fault of a pass; later ones do not replace it.
+fn hold(held: &mut Option<Error>, error: Error) {
+    held.get_or_insert(error);
+}
+fn keep(held: &mut Option<Error>, result: Result<()>) {
+    if let Err(error) = result {
+        hold(held, error);
     }
 }
 

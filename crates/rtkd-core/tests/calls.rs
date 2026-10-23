@@ -4,165 +4,14 @@
 mod common;
 #[path = "../../rtk-sdk/tests/common/calls.rs"]
 mod fixture;
+#[path = "support/call_socket.rs"]
+mod socket;
 use fixture::Team;
-use rtk_api::{Operation, Request, dto::*, ops as api_ops};
+use rtk_api::{dto::*, ops as api_ops};
 use rtk_types::Outcome;
-use rtkd_core::{
-    api::{ApiCaller, ApiExecutor, LocalApi},
-    ops::DispatchContext,
-};
-use std::{sync::Arc, time::Duration};
-use tokio_util::sync::CancellationToken;
+use socket::{Socket, completed};
+use std::time::Duration;
 
-struct Executor(Arc<DispatchContext>);
-impl ApiExecutor for Executor {
-    async fn execute(
-        &self,
-        caller: ApiCaller,
-        request: Request,
-    ) -> rtkd_core::Result<serde_json::Value> {
-        rtkd_core::ops::dispatch_with_caller(
-            Some(caller),
-            request.operation(),
-            request,
-            self.0.clone(),
-        )
-        .await
-    }
-    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.0.changes.subscribe()
-    }
-}
-struct Socket {
-    client: rtk_api::LocalClient,
-    runtime: Arc<rtkd_core::endpoint::EndpointRuntime>,
-    cancel: CancellationToken,
-    task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
-    directory: tempfile::TempDir,
-}
-impl Socket {
-    async fn start(
-        member: &common::Member,
-        broker: Arc<rtk_sdk::BrokerClient>,
-        pki: &common::Pki,
-    ) -> Self {
-        Self::with_bandwidth(member, broker, pki, 160000).await
-    }
-    async fn with_bandwidth(
-        member: &common::Member,
-        broker: Arc<rtk_sdk::BrokerClient>,
-        pki: &common::Pki,
-        downlink: u64,
-    ) -> Self {
-        Self::provisioned(member, broker, pki, |components| {
-            format!(
-                "[calls]\nmeasured_downlink_bps={downlink}\ncomponent_directory={components:?}\n"
-            )
-        })
-        .await
-    }
-    /// A daemon whose `[calls]` section is `calls(directory the built components are in)`.
-    async fn provisioned(
-        member: &common::Member,
-        broker: Arc<rtk_sdk::BrokerClient>,
-        pki: &common::Pki,
-        calls: impl FnOnce(&std::path::Path) -> String,
-    ) -> Self {
-        let media =
-            tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-calls-media"))
-                .await
-                .unwrap();
-        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-forwarder"))
-            .await
-            .unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("api.sock");
-        let runtime = Arc::new(
-            rtkd_core::endpoint::EndpointRuntime::from_endpoint(
-                member.endpoint.clone(),
-                pki.release.clone(),
-                pki.root.verifying_key(),
-                directory.path().to_owned(),
-                Some(broker),
-            )
-            .await
-            .unwrap(),
-        );
-        let config =
-            rtkd_core::config::DaemonConfig::from_toml(&calls(media.parent().unwrap())).unwrap();
-        let tokens = rtk_ipc::TokenRegistry::new();
-        let token = tokens.mint(&mut rand_core::OsRng).unwrap();
-        let (changes, _) = tokio::sync::watch::channel(0);
-        let context = Arc::new(DispatchContext {
-            endpoint: Some(runtime.clone()),
-            config: rtkd_core::config::ConfigStore::open(
-                directory.path().join("daemon.toml"),
-                config,
-                pki.pool.clone(),
-            )
-            .unwrap(),
-            classes: ClassReport {
-                construction_id: None,
-                enforcement: rtk_types::EnforcementClass::X0,
-                custodian: rtk_types::CustodianClass::Sc3,
-                controller: rtk_types::ControllerSeparation::Cc3,
-                delegate: rtk_types::DelegateClass::D2,
-                basis: ClassBasis::Declared,
-                unavailable: vec![],
-            },
-            running: vec![DaemonRole::Endpoint],
-            peers: vec![],
-            custodian: None,
-            state_dir: directory.path().to_owned(),
-            embedded_broker: false,
-            gateway: Default::default(),
-            join_driver: Default::default(),
-            changes,
-            tokens: tokens.clone(),
-            agents: Default::default(),
-            caller: None,
-            lifecycle: Default::default(),
-        });
-        let server = LocalApi::bind(
-            &path,
-            nix::unistd::geteuid().as_raw(),
-            tokens,
-            Arc::new(Executor(context)),
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        let cancel = CancellationToken::new();
-        let stop = cancel.clone();
-        let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
-        let mut client = rtk_api::LocalClient::new(path, nix::unistd::geteuid().as_raw());
-        client.set_token(token.authorization_header());
-        Self {
-            client,
-            runtime,
-            cancel,
-            task,
-            directory,
-        }
-    }
-    async fn call<O: Operation>(&self, input: &O::Request) -> Response<O::Result> {
-        self.client
-            .call::<O>(input, Duration::from_secs(60))
-            .await
-            .unwrap()
-    }
-    async fn close(self) {
-        self.runtime.stop_monitoring().await;
-        self.cancel.cancel();
-        self.task.await.unwrap().unwrap();
-    }
-}
-fn completed<T: std::fmt::Debug>(reply: Response<T>) -> T {
-    match reply.reply {
-        Reply::Completed { result } => result,
-        reply => panic!("required completion: {reply:?}"),
-    }
-}
 fn tone() -> Vec<i16> {
     (0..960)
         .map(|i| (12000.0 * (std::f64::consts::TAU * 400.0 * i as f64 / 48000.0).sin()) as i16)
@@ -425,6 +274,26 @@ async fn hears(
     .unwrap_or(false)
 }
 
+/// Wait until `socket`'s media is on the call's current epoch keys, then discard what any of
+/// `sockets` had already decoded, so that audio heard afterwards was sent under those keys.
+async fn on_current_keys(request: &CallRequest, socket: &Socket, sockets: &[&Socket]) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = completed(socket.call::<api_ops::CallMediaStatus>(request).await);
+            if status.connected && status.held.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("media follows the new epoch");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for socket in sockets {
+        completed(socket.call::<api_ops::CallAudioRead>(request).await);
+    }
+}
+
 fn reported<T: std::fmt::Debug>(reply: &Response<T>, expected: Outcome) -> bool {
     matches!(&reply.reply, Reply::Reported { outcome, .. } if *outcome == expected)
 }
@@ -665,7 +534,6 @@ async fn a_restart_withdraws_participation_that_lost_its_media() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_epoch_change_reaches_every_live_media_process() {
-    use rtk_proto::PrincipalKind;
     let t = Team::new().await;
     t.rights(t.b.principal, false, true).await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
@@ -683,15 +551,7 @@ async fn an_epoch_change_reaches_every_live_media_process() {
             .epoch();
     // Admitting another member commits a new MLS epoch under both live calls. Every media
     // process must take the new exporter keys or its frames stop decrypting.
-    let c = common::Member::enroll(&t.pki, 15003, PrincipalKind::Human).await;
-    common::introduce(&t.a, &c).await;
-    common::introduce(&t.b, &c).await;
-    let client = Arc::new(rtk_sdk::BrokerClient::start(
-        c.endpoint.clone(),
-        t._broker.connector(),
-    ));
-    client.connected(common::WAIT).await.unwrap();
-    common::join(&t.pki, &t.a, &t.ac, &c, t.space).await;
+    let c = t.admit(15003, &[]).await;
     for member in [&t.a, &t.b] {
         common::eventually(&member.endpoint, || async {
             member
@@ -706,23 +566,119 @@ async fn an_epoch_change_reaches_every_live_media_process() {
         .await;
     }
     // Each daemon reports its media on the call's current keys, and audio flows both ways.
-    for socket in [&a, &b] {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let status = completed(socket.call::<api_ops::CallMediaStatus>(&request).await);
-                if status.connected && status.held.is_none() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("media follows the new epoch");
-    }
+    on_current_keys(&request, &a, &[]).await;
+    on_current_keys(&request, &b, &[&a, &b]).await;
     assert!(hears(&a, &b, &request, t.a.device).await);
     assert!(hears(&b, &a, &request, t.b.device).await);
     completed(a.call::<api_ops::CallEnd>(&request).await);
-    client.stop().await.unwrap();
+    c.close().await;
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}
+
+/// A participant's offer that parses but that the forwarder cannot answer: ICE credentials
+/// are missing.
+async fn poisoned_join(t: &Team, who: &fixture::Guest, message: rtk_types::MessageRef) {
+    let rtk_sdk::calls::CallCommand::Join {
+        announcement,
+        epoch,
+        stream,
+        offer,
+    } = t.join_command(&who.member, message).await
+    else {
+        unreachable!()
+    };
+    let stripped: String = offer
+        .as_str()
+        .lines()
+        .filter(|line| !line.starts_with("a=ice-"))
+        .map(|line| format!("{line}\r\n"))
+        .collect();
+    assert_ne!(stripped, offer.as_str());
+    let command = rtk_sdk::calls::CallCommand::Join {
+        announcement,
+        epoch,
+        stream,
+        offer: rtk_calls::signaling::Sdp::new(stripped).unwrap(),
+    };
+    t.command(&who.member, &who.client, command).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_refused_offer_does_not_hold_back_the_owners_epoch_update() {
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let c = t.admit(15003, &[]).await;
+    t.rights(c.member.principal, false, true).await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let request = call_of(&a, &t, true).await;
+    // The third member's device is admitted to the call with an offer the owner's forwarder
+    // refuses, before the owner's own offer: the refusal sits between the two in the order the
+    // forwarder works through them (by device).
+    assert!(t.b.device < c.member.device && c.member.device < t.a.device);
+    common::eventually(&c.member.endpoint, || async {
+        let view = c
+            .member
+            .endpoint
+            .authority_view(t.space, c.member.principal)
+            .await;
+        view.is_ok_and(|view| {
+            view.rights
+                .contains(&rtk_policy::Right::new("call:join").unwrap())
+        }) && c
+            .member
+            .endpoint
+            .call_session(request.announcement)
+            .await
+            .is_ok()
+    })
+    .await;
+    poisoned_join(&t, &c, request.announcement).await;
+    completed(a.call::<api_ops::CallJoin>(&request).await);
+    completed(b.call::<api_ops::CallJoin>(&request).await);
+    // The owner still answers the others, and reports the refusal on the call.
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    assert!(hears(&b, &a, &request, t.b.device).await);
+    let status = completed(a.call::<api_ops::CallMediaStatus>(&request).await);
+    assert_eq!(status.held, Some(Outcome::Malformed));
+    let epoch =
+        t.a.endpoint
+            .call_session(request.announcement)
+            .await
+            .unwrap()
+            .call
+            .epoch();
+    // A real MLS epoch change while that offer stands. Both live media processes must take the
+    // new keys: B only decrypts the new epoch, so A is heard only if A sends under it.
+    let d = t.admit(15004, &[&c]).await;
+    for member in [&t.a, &t.b] {
+        common::eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .call_session(request.announcement)
+                .await
+                .unwrap()
+                .call
+                .epoch()
+                > epoch
+        })
+        .await;
+    }
+    // B is on the new keys once nothing is held for it; A reports the refusal for as long as it
+    // stands, so A's keys are shown by what B hears.
+    on_current_keys(&request, &b, &[&a, &b]).await;
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    assert!(hears(&b, &a, &request, t.b.device).await);
+    let status = completed(a.call::<api_ops::CallMediaStatus>(&request).await);
+    assert!(status.connected);
+    assert_eq!(status.held, Some(Outcome::Malformed));
+    let status = completed(b.call::<api_ops::CallMediaStatus>(&request).await);
+    assert!(status.held.is_none());
+    completed(a.call::<api_ops::CallEnd>(&request).await);
+    d.close().await;
+    c.close().await;
     a.close().await;
     b.close().await;
     t.close().await;
