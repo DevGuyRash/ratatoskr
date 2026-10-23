@@ -123,6 +123,7 @@ impl CallDriver {
                         }
                     }
                     _ = watchdog.tick() => {
+                        worker.ask_for_state().await;
                         if !worker.calls.is_empty() {
                             worker.sync().await;
                         }
@@ -726,6 +727,15 @@ impl Worker {
                 recording_frames,
             },
         )
+    }
+
+    /// A device admitted into a space holds no call state until the members have given it:
+    /// ask for it in every space where it still waits, and again when a request has had its
+    /// time. The endpoint decides what is due, on its injected clock.
+    async fn ask_for_state(&self) {
+        if let Err(error) = self.runtime.endpoint().request_call_states().await {
+            tracing::warn!(outcome = %error.outcome(), "call state request held");
+        }
     }
 
     /// One reconcile pass over every call this device knows. A fault stays with its call.

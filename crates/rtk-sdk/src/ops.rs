@@ -430,9 +430,9 @@ pub(crate) fn apply_sequenced(
                 }
             }
             #[cfg(feature = "calls")]
-            crate::calls::HANDOFF if !history_only => {
+            crate::calls::SYNC if !history_only => {
                 if let Err(error) =
-                    crate::calls::receive_handoff(ctx, annotation, header, sender, bytes)
+                    crate::calls::receive_sync(ctx, annotation, header, sender, bytes)
                 {
                     return denial_or_retry(error);
                 }

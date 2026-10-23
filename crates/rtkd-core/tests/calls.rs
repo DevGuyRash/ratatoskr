@@ -605,6 +605,55 @@ async fn an_epoch_change_reaches_every_live_media_process() {
     t.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_admitted_into_a_space_asks_for_the_call_state_on_its_first_call_operation() {
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let request = call_of(&a, &t, true).await;
+    completed(a.call::<api_ops::CallJoin>(&request).await);
+    completed(b.call::<api_ops::CallJoin>(&request).await);
+    // The newcomer is admitted and nothing in the test asks for the call on its behalf; the
+    // other member's human confirms the larger audience, as every admission needs.
+    let c = t.admit_without_asking(15003, &[]).await;
+    t.catch_up_and_confirm().await;
+    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
+    t.rights(c.member.principal, false, true).await;
+    common::eventually(&c.member.endpoint, || async {
+        c.member
+            .endpoint
+            .authority_view(t.space, c.member.principal)
+            .await
+            .is_ok_and(|view| {
+                view.rights
+                    .contains(&rtk_policy::Right::new("call:join").unwrap())
+            })
+    })
+    .await;
+    // Its daemon starts. The first call operation it is asked for is refused for as long as it
+    // holds no call, in the typed outcome, and starts the call driver, which asks the members
+    // on its own and is given the call as the others hold it.
+    let newcomer = Socket::start(&c.member, c.client.clone(), &t.pki).await;
+    assert!(matches!(
+        newcomer.call::<api_ops::CallJoin>(&request).await.reply,
+        Reply::Reported {
+            outcome: Outcome::PolicyInputStale,
+            ..
+        }
+    ));
+    t.synchronized(&c).await;
+    completed(newcomer.call::<api_ops::CallJoin>(&request).await);
+    assert!(hears(&a, &newcomer, &request, t.a.device).await);
+    assert!(hears(&newcomer, &b, &request, c.member.device).await);
+    completed(a.call::<api_ops::CallEnd>(&request).await);
+    newcomer.close().await;
+    c.close().await;
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}
+
 /// A participant's offer that parses but that the forwarder cannot answer: ICE credentials
 /// are missing.
 async fn poisoned_join(t: &Team, who: &fixture::Guest, message: rtk_types::MessageRef) {

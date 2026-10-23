@@ -19,46 +19,38 @@ pub struct Team {
     pub bc: std::sync::Arc<BrokerClient>,
     pub space: SpaceId,
     pub thread: ThreadId,
-    /// Holds back what the broker sends to `a`'s client (open unless a test closes it).
+    /// Hold back what the broker sends to `a`'s and `b`'s clients (open unless a test closes them).
     pub gate: Gate,
+    pub gate_b: Gate,
 }
-/// Holds back the frames the broker sends to one client, so a test decides when that device
-/// learns what the sequencer has done. Sending is never held.
+/// Holds back what one client hears from the broker, so a test decides when that device
+/// learns what the sequencer has done. What it sends is never held.
 pub struct Gate {
-    open: tokio::sync::watch::Sender<bool>,
-    /// How many acceptances still pass before the gate closes of itself.
-    passes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    hear: tokio::sync::watch::Sender<bool>,
 }
 impl Gate {
     fn new() -> Self {
         Self {
-            open: tokio::sync::watch::channel(true).0,
-            passes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            hear: tokio::sync::watch::channel(true).0,
         }
     }
-    /// Close the gate once `accepts` more acceptances have passed through: the next one, and
-    /// everything the broker sends after it, waits for `release`.
-    pub fn hold_after(&self, accepts: u64) {
-        self.passes
-            .store(accepts, std::sync::atomic::Ordering::SeqCst);
+    /// From now on the client hears nothing, frame by frame, until `release`.
+    pub fn hold(&self) {
+        self.hear.send_replace(false);
     }
     pub fn release(&self) {
-        self.passes
-            .store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
-        self.open.send_replace(true);
+        self.hear.send_replace(true);
     }
     fn connector<C: Connector>(&self, inner: C) -> Gated<C> {
         Gated {
             inner,
-            open: self.open.clone(),
-            passes: self.passes.clone(),
+            hear: self.hear.clone(),
         }
     }
 }
 pub struct Gated<C> {
     inner: C,
-    open: tokio::sync::watch::Sender<bool>,
-    passes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    hear: tokio::sync::watch::Sender<bool>,
 }
 impl<C: Connector> Connector for Gated<C> {
     type Transport = GatedTransport<C::Transport>;
@@ -67,8 +59,7 @@ impl<C: Connector> Connector for Gated<C> {
         Ok((
             GatedTransport {
                 inner,
-                open: self.open.clone(),
-                passes: self.passes.clone(),
+                hear: self.hear.clone(),
                 held: None,
             },
             exporter,
@@ -77,9 +68,15 @@ impl<C: Connector> Connector for Gated<C> {
 }
 pub struct GatedTransport<T> {
     inner: T,
-    open: tokio::sync::watch::Sender<bool>,
-    passes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    hear: tokio::sync::watch::Sender<bool>,
     held: Option<Frame>,
+}
+async fn until_open(gate: &tokio::sync::watch::Sender<bool>) -> Result<(), TransportError> {
+    let mut open = gate.subscribe();
+    while !*open.borrow() {
+        open.changed().await.map_err(|_| TransportError::Closed)?;
+    }
+    Ok(())
 }
 impl<T: FrameTransport> FrameTransport for GatedTransport<T> {
     fn max_frame_len(&self) -> usize {
@@ -90,23 +87,10 @@ impl<T: FrameTransport> FrameTransport for GatedTransport<T> {
     }
     // Cancellation-safe: a frame taken from the inner transport waits in `held`.
     async fn recv(&mut self) -> Result<Frame, TransportError> {
-        use std::sync::atomic::Ordering::SeqCst;
         if self.held.is_none() {
-            let frame = self.inner.recv().await?;
-            if frame.is::<rtk_proto::SendAccepted>() {
-                let left = self.passes.load(SeqCst);
-                if left == 0 {
-                    self.open.send_replace(false);
-                } else if left != u64::MAX {
-                    self.passes.store(left - 1, SeqCst);
-                }
-            }
-            self.held = Some(frame);
+            self.held = Some(self.inner.recv().await?);
         }
-        let mut open = self.open.subscribe();
-        while !*open.borrow() {
-            open.changed().await.map_err(|_| TransportError::Closed)?;
-        }
+        until_open(&self.hear).await?;
         Ok(self.held.take().expect("a frame is held"))
     }
 }
@@ -114,6 +98,7 @@ impl<T: FrameTransport> FrameTransport for GatedTransport<T> {
 pub struct Guest {
     pub member: Member,
     pub client: std::sync::Arc<BrokerClient>,
+    pub gate: Gate,
 }
 impl Guest {
     pub async fn close(self) {
@@ -123,75 +108,93 @@ impl Guest {
 impl Team {
     /// Enroll a human member as `seed`, introduce it to every member (the team and the guests
     /// admitted before it) and admit it through the ordinary invite / commit / welcome flow,
-    /// which commits a new MLS epoch.
-    pub async fn admit(&self, seed: u64, earlier: &[&Guest]) -> Guest {
+    /// which commits a new MLS epoch. Nothing waits for the other members to react.
+    pub async fn admit_unconfirmed(&self, seed: u64, earlier: &[&Guest]) -> Guest {
+        let guest = self.admit_without_asking(seed, earlier).await;
+        ask(&guest.member).await;
+        guest
+    }
+    /// The same, but the newcomer has not asked the members for the call state: whatever drives
+    /// the device (the call driver of a daemon) has to.
+    pub async fn admit_without_asking(&self, seed: u64, earlier: &[&Guest]) -> Guest {
         let member = Member::enroll(&self.pki, seed, PrincipalKind::Human).await;
         introduce(&self.a, &member).await;
         introduce(&self.b, &member).await;
         for guest in earlier {
             introduce(&guest.member, &member).await;
         }
+        let (client, gate) = self.client_of(&member).await;
+        join(&self.pki, &self.a, &self.ac, &member, self.space).await;
+        Guest {
+            member,
+            client,
+            gate,
+        }
+    }
+    async fn client_of(&self, member: &Member) -> (std::sync::Arc<BrokerClient>, Gate) {
+        let gate = Gate::new();
         let client = std::sync::Arc::new(BrokerClient::start(
             member.endpoint.clone(),
-            self._broker.connector(),
+            gate.connector(self._broker.connector()),
         ));
         client.connected(WAIT).await.unwrap();
-        join(&self.pki, &self.a, &self.ac, &member, self.space).await;
-        // The other existing member applies the commit; its human confirms the larger audience
-        // (§4.3), after which its controls address the newcomer.
+        (client, gate)
+    }
+    /// The positions at which `device` sequenced something, in order.
+    pub async fn sequenced_by(&self, device: rtk_types::DeviceId) -> Vec<rtk_types::Seq> {
+        self._broker
+            .log(self.space)
+            .await
+            .iter()
+            .filter(|d| d.header.statement.sender_device == device)
+            .map(|d| d.annotation.statement.seq)
+            .collect()
+    }
+    /// The position of the last thing sequenced.
+    pub async fn tip(&self) -> rtk_types::Seq {
+        self._broker
+            .log(self.space)
+            .await
+            .last()
+            .unwrap()
+            .annotation
+            .statement
+            .seq
+    }
+    /// The same, then the other existing member applies the commit and its human confirms the
+    /// larger audience (§4.3), after which its answers reach the newcomer; returns once the
+    /// newcomer holds the space's call state.
+    pub async fn admit(&self, seed: u64, earlier: &[&Guest]) -> Guest {
+        let guest = self.admit_unconfirmed(seed, earlier).await;
+        self.catch_up_and_confirm().await;
+        self.synchronized(&guest).await;
+        guest
+    }
+    /// B has applied everything A has, and confirms the growth.
+    pub async fn catch_up_and_confirm(&self) {
         let epoch = self.a.endpoint.space_info(self.space).await.unwrap().epoch;
         eventually(&self.b.endpoint, || async {
             self.b.endpoint.space_info(self.space).await.unwrap().epoch == epoch
         })
         .await;
         self.confirm_growth().await;
-        Guest { member, client }
     }
-    /// Admit a new member through A's commit while A hears nothing from the sequencer after the
-    /// carrier's acceptance. Returns the newcomer, the commit's position and A's pending
-    /// admission, with B on the new epoch and its human's confirmation given: the commit is
-    /// sequenced, B's window is open and A, which has not heard, has a commit pending.
-    pub async fn admission_in_flight(&self) -> (Member, rtk_types::Seq, rtk_sdk::PendingAdmission) {
-        let c = Member::enroll(&self.pki, 15003, PrincipalKind::Human).await;
-        introduce(&self.a, &c).await;
-        introduce(&self.b, &c).await;
-        let epoch = self.b.endpoint.space_info(self.space).await.unwrap().epoch;
-        self.gate.hold_after(1);
-        let invitation = self
-            .a
-            .endpoint
-            .invite(self.space, c.principal)
-            .await
-            .unwrap();
-        let offer = match c.endpoint.consider_invitation(invitation).await.unwrap() {
-            rtk_sdk::JoinDecision::Offer(offer) => *offer,
-            rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&c, self.space).await,
-            rtk_sdk::JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
-        };
-        let pending = self.a.endpoint.admit(offer).await.unwrap();
-        self.ac.flush();
-        eventually(&self.b.endpoint, || async {
-            self.b.endpoint.space_info(self.space).await.unwrap().epoch > epoch
+    /// Wait until the newcomer holds the call state, and the members have closed the
+    /// synchronization that gave it.
+    pub async fn synchronized(&self, guest: &Guest) {
+        eventually(&guest.member.endpoint, || async {
+            guest
+                .member
+                .endpoint
+                .call_synchronized(self.space)
+                .await
+                .unwrap()
         })
         .await;
-        let commit = self.b.endpoint.space_info(self.space).await.unwrap().cursor;
-        self.confirm_growth().await;
-        (c, commit, pending)
+        self.settled().await;
     }
-    /// Let A hear the sequencer again, finish the admission started by `admission_in_flight`
-    /// and wait until every member has applied everything sequenced so far. `client` is the
-    /// newcomer's connection to the broker.
-    pub async fn finish_admission(
-        &self,
-        c: &Member,
-        client: &BrokerClient,
-        pending: rtk_sdk::PendingAdmission,
-    ) {
-        client.connected(WAIT).await.unwrap();
-        self.gate.release();
-        self.ac.wait_accepted(pending.commit, WAIT).await.unwrap();
-        let welcome = self.a.endpoint.welcome(pending).await.unwrap();
-        c.endpoint.accept_welcome(welcome).await.unwrap();
+    /// The members have applied everything sequenced so far.
+    pub async fn settled(&self) {
         let last = self
             ._broker
             .log(self.space)
@@ -201,7 +204,7 @@ impl Team {
             .annotation
             .statement
             .seq;
-        for endpoint in [&self.a.endpoint, &self.b.endpoint, &c.endpoint] {
+        for endpoint in [&self.a.endpoint, &self.b.endpoint] {
             eventually(endpoint, || async {
                 endpoint.space_info(self.space).await.unwrap().cursor >= last
             })
@@ -211,14 +214,17 @@ impl Team {
     /// The other existing member's human confirms the larger audience (§4.3), after which its
     /// controls address the newcomer.
     pub async fn confirm_growth(&self) {
-        let changes = self
-            .b
+        self.confirm_growth_of(&self.b).await;
+    }
+    /// The same for any member that has applied the commit.
+    pub async fn confirm_growth_of(&self, member: &Member) {
+        let changes = member
             .endpoint
             .membership_changes(self.space)
             .await
             .unwrap();
         if let Some(proposal) = changes.proposal {
-            let key = rtk_crypto::KeyStore::signing_key(&*self.b.keystore, rtk_sdk::DEVICE_KEY)
+            let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
                 .unwrap()
                 .unwrap();
             let confirmation = rtk_proto::Signed::sign(
@@ -228,13 +234,13 @@ impl Team {
                     decision: rtk_proto::CeremonyDecision::Confirm,
                     rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
                     channel: rtk_proto::CeremonyChannel::SeparateDevice,
-                    device: self.b.device,
-                    confirmed_at: self.b.endpoint.now(),
+                    device: member.device,
+                    confirmed_at: member.endpoint.now(),
                 },
                 &key,
             )
             .unwrap();
-            self.b
+            member
                 .endpoint
                 .acknowledge_membership(self.space, Some(confirmation))
                 .await
@@ -255,7 +261,11 @@ impl Team {
             a.endpoint.clone(),
             gate.connector(broker.connector()),
         ));
-        let bc = std::sync::Arc::new(BrokerClient::start(b.endpoint.clone(), broker.connector()));
+        let gate_b = Gate::new();
+        let bc = std::sync::Arc::new(BrokerClient::start(
+            b.endpoint.clone(),
+            gate_b.connector(broker.connector()),
+        ));
         ac.connected(WAIT).await.unwrap();
         bc.connected(WAIT).await.unwrap();
         let space = a
@@ -264,6 +274,7 @@ impl Team {
             .await
             .unwrap();
         join(&pki, &a, &ac, &b, space).await;
+        ask(&b).await;
         let thread = a.endpoint.space_info(space).await.unwrap().main_thread;
         let team = Self {
             pki,
@@ -275,6 +286,7 @@ impl Team {
             space,
             thread,
             gate,
+            gate_b,
         };
         let info = team.a.endpoint.space_info(team.space).await.unwrap();
         let declaration = rtk_labels::inventory::EgressDeclaration {
@@ -302,6 +314,12 @@ impl Team {
             team.b.endpoint.space_info(team.space).await.unwrap().cursor >= seq
         })
         .await;
+        // B was admitted too: it holds the space's call state once A has vouched for it.
+        eventually(&team.b.endpoint, || async {
+            team.b.endpoint.call_synchronized(team.space).await.unwrap()
+        })
+        .await;
+        team.settled().await;
         team.rights(team.a.principal, true, true).await;
         team
     }
@@ -505,6 +523,12 @@ impl Team {
         stop(self.ac).await;
         stop(self.bc).await;
     }
+}
+
+/// What the call driver of a daemon does: a device admitted into a space asks the members for
+/// the space's call state.
+pub async fn ask(member: &Member) -> Vec<rtk_sdk::OutboxId> {
+    member.endpoint.request_call_states().await.unwrap()
 }
 
 async fn stop(mut client: std::sync::Arc<BrokerClient>) {

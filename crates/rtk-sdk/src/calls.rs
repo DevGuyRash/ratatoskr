@@ -17,8 +17,8 @@ use rtk_calls::{
 };
 use rtk_proto::{ControlPayload, Payload};
 use rtk_types::{
-    DeviceId, DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, Seq, SpaceId,
-    ThreadId, Timestamp,
+    DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, Seq, SpaceId, ThreadId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,16 +27,11 @@ use std::{
 };
 
 pub(crate) const CONTROL: &str = "rtk-sdk.call/1";
-pub(crate) const HANDOFF: &str = "rtk-sdk.call-handoff/1";
 const STATE: &str = "call-session-v1";
 const RESERVED: &str = "call-stream-reservation-v1";
 const MODE: &str = "call-speaking-mode-v1";
-const WINDOW: &str = "call-handoff-window-v1";
-/// A handoff must be sequenced within this many positions and this long after the admission
-/// it answers. Past that the window is shut, handoff or not, so a committer that never sends
-/// one cannot hold the space's calls.
-const HANDOFF_POSITIONS: u64 = 256;
-const HANDOFF_WINDOW: DurationMs = DurationMs::from_millis(30_000);
+mod sync;
+pub(crate) use sync::NAME as SYNC;
 
 /// One sealed call control. Every variant is re-authorized at each receiver against the
 /// authenticated MLS roster and the current sequenced rights, never trusted from the sender.
@@ -140,194 +135,6 @@ fn speaking_policy(tx: &Tx<'_>, space: SpaceId) -> Result<SpeakingPolicy> {
     }))
 }
 
-/// The window of an admission whose handoff is still awaited. A device admitted into a space
-/// with a live call has no history, and the call is order-dependent state, so the committer
-/// hands it the state it holds when the commit is merged. While the window is open every call
-/// control is void at every member, which makes the state at the handoff the state at the
-/// admission for all of them, newcomer included. Admissions inside an open window extend it, so
-/// the handoff of the latest one serves every device admitted in it.
-#[derive(Clone, Serialize, Deserialize)]
-struct Window {
-    /// The latest Add commit merged in the window, its committer and its sequenced time.
-    commit: Seq,
-    committer: DeviceId,
-    at: Timestamp,
-    /// The principals that commit's roster covers: the handoff goes to exactly these.
-    audience: BTreeSet<PrincipalId>,
-    /// This device was admitted in the window and adopts the handoff.
-    admitted: bool,
-}
-impl Window {
-    /// Whether a message sequenced at `seq` and `at` falls in the window.
-    fn covers(&self, seq: Seq, at: Timestamp) -> bool {
-        seq.0 <= self.commit.0.saturating_add(HANDOFF_POSITIONS)
-            && at <= self.at.saturating_add(HANDOFF_WINDOW)
-    }
-}
-fn window(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Window>> {
-    tx.get(WINDOW, space.as_bytes())
-}
-/// Whether a call control sequenced at `seq` and `at` falls in an admission's window.
-fn barred(tx: &Tx<'_>, space: SpaceId, seq: Seq, at: Timestamp) -> Result<bool> {
-    Ok(window(tx, space)?.is_some_and(|w| w.covers(seq, at)))
-}
-
-/// An Add commit was merged at `commit` by `committer`: open its window, or extend the one
-/// open. `admitted` is set on a device the commit added.
-pub(crate) fn admission_applied(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    commit: Seq,
-    committer: DeviceId,
-    at: Timestamp,
-    admitted: bool,
-) -> Result<()> {
-    let audience = space::roster(ctx, space)?
-        .iter()
-        .map(|m| m.principal)
-        .collect();
-    let earlier = window(ctx.tx, space)?.is_some_and(|w| w.admitted && w.covers(commit, at));
-    ctx.tx.put(
-        WINDOW,
-        space.as_bytes(),
-        &Window {
-            commit,
-            committer,
-            at,
-            audience,
-            admitted: admitted || earlier,
-        },
-    )?;
-    Ok(())
-}
-
-/// The call and speaking policy as one device hands them over: everything that decides whether
-/// a later control is valid, and no one's SDP (negotiation belongs to the owner and the
-/// participant, and a newcomer takes no part in it).
-#[derive(Clone, Serialize, Deserialize)]
-struct Handoff {
-    /// The sequence of the Add commit this answers.
-    commit: Seq,
-    call: Option<Standing>,
-    policy: SpeakingPolicy,
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct Standing {
-    announcement: MessageRef,
-    call: Call,
-    forwarder: SocketAddr,
-    thread: ThreadId,
-    muted: BTreeSet<DeviceId>,
-    recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
-}
-
-/// The committer of an Add queues the state it holds now (the merged commit is the latest
-/// thing it applied, so this is the state at the admission) for everyone, newcomer included.
-pub(crate) fn queue_handoff(ctx: &mut Ctx<'_>, space: SpaceId, commit: Seq) -> Result<()> {
-    let call = ctx
-        .tx
-        .get::<CallSession>(STATE, space.as_bytes())?
-        .filter(|s| s.call.is_active())
-        .map(|s| Standing {
-            announcement: s.announcement,
-            call: s.call,
-            forwarder: s.forwarder,
-            thread: s.thread,
-            muted: s.muted,
-            recordings: s.recordings,
-        });
-    let handoff = Handoff {
-        commit,
-        call,
-        policy: speaking_policy(ctx.tx, space)?,
-    };
-    let thread = space::load(ctx.tx, space)?.main_thread;
-    queue_body(ctx, space, thread, HANDOFF, rtk_codec::to_vec(&handoff)?)?;
-    Ok(())
-}
-
-/// A committer's handoff, sequenced. It closes the window it answers; a device that window
-/// admitted adopts its state. Only the committer of that admission may send it, to the roster
-/// the admission covered.
-pub(crate) fn receive_handoff(
-    ctx: &mut Ctx<'_>,
-    annotation: &rtk_proto::SignedAnnotation,
-    header: &rtk_proto::SignedHeader,
-    sender: PrincipalId,
-    bytes: &[u8],
-) -> Result<()> {
-    let space = annotation.statement.space;
-    let (seq, at) = (annotation.statement.seq, annotation.statement.delivered_at);
-    let device = header.statement.sender_device;
-    let handoff: Handoff = rtk_codec::from_slice_with_limits(
-        bytes,
-        rtk_codec::Limits {
-            max_size: 128 * 1024,
-            max_depth: 16,
-            max_seq_len: 4096,
-        },
-    )?;
-    authority(ctx, space, sender, device)?;
-    let Some(open) = window(ctx.tx, space)?.filter(|w| {
-        w.commit == handoff.commit
-            && w.committer == device
-            && w.covers(seq, at)
-            && header.statement.audience == rtk_proto::Audience::Principals(w.audience.clone())
-    }) else {
-        return Err(Outcome::PolicyDenied.into());
-    };
-    // A newcomer that cannot take what it was handed refuses the control, which leaves the
-    // window as it was: a later, good handoff from the same committer can still serve it.
-    if open.admitted {
-        adopt(ctx, space, handoff)?;
-    }
-    ctx.tx.delete(WINDOW, space.as_bytes())
-}
-
-/// Take the call and policy a committer handed over as this device's own, once they are shown
-/// to describe the group as it stands.
-fn adopt(ctx: &mut Ctx<'_>, space: SpaceId, handoff: Handoff) -> Result<()> {
-    let snapshot = with_mls(
-        ctx,
-        |p, v| Ok(rtk_mls::Group::from_space(space).info(p, v)?),
-    )?;
-    // The handoff replaces whatever call this device kept from an earlier stay in the space.
-    match handoff.call {
-        None => ctx.tx.delete(STATE, space.as_bytes())?,
-        Some(standing) => {
-            let Standing {
-                announcement,
-                call,
-                forwarder,
-                thread,
-                muted,
-                recordings,
-            } = standing;
-            // A handoff describes the call in this group as it stands: another space's call
-            // would be stored under that space, and an epoch or roster that is not the group's
-            // would give media keys no member can match.
-            let roster: BTreeSet<DeviceId> = snapshot.members.iter().map(|m| m.device).collect();
-            if call.space() != space || call.epoch() != snapshot.epoch || call.roster() != &roster {
-                return Err(Outcome::Malformed.into());
-            }
-            save(
-                ctx.tx,
-                &CallSession {
-                    announcement,
-                    call,
-                    forwarder,
-                    thread,
-                    offers: BTreeMap::new(),
-                    answers: BTreeMap::new(),
-                    muted,
-                    recordings,
-                },
-            )?;
-        }
-    }
-    ctx.tx.put(MODE, space.as_bytes(), &handoff.policy)
-}
-
 fn error(e: rtk_calls::Error) -> SdkError {
     e.outcome().into()
 }
@@ -392,6 +199,35 @@ pub(crate) fn commit_applied(
     tx.delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
 }
 
+/// A sequenced membership commit: the synchronization bookkeeping follows it at the same point
+/// of the order everywhere (see [`sync`]).
+pub(crate) fn membership_changed(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    at: Timestamp,
+    adds: &[DeviceId],
+    removes: &[DeviceId],
+) -> Result<()> {
+    sync::commit(ctx, space, commit, at, adds, removes)
+}
+
+/// This device was admitted into `space` by a Welcome: it holds no call state yet.
+pub(crate) fn admitted(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    sync::admitted(ctx, space)
+}
+
+/// A sealed synchronization message, sequenced.
+pub(crate) fn receive_sync(
+    ctx: &mut Ctx<'_>,
+    annotation: &rtk_proto::SignedAnnotation,
+    header: &rtk_proto::SignedHeader,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    sync::receive(ctx, annotation, header, sender, bytes)
+}
+
 /// Revoking `call:join` takes effect at once (§12.2): the principal's devices leave the call
 /// at the sequenced position of the authority change.
 pub(crate) fn rights_changed(
@@ -454,10 +290,9 @@ pub(crate) fn receive(
         if header.statement.audience != rtk_proto::Audience::Principals(roster) {
             return Err(Outcome::PolicyDenied.into());
         }
-        // An admission's handoff is still awaited: every member refuses the control alike.
-        if barred(ctx.tx, message.space, message.seq, at)? {
-            return Err(Outcome::PolicyInputStale.into());
-        }
+        // A device that holds no call yet, or a synchronization in progress, makes every
+        // member refuse the control alike.
+        sync::refuse(ctx, message.space, message.seq, at)?;
         apply(ctx, message, thread, sender, device, command, at)
     })();
     ctx.now = local_now;
@@ -923,12 +758,11 @@ impl Endpoint {
         command: CallCommand,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            // A membership change in flight, or an admission's window still open, would void
+            // This device holding no call yet, or a synchronization in progress, would void
             // the control at every member once it is sequenced: say so now instead.
-            let record = space::load(ctx.tx, space)?;
-            if record.pending_commit.is_some() || barred(ctx.tx, space, record.cursor, ctx.now)? {
-                return Err(Outcome::PolicyInputStale.into());
-            }
+            ready(ctx, space)?;
+            let cursor = space::load(ctx.tx, space)?.cursor;
+            sync::preview(ctx, space, cursor)?;
             ctx.tx.raw().execute_batch("SAVEPOINT call_preview")?;
             let preview = apply(
                 ctx,
@@ -955,8 +789,33 @@ impl Endpoint {
     /// The space's speaking-activity policy and the generation to compare-and-set against.
     pub async fn call_speaking_policy(&self, space: SpaceId) -> Result<SpeakingPolicy> {
         self.run(move |ctx| {
-            readable(ctx, space)?;
+            ready(ctx, space)?;
             speaking_policy(ctx.tx, space)
+        })
+        .await
+    }
+
+    /// Ask the members for the call state of every space this device waits in, where its last
+    /// request has had its time (a device admitted into a space starts without the space's call
+    /// and speaking policy, and learns them from the members, never from one alone). The
+    /// members that hold the state answer; this device holds it once two of those who were in
+    /// the space at its admission agree (one, where only one was), and until then every call
+    /// operation answers `policy-input-stale`. Returns the requests queued, if any were due.
+    pub async fn request_call_states(&self) -> Result<Vec<OutboxId>> {
+        let queued = self.run(sync::ask_all).await?;
+        if !queued.is_empty() {
+            self.notify();
+        }
+        Ok(queued)
+    }
+
+    /// Whether this device holds the space's call state. A device admitted into a space starts
+    /// without it and gets it from the members' synchronization; until then every call
+    /// operation answers `policy-input-stale`.
+    pub async fn call_synchronized(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            readable(ctx, space)?;
+            Ok(sync::synchronized(ctx, space).is_ok())
         })
         .await
     }
@@ -970,6 +829,7 @@ impl Endpoint {
         recorder: PrincipalId,
     ) -> Result<rtk_types::ProposalId> {
         self.run(move |ctx| {
+            ready(ctx, announcement.space)?;
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
             if recorder != ctx.principal()?
@@ -1004,7 +864,7 @@ impl Endpoint {
     /// The call `announcement` names, as this member derives it.
     pub async fn call_session(&self, announcement: MessageRef) -> Result<CallSession> {
         self.run(move |ctx| {
-            readable(ctx, announcement.space)?;
+            ready(ctx, announcement.space)?;
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
             Ok(state)
@@ -1040,6 +900,7 @@ impl Endpoint {
     /// still consumes its range and no range is ever handed out twice.
     pub async fn prepare_call_media(&self, announcement: MessageRef) -> Result<EpochKeys> {
         self.run(move |ctx| {
+            ready(ctx, announcement.space)?;
             let mut state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
             let actor = authority(ctx, announcement.space, ctx.principal()?, ctx.inner.device)?;
@@ -1068,6 +929,7 @@ impl Endpoint {
     /// This device's keys for the call's current epoch. Only a participant has any.
     pub async fn call_epoch_keys(&self, announcement: MessageRef) -> Result<EpochKeys> {
         self.run(move |ctx| {
+            ready(ctx, announcement.space)?;
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
             derive(ctx, &state.call, announcement.space)
@@ -1081,6 +943,12 @@ fn derive(ctx: &mut Ctx<'_>, call: &Call, space: SpaceId) -> Result<EpochKeys> {
     with_mls(ctx, |p, v| {
         EpochKeys::derive(call, &rtk_mls::Group::from_space(space), p, v, device).map_err(error)
     })
+}
+/// Call state is only meaningful once this device holds it: until its synchronization
+/// completes it answers `policy-input-stale`.
+fn ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    readable(ctx, space)?;
+    sync::synchronized(ctx, space)
 }
 fn readable(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     if space::load(ctx.tx, space)?
