@@ -833,38 +833,652 @@ async fn revoking_call_join_removes_the_participant_at_the_sequenced_change() {
     t.close().await;
 }
 
+/// The call as a member holds it, other than the SDP the owner and the participants trade.
+async fn standing(endpoint: &rtk_sdk::Endpoint, message: rtk_types::MessageRef) -> Vec<u8> {
+    let state = endpoint.call_session(message).await.unwrap();
+    rtk_codec::to_vec(&(
+        state.announcement,
+        &state.call,
+        state.forwarder,
+        state.thread,
+        &state.muted,
+        &state.recordings,
+    ))
+    .unwrap()
+}
+/// Every member derives the same call, and the same speaking policy.
+async fn agree(members: &[&rtk_sdk::Endpoint], message: rtk_types::MessageRef) {
+    let space = message.space;
+    let first = standing(members[0], message).await;
+    let policy = members[0].call_speaking_policy(space).await.unwrap();
+    for member in &members[1..] {
+        assert!(standing(member, message).await == first, "same call");
+        let other = member.call_speaking_policy(space).await.unwrap();
+        assert_eq!(
+            (other.mode, other.generation),
+            (policy.mode, policy.generation)
+        );
+    }
+}
+
 #[tokio::test]
-async fn a_device_admitted_during_a_call_enters_the_call_roster_at_the_commit() {
-    use rtk_proto::PrincipalKind;
+async fn a_device_admitted_during_a_call_takes_the_call_and_the_policy_as_they_stood() {
+    use rtk_types::Generation;
     let t = Team::new().await;
+    // The space selected visible speaking before the call: generation 1.
+    t.command(
+        &t.a,
+        &t.ac,
+        CallCommand::SpeakingMode {
+            generation: Generation(0),
+            mode: SpeakingMode::Visible,
+        },
+    )
+    .await;
     let message = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
+        .await;
     let before = t.a.endpoint.call_session(message).await.unwrap().call;
-    let c = common::Member::enroll(&t.pki, 15003, PrincipalKind::Human).await;
-    common::introduce(&t.a, &c).await;
-    common::introduce(&t.b, &c).await;
-    let client = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
-        c.endpoint.clone(),
-        t._broker.connector(),
-    ));
-    client.connected(WAIT).await.unwrap();
-    common::join(&t.pki, &t.a, &t.ac, &c, t.space).await;
-    for endpoint in [&t.a.endpoint, &t.b.endpoint] {
+    let c = t.admit(15003, &[]).await;
+    let members = [&t.a.endpoint, &t.b.endpoint, &c.member.endpoint];
+    eventually(&c.member.endpoint, || async {
+        c.member.endpoint.call_session(message).await.is_ok()
+    })
+    .await;
+    // The newcomer derives what the others derive: the roster at the admission's epoch, the
+    // participant, the policy and its generation.
+    agree(&members, message).await;
+    // The members that already held the call keep all of it, SDP included; the newcomer holds
+    // none of it, as it takes no part in that negotiation.
+    assert!(
+        t.a.endpoint
+            .call_session(message)
+            .await
+            .unwrap()
+            .offers
+            .contains_key(&t.b.device)
+    );
+    assert!(
+        c.member
+            .endpoint
+            .call_session(message)
+            .await
+            .unwrap()
+            .offers
+            .is_empty()
+    );
+    let call = c.member.endpoint.call_session(message).await.unwrap().call;
+    assert!(call.roster().contains(&c.member.device) && call.epoch() > before.epoch());
+    assert_eq!(
+        call.participants().keys().copied().collect::<Vec<_>>(),
+        [t.b.device]
+    );
+    let policy = c
+        .member
+        .endpoint
+        .call_speaking_policy(t.space)
+        .await
+        .unwrap();
+    assert_eq!(
+        (policy.mode, policy.generation),
+        (SpeakingMode::Visible, Generation(1))
+    );
+    // It takes part: with the right it joins, and every member sees it in the call.
+    t.rights(c.member.principal, false, true).await;
+    eventually(&c.member.endpoint, || async {
+        c.member
+            .endpoint
+            .authority_view(t.space, c.member.principal)
+            .await
+            .is_ok_and(|v| {
+                v.rights
+                    .contains(&rtk_policy::Right::new("call:join").unwrap())
+            })
+    })
+    .await;
+    let join = t.join_command(&c.member, message).await;
+    t.command(&c.member, &c.client, join).await;
+    for endpoint in members {
         eventually(endpoint, || async {
             endpoint
                 .call_session(message)
                 .await
                 .unwrap()
                 .call
-                .roster()
-                .contains(&c.device)
+                .participants()
+                .contains_key(&c.member.device)
         })
         .await;
-        let call = endpoint.call_session(message).await.unwrap().call;
-        assert!(call.epoch() > before.epoch());
     }
-    // History does not reach back past the admission, so the newcomer holds no call.
+    agree(&members, message).await;
+    // Its view of the policy holds for what follows. A visible call can start only because the
+    // newcomer's policy is visible, and the compare-and-set on generation 1 only applies where
+    // that is the generation.
+    t.command(
+        &t.a,
+        &t.ac,
+        CallCommand::End {
+            announcement: message,
+        },
+    )
+    .await;
+    let start = CallCommand::Start {
+        id: CallId([8; 16]),
+        forwarder: "127.0.0.1:41001".parse().unwrap(),
+        bandwidth: Bandwidth {
+            downlink_bps: 160_000,
+            stream_bps: 80_000,
+        },
+        mode: SpeakingMode::Visible,
+    };
+    let id =
+        t.a.endpoint
+            .call_command(t.space, t.thread, start)
+            .await
+            .unwrap();
+    t.ac.wait_accepted(id, WAIT).await.unwrap();
+    let second = t.a.endpoint.sent_ref(id).await.unwrap();
+    for endpoint in members {
+        eventually(endpoint, || async {
+            endpoint.call_session(second).await.is_ok()
+        })
+        .await;
+    }
+    t.command(
+        &t.a,
+        &t.ac,
+        CallCommand::SpeakingMode {
+            generation: Generation(1),
+            mode: SpeakingMode::Hidden,
+        },
+    )
+    .await;
+    for endpoint in members {
+        eventually(endpoint, || async {
+            let policy = endpoint.call_speaking_policy(t.space).await.unwrap();
+            (policy.mode, policy.generation) == (SpeakingMode::Hidden, Generation(2))
+                && endpoint.call_session(second).await.unwrap().call.mode() == SpeakingMode::Hidden
+        })
+        .await;
+    }
+    agree(&members, second).await;
+    c.close().await;
+    t.close().await;
+}
+
+#[tokio::test]
+async fn a_device_admitted_with_no_call_running_takes_the_speaking_policy() {
+    use rtk_types::Generation;
+    let t = Team::new().await;
+    t.command(
+        &t.a,
+        &t.ac,
+        CallCommand::SpeakingMode {
+            generation: Generation(0),
+            mode: SpeakingMode::Visible,
+        },
+    )
+    .await;
+    let c = t.admit(15003, &[]).await;
+    eventually(&c.member.endpoint, || async {
+        let policy = c
+            .member
+            .endpoint
+            .call_speaking_policy(t.space)
+            .await
+            .unwrap();
+        (policy.mode, policy.generation) == (SpeakingMode::Visible, Generation(1))
+    })
+    .await;
+    assert!(c.member.endpoint.call_sessions().await.unwrap().is_empty());
+    // The next change compares against the generation everyone holds.
+    t.command(
+        &t.a,
+        &t.ac,
+        CallCommand::SpeakingMode {
+            generation: Generation(1),
+            mode: SpeakingMode::Hidden,
+        },
+    )
+    .await;
+    eventually(&c.member.endpoint, || async {
+        let policy = c
+            .member
+            .endpoint
+            .call_speaking_policy(t.space)
+            .await
+            .unwrap();
+        (policy.mode, policy.generation) == (SpeakingMode::Hidden, Generation(2))
+    })
+    .await;
+    c.close().await;
+    t.close().await;
+}
+
+/// The shape of a committer's handoff to the space, without a call. The control is internal to
+/// the endpoint, so a test that forges one writes the same record by hand.
+#[derive(serde::Serialize)]
+struct Forged<T> {
+    commit: rtk_types::Seq,
+    call: Option<T>,
+    policy: rtk_sdk::calls::SpeakingPolicy,
+}
+#[derive(serde::Serialize)]
+struct ForgedCall {
+    announcement: rtk_types::MessageRef,
+    call: rtk_calls::machine::Call,
+    forwarder: std::net::SocketAddr,
+    thread: rtk_types::ThreadId,
+    muted: std::collections::BTreeSet<rtk_types::DeviceId>,
+    recordings: std::collections::BTreeMap<rtk_types::DeviceId, rtk_proto::LedgerId>,
+}
+const HANDOFF: &str = "rtk-sdk.call-handoff/1";
+fn forged(commit: rtk_types::Seq, generation: u64) -> Vec<u8> {
+    rtk_codec::to_vec(&Forged::<u8> {
+        commit,
+        call: None,
+        policy: rtk_sdk::calls::SpeakingPolicy {
+            mode: SpeakingMode::Visible,
+            generation: rtk_types::Generation(generation),
+        },
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn controls_between_an_admission_and_its_handoff_are_void_for_every_member() {
+    use rtk_types::Generation;
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    let (c, commit, pending) = t.admission_in_flight().await;
+    let cc = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
+        c.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    // The commit is sequenced and B has applied it, so B's window is open, and A's commit is
+    // still pending. Both say so before a control is sent, instead of letting it be void.
+    let join = t.join_command(&t.b, message).await;
+    for (member, command) in [(&t.b, join.clone()), (&t.a, join.clone())] {
+        assert_eq!(
+            member
+                .endpoint
+                .call_command(t.space, t.thread, command)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyInputStale
+        );
+    }
+    // Sent anyway, B's join is void, and so is B's own claim to hand over a state it has no
+    // part in.
+    t.raw(
+        &t.b,
+        &t.bc,
+        t.join_command(&t.b, message).await,
+        Outcome::PolicyInputStale,
+    )
+    .await;
+    t.raw_control(
+        &t.b,
+        &t.bc,
+        HANDOFF,
+        forged(commit, 9),
+        Outcome::PolicyDenied,
+    )
+    .await;
+    t.finish_admission(&c, &cc, pending).await;
+    // A handed over the state at the admission, which the void controls did not change.
+    let members = [&t.a.endpoint, &t.b.endpoint, &c.endpoint];
+    agree(&members, message).await;
+    for endpoint in members {
+        let held = endpoint.call_session(message).await.unwrap();
+        assert!(held.call.participants().is_empty() && held.offers.is_empty());
+        let policy = endpoint.call_speaking_policy(t.space).await.unwrap();
+        assert_eq!(
+            (policy.mode, policy.generation),
+            (SpeakingMode::Hidden, Generation(0))
+        );
+    }
+    // The window is shut: the same join now applies for all three.
+    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
+        .await;
+    eventually(&c.endpoint, || async {
+        c.endpoint
+            .call_session(message)
+            .await
+            .unwrap()
+            .call
+            .participants()
+            .contains_key(&t.b.device)
+    })
+    .await;
+    agree(&members, message).await;
+    cc.stop().await.unwrap();
+    t.close().await;
+}
+
+/// A start `owner` made in `space` at `epoch` over `roster`, as a handoff would carry it.
+fn forged_call(
+    space: rtk_types::SpaceId,
+    epoch: u64,
+    roster: &[rtk_types::DeviceId],
+    announcement: rtk_types::MessageRef,
+    thread: rtk_types::ThreadId,
+) -> ForgedCall {
+    let call = rtk_calls::machine::Call::start(
+        rtk_calls::machine::Authority {
+            device: roster[0],
+            start: true,
+            join: true,
+            administer: false,
+        },
+        rtk_calls::machine::StartCall {
+            id: CallId([3; 16]),
+            space,
+            roster: roster.iter().copied().collect(),
+            epoch,
+            bandwidth: Bandwidth {
+                downlink_bps: 160_000,
+                stream_bps: 80_000,
+            },
+            mode: SpeakingMode::Hidden,
+        },
+    )
+    .unwrap();
+    ForgedCall {
+        announcement,
+        call,
+        forwarder: "127.0.0.1:41001".parse().unwrap(),
+        thread,
+        muted: Default::default(),
+        recordings: Default::default(),
+    }
+}
+
+/// A handoff is not taken at face value: the newcomer refuses one that does not describe this
+/// group (`make` builds it from the members' devices and the group's epoch), and goes on to
+/// take the committer's real one.
+async fn refused_handoff(
+    make: impl FnOnce(&Team, &common::Member, u64, rtk_types::MessageRef) -> ForgedCall,
+) {
+    let t = Team::new().await;
+    let message = t.start().await;
+    let (c, commit, pending) = t.admission_in_flight().await;
+    let epoch =
+        t.b.endpoint
+            .call_session(message)
+            .await
+            .unwrap()
+            .call
+            .epoch();
+    let body = rtk_codec::to_vec(&Forged {
+        commit,
+        call: Some(make(&t, &c, epoch, message)),
+        policy: rtk_sdk::calls::SpeakingPolicy {
+            mode: SpeakingMode::Visible,
+            generation: rtk_types::Generation(4),
+        },
+    })
+    .unwrap();
+    // Queued behind the commit, so sequenced before the handoff the endpoint makes itself.
+    // Addressed to the roster the commit made, as the endpoint's own will be.
+    let everyone = [t.a.principal, t.b.principal, c.principal].into();
+    t.send_control_to(&t.a, HANDOFF, body, everyone).await;
+    let cc = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
+        c.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    t.finish_admission(&c, &cc, pending).await;
+    // The newcomer took neither the call nor the policy of the handoff it refused, and the
+    // committer's real handoff, which follows, serves it: it agrees with the others.
+    agree(&[&t.a.endpoint, &t.b.endpoint, &c.endpoint], message).await;
+    let policy = c.endpoint.call_speaking_policy(t.space).await.unwrap();
+    assert_eq!(policy.generation, rtk_types::Generation(0));
+    cc.stop().await.unwrap();
+    t.close().await;
+}
+#[tokio::test]
+async fn a_newcomer_refuses_a_handoff_whose_roster_is_not_the_groups() {
+    refused_handoff(|t, _, epoch, message| {
+        // The group's epoch, over a roster that leaves the newcomer out.
+        forged_call(t.space, epoch, &[t.a.device, t.b.device], message, t.thread)
+    })
+    .await;
+}
+#[tokio::test]
+async fn a_newcomer_refuses_a_handoff_for_another_space() {
+    refused_handoff(|t, c, epoch, message| {
+        forged_call(
+            rtk_types::SpaceId::from_bytes([9; 16]),
+            epoch,
+            &[t.a.device, t.b.device, c.device],
+            message,
+            t.thread,
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_newcomer_refuses_a_handoff_from_a_later_epoch() {
+    refused_handoff(|t, c, epoch, message| {
+        forged_call(
+            t.space,
+            epoch + 1,
+            &[t.a.device, t.b.device, c.device],
+            message,
+            t.thread,
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_admission_inside_an_open_window_extends_it_for_both_newcomers() {
+    use rtk_proto::PrincipalKind;
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.grant(t.b.principal, "invite").await;
+    let (c, _, pending) = t.admission_in_flight().await;
+    // A has not heard its commit accepted. B, which has applied it, admits a second device
+    // and hands over the state at that commit.
+    let d = common::Member::enroll(&t.pki, 15004, PrincipalKind::Human).await;
+    for other in [&t.a, &t.b, &c] {
+        common::introduce(other, &d).await;
+    }
+    let dc = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
+        d.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    dc.connected(WAIT).await.unwrap();
+    common::join(&t.pki, &t.b, &t.bc, &d, t.space).await;
+    let cc = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
+        c.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    t.finish_admission(&c, &cc, pending).await;
+    // The later handoff served both of them; A's own, for the earlier commit, came too late.
+    let members = [&t.a.endpoint, &t.b.endpoint, &c.endpoint, &d.endpoint];
+    for endpoint in members {
+        eventually(endpoint, || async {
+            endpoint.call_session(message).await.is_ok()
+        })
+        .await;
+    }
+    agree(&members, message).await;
+    dc.stop().await.unwrap();
+    cc.stop().await.unwrap();
+    t.close().await;
+}
+
+#[tokio::test]
+async fn a_handoff_for_another_commit_or_another_audience_is_void() {
+    let t = Team::new().await;
+    let message = t.start().await;
+    let (c, commit, pending) = t.admission_in_flight().await;
+    // The committer's own earlier handoffs are no more good than anyone's: one for another
+    // commit, and one addressed to itself alone. No member takes either.
+    let everyone = [t.a.principal, t.b.principal, c.principal].into();
+    let other = t
+        .send_control_to(
+            &t.a,
+            HANDOFF,
+            forged(rtk_types::Seq(commit.0 - 1), 9),
+            everyone,
+        )
+        .await;
+    let mut compose = rtk_sdk::Compose::new(
+        t.space,
+        t.thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: HANDOFF.into(),
+            body: forged(commit, 9),
+        }),
+    );
+    compose.audience = rtk_proto::Audience::Principals([t.a.principal].into());
+    let partial = t.a.endpoint.send(compose).await.unwrap();
+    let cc = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
+        c.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    t.finish_admission(&c, &cc, pending).await;
+    for refused in [other, partial] {
+        assert_eq!(
+            t.ac.wait_accepted(refused, WAIT)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
+    // The real handoff followed and the newcomer holds the policy everyone holds.
+    let members = [&t.a.endpoint, &t.b.endpoint, &c.endpoint];
+    agree(&members, message).await;
+    let policy = c.endpoint.call_speaking_policy(t.space).await.unwrap();
+    assert_eq!(policy.generation, rtk_types::Generation(0));
+    cc.stop().await.unwrap();
+    t.close().await;
+}
+
+#[tokio::test]
+async fn the_window_ends_at_its_last_position_even_if_no_handoff_comes() {
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    let (c, commit, pending) = t.admission_in_flight().await;
+    let join = rtk_codec::to_vec(&t.join_command(&t.b, message).await).unwrap();
+    let tip = || async {
+        t._broker
+            .log(t.space)
+            .await
+            .last()
+            .unwrap()
+            .annotation
+            .statement
+            .seq
+            .0
+    };
+    // The window covers the 256 positions after the commit. B fills all but the last with
+    // controls that are void, joins at that last position (void) and again at the first
+    // position after it (applied), though no handoff has come.
+    let junk = rtk_codec::to_vec(&CallCommand::Leave {
+        announcement: message,
+    })
+    .unwrap();
+    let mut last = None;
+    for _ in tip().await..commit.0 + 255 {
+        last = Some(t.send_control(&t.b, "rtk-sdk.call/1", junk.clone()).await);
+    }
+    if let Some(last) = last {
+        t.bc.wait_accepted(last, WAIT).await.unwrap_err();
+    }
+    assert_eq!(tip().await, commit.0 + 255);
+    t.raw_control(
+        &t.b,
+        &t.bc,
+        "rtk-sdk.call/1",
+        join.clone(),
+        Outcome::PolicyInputStale,
+    )
+    .await;
+    let id = t.send_control(&t.b, "rtk-sdk.call/1", join).await;
+    t.bc.wait_accepted(id, WAIT).await.unwrap();
+    let held = t.b.endpoint.call_session(message).await.unwrap();
+    assert!(held.call.participants().contains_key(&t.b.device));
+    // A, released, agrees; its late handoff comes after the window and is void.
+    let cc = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
+        c.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    t.finish_admission(&c, &cc, pending).await;
+    agree(&[&t.a.endpoint, &t.b.endpoint], message).await;
     assert!(c.endpoint.call_session(message).await.is_err());
-    client.stop().await.unwrap();
+    cc.stop().await.unwrap();
+    t.close().await;
+}
+
+#[tokio::test]
+async fn the_window_ends_after_its_time_even_if_no_handoff_comes() {
+    use rtk_env::{Clock, ManualClock};
+    let clock = std::sync::Arc::new(ManualClock::new(rtk_env::SystemClock.now()));
+    let t = Team::on(common::Pki::new(clock.clone())).await;
+    let message = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    let (c, _, pending) = t.admission_in_flight().await;
+    let join = t.join_command(&t.b, message).await;
+    let body = rtk_codec::to_vec(&join).unwrap();
+    // Inside the window B's join is void; once the window's time has passed it applies.
+    t.raw_control(
+        &t.b,
+        &t.bc,
+        "rtk-sdk.call/1",
+        body.clone(),
+        Outcome::PolicyInputStale,
+    )
+    .await;
+    clock.advance(rtk_types::DurationMs::from_millis(31_000));
+    let id = t.send_control(&t.b, "rtk-sdk.call/1", body).await;
+    t.bc.wait_accepted(id, WAIT).await.unwrap();
+    assert!(
+        t.b.endpoint
+            .call_session(message)
+            .await
+            .unwrap()
+            .call
+            .participants()
+            .contains_key(&t.b.device)
+    );
+    let cc = std::sync::Arc::new(rtk_sdk::BrokerClient::start(
+        c.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    t.finish_admission(&c, &cc, pending).await;
+    agree(&[&t.a.endpoint, &t.b.endpoint], message).await;
+    cc.stop().await.unwrap();
+    t.close().await;
+}
+
+#[tokio::test]
+async fn a_handoff_outside_an_admissions_window_changes_nothing() {
+    use rtk_types::Generation;
+    let t = Team::new().await;
+    t.raw_control(
+        &t.a,
+        &t.ac,
+        HANDOFF,
+        forged(rtk_types::Seq(1), 7),
+        Outcome::PolicyDenied,
+    )
+    .await;
+    for endpoint in [&t.a.endpoint, &t.b.endpoint] {
+        let policy = endpoint.call_speaking_policy(t.space).await.unwrap();
+        assert_eq!(
+            (policy.mode, policy.generation),
+            (SpeakingMode::Hidden, Generation(0))
+        );
+    }
     t.close().await;
 }
 

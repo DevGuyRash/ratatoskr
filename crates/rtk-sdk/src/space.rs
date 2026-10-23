@@ -3046,6 +3046,15 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         opened_at: ctx.now,
     };
     store(ctx.tx, &record)?;
+    #[cfg(feature = "calls")]
+    crate::calls::admission_applied(
+        ctx,
+        space,
+        commit_seq,
+        statement.inviter_device,
+        commit.delivered_at,
+        true,
+    )?;
     crate::label_state::accept_snapshot(ctx, space, &statement.label_snapshot)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.members)
@@ -3203,6 +3212,18 @@ pub(crate) fn commit_accepted(
         let adds: Vec<DeviceId> = current.difference(&before).copied().collect();
         let removes: Vec<DeviceId> = before.difference(&current).copied().collect();
         crate::calls::commit_applied(ctx.tx, space, snapshot.epoch, &adds, &removes)?;
+        if matches!(&**purpose, CommitPurpose::Add { .. }) {
+            // The newcomer takes the call and speaking policy as they stand at this commit.
+            crate::calls::admission_applied(
+                ctx,
+                space,
+                seq,
+                me.device,
+                annotation.statement.delivered_at,
+                false,
+            )?;
+            crate::calls::queue_handoff(ctx, space, seq)?;
+        }
     }
     if matches!(&**purpose, CommitPurpose::Add { .. }) {
         // The newcomer gets the space's current locator key, so locators made from now on
@@ -3301,7 +3322,7 @@ pub(crate) fn process_commit(
 /// Record a merged commit's effects on the space: new members' default rights and the
 /// membership generation, this device's own removal, and the cursor.
 pub(crate) fn record_commit(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     summary: &CommitSummary,
     seq: Seq,
@@ -3374,6 +3395,17 @@ pub(crate) fn record_commit(
             .collect::<Vec<_>>(),
         &summary.removes.iter().map(|r| r.device).collect::<Vec<_>>(),
     )?;
+    #[cfg(feature = "calls")]
+    if !summary.adds.is_empty() {
+        crate::calls::admission_applied(
+            ctx,
+            space,
+            seq,
+            summary.committer.device,
+            admitted_at,
+            false,
+        )?;
+    }
     store(ctx.tx, &record)
 }
 

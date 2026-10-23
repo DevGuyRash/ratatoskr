@@ -7,7 +7,8 @@ use rtk_calls::{
 };
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{ControlPayload, Payload, PrincipalKind};
-use rtk_sdk::{BrokerClient, Compose, SpaceKind, calls::CallCommand};
+use rtk_proto::{Frame, FrameTransport, TransportError};
+use rtk_sdk::{BrokerClient, Compose, Connector, SpaceKind, calls::CallCommand};
 use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId, ThreadId};
 pub struct Team {
     pub pki: Pki,
@@ -18,6 +19,96 @@ pub struct Team {
     pub bc: std::sync::Arc<BrokerClient>,
     pub space: SpaceId,
     pub thread: ThreadId,
+    /// Holds back what the broker sends to `a`'s client (open unless a test closes it).
+    pub gate: Gate,
+}
+/// Holds back the frames the broker sends to one client, so a test decides when that device
+/// learns what the sequencer has done. Sending is never held.
+pub struct Gate {
+    open: tokio::sync::watch::Sender<bool>,
+    /// How many acceptances still pass before the gate closes of itself.
+    passes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+impl Gate {
+    fn new() -> Self {
+        Self {
+            open: tokio::sync::watch::channel(true).0,
+            passes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        }
+    }
+    /// Close the gate once `accepts` more acceptances have passed through: the next one, and
+    /// everything the broker sends after it, waits for `release`.
+    pub fn hold_after(&self, accepts: u64) {
+        self.passes
+            .store(accepts, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn release(&self) {
+        self.passes
+            .store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+        self.open.send_replace(true);
+    }
+    fn connector<C: Connector>(&self, inner: C) -> Gated<C> {
+        Gated {
+            inner,
+            open: self.open.clone(),
+            passes: self.passes.clone(),
+        }
+    }
+}
+pub struct Gated<C> {
+    inner: C,
+    open: tokio::sync::watch::Sender<bool>,
+    passes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+impl<C: Connector> Connector for Gated<C> {
+    type Transport = GatedTransport<C::Transport>;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (inner, exporter) = self.inner.connect().await?;
+        Ok((
+            GatedTransport {
+                inner,
+                open: self.open.clone(),
+                passes: self.passes.clone(),
+                held: None,
+            },
+            exporter,
+        ))
+    }
+}
+pub struct GatedTransport<T> {
+    inner: T,
+    open: tokio::sync::watch::Sender<bool>,
+    passes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    held: Option<Frame>,
+}
+impl<T: FrameTransport> FrameTransport for GatedTransport<T> {
+    fn max_frame_len(&self) -> usize {
+        self.inner.max_frame_len()
+    }
+    async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+        self.inner.send(frame).await
+    }
+    // Cancellation-safe: a frame taken from the inner transport waits in `held`.
+    async fn recv(&mut self) -> Result<Frame, TransportError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.held.is_none() {
+            let frame = self.inner.recv().await?;
+            if frame.is::<rtk_proto::SendAccepted>() {
+                let left = self.passes.load(SeqCst);
+                if left == 0 {
+                    self.open.send_replace(false);
+                } else if left != u64::MAX {
+                    self.passes.store(left - 1, SeqCst);
+                }
+            }
+            self.held = Some(frame);
+        }
+        let mut open = self.open.subscribe();
+        while !*open.borrow() {
+            open.changed().await.map_err(|_| TransportError::Closed)?;
+        }
+        Ok(self.held.take().expect("a frame is held"))
+    }
 }
 /// A member admitted to the team's space after it was created, with its broker connection.
 pub struct Guest {
@@ -53,6 +144,73 @@ impl Team {
             self.b.endpoint.space_info(self.space).await.unwrap().epoch == epoch
         })
         .await;
+        self.confirm_growth().await;
+        Guest { member, client }
+    }
+    /// Admit a new member through A's commit while A hears nothing from the sequencer after the
+    /// carrier's acceptance. Returns the newcomer, the commit's position and A's pending
+    /// admission, with B on the new epoch and its human's confirmation given: the commit is
+    /// sequenced, B's window is open and A, which has not heard, has a commit pending.
+    pub async fn admission_in_flight(&self) -> (Member, rtk_types::Seq, rtk_sdk::PendingAdmission) {
+        let c = Member::enroll(&self.pki, 15003, PrincipalKind::Human).await;
+        introduce(&self.a, &c).await;
+        introduce(&self.b, &c).await;
+        let epoch = self.b.endpoint.space_info(self.space).await.unwrap().epoch;
+        self.gate.hold_after(1);
+        let invitation = self
+            .a
+            .endpoint
+            .invite(self.space, c.principal)
+            .await
+            .unwrap();
+        let offer = match c.endpoint.consider_invitation(invitation).await.unwrap() {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&c, self.space).await,
+            rtk_sdk::JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
+        };
+        let pending = self.a.endpoint.admit(offer).await.unwrap();
+        self.ac.flush();
+        eventually(&self.b.endpoint, || async {
+            self.b.endpoint.space_info(self.space).await.unwrap().epoch > epoch
+        })
+        .await;
+        let commit = self.b.endpoint.space_info(self.space).await.unwrap().cursor;
+        self.confirm_growth().await;
+        (c, commit, pending)
+    }
+    /// Let A hear the sequencer again, finish the admission started by `admission_in_flight`
+    /// and wait until every member has applied everything sequenced so far. `client` is the
+    /// newcomer's connection to the broker.
+    pub async fn finish_admission(
+        &self,
+        c: &Member,
+        client: &BrokerClient,
+        pending: rtk_sdk::PendingAdmission,
+    ) {
+        client.connected(WAIT).await.unwrap();
+        self.gate.release();
+        self.ac.wait_accepted(pending.commit, WAIT).await.unwrap();
+        let welcome = self.a.endpoint.welcome(pending).await.unwrap();
+        c.endpoint.accept_welcome(welcome).await.unwrap();
+        let last = self
+            ._broker
+            .log(self.space)
+            .await
+            .last()
+            .unwrap()
+            .annotation
+            .statement
+            .seq;
+        for endpoint in [&self.a.endpoint, &self.b.endpoint, &c.endpoint] {
+            eventually(endpoint, || async {
+                endpoint.space_info(self.space).await.unwrap().cursor >= last
+            })
+            .await;
+        }
+    }
+    /// The other existing member's human confirms the larger audience (§4.3), after which its
+    /// controls address the newcomer.
+    pub async fn confirm_growth(&self) {
         let changes = self
             .b
             .endpoint
@@ -82,15 +240,21 @@ impl Team {
                 .await
                 .unwrap();
         }
-        Guest { member, client }
     }
     pub async fn new() -> Self {
-        let pki = common::system_pki();
+        Self::on(common::system_pki()).await
+    }
+    /// The team on `pki`, whose clock a test may drive.
+    pub async fn on(pki: Pki) -> Self {
         let broker = pki.sqlite_broker();
         let a = Member::enroll(&pki, 15001, PrincipalKind::Human).await;
         let b = Member::enroll(&pki, 15002, PrincipalKind::Human).await;
         introduce(&a, &b).await;
-        let ac = std::sync::Arc::new(BrokerClient::start(a.endpoint.clone(), broker.connector()));
+        let gate = Gate::new();
+        let ac = std::sync::Arc::new(BrokerClient::start(
+            a.endpoint.clone(),
+            gate.connector(broker.connector()),
+        ));
         let bc = std::sync::Arc::new(BrokerClient::start(b.endpoint.clone(), broker.connector()));
         ac.connected(WAIT).await.unwrap();
         bc.connected(WAIT).await.unwrap();
@@ -110,6 +274,7 @@ impl Team {
             bc,
             space,
             thread,
+            gate,
         };
         let info = team.a.endpoint.space_info(team.space).await.unwrap();
         let declaration = rtk_labels::inventory::EgressDeclaration {
@@ -142,6 +307,14 @@ impl Team {
     }
     /// Confer or remove `call:start` / `call:join` through the space's authority publication.
     pub async fn rights(&self, who: rtk_types::PrincipalId, start: bool, join: bool) {
+        self.set_rights(who, &[("call:start", start), ("call:join", join)])
+            .await;
+    }
+    /// Confer `right` through the space's authority publication.
+    pub async fn grant(&self, who: rtk_types::PrincipalId, right: &str) {
+        self.set_rights(who, &[(right, true)]).await;
+    }
+    async fn set_rights(&self, who: rtk_types::PrincipalId, changes: &[(&str, bool)]) {
         let mut rights = self
             .a
             .endpoint
@@ -149,9 +322,9 @@ impl Team {
             .await
             .unwrap()
             .rights;
-        for (name, on) in [("call:start", start), ("call:join", join)] {
-            let right = rtk_policy::Right::new(name).unwrap();
-            if on {
+        for (name, on) in changes {
+            let right = rtk_policy::Right::new(*name).unwrap();
+            if *on {
                 rights.insert(right);
             } else {
                 rights.remove(&right);
@@ -210,12 +383,26 @@ impl Team {
         command: CallCommand,
         expected: Outcome,
     ) {
+        let body = rtk_codec::to_vec(&command).unwrap();
+        self.raw_control(member, client, "rtk-sdk.call/1", body, expected)
+            .await;
+    }
+    /// Send a sealed control to the whole roster as it is, without the endpoint's preview,
+    /// and expect the receivers (the sender included) to refuse it with `expected`.
+    pub async fn raw_control(
+        &self,
+        member: &Member,
+        client: &BrokerClient,
+        name: &str,
+        body: Vec<u8>,
+        expected: Outcome,
+    ) {
         let mut compose = Compose::new(
             self.space,
             self.thread,
             Payload::Control(ControlPayload::Domain {
-                name: "rtk-sdk.call/1".into(),
-                body: rtk_codec::to_vec(&command).unwrap(),
+                name: name.into(),
+                body,
             }),
         );
         compose.audience = rtk_proto::Audience::Principals(
@@ -231,6 +418,40 @@ impl Team {
             client.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
             expected
         );
+    }
+    /// Queue a sealed control for the whole roster without waiting for the sequencer.
+    pub async fn send_control(
+        &self,
+        member: &Member,
+        name: &str,
+        body: Vec<u8>,
+    ) -> rtk_sdk::OutboxId {
+        let audience = member
+            .endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .members;
+        self.send_control_to(member, name, body, audience).await
+    }
+    /// Queue a sealed control for `audience` without waiting for the sequencer.
+    pub async fn send_control_to(
+        &self,
+        member: &Member,
+        name: &str,
+        body: Vec<u8>,
+        audience: std::collections::BTreeSet<rtk_types::PrincipalId>,
+    ) -> rtk_sdk::OutboxId {
+        let mut compose = Compose::new(
+            self.space,
+            self.thread,
+            Payload::Control(ControlPayload::Domain {
+                name: name.into(),
+                body,
+            }),
+        );
+        compose.audience = rtk_proto::Audience::Principals(audience);
+        member.endpoint.send(compose).await.unwrap()
     }
     pub async fn command(&self, member: &Member, client: &BrokerClient, command: CallCommand) {
         let id = member
