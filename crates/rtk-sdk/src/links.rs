@@ -90,22 +90,31 @@ struct Extras {
     admission_key: Option<rtk_crypto::X25519Public>,
 }
 
-/// The forms this module creates: a snapshot or paste (L1, L2 `view`), a drop box (L1, L2
-/// `post`) and a space handle (L0).
-fn shape_allowed(input: &LinkCreate) -> bool {
+/// Whether this endpoint builds the form asked for, and whether it is well formed. A form the
+/// PRD offers that is not built here (join and enrollment tickets, the gateway's L3) is
+/// `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
+/// machine's typed verdict (§13.5), so that the refusal is the policy's own.
+fn check_shape(input: &LinkCreate) -> Result<()> {
+    if input.level == LinkLevel::L3 || matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+    {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
     let plain =
         input.messages.is_empty() && !input.paste && input.mode == RetrievalMode::Repeatable;
-    match (input.level, input.verb) {
-        (LinkLevel::L1 | LinkLevel::L2, LinkVerb::View) => input.drop.is_none(),
-        (LinkLevel::L1 | LinkLevel::L2, LinkVerb::Post) => {
+    let well_formed = match input.verb {
+        LinkVerb::Post => {
             plain
                 && input
                     .drop
                     .as_ref()
-                    .is_some_and(|d| (1..=MAX_DROP_USES).contains(&d.uses))
+                    .is_some_and(|drop| (1..=MAX_DROP_USES).contains(&drop.uses))
         }
-        (LinkLevel::L0, LinkVerb::View) => plain && input.drop.is_none(),
-        _ => false,
+        _ => input.drop.is_none() && (input.level != LinkLevel::L0 || plain),
+    };
+    if well_formed {
+        Ok(())
+    } else {
+        Err(Outcome::Malformed.into())
     }
 }
 
@@ -152,6 +161,8 @@ struct Saved {
     request_outbox: Option<crate::OutboxId>,
     control: Option<crate::OutboxId>,
     creation: Option<Signed<rtk_links::wire::CreateRequest>>,
+    /// An L0 handle's creation, which has no attempt to journal.
+    handle: Option<Signed<rtk_links::wire::CreateHandle>>,
     extras: Extras,
     committed: bool,
     /// The cause serving was ended for, once this endpoint did so.
@@ -751,6 +762,14 @@ impl Endpoint {
         self.run(move |ctx| private_get(ctx, SECRET, link)).await
     }
 
+    /// A handle exists only while its space is Unlisted or Listed (§13.9).
+    pub(crate) async fn require_visible_space(&self, space: SpaceId) -> Result<()> {
+        if self.space_info(space).await?.discoverability == Discoverability::Private {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(())
+    }
+
     /// Plan one creation and queue its typed request, exactly once per distinct input: a retry
     /// with the same input (and passphrase) resumes the same link, and any change selects a
     /// different one.
@@ -762,6 +781,7 @@ impl Endpoint {
     ) -> Result<LinkPrepared> {
         // A space handle advertises the space's current admission key (§13.9).
         let admission_key = if input.level == LinkLevel::L0 {
+            self.require_visible_space(input.space).await?;
             Some(self.admission_public_key(input.space).await?.public)
         } else {
             None
@@ -778,10 +798,10 @@ impl Endpoint {
                     != input.messages.len()
                 || (input.level != LinkLevel::L2 && pass.is_some())
                 || input.expiry <= ctx.now
-                || !shape_allowed(&input)
             {
                 return Err(Outcome::Malformed.into());
             }
+            check_shape(&input)?;
             let origin = rtk_net::Origin::parse(&origin)?.as_str().to_owned();
             let digest = rtk_proto::tagged_digest(
                 "ratatoskr.sdk.link-create-intent/1",
@@ -854,6 +874,7 @@ impl Endpoint {
                 request_outbox: None,
                 control: None,
                 creation: None,
+                handle: None,
                 extras,
                 committed: false,
                 ended: None,
@@ -1276,11 +1297,32 @@ fn box_content(
 }
 
 impl BrokerClient {
+    /// A space handle advertises the space's current admission key (§13.9). A space that has
+    /// none yet (or whose holders changed since it was made) gets its creator's receiving key
+    /// published and the key rotated, both sequenced, before the handle is planned; a rotation
+    /// that cannot complete fails closed with the key's own outcome.
+    pub async fn ensure_admission_key(&self, space: SpaceId) -> Result<()> {
+        self.endpoint.require_visible_space(space).await?;
+        match self.endpoint.admission_public_key(space).await {
+            Ok(_) => return Ok(()),
+            Err(error) if error.outcome() == Outcome::PolicyInputStale => {}
+            Err(error) => return Err(error),
+        }
+        let receiver = self.endpoint.publish_admission_receiver(space).await?;
+        self.wait_accepted(receiver, WAIT).await?;
+        let rotation = self.endpoint.rotate_admission_key(space).await?;
+        self.wait_accepted(rotation, WAIT).await?;
+        self.endpoint.admission_public_key(space).await.map(|_| ())
+    }
+
     /// Create a prepared link: wait for its typed request to be accepted, claim and run it
     /// under the EffectRunner, and return the live link with its private factor.
     pub async fn create_link(&self, link: LinkId) -> Result<LinkCreated> {
         let state = self.endpoint.run(move |ctx| saved(ctx, link)).await?;
         let space = state.input.space;
+        if state.input.level == LinkLevel::L0 {
+            return self.create_handle(link, state).await;
+        }
         let system = CreationSystem {
             client: self,
             link,
@@ -1295,34 +1337,7 @@ impl BrokerClient {
                 WAIT,
             )
             .await?;
-            let request = state.request;
-            let claim = self
-                .endpoint
-                .run(move |ctx| Ok(crate::request::require(ctx.tx, space, request)?.claim))
-                .await?;
-            match claim {
-                Some(claim)
-                    if claim.device == self.endpoint.device()
-                        && claim.at.saturating_add(crate::effect::CLAIM_LEASE)
-                            > self.endpoint.now() => {}
-                Some(claim)
-                    if claim.at.saturating_add(crate::effect::CLAIM_LEASE)
-                        > self.endpoint.now() =>
-                {
-                    return Err(Outcome::Fenced.into());
-                }
-                Some(claim) => {
-                    runner
-                        .claim(
-                            self,
-                            space,
-                            request,
-                            Generation(claim.generation.0.checked_add(1).ok_or(Outcome::Fenced)?),
-                        )
-                        .await?
-                }
-                None => runner.claim(self, space, request, Generation(1)).await?,
-            }
+            self.ensure_claim(&runner, space, state.request).await?;
         }
         let outcome = match runner.run(self, space, state.request, &system).await {
             Ok(outcome) => outcome,
@@ -1372,6 +1387,142 @@ impl BrokerClient {
         Ok(LinkCreated {
             summary,
             credential,
+        })
+    }
+
+    /// Hold the claim on a creation request: this device's own unexpired claim stands, another
+    /// device's is fenced, and a lapsed one is taken over at the next generation.
+    async fn ensure_claim(
+        &self,
+        runner: &crate::EffectRunner,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<()> {
+        let claim = self
+            .endpoint
+            .run(move |ctx| Ok(crate::request::require(ctx.tx, space, request)?.claim))
+            .await?;
+        match claim {
+            Some(claim)
+                if claim.device == self.endpoint.device()
+                    && claim.at.saturating_add(crate::effect::CLAIM_LEASE)
+                        > self.endpoint.now() => {}
+            Some(claim)
+                if claim.at.saturating_add(crate::effect::CLAIM_LEASE) > self.endpoint.now() =>
+            {
+                return Err(Outcome::Fenced.into());
+            }
+            Some(claim) => {
+                runner
+                    .claim(
+                        self,
+                        space,
+                        request,
+                        Generation(claim.generation.0.checked_add(1).ok_or(Outcome::Fenced)?),
+                    )
+                    .await?
+            }
+            None => runner.claim(self, space, request, Generation(1)).await?,
+        }
+        Ok(())
+    }
+
+    /// Create an L0 handle (§13.5). Its operation is registered as an E1 request, which is the
+    /// broker's own transaction: it has no attempt to journal and discloses no content. The
+    /// order that matters still holds: the typed request is accepted, the sealed declaration is
+    /// accepted into the room, and only then is the broker asked to serve the handle.
+    async fn create_handle(&self, link: LinkId, state: Saved) -> Result<LinkCreated> {
+        let space = state.input.space;
+        self.wait_accepted(
+            state.request_outbox.ok_or(Outcome::JournalUnavailable)?,
+            WAIT,
+        )
+        .await?;
+        if state.committed {
+            let summary = self.link_get(space, link, state.origin.clone()).await?;
+            return Ok(LinkCreated {
+                summary,
+                credential: None,
+            });
+        }
+        let (creation, control) = self
+            .endpoint
+            .run_changed(move |ctx| {
+                let mut state = saved(ctx, link)?;
+                if let Some(creation) = state.handle.clone() {
+                    return Ok((creation, state.control.ok_or(Outcome::JournalUnavailable)?));
+                }
+                let (plan, _) = plan(
+                    ctx,
+                    &state.input,
+                    link,
+                    state.created_at,
+                    &state.capability,
+                    rtk_links::machine::handle_ledger(link),
+                    &state.extras,
+                )?;
+                if plan.operation().effect_class != EffectClass::E1
+                    || semantic_declaration(plan.declaration()) != state.draft
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let active = plan.activate_handle().map_err(mapped)?;
+                let declaration = active.declaration().clone();
+                let record = crate::space::load(ctx.tx, space)?;
+                let control = crate::outbox::queue(
+                    ctx,
+                    Compose::new(
+                        space,
+                        record.main_thread,
+                        Payload::Control(declaration.control_message().map_err(mapped)?),
+                    ),
+                )?;
+                let creation = rtk_links::machine::NewLink::new(active, None, None)
+                    .map_err(mapped)?
+                    .into_handle_request(
+                        rtk_codec::to_vec(&declaration)?,
+                        ctx.inner.keys().signing(),
+                    )
+                    .map_err(mapped)?;
+                state.handle = Some(creation.clone());
+                state.control = Some(control);
+                ctx.tx.put(RECORD, link.as_bytes(), &state)?;
+                Ok((creation, control))
+            })
+            .await?;
+        self.wait_accepted(control, WAIT)
+            .await
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        let frame = self
+            .domain_request(
+                capability(LinkLevel::L0)?,
+                wire::CREATE_HANDLE.into(),
+                creation.statement.clone(),
+            )
+            .await
+            .map_err(|error| match error.outcome() {
+                Outcome::TimedOut | Outcome::TargetUnavailable | Outcome::OutcomeUnknown { .. } => {
+                    SdkError::from(Outcome::OutcomeUnknown { reason: None })
+                }
+                _ => error,
+            })?;
+        let returned: LinkId = rtk_codec::from_slice(&frame.body)
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        if returned != link {
+            return Err(Outcome::OutcomeUnknown { reason: None }.into());
+        }
+        self.endpoint
+            .run_changed(move |ctx| {
+                let mut state = saved(ctx, link)?;
+                state.committed = true;
+                ctx.tx.put(RECORD, link.as_bytes(), &state)
+            })
+            .await
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        let summary = self.link_get(space, link, state.origin.clone()).await?;
+        Ok(LinkCreated {
+            summary,
+            credential: None,
         })
     }
 

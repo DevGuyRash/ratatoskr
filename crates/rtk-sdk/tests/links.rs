@@ -688,9 +688,13 @@ async fn a_burn_of_an_included_message_ends_serving() {
 // ---------------------------------------------------------------------------------------------
 
 async fn bare_space(world: &World) -> SpaceId {
+    bare_space_of(world, SpaceTemplate::Team).await
+}
+
+async fn bare_space_of(world: &World, template: SpaceTemplate) -> SpaceId {
     let endpoint = &world.alice.endpoint;
     let space = endpoint
-        .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(world.pki.template(template), SpaceKind::Group)
         .await
         .unwrap();
     endpoint.publish_space(&world.client, space).await.unwrap();
@@ -1165,5 +1169,155 @@ async fn a_screened_deposit_is_not_in_the_room_until_the_broker_has_committed_it
     let (response, ()) = tokio::join!(post, steps);
     assert_eq!(response.status, 200);
     assert_eq!(world.externals(space).await, 1);
+    shutdown(world).await;
+}
+
+fn handle_input(space: SpaceId, world: &World) -> LinkCreate {
+    LinkCreate {
+        space,
+        level: LinkLevel::L0,
+        verb: rtk_links::LinkVerb::View,
+        mode: rtk_links::RetrievalMode::Repeatable,
+        messages: Vec::new(),
+        expiry: world.pki.now().saturating_add(DurationMs::from_hours(2)),
+        rights: Default::default(),
+        paste: false,
+        drop: None,
+    }
+}
+
+impl World {
+    /// A bare `GET` or `POST` of a public URL: all an R0 or R1 client does.
+    async fn plain(&self, url: &str, post: bool) -> rtk_net::HttpResponse {
+        let request = rtk_net::HttpRequest::new(
+            if post {
+                http::Method::POST
+            } else {
+                http::Method::GET
+            },
+            Destination::parse(url).unwrap(),
+            zeroize::Zeroizing::new(Vec::new()),
+        );
+        self.holder()
+            .send(request, Limits::default(), rtk_net::SendProgress::default())
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_and_never_a_box() {
+    let world = world().await;
+    // A handle exists only while its space is unlisted or listed (§13.9).
+    let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+    let endpoint = &world.alice.endpoint;
+    // The first handle of a space publishes its admission key (§13.9); a second finds it.
+    world.client.ensure_admission_key(space).await.unwrap();
+    let key = endpoint.admission_public_key(space).await.unwrap();
+    world.client.ensure_admission_key(space).await.unwrap();
+    assert_eq!(endpoint.admission_public_key(space).await.unwrap(), key);
+
+    let prepared = endpoint
+        .prepare_link(handle_input(space, &world), world.origin(), None)
+        .await
+        .unwrap();
+    let created = world.client.create_link(prepared.link).await.unwrap();
+    assert!(
+        created.credential.is_none(),
+        "a handle has no key and no factor"
+    );
+    assert_eq!(created.summary.declaration.admission_key, Some(key.public));
+    let advertised = data_encoding::BASE64URL_NOPAD.encode(&key.public.to_bytes());
+    for post in [false, true] {
+        let page = world.plain(&created.summary.public_url, post).await;
+        assert_eq!(page.status, 200);
+        let text = String::from_utf8(page.body.to_vec()).unwrap();
+        assert!(text.contains("L0 grants no content or authority"), "{text}");
+        assert!(
+            text.contains(&advertised),
+            "the page names the admission key"
+        );
+        assert!(!page.body.starts_with(b"age-encryption.org"));
+    }
+    // Stepping the space back to Private invalidates the handle for the future (§13.9) and no
+    // new one is made, but the creator can still end the one it has.
+    let policy = endpoint.managed_policy(space).await.unwrap();
+    let (change, _) = endpoint
+        .change_space_policy(
+            space,
+            policy.generation,
+            rtk_sdk::space_management::PolicyChange {
+                discoverability: Some(rtk_types::Discoverability::Private),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(change, WAIT).await.unwrap();
+    endpoint
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+    assert_eq!(
+        world.plain(&created.summary.public_url, false).await.status,
+        404
+    );
+    let again = endpoint
+        .prepare_link(handle_input(space, &world), world.origin(), None)
+        .await;
+    assert_eq!(
+        again.err().map(|e| e.outcome()),
+        Some(Outcome::PolicyDenied)
+    );
+    world
+        .client
+        .revoke_link(space, prepared.link)
+        .await
+        .unwrap();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verb_is_refused_on_a_level_that_does_not_offer_it_with_the_policys_own_outcome() {
+    let world = world().await;
+    let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+    let endpoint = &world.alice.endpoint;
+    let receiver = endpoint.publish_admission_receiver(space).await.unwrap();
+    world.client.wait_accepted(receiver, WAIT).await.unwrap();
+    let rotation = endpoint.rotate_admission_key(space).await.unwrap();
+    world.client.wait_accepted(rotation, WAIT).await.unwrap();
+    let refuse = |input: LinkCreate| {
+        let endpoint = endpoint.clone();
+        let origin = world.origin();
+        async move {
+            endpoint
+                .prepare_link(input, origin, None)
+                .await
+                .err()
+                .map(|error| error.outcome())
+        }
+    };
+    // Post is offered on L1, L2 and (through the gateway) L3, never on a handle.
+    let mut post_on_a_handle = handle_input(space, &world);
+    post_on_a_handle.verb = rtk_links::LinkVerb::Post;
+    post_on_a_handle.drop = Some(DropSpec {
+        uses: 1,
+        secret_receiver: None,
+    });
+    assert_eq!(refuse(post_on_a_handle).await, Some(Outcome::PolicyDenied));
+    // Forms the PRD offers but this endpoint does not build are absent, not malformed.
+    let mut gateway = handle_input(space, &world);
+    gateway.level = LinkLevel::L3;
+    assert_eq!(refuse(gateway).await, Some(Outcome::CapabilityAbsent));
+    for verb in [rtk_links::LinkVerb::JoinGuest, rtk_links::LinkVerb::Enroll] {
+        let mut ticket = drop_input(space, LinkLevel::L1, 1, &world);
+        ticket.verb = verb;
+        ticket.drop = None;
+        assert_eq!(refuse(ticket).await, Some(Outcome::CapabilityAbsent));
+    }
+    // A drop box without a quota, or a snapshot with one, is malformed.
+    let mut unbounded = drop_input(space, LinkLevel::L1, 1, &world);
+    unbounded.drop = None;
+    assert_eq!(refuse(unbounded).await, Some(Outcome::Malformed));
     shutdown(world).await;
 }
