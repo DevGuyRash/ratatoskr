@@ -355,6 +355,10 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
             .any(|entry| entry.intent.statement.ledger_id == created.summary.declaration.ledger),
         "write-before-effect: the link's ledger entry exists"
     );
+    // The room's inventory counts the link as live: "1 live sealed link" (§13.8).
+    let inventory = endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(inventory.exported.live.get("sealed link"), Some(&1));
+    assert!(inventory.exported.revoked.is_empty());
     // The declaration is in the room: the creation's `link-created` control is accepted.
     let history = endpoint.history(space).await.unwrap();
     assert!(
@@ -404,6 +408,12 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     assert!(revoked.position > 0);
     let error = world.fetch(&url, false).await.unwrap_err();
     assert_eq!(error.outcome(), Outcome::NotFound);
+    // The ledger knows the shared object was revoked: no live link, one revoked one, long
+    // before its two hours were up (§13.8).
+    let inventory = endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(inventory.exported.live.get("sealed link"), None);
+    assert_eq!(inventory.exported.revoked.get("sealed link"), Some(&1));
+    assert!(inventory.exported.render().contains("1 revoked link"));
     let info = world
         .client
         .link_get(space, prepared.link, world.origin())

@@ -177,8 +177,9 @@ struct Saved {
     handle: Option<Signed<rtk_links::wire::CreateHandle>>,
     extras: Extras,
     committed: bool,
-    /// The cause serving was ended for, once this endpoint did so.
+    /// The cause serving was ended for, once this endpoint did so, and when.
     ended: Option<EndedBy>,
+    ended_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -760,6 +761,34 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
     Ok(None)
 }
 
+/// What the disclosure ledger cannot learn from evidence events alone about the links this
+/// endpoint made (§7.10, §13.8): which ledger entry is each link's disclosure, and when serving
+/// ended, so that the room's inventory counts a revoked link as revoked rather than live until
+/// it would have expired.
+#[derive(Default)]
+pub(crate) struct LedgerLinks {
+    pub bindings: BTreeMap<rtk_proto::LedgerId, LinkId>,
+    pub ended: Vec<(LinkId, Timestamp)>,
+}
+
+pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<LedgerLinks> {
+    let mut links = LedgerLinks::default();
+    for (_, saved) in tx.scan::<Saved>(RECORD, &[])? {
+        if saved.input.space != space {
+            continue;
+        }
+        if let Some(creation) = &saved.creation {
+            links
+                .bindings
+                .insert(creation.statement.record.declaration().ledger, saved.link);
+        }
+        if let Some(at) = saved.ended_at {
+            links.ended.push((saved.link, at));
+        }
+    }
+    Ok(links)
+}
+
 impl Endpoint {
     /// The space a link this endpoint created or imported belongs to.
     pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {
@@ -893,6 +922,7 @@ impl Endpoint {
                 extras,
                 committed: false,
                 ended: None,
+                ended_at: None,
             };
             value.request_outbox = Some(queue_creation_request(ctx, &value)?);
             if let Some(pass) = pass {
@@ -1670,6 +1700,7 @@ impl BrokerClient {
                     .put(REVOCATION, link.as_bytes(), &(space, retained))?;
                 if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
                     state.ended = Some(EndedBy::Revoked);
+                    state.ended_at = Some(ctx.now);
                     ctx.tx.put(RECORD, link.as_bytes(), &state)?;
                 }
                 ctx.tx.delete(SECRET, link.as_bytes())?;
@@ -1746,6 +1777,7 @@ impl BrokerClient {
                         .run_changed(move |ctx| {
                             if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
                                 state.ended = Some(EndedBy::Invalidated);
+                                state.ended_at = Some(ctx.now);
                                 ctx.tx.put(RECORD, link.as_bytes(), &state)?;
                             }
                             ctx.tx.delete(SECRET, link.as_bytes())?;
@@ -1761,6 +1793,7 @@ impl BrokerClient {
                         .run_changed(move |ctx| {
                             if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
                                 state.ended = Some(EndedBy::Invalidated);
+                                state.ended_at = Some(ctx.now);
                                 ctx.tx.put(RECORD, link.as_bytes(), &state)?;
                             }
                             Ok(())
