@@ -25,3 +25,10 @@ safe_idempotent = false
 content = { max = 524288 }
 params = [{ name = "package", type = "text", max = 256, charset = "printable", fixed = true }, { name = "version", type = "text", max = 128, charset = "id" }]
 projection = [{ name = "outcome", type = "enum", values = ["published"], rule = "compared" }]
+
+# npm lists the account's access tokens (`GET /-/npm/v1/tokens`) by key; AF5 diffs them.
+[authority]
+types = ["access-token"]
+path = "/-/npm/v1/tokens"
+list = "objects"
+id = "key"

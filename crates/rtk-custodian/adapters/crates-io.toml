@@ -25,3 +25,10 @@ safe_idempotent = false
 content = { max = 524288 }
 params = [{ name = "package", type = "text", max = 256, charset = "printable", fixed = true }, { name = "version", type = "text", max = 128, charset = "id" }]
 projection = [{ name = "outcome", type = "enum", values = ["published"], rule = "compared" }]
+
+# crates.io lists the account's API tokens (`GET /api/v1/me/tokens`); AF5 diffs them.
+[authority]
+types = ["api-token"]
+path = "/api/v1/me/tokens"
+list = "api_tokens"
+id = "id"

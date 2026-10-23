@@ -54,3 +54,10 @@ safe_idempotent = true
 predicate = { field = "match", delay_ms = 400 }
 params = [{ name = "prefix", type = "text", max = 64, charset = "printable" }]
 projection = [{ name = "match", type = "boolean", rule = "compared", near_uniform_bits = 0 }]
+
+# The acme API lists its account's API keys (§7.11 AF5): authenticators are enumerable.
+[authority]
+types = ["api-key"]
+path = "/v1/keys"
+list = "keys"
+id = "id"

@@ -29,6 +29,9 @@
 //!   ([`Custodian::adapters`]) and the reflection-declaration harness ([`adapter::harness`]).
 //! - Keys and evidence: [`keys::CustodianKeys`] (backup only on opt-in), the conformance
 //!   statement ([`conformance`]), and veiled-use availability ([`CellBackend`]).
+//! - AF5 (§7.11): [`Custodian::run_authority_monitor`] lists the issuer authority an adapter
+//!   declares enumerable at least every `orp-monitor-cadence` ([`Custodian::monitor_authority`]
+//!   is one pass) and holds authority the gate did not create possibly live.
 //! - Routing: [`Custodian::route_tool`] selects the installed adapter or an explicitly granted
 //!   contained use; [`Custodian::record_controller_grant`] records D3/D4 grants before use.
 //! - Provider budgets: [`ModelReservation`] is the stable protocol projection of a durable
@@ -59,6 +62,7 @@
 
 mod accept;
 pub mod adapter;
+mod authority;
 pub mod cells;
 mod commit;
 pub mod conformance;

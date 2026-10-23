@@ -42,6 +42,7 @@ pub(crate) struct Txn<'s> {
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
     open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
+    authority: BTreeMap<SecretHandleId, Option<AuthorityWatch>>,
     ledger: Vec<Signed<UseLedgerEntry>>,
     /// V authorizations the staged transitions need besides the anchored commit itself
     /// (registrations, activations, release commits), redeemed against the staged V state.
@@ -106,6 +107,7 @@ impl<'s> Txn<'s> {
             preflights: BTreeMap::new(),
             pending: BTreeMap::new(),
             open_releases: BTreeMap::new(),
+            authority: BTreeMap::new(),
             ledger: Vec::new(),
             verifier: None,
         }
@@ -136,6 +138,15 @@ impl<'s> Txn<'s> {
         cells,
         CellId,
         CellRecord
+    );
+    keyed!(
+        authority_watch,
+        authority_watch_mut,
+        put_authority_watch,
+        remove_authority_watch,
+        authority,
+        SecretHandleId,
+        AuthorityWatch
     );
     keyed!(
         attempt,
@@ -253,6 +264,7 @@ impl<'s> Txn<'s> {
             preflights: self.preflights,
             pending: self.pending,
             open_releases: self.open_releases,
+            authority: self.authority,
             ledger: self.ledger,
             verifier: self.verifier,
         }
@@ -275,6 +287,7 @@ pub(crate) struct Changes {
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
     open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
+    authority: BTreeMap<SecretHandleId, Option<AuthorityWatch>>,
     ledger: Vec<Signed<UseLedgerEntry>>,
     verifier: Option<VerifierState>,
 }
@@ -295,6 +308,7 @@ impl Changes {
             && self.preflights.is_empty()
             && self.pending.is_empty()
             && self.open_releases.is_empty()
+            && self.authority.is_empty()
             && self.ledger.is_empty()
             && self.verifier.is_none()
     }
@@ -321,6 +335,7 @@ mod key {
     pub(super) const PENDING: &str = "pending/";
     pub(super) const LEDGER: &str = "ledger/";
     pub(super) const OPEN_RELEASE: &str = "open-release/";
+    pub(super) const AUTHORITY: &str = "authority/";
 }
 
 /// A sealed, anchored commit ready to write.
@@ -594,6 +609,9 @@ impl Durable {
                     state
                         .open_releases
                         .insert(ReleaseId(parse_hex(id)?), unseal(keys, name, sealed)?);
+                } else if let Some(id) = local.strip_prefix(key::AUTHORITY) {
+                    let id = SecretHandleId::from_bytes(parse_hex(id)?);
+                    state.authority.insert(id, unseal(keys, name, sealed)?);
                 } else if let Some(seq) = local.strip_prefix(key::LEDGER) {
                     let seq =
                         u64::from_str_radix(seq, 16).map_err(|_| Error::malformed("record key"))?;
@@ -710,6 +728,9 @@ impl Durable {
             key::OPEN_RELEASE,
             |id: &ReleaseId| hex(&id.0)
         );
+        keyed!(authority, key::AUTHORITY, |id: &SecretHandleId| hex(
+            id.as_bytes()
+        ));
         for entry in &changes.ledger {
             let name = keys.record_key(&format!("{}{:016x}", key::LEDGER, entry.statement.seq));
             let sealed = seal(keys, &name, entry, rng)?;
@@ -826,6 +847,7 @@ impl Durable {
         apply(&mut state.preflights, changes.preflights);
         apply(&mut state.pending, changes.pending);
         apply(&mut state.open_releases, changes.open_releases);
+        apply(&mut state.authority, changes.authority);
         for entry in changes.ledger {
             state.ledger.insert(entry.statement.seq, entry);
         }

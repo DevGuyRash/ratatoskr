@@ -5706,6 +5706,21 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         );
         no_value(&used, token.as_bytes());
         assert_eq!(issuer.seen().len(), 1);
+        // §7.11 closure semantics: the minted token's closure stays open, and the issuing
+        // credential shows its authority possibly live, until the token expires at the issuer.
+        let possibly_live = |c: Custodian| async move {
+            c.explain(p.handle)
+                .await
+                .unwrap()
+                .handle
+                .labels()
+                .contains(&rtk_secrets::labels::AUTHORITY_POSSIBLY_LIVE.to_owned())
+        };
+        if profile == "gcp" {
+            assert!(possibly_live(c.clone()).await);
+            env.clock.advance(rtk_types::DurationMs::from_secs(3600));
+            assert!(!possibly_live(c.clone()).await, "expired at the issuer");
+        }
         gate.close().await;
         if profile == "azure" {
             drop(c);

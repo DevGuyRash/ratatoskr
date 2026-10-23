@@ -840,7 +840,14 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
             Ok::<_, Error>(())
         };
         tokio::pin!(work);
-        tokio::select! { result = &mut work => result, result = &mut serve => result.map_err(domain) }
+        // AF5 (§7.11): the custodian lists enumerable issuer authority for as long as it runs.
+        let monitor = custodian.run_authority_monitor(context.cancellation.cancelled());
+        tokio::pin!(monitor);
+        tokio::select! {
+            result = &mut work => result,
+            result = &mut serve => result.map_err(domain),
+            () = &mut monitor => Ok(()),
+        }
     };
     context.cancellation.cancel();
     while creators.join_next().await.is_some() {}

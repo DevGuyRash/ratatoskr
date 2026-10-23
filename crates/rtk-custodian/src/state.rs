@@ -270,6 +270,12 @@ pub enum LedgerEvent {
         /// Its confirming device.
         device: rtk_types::DeviceId,
     },
+    /// AF5 (§7.11): the issuer listed authority of an enumerable type that the gate did not
+    /// create. It is held possibly live until the issuer no longer lists it.
+    AuthorityDetected {
+        /// How many such items appeared since the last listing.
+        count: u64,
+    },
 }
 
 /// A charged release reserved but not yet emitted; settled after a restart.
@@ -296,6 +302,20 @@ pub(crate) struct IssuedSecret {
     pub creator_root: CapabilityRoot,
     pub space: SpaceId,
     pub aborted: bool,
+}
+
+/// AF5 (§7.11): the issuer-side authority a credential's adapter declares enumerable, as the
+/// custodian last listed it, against what the gate created. Authority listed when the watch was
+/// armed is the creator's own and known; authority that appears afterwards without the gate
+/// having created it is detected, and held possibly live until the issuer no longer lists it.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct AuthorityWatch {
+    /// The pinned origin listed.
+    pub origin: String,
+    /// The cadence and the authority known to the gate.
+    pub monitor: rtk_secrets::issuance::AuthorityMonitor,
+    /// Detected authority the issuer still lists.
+    pub detected: std::collections::BTreeSet<rtk_secrets::AuthorityHandleId>,
 }
 
 /// Principal and scope returned by the authenticated issuer for this exact version.
@@ -325,6 +345,7 @@ pub(crate) struct State {
     pub pending: BTreeMap<SecretHandleId, PendingImport>,
     pub ledger: BTreeMap<u64, Signed<UseLedgerEntry>>,
     pub open_releases: BTreeMap<rtk_secrets::ReleaseId, OpenRelease>,
+    pub authority: BTreeMap<SecretHandleId, AuthorityWatch>,
 }
 
 impl State {
@@ -350,6 +371,7 @@ impl State {
             pending: BTreeMap::new(),
             ledger: BTreeMap::new(),
             open_releases: BTreeMap::new(),
+            authority: BTreeMap::new(),
         }
     }
 }

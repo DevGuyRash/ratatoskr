@@ -41,9 +41,9 @@ use rtk_types::{PrincipalId, Timestamp};
 
 pub use registry::{AdapterEvidence, AdapterStatus, QUEUE, built, review_identity};
 pub use schema::{
-    AdapterKind, AdapterManifest, Charset, CredentialPlacement, FieldRuleSpec, FieldSpec,
-    FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType, PredicateSpec,
-    ProjectedValue, Projection, ReviewState,
+    AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
+    FieldSpec, FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType,
+    PredicateSpec, ProjectedValue, Projection, ReviewState,
 };
 
 /// What an adapter plans from: the operation, its typed parameters and document, and the
