@@ -114,15 +114,10 @@ async fn run(
         return Err(Outcome::PolicyDenied);
     }
     let origin = destination.origin().as_str().to_owned();
-    // The network policy decides before anything is journaled: a destination it refuses (a
-    // private address the operator did not allow, a port, a name that resolves badly) never
-    // becomes an attempt. The send validates again, so a changed DNS answer is refused too.
-    network
-        .validate(destination.clone(), rtk_net::Limits::default())
-        .await
-        .map_err(|error| error.outcome())?;
-    // Authority is rechecked here, at the action boundary: the request, and each grant that
-    // confers this origin, must still verify now.
+    // Authority is decided first, at the action boundary: the request, and a grant that
+    // confers exactly this origin, must verify now. A name no held grant confers is never
+    // resolved, because a lookup is itself a way to send data out (§16.2), and it is never
+    // journaled or sent.
     endpoint
         .verified_request(admitted.scope.space, admitted.scope.request)
         .await
@@ -145,6 +140,14 @@ async fn run(
             admitted.scope.space,
             super::service::fetch_service(&origin)?,
         )
+        .await
+        .map_err(|error| error.outcome())?;
+    // Only then does the network policy decide, before anything is journaled: a destination it
+    // refuses (a private address the operator did not allow, a port, a name that resolves
+    // badly) never becomes an attempt. The send validates again, so a changed DNS answer is
+    // refused too.
+    network
+        .validate(destination.clone(), rtk_net::Limits::default())
         .await
         .map_err(|error| error.outcome())?;
     let limit = call

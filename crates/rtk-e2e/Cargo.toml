@@ -70,5 +70,10 @@ data-encoding.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 ct-merkle.workspace = true
 
+[[test]]
+name = "hostile_host"
+path = "tests/hostile_host.rs"
+harness = false
+
 [lints]
 workspace = true
