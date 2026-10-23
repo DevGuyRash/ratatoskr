@@ -13,7 +13,13 @@ use rtk_proto::ControllerKeyId;
 use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::IpAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::IpAddr,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -137,6 +143,7 @@ pub(super) async fn drive<P, J>(
     let mut backoff: BTreeMap<Target, Backoff> = BTreeMap::new();
     let mut cursor = 0;
     let mut skipped = 0;
+    let mut queue: VecDeque<Target> = VecDeque::new();
     loop {
         tokio::select! {
             biased;
@@ -157,29 +164,34 @@ pub(super) async fn drive<P, J>(
                 }
             },
             _ = tick.tick(), if !service.is_fail_closed() => {
-                let page = match service.monitor_page(cursor, PAGE).await {
-                    Ok(page) => page,
-                    Err(error) => {
-                        tracing::warn!(outcome = %error.outcome(), "authority monitor page failed");
-                        continue;
+                // Read another page only while the queue has room, so a backlog applies
+                // backpressure instead of growing.
+                if queue.len() < PAGE {
+                    let page = match service.monitor_page(cursor, PAGE).await {
+                        Ok(page) => page,
+                        Err(error) => {
+                            tracing::warn!(outcome = %error.outcome(), "authority monitor page failed");
+                            continue;
+                        }
+                    };
+                    let MonitorPage { next_cursor, due, skipped: now_skipped } = page;
+                    cursor = next_cursor;
+                    if now_skipped != skipped {
+                        skipped = now_skipped;
+                        tracing::warn!(skipped, "authority monitor skipped unreadable registrations");
                     }
-                };
-                let MonitorPage { next_cursor, due, skipped: now_skipped } = page;
-                let page_start = std::mem::replace(&mut cursor, next_cursor);
-                if now_skipped != skipped {
-                    skipped = now_skipped;
-                    tracing::warn!(skipped, "authority monitor skipped unreadable registrations");
+                    for target in due {
+                        if !queue.contains(&target) && !running.values().any(|active| *active == target) {
+                            queue.push_back(target);
+                        }
+                    }
                 }
+                // Due bindings wait their turn in the order they became due, so a binding that
+                // is polled often can never keep another from its slot.
                 let now = clock.now();
-                for target in due {
-                    if polls.len() >= CONCURRENT_POLLS {
-                        // Read this page again once a poll finishes, so nothing due is passed over.
-                        cursor = page_start;
-                        break;
-                    }
-                    if running.values().any(|active| *active == target)
-                        || backoff.get(&target).is_some_and(|held| now < held.retry_at)
-                    {
+                while polls.len() < CONCURRENT_POLLS {
+                    let Some(target) = queue.pop_front() else { break };
+                    if backoff.get(&target).is_some_and(|held| now < held.retry_at) {
                         continue;
                     }
                     let (service, network) = (service.clone(), network.clone());

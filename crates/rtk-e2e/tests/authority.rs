@@ -568,6 +568,36 @@ async fn the_status_monitor_polls_registered_bindings_and_one_failing_source_sta
     daemon.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_binding_is_polled_even_when_more_are_due_than_may_be_polled_at_once() {
+    let mut org = Org::new();
+    let source = support::StatusSource::start().await;
+    org.trust_status_origin(&source.ca, &source.origin, source.address);
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, _) = org.enroll_human(&daemon, 2).await;
+    // Five bindings polled every three seconds are always more than the four that may run at
+    // once, and each is due again before the next scheduler tick: the oldest due must go first.
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let (id, request) = org.monitor_binding(
+            &human,
+            vec![format!("{}/good", source.origin)],
+            DurationMs::from_secs(3),
+        );
+        daemon.call(request).await.unwrap();
+        ids.push(id);
+    }
+    for id in ids {
+        wait_for(|| async {
+            org.external_status(&daemon, human.principal, id)
+                .await
+                .high_water
+        })
+        .await;
+    }
+    daemon.stop().await;
+}
+
 /// Poll `probe` until it answers, within a generous bound.
 async fn wait_for<T, F: std::future::Future<Output = Option<T>>>(
     mut probe: impl FnMut() -> F,
