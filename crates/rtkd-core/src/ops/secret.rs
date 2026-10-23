@@ -639,7 +639,7 @@ async fn prepare_put(
             .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
         {
             let decision = creation::CreationDecision {
-                creation: creation::Creation::Generate(spec.clone()),
+                creation: creation::Creation::Generate(*spec),
                 display_name: request.display_name.clone(),
                 declared_entropy_bits: request.declared_entropy_bits,
                 policy: policy.clone(),

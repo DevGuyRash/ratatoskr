@@ -54,6 +54,7 @@ pub(crate) struct HttpIngest {
     shared: Arc<Shared>,
 }
 impl HttpIngest {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn bind(
         socket: &FsPath,
         uid: u32,
