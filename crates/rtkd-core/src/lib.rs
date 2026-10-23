@@ -53,3 +53,6 @@ pub mod ingest_http;
 mod label_runtime;
 #[cfg(unix)]
 pub use label_runtime::wait_for_label_maintenance_tick;
+
+#[cfg(all(unix, feature = "calls"))]
+pub mod calls;

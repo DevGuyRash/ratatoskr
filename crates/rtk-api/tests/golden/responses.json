@@ -237,7 +237,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.end/4"
+    "schema": "cli.json.call.end/5"
   },
   "call.join": {
     "operation": "call.join",
@@ -257,7 +257,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.join/4"
+    "schema": "cli.json.call.join/5"
   },
   "call.leave": {
     "operation": "call.leave",
@@ -277,7 +277,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.leave/4"
+    "schema": "cli.json.call.leave/5"
   },
   "call.mute": {
     "operation": "call.mute",
@@ -297,7 +297,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.mute/4"
+    "schema": "cli.json.call.mute/5"
   },
   "call.record": {
     "operation": "call.record",
@@ -307,7 +307,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.record/2"
+    "schema": "cli.json.call.record/3"
   },
   "call.set_speaking_mode": {
     "operation": "call.set_speaking_mode",
@@ -338,7 +338,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.start/4"
+    "schema": "cli.json.call.start/5"
   },
   "checkpoint": {
     "operation": "checkpoint",

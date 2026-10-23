@@ -932,6 +932,75 @@
         ],
         "type": "string"
       },
+      "CallAudioBatch": {
+        "description": "The bounded playback queue, drained.",
+        "properties": {
+          "frames": {
+            "items": {
+              "$ref": "#/components/schemas/CallAudioFrame"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "frames"
+        ],
+        "type": "object"
+      },
+      "CallAudioFrame": {
+        "description": "One decoded 20 ms frame of a remote participant, with its RTP time for mixing.",
+        "properties": {
+          "samples": {
+            "items": {
+              "format": "int16",
+              "maximum": 32767,
+              "minimum": -32768,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "timestamp": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sender",
+          "timestamp",
+          "samples"
+        ],
+        "type": "object"
+      },
+      "CallAudioInput": {
+        "additionalProperties": false,
+        "description": "One 20 ms mono PCM16 capture frame at 48 kHz for this endpoint's media process.",
+        "properties": {
+          "announcement": {
+            "$ref": "#/components/schemas/MessageRef"
+          },
+          "samples": {
+            "items": {
+              "format": "int16",
+              "maximum": 32767,
+              "minimum": -32768,
+              "type": "integer"
+            },
+            "maxItems": 960,
+            "minItems": 960,
+            "type": "array"
+          }
+        },
+        "required": [
+          "announcement",
+          "samples"
+        ],
+        "type": "object"
+      },
       "CallControlRequest": {
         "additionalProperties": false,
         "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -950,6 +1019,69 @@
           "announcement",
           "device",
           "muted"
+        ],
+        "type": "object"
+      },
+      "CallMediaView": {
+        "description": "Call membership plus the state of this endpoint's media.",
+        "properties": {
+          "call": {
+            "$ref": "#/components/schemas/CallView"
+          },
+          "connected": {
+            "description": "Whether this endpoint's media process holds a connection to the forwarder.",
+            "type": "boolean"
+          },
+          "held": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why this endpoint's media is not working, when it is not."
+          },
+          "participant_cap": {
+            "description": "Joins above this many participants are refused; the speaking mode never changes.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recorders": {
+            "description": "Devices recording the call. A recording is announced to every participant when it\nstarts, and names a ledgered plaintext destination.",
+            "items": {
+              "$ref": "#/components/schemas/DeviceId"
+            },
+            "type": "array"
+          },
+          "recording_directory": {
+            "description": "Where this endpoint's own recording is written, once it has started.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recording_frames": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "speaking_policy_generation": {
+            "$ref": "#/components/schemas/Generation",
+            "description": "The generation `call.set_speaking_mode` compares against."
+          }
+        },
+        "required": [
+          "call",
+          "connected",
+          "participant_cap",
+          "speaking_policy_generation",
+          "recorders",
+          "recording_frames"
         ],
         "type": "object"
       },
@@ -7317,6 +7449,152 @@
           }
         ]
       },
+      "Reply_CallAudioBatch": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CallAudioBatch"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CallAudioBatch"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_CallMediaView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CallMediaView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CallMediaView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_CallView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -12038,6 +12316,46 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_BundleResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_CallAudioBatch": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CallAudioBatch"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_CallMediaView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CallMediaView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -19319,6 +19637,308 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/call.audio_read": {
+      "post": {
+        "operationId": "call.audio_read",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_CallAudioBatch"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "call.audio_read"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.call.audio_read/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Drain the bounded playback queue of decoded frames from the other participants.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.call.audio_read/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "epoch-stale",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/call.audio_write": {
+      "post": {
+        "operationId": "call.audio_write",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallAudioInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Empty"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "call.audio_write"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.call.audio_write/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Queue one 20 ms PCM16 capture frame for this endpoint's media process; a full queue is overloaded.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.call.audio_write/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "epoch-stale",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/call.end": {
       "post": {
         "operationId": "call.end",
@@ -19411,7 +20031,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.end/4"
+                          "const": "cli.json.call.end/5"
                         }
                       }
                     }
@@ -19436,7 +20056,7 @@
         },
         "summary": "End the announced call for its participants under call policy; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.end/4",
+        "x-rtk-json-capability": "cli.json.call.end/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -19444,6 +20064,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -19451,6 +20072,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -19459,6 +20081,7 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
@@ -19559,7 +20182,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.join/4"
+                          "const": "cli.json.call.join/5"
                         }
                       }
                     }
@@ -19584,7 +20207,7 @@
         },
         "summary": "Join the announced call as an authorized participant; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.join/4",
+        "x-rtk-json-capability": "cli.json.call.join/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -19592,6 +20215,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -19599,6 +20223,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -19607,6 +20232,7 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
@@ -19707,7 +20333,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.leave/4"
+                          "const": "cli.json.call.leave/5"
                         }
                       }
                     }
@@ -19732,7 +20358,7 @@
         },
         "summary": "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.leave/4",
+        "x-rtk-json-capability": "cli.json.call.leave/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -19740,6 +20366,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -19747,6 +20374,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -19755,8 +20383,153 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/call.media_status": {
+      "post": {
+        "operationId": "call.media_status",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_CallMediaView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "call.media_status"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.call.media_status/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read call membership, this endpoint's media connection, the recorders and the participant cap; media assurance is unproven until reviewed.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.call.media_status/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
           "unsupported-for-reach-class",
           "unsupported-requirement"
         ],
@@ -19855,7 +20628,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.mute/4"
+                          "const": "cli.json.call.mute/5"
                         }
                       }
                     }
@@ -19880,7 +20653,7 @@
         },
         "summary": "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.mute/4",
+        "x-rtk-json-capability": "cli.json.call.mute/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -19888,6 +20661,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -19895,6 +20669,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -19903,6 +20678,7 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
@@ -20003,7 +20779,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.record/2"
+                          "const": "cli.json.call.record/3"
                         }
                       }
                     }
@@ -20028,7 +20804,7 @@
         },
         "summary": "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.record/2",
+        "x-rtk-json-capability": "cli.json.call.record/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -20036,6 +20812,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -20043,6 +20820,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -20051,6 +20829,7 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
@@ -20299,7 +21078,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.start/4"
+                          "const": "cli.json.call.start/5"
                         }
                       }
                     }
@@ -20324,7 +21103,7 @@
         },
         "summary": "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.start/4",
+        "x-rtk-json-capability": "cli.json.call.start/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -20332,6 +21111,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -20339,6 +21119,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -20347,6 +21128,7 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",

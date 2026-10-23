@@ -6892,6 +6892,7 @@ dependencies = [
  "rtk-authority",
  "rtk-bridges",
  "rtk-broker",
+ "rtk-calls",
  "rtk-codec",
  "rtk-crypto",
  "rtk-custodian",

@@ -328,7 +328,7 @@ simple_group!(WebhookCommand { Register => "register", Get => "get", List => "li
 simple_group!(BridgeCommand { Attach => "attach", Detach => "detach", List => "list", Link => "link", Confirm => "confirm" });
 simple_group!(NotifyCommand { Add => "add", Remove => "remove", List => "list" });
 simple_group!(GatewayCommand { Start => "start", Status => "status", Stop => "stop" });
-simple_group!(CallCommand { Start => "start", Join => "join", Leave => "leave", End => "end", Mute => "mute", Record => "record" });
+simple_group!(CallCommand { Start => "start", Join => "join", Leave => "leave", End => "end", Mute => "mute", Record => "record", SetSpeakingMode => "set-speaking-mode", MediaStatus => "media-status", AudioWrite => "audio-write", AudioRead => "audio-read" });
 simple_group!(BundleCommand { Export => "export", Import => "import" });
 simple_group!(NoticeCommand { Post => "post", List => "list" });
 simple_group!(DeviceCommand { List => "list", Get => "get", Revoke => "revoke", Rotate => "rotate" });
@@ -1127,6 +1127,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             CallCommand::End(a) => generic(OperationId::CallEnd, &a),
             CallCommand::Mute(a) => generic(OperationId::CallMute, &a),
             CallCommand::Record(a) => generic(OperationId::CallRecord, &a),
+            CallCommand::SetSpeakingMode(a) => generic(OperationId::CallSetSpeakingMode, &a),
+            CallCommand::MediaStatus(a) => generic(OperationId::CallMediaStatus, &a),
+            CallCommand::AudioWrite(a) => generic(OperationId::CallAudioWrite, &a),
+            CallCommand::AudioRead(a) => generic(OperationId::CallAudioRead, &a),
         }
         .map(Some),
         Command::Bundle { command } => match command {
@@ -1308,6 +1312,10 @@ fn operation_hint(command: &Command) -> OperationId {
             CallCommand::End(_) => OperationId::CallEnd,
             CallCommand::Mute(_) => OperationId::CallMute,
             CallCommand::Record(_) => OperationId::CallRecord,
+            CallCommand::SetSpeakingMode(_) => OperationId::CallSetSpeakingMode,
+            CallCommand::MediaStatus(_) => OperationId::CallMediaStatus,
+            CallCommand::AudioWrite(_) => OperationId::CallAudioWrite,
+            CallCommand::AudioRead(_) => OperationId::CallAudioRead,
         },
         Command::Bundle { command } => match command {
             BundleCommand::Export(_) => OperationId::BundleExport,

@@ -266,15 +266,22 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         )
         .await
         .unwrap();
+    // Calls are an optional build feature: without it the operation is absent, never a
+    // review gate; with it, an unassembled endpoint is simply unavailable.
+    let expected = if cfg!(feature = "calls") {
+        Outcome::TargetUnavailable
+    } else {
+        Outcome::CapabilityAbsent
+    };
     assert!(matches!(
         response.reply,
         Reply::Reported {
-            outcome: Outcome::CapabilityAbsent,
+            outcome,
             result: None,
             proposal_id: None,
-            reason: Some(reason),
+            reason: Some(_),
             ..
-        } if reason == "unproven in this build"
+        } if outcome == expected
     ));
 
     daemon.stop().await;

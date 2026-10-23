@@ -115,6 +115,17 @@ pub fn responses() -> BTreeMap<String, Value> {
         let spec = rtk_api::operation(name).unwrap();
         rows.insert(name.into(),json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
     }
+    for (name, result) in [
+        ("call.audio_write", json!({})),
+        ("call.audio_read", json!({"frames":[]})),
+        (
+            "call.media_status",
+            json!({"call":{"announcement":example_message(),"participants":[],"active":true,"hidden_speaking":true,"assurance":"unreviewed"},"connected":false,"held":null,"participant_cap":3,"speaking_policy_generation":0,"recorders":[],"recording_directory":null,"recording_frames":0}),
+        ),
+    ] {
+        let spec = rtk_api::operation(name).unwrap();
+        rows.insert(name.into(),json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
+    }
     let spec = rtk_api::operation("interrupt.reports").unwrap();
     rows.insert("interrupt.reports".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":[]}}));
     rows
@@ -123,6 +134,13 @@ pub fn responses() -> BTreeMap<String, Value> {
 pub fn requests() -> BTreeMap<String, Value> {
     let mut requests: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("../golden/requests.json")).unwrap();
+    requests.insert(
+        "call.audio_write".into(),
+        json!({"announcement":example_message(),"samples":vec![0;960]}),
+    );
+    for name in ["call.audio_read", "call.media_status"] {
+        requests.insert(name.into(), json!({"announcement":example_message()}));
+    }
     requests.get_mut("grant.revoke").unwrap()["capability_ref"] =
         json!(Rce::new(&rtk_proto::CapabilityRef(vec![1, 2, 3])).unwrap());
     requests.get_mut("locator.resolve").unwrap()["locator"] = json!(

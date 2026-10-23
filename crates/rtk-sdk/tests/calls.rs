@@ -341,6 +341,33 @@ async fn confirming_the_ceremony_declares_ledgers_and_announces_the_recording() 
     use rtk_proto::*;
     let t = Team::new().await;
     let message = t.start().await;
+    let propose = |member: &common::Member, recorder| {
+        let endpoint = member.endpoint.clone();
+        async move {
+            endpoint
+                .propose_call_recording(message, recorder)
+                .await
+                .err()
+                .map(|e| e.outcome())
+        }
+    };
+    // Only a participant records, and only as itself.
+    assert_eq!(
+        propose(&t.a, t.a.principal).await,
+        Some(Outcome::PolicyDenied)
+    );
+    t.rights(t.b.principal, false, true).await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
+        .await;
+    assert_eq!(
+        propose(&t.b, t.a.principal).await,
+        Some(Outcome::PolicyDenied)
+    );
+    // The destination extends the member's own published declaration; B has none.
+    assert_eq!(
+        propose(&t.b, t.b.principal).await,
+        Some(Outcome::PolicyInputStale)
+    );
     t.command(&t.a, &t.ac, t.join_command(&t.a, message).await)
         .await;
     let id =

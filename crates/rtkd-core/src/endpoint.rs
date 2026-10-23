@@ -58,6 +58,8 @@ pub struct EndpointRuntime {
     broker: Arc<Mutex<Option<BrokerSession>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
     keystore: Option<Arc<FileKeyStore>>,
+    #[cfg(feature = "calls")]
+    calls: Arc<tokio::sync::OnceCell<crate::calls::CallDriver>>,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
             Arc<crate::identity_authority::LocalAuthority>,
@@ -325,6 +327,8 @@ impl EndpointRuntime {
                 remote: None,
             }))),
             keystore: None,
+            #[cfg(feature = "calls")]
+            calls: Default::default(),
             monitor: Default::default(),
             identity_authority: Default::default(),
         })
@@ -333,7 +337,26 @@ impl EndpointRuntime {
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
+    /// The call driver, started on the first call operation with the deployment's call
+    /// provisioning. It runs until [`stop_monitoring`](Self::stop_monitoring).
+    #[cfg(feature = "calls")]
+    pub async fn calls(
+        &self,
+        config: crate::config::CallConfig,
+    ) -> Result<&crate::calls::CallDriver> {
+        self.calls
+            .get_or_try_init(|| async { crate::calls::CallDriver::start(self.clone(), config) })
+            .await
+    }
+    #[cfg(feature = "calls")]
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
     pub async fn stop_monitoring(&self) {
+        #[cfg(feature = "calls")]
+        if let Some(calls) = self.calls.get() {
+            calls.shutdown().await;
+        }
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
         }

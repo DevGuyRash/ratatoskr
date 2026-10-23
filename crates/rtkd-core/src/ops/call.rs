@@ -1,47 +1,39 @@
+//! Call operations over the sequenced endpoint and separate media components (PRD §6.14, §25 B4).
 use super::*;
 
-/// Dispatch the call family.
-///
-/// The call machine is deliberately present in `rtk-calls`, but its production `BuildGate`
-/// remains closed until the independent §22.4 media review record exists. The daemon therefore
-/// answers every call operation with the lower crate's exact typed refusal and never fabricates a
-/// call announcement or media state.
 pub async fn dispatch(
     operation: OperationId,
     request: Request,
-    _context: Arc<DispatchContext>,
+    context: Arc<DispatchContext>,
 ) -> Result<Value> {
     if request.operation() != operation {
         return Err(Error::malformed("call operation mismatch"));
     }
-
-    match request {
-        Request::CallStart(_)
-        | Request::CallJoin(_)
-        | Request::CallLeave(_)
-        | Request::CallEnd(_)
-        | Request::CallMute(_)
-        | Request::CallRecord(_)
-        | Request::CallSetSpeakingMode(_) => {
-            if !matches!(
-                operation,
-                OperationId::CallStart
-                    | OperationId::CallJoin
-                    | OperationId::CallLeave
-                    | OperationId::CallEnd
-                    | OperationId::CallMute
-                    | OperationId::CallRecord
-                    | OperationId::CallSetSpeakingMode
-            ) {
-                return Err(Error::malformed("call operation mismatch"));
-            }
-            crate::api::reported(
-                operation,
-                Outcome::CapabilityAbsent,
-                None,
-                Some("unproven in this build"),
-            )
+    #[cfg(feature = "calls")]
+    {
+        let result = async {
+            let endpoint = context.endpoint()?;
+            let config = context.config.active_calls()?;
+            endpoint
+                .calls(config)
+                .await?
+                .dispatch(operation, request)
+                .await
         }
-        _ => Err(Error::malformed("call operation mismatch")),
+        .await;
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+        }
+    }
+    #[cfg(not(feature = "calls"))]
+    {
+        let _ = context;
+        crate::api::reported(
+            operation,
+            Outcome::CapabilityAbsent,
+            None,
+            Some("calls component is not built"),
+        )
     }
 }

@@ -19633,7 +19633,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -19711,7 +19711,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -19781,7 +19781,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -19851,7 +19851,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -19933,7 +19933,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -20037,7 +20037,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.record/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.record/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Propose recording/transcription as declared plaintext reception.",
@@ -20066,6 +20066,240 @@
         "announcement",
         "recorder",
         "transcribe"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_media_status",
+    "description": "Read call membership, this endpoint's media connection, the recorders and the participant cap; media assurance is unproven until reviewed.",
+    "inputSchema": {
+      "$defs": {
+        "CallRequest": {
+          "additionalProperties": false,
+          "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "announcement"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.media_status/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "announcement"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "call_audio_write",
+    "description": "Queue one 20 ms PCM16 capture frame for this endpoint's media process; a full queue is overloaded.",
+    "inputSchema": {
+      "$defs": {
+        "CallAudioInput": {
+          "additionalProperties": false,
+          "description": "One 20 ms mono PCM16 capture frame at 48 kHz for this endpoint's media process.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "samples": {
+              "items": {
+                "format": "int16",
+                "maximum": 32767,
+                "minimum": -32768,
+                "type": "integer"
+              },
+              "maxItems": 960,
+              "minItems": 960,
+              "type": "array"
+            }
+          },
+          "required": [
+            "announcement",
+            "samples"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.audio_write/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "One 20 ms mono PCM16 capture frame at 48 kHz for this endpoint's media process.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "samples": {
+          "items": {
+            "format": "int16",
+            "maximum": 32767,
+            "minimum": -32768,
+            "type": "integer"
+          },
+          "maxItems": 960,
+          "minItems": 960,
+          "type": "array"
+        }
+      },
+      "required": [
+        "announcement",
+        "samples"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_audio_read",
+    "description": "Drain the bounded playback queue of decoded frames from the other participants.",
+    "inputSchema": {
+      "$defs": {
+        "CallRequest": {
+          "additionalProperties": false,
+          "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "announcement"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.audio_read/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "announcement"
       ],
       "type": "object"
     },

@@ -262,9 +262,14 @@ pub async fn dispatch_with_caller(
             .proposal(input.proposal)
             .await
             .map_err(domain)?;
-        if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } =
-            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?
-        {
+        let decision: rtk_sdk::TypedDecision =
+            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?;
+        // Recording a call starts media at this endpoint, so the call driver completes it.
+        #[cfg(feature = "calls")]
+        if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
+            return call::dispatch(operation, request, context).await;
+        }
+        if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } = decision {
             let confirmation = input
                 .confirmation
                 .as_ref()
@@ -429,8 +434,10 @@ pub async fn dispatch_with_caller(
         | BridgeLink | BridgeConfirm | NotifyAdd | NotifyRemove | NotifyList | DirectorySearch => {
             integration::dispatch(operation, request, context).await
         }
-        CallStart | CallJoin | CallLeave | CallEnd | CallMute | CallRecord
-        | CallSetSpeakingMode => call::dispatch(operation, request, context).await,
+        CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin | CallLeave
+        | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+            call::dispatch(operation, request, context).await
+        }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
