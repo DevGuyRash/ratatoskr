@@ -265,6 +265,32 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
     .unwrap();
     assert!(lineage.derived_from.contains(&original.message));
 
+    // A burned source copies nothing, and says so.
+    runtime.endpoint().burn_local(copy.message).await.unwrap();
+    match api
+        .call::<ops::MessageSend>(&send(
+            space,
+            4,
+            "copy of a burned file",
+            vec![AttachmentInput {
+                name: "burned.bin".into(),
+                media_type: "application/octet-stream".into(),
+                source: AttachmentSource::Stored {
+                    message: copy.message,
+                    index: 0,
+                },
+            }],
+        ))
+        .await
+        .reply
+    {
+        Reply::Reported {
+            outcome: rtk_types::Outcome::TargetBurned,
+            ..
+        } => {}
+        reply => panic!("a burned attachment is not copied: {reply:?}"),
+    }
+
     let elsewhere = rtk_types::MessageRef {
         space: rtk_types::SpaceId::from_bytes([9; 16]),
         ..original.message
