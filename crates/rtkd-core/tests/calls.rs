@@ -24,17 +24,7 @@ async fn joins_refuse_a_cap_above_the_receivers_measured_bandwidth() {
     t.rights(t.b.principal, false, true).await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
     let b = Socket::with_bandwidth(&t.b, t.bc.clone(), &t.pki, 80000).await;
-    let call = completed(
-        a.call::<api_ops::CallStart>(&CallStartRequest {
-            space: t.space,
-            thread: t.thread,
-            hidden_speaking: true,
-        })
-        .await,
-    );
-    let request = CallRequest {
-        announcement: call.announcement,
-    };
+    let request = call_of(&a, &t, true).await;
     assert!(matches!(
         b.call::<api_ops::CallJoin>(&request).await.reply,
         Reply::Reported {
@@ -307,6 +297,11 @@ async fn call_of(a: &Socket, t: &Team, hidden: bool) -> CallRequest {
         })
         .await,
     );
+    // The other member has applied the announcement before anything is asked of it.
+    common::eventually(&t.b.endpoint, || async {
+        t.b.endpoint.call_session(call.announcement).await.is_ok()
+    })
+    .await;
     CallRequest {
         announcement: call.announcement,
     }
@@ -422,6 +417,17 @@ async fn mute_leave_and_rejoin_follow_the_sequenced_call() {
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
     // Joining again while served is the same participation, not a second one.
+    common::eventually(&t.a.endpoint, || async {
+        t.a.endpoint
+            .call_session(request.announcement)
+            .await
+            .unwrap()
+            .call
+            .participants()
+            .len()
+            == 2
+    })
+    .await;
     assert_eq!(
         completed(a.call::<api_ops::CallJoin>(&request).await)
             .participants
@@ -507,7 +513,7 @@ async fn a_restart_withdraws_participation_that_lost_its_media() {
     // The daemon goes away with its children; the sequenced state still names this device
     // as a participant of a call whose forwarder it ran.
     first.close().await;
-    assert!(
+    common::eventually(&t.b.endpoint, || async {
         t.b.endpoint
             .call_session(request.announcement)
             .await
@@ -515,7 +521,8 @@ async fn a_restart_withdraws_participation_that_lost_its_media() {
             .call
             .participants()
             .contains_key(&t.a.device)
-    );
+    })
+    .await;
     let second = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
