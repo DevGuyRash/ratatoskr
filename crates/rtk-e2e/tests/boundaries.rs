@@ -1748,7 +1748,12 @@ async fn rotated_key(backend: common::Backend) {
     let first = public_key(&fixture, handle).await;
     let (signed, signature) = sign_jwt(&fixture, handle).await;
     first.verify(signed.as_bytes(), &signature).unwrap();
-    let (rotated, rotation) = fixture.generate(key, Some(handle), jwt_signing).await;
+    let (rotated, rotation) = fixture
+        .generate(key, Some(handle), |metadata| {
+            jwt_signing(metadata);
+            metadata["display_name"] = "rotated active policy".into();
+        })
+        .await;
     assert_eq!(rotated, handle, "a rotation keeps the handle ID");
     let (rotated_policy, _) =
         rtkd_core::ops::secret::activation_decision(&rotation.decision).unwrap();
@@ -1767,6 +1772,18 @@ async fn rotated_key(backend: common::Backend) {
     );
     let second = public_key(&fixture, handle).await;
     assert_ne!(second, first, "the rotation generated a new key");
+    // Before the new generation's first use, the panel shows that generation's policy beside
+    // its public key (§7.11 "rotate"), not the generation the custodian used last.
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(
+        view.handle.decode().unwrap().display_name(),
+        "rotated active policy"
+    );
     let (signed, signature) = sign_jwt(&fixture, handle).await;
     second
         .verify(signed.as_bytes(), &signature)

@@ -981,7 +981,21 @@ async fn explain(
         .await?
     {
         rtk_custodian::protocol::GateAnswer::Explained(explanation) => {
-            crate::api::completed(operation, view(&context.state_dir, &explanation.handle)?)
+            // Right after a rotation the custodian may still hold the previous generation until a
+            // use delivers the new one. The panel then shows the newest generation this endpoint
+            // published, so its policy fields and its public part are one generation's (§7.11
+            // "rotate": a new value under the same handle, with a new policy generation).
+            let shown = match crate::secret_state::load(&context.state_dir, handle) {
+                Ok(record)
+                    if record.creator.principal == endpoint.principal()
+                        && record.policy.generation > explanation.policy.generation =>
+                {
+                    record.payload.map(|payload| payload.handle)
+                }
+                _ => None,
+            };
+            let shown = shown.unwrap_or(explanation.handle);
+            crate::api::completed(operation, view(&context.state_dir, &shown)?)
         }
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
             crate::api::reported(operation, outcome, None, None)
