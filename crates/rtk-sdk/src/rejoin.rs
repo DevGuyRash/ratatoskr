@@ -9,7 +9,7 @@ use rtk_crypto::KeyStore;
 use rtk_identity::{KeyAdmissionStatus, SafeRejoinDecision, SafeRejoinInput};
 use rtk_mls::KeyPackage;
 use rtk_proto::{DeviceCertificate, JoinConsent, Signed};
-use rtk_types::{DurationMs, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Endpoint, IDENTITY, Identity, LOCAL, LocalDevice, TrustAnchors, with_mls};
@@ -625,6 +625,16 @@ pub(crate) fn receive_rejoin_notice(
 }
 
 impl Endpoint {
+    /// Whether `device` still holds a leaf in this endpoint's view of `space`.
+    async fn holds_leaf(&self, space: SpaceId, device: rtk_types::DeviceId) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(space::roster(ctx, space)?
+                .iter()
+                .any(|member| member.device == device))
+        })
+        .await
+    }
+
     /// Drive safe rejoin (§4.6 steps 4–5) on the restored device's side: ask an `invite` holder
     /// to readmit each rejoining space with a fresh leaf through the broker's admission handoff,
     /// join through the Welcome it returns, and once no space is still rejoining and the burn
@@ -737,22 +747,58 @@ impl Endpoint {
         mut readmission: PendingReadmission,
     ) -> Result<()> {
         let space = readmission.rejoin.space;
+        let device = readmission.rejoin.certificate.statement.device;
+        let expiry = readmission.rejoin.consent.statement.expiry;
+        // A commit the sequencer refused is retried from the step it belongs to; one that is
+        // only slow to arrive is awaited again at the next pass.
+        let settled = |error: &SdkError| {
+            !matches!(
+                error.outcome(),
+                Outcome::TimedOut
+                    | Outcome::TargetUnavailable
+                    | Outcome::Overloaded
+                    | Outcome::DurablyQueued
+                    | Outcome::OutcomeUnknown { .. }
+            )
+        };
         loop {
+            if self.now() >= expiry {
+                // The device's consent lapsed: it asks again with a fresh one.
+                return self
+                    .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
+                    .await;
+            }
             readmission.phase = match readmission.phase {
+                // A removal this endpoint committed before it could record so is not repeated.
+                ReadmitPhase::Remove if !self.holds_leaf(space, device).await? => ReadmitPhase::Add,
                 ReadmitPhase::Remove => {
                     let removal = self.readmit_remove(&readmission.rejoin).await?;
                     ReadmitPhase::Removing(removal)
                 }
                 ReadmitPhase::Removing(removal) => {
-                    client.wait_accepted(removal, COMMIT_WAIT).await?;
-                    ReadmitPhase::Add
+                    match client.wait_accepted(removal, COMMIT_WAIT).await {
+                        Ok(_) => ReadmitPhase::Add,
+                        Err(error) if !settled(&error) => return Err(error),
+                        Err(_) if self.holds_leaf(space, device).await? => ReadmitPhase::Remove,
+                        Err(_) => ReadmitPhase::Add,
+                    }
                 }
                 ReadmitPhase::Add => {
                     let pending = self.readmit_add(readmission.rejoin.clone()).await?;
                     ReadmitPhase::Adding(pending)
                 }
                 ReadmitPhase::Adding(pending) => {
-                    client.wait_accepted(pending.commit, COMMIT_WAIT).await?;
+                    match client.wait_accepted(pending.commit, COMMIT_WAIT).await {
+                        Ok(_) => {}
+                        Err(error) if !settled(&error) => return Err(error),
+                        Err(_) => {
+                            readmission.phase = ReadmitPhase::Add;
+                            let (at, value) = (key.clone(), readmission.clone());
+                            self.run_changed(move |ctx| ctx.tx.put(READMIT, &at, &value))
+                                .await?;
+                            continue;
+                        }
+                    }
                     let welcome = self.welcome(pending).await?;
                     client
                         .join_request(
