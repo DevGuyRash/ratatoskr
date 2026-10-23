@@ -223,6 +223,7 @@ pub async fn authority(context: RoleContext) -> Result<()> {
         .organization
         .verify(&configuration.root)
         .map_err(domain)?;
+    let provisioned = provisioned(&directory, &configuration, &pool).await?;
     match configuration.postgres.clone() {
         None => {
             let setup = directory.clone();
@@ -241,7 +242,7 @@ pub async fn authority(context: RoleContext) -> Result<()> {
                 Arc::new(primary),
                 Arc::new(journal),
                 configuration,
-                &directory,
+                provisioned,
                 pool,
             )
             .await
@@ -263,7 +264,7 @@ pub async fn authority(context: RoleContext) -> Result<()> {
                 Arc::new(primary),
                 Arc::new(journal),
                 configuration,
-                &directory,
+                provisioned,
                 pool,
             )
             .await
@@ -273,31 +274,51 @@ pub async fn authority(context: RoleContext) -> Result<()> {
     }
 }
 
+/// The role's own secrets and operator network policy, read before any store exists.
+struct Provisioned {
+    keys: Arc<FileKeyStore>,
+    seeds: Seeds,
+    network: rtk_net::Network,
+}
+async fn provisioned(
+    directory: &Path,
+    configuration: &AuthorityRoleConfiguration,
+    pool: &rtk_crypto::ComputePool,
+) -> Result<Provisioned> {
+    let namespace = configuration.organization.statement.namespace.clone();
+    let directory = directory.to_owned();
+    pool.submit(move || -> Result<_> {
+        if !directory.join("keys.rce").is_file() {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "authority keys unprovisioned",
+            ));
+        }
+        let keys = crate::custody::key_store(&directory)?;
+        let seeds = seeds(&keys, &namespace)?;
+        Ok(Provisioned {
+            keys,
+            seeds,
+            network: monitor::network(&directory)?,
+        })
+    })
+    .map_err(domain)?
+    .await
+    .map_err(domain)?
+}
+
 async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     mut context: RoleContext,
     primary: Arc<P>,
     journal: Arc<J>,
     configuration: AuthorityRoleConfiguration,
-    directory: &Path,
+    Provisioned {
+        keys,
+        seeds,
+        network,
+    }: Provisioned,
     pool: Arc<rtk_crypto::ComputePool>,
 ) -> Result<()> {
-    let namespace = configuration.organization.statement.namespace.clone();
-    let setup = directory.to_owned();
-    let (keys, seeds, network) = pool
-        .submit(move || -> Result<_> {
-            if !setup.join("keys.rce").is_file() {
-                return Err(Error::refused(
-                    Outcome::TargetUnavailable,
-                    "authority keys unprovisioned",
-                ));
-            }
-            let keys = crate::custody::key_store(&setup)?;
-            let seeds = seeds(&keys, &namespace)?;
-            Ok((keys, seeds, monitor::network(&setup)?))
-        })
-        .map_err(domain)?
-        .await
-        .map_err(domain)??;
     let identity = keys
         .signing_key(IDENTITY_KEY)
         .map_err(domain)?

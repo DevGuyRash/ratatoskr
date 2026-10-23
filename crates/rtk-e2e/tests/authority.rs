@@ -1004,6 +1004,20 @@ async fn a_configuration_the_pinned_root_did_not_sign_never_starts_the_authority
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authority_without_its_provisioned_keys_creates_nothing() {
+    let org = Org::new();
+    std::fs::remove_file(org.directory().join("keys.rce")).unwrap();
+    let mut daemon = Daemon::spawn(org.state.path(), &support::binary()).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(120), daemon.child.wait())
+        .await
+        .expect("the daemon fails closed instead of running without its required authority")
+        .unwrap();
+    assert!(!status.success());
+    assert!(!org.directory().join("primary.db").exists());
+    assert!(!org.directory().join("journal.db").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_authority_keeps_its_state_in_postgres_across_restarts() {
     let mut org = Org::new();
     let postgres = support::Postgres::start(&org.directory()).await;
