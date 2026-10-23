@@ -419,6 +419,11 @@ impl Custodian {
         self.inner.adapters.evidence()
     }
 
+    /// Whether veiled uses can run here: T-CELL, as this host constructs it (§7.11).
+    pub fn t_cell(&self) -> crate::TCellStatus {
+        self.inner.cells.status()
+    }
+
     /// This custodian's signed conformance statement for its build (§25 F2).
     pub fn statement(&self) -> Result<rtk_proto::Signed<crate::conformance::ConformanceStatement>> {
         self.conformance_statement(&self.inner.conformance)

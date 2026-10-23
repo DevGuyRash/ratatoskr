@@ -4,8 +4,9 @@
 //! value goes, the declared alphabet and the value), runs `/cell/program` once with the value in
 //! its environment, a file or its standard input, and answers one symbol: the program's
 //! declassification request read from its standard output, or the fixed error symbol for
-//! anything else. Then it exits, which ends the virtual machine. It has no network device, no
-//! shared filesystem and nothing persistent to write to. `rtk-cell-init` is this module's binary.
+//! anything else. Then it exits, which ends the virtual machine, as does its own watchdog at the
+//! run budget. It has no network device, no shared filesystem and nothing persistent to write
+//! to. `rtk-cell-init` is this module's binary.
 use crate::cells::Placement;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -40,6 +41,14 @@ pub(crate) struct Delivery {
 
 /// `rtk-cell-init`: run the cell once and end it.
 pub fn main() -> ! {
+    // The cell ends at its run budget even when the custodian that started it is gone and
+    // nothing destroys it from outside (CI-2).
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(
+            crate::hypervisor::RUN_BUDGET_MS,
+        ));
+        std::process::exit(0)
+    });
     let channel = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

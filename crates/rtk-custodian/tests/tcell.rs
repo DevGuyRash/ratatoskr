@@ -69,6 +69,13 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
     let env = Env::new();
     let programs = env.dir.path().join("veiled");
     let digest = provision(&programs);
+    let impostor = [9; 32];
+    std::fs::rename(
+        programs.join(data_encoding::HEXLOWER.encode(&digest)),
+        programs.join(data_encoding::HEXLOWER.encode(&impostor)),
+    )
+    .unwrap();
+    assert_eq!(provision(&programs), digest);
     let backend =
         CellBackend::hypervisor(Path::new(env!("CARGO_BIN_EXE_rtk-cell-init")), &programs);
     match backend.status() {
@@ -107,6 +114,8 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
         clause(digest, ContainedForm::Env, "OUT_OF_ALPHABET", "echo 9"),
         // Runs past the run budget: destroyed, the error symbol at its slot.
         clause(digest, ContainedForm::Env, "FOREVER", "while :; do :; done"),
+        // A program provisioned under a digest that is not its own never runs.
+        clause(impostor, ContainedForm::Env, "IMPOSTOR", "echo 2"),
     ];
     let mut policy: UsePolicy = policy(
         &creator,
@@ -136,6 +145,7 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
         ("veiled:-run-secret-token", 2),
         ("veiled:", 3),
         ("veiled:OUT_OF_ALPHABET", 1),
+        ("veiled:IMPOSTOR", 1),
     ] {
         let answer = custodian.use_secret(run(name)).await;
         let output = done(&answer);
@@ -155,8 +165,8 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
     );
     let explanation = custodian.explain(policy.handle).await.unwrap();
     assert_eq!(
-        explanation.spent_bits, 10.0,
-        "two bits for each of five runs"
+        explanation.spent_bits, 12.0,
+        "two bits for each of six runs"
     );
     assert!(matches!(explanation.t_cell, TCellStatus::Hypervisor { .. }));
     // No cell outlives its run.
