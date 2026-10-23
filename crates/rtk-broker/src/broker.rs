@@ -365,10 +365,11 @@ where
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
         let routes = self.router;
         #[cfg(feature = "gateway-links")]
-        let (routes, gateway) = {
+        let (routes, gateway, link_service) = {
             let mut routes = routes;
             let gateway = crate::gateway::register::<P, J>(&mut routes)?;
-            (routes, gateway)
+            let link_service = crate::links::register::<P, J>(&mut routes)?;
+            (routes, gateway, link_service)
         };
         let router = Arc::new(routes);
         let federation = match self.federation {
@@ -436,7 +437,10 @@ where
             offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
         #[cfg(feature = "gateway-links")]
-        gateway.attach(&shared)?;
+        {
+            gateway.attach(&shared)?;
+            link_service.attach(&shared)?;
+        }
         crate::witnessing::start(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
@@ -505,6 +509,14 @@ where
             oblivious_gateways: self.oblivious_gateways,
             allowed_origins: self.allowed_origins,
             behind_proxy: self.behind_proxy,
+            // A broker with the ordinary link service built in serves `/l/<id>` itself unless
+            // the assembler supplied another service.
+            #[cfg(feature = "gateway-links")]
+            links: self.links.or_else(|| {
+                let service: Arc<dyn crate::router::LinkService> = link_service.clone();
+                Some(service)
+            }),
+            #[cfg(not(feature = "gateway-links"))]
             links: self.links,
             statement,
             inclusion,

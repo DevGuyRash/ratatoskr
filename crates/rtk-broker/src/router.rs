@@ -292,8 +292,25 @@ pub struct LinkRequest {
     pub accept: Option<String>,
     /// The body of a `POST` (a redeemer's fresh public key, a deposit's ciphertext).
     pub body: Bytes,
+    /// The `Authorization` header, if any: a drop-box deposit's descriptor credential travels
+    /// there and never in the URL (§13.4).
+    pub authorization: Option<String>,
+    /// The coarse class of the caller's address, which is all the broker records of it.
+    pub client: AddressClass,
     /// The authority journal: whether the link was revoked or expired, and ending it.
     pub authority: Authority,
+}
+
+/// The coarse address class the broker records for a link fetch (§13.8): enough for
+/// `rtk explain link` to say which kinds of network reached it, never an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressClass {
+    /// A public address.
+    Public,
+    /// A loopback, private or link-local address.
+    Private,
+    /// An oblivious relay forwarded the request, so no address is seen.
+    Oblivious,
 }
 
 /// A link's answer, served with `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex` and

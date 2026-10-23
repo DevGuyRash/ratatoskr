@@ -1372,7 +1372,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 tx.put(visibility_key(), store_encode(visibility)?).await
             }
             AuthorityEvent::LinkEnded { link, end, .. } => {
-                tx.put(link_ended_key(*link), store_encode(end)?).await
+                tx.put(link_ended_key(*link), store_encode(end)?).await?;
+                // The row's ending state and the ciphertext's deletion are the link domain's.
+                #[cfg(feature = "gateway-links")]
+                rtk_links::serving::apply_link_end(tx, *link, *end).await?;
+                Ok(())
             }
             AuthorityEvent::RegistrationDeclared {
                 registration,

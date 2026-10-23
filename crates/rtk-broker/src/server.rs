@@ -1241,6 +1241,19 @@ fn locator_page() -> Response<Body> {
 /// The longest link ID served.
 const MAX_LINK_ID: usize = 128;
 
+/// Whether `ip` is a loopback, private or link-local address (§13.8: the broker records only a
+/// coarse class of a fetcher's address).
+fn is_private_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// A link fetch, `GET` or `POST` on `/l/<id>` (§13.4), answered by the link service in the
 /// links worker pool. The broker owns the URL rules (a short URL-safe ID; no query, since a
 /// link URL never carries a credential), the per-address rate limit, the response headers
@@ -1295,6 +1308,18 @@ where
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let authorization = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let client = if relayed {
+        crate::router::AddressClass::Oblivious
+    } else if is_private_address(ip) {
+        crate::router::AddressClass::Private
+    } else {
+        crate::router::AddressClass::Public
+    };
     let body = if post {
         match read_body(&shared, request.into_body(), shared.limits.max_body_bytes).await {
             Ok(body) => body,
@@ -1308,6 +1333,8 @@ where
         id: id.clone(),
         accept,
         body,
+        authorization,
+        client,
         authority: crate::context::authority(&shared),
     };
     let served = shared
@@ -1332,6 +1359,12 @@ where
                 HeaderValue::from_static("no-referrer"),
             );
             headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                ),
+            );
             response
         }
         Ok(None) => not_found(),
