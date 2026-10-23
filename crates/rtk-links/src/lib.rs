@@ -8,6 +8,7 @@
 
 pub mod admission;
 pub mod client;
+pub mod deposits;
 pub mod discovery;
 pub mod dropbox;
 pub mod endpoint;
