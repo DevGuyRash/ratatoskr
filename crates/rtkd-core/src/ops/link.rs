@@ -362,12 +362,18 @@ async fn create_native(
         .map_err(domain)?;
     frontend(context, info.label)?;
     let origin = broker_origin(endpoint, context).await?;
+    let client = endpoint.sequencer().await?;
+    if native.level == rtk_types::LinkLevel::L0 {
+        client
+            .ensure_admission_key(native.space)
+            .await
+            .map_err(domain)?;
+    }
     let prepared = endpoint
         .endpoint()
         .prepare_link(native, origin, pass)
         .await
         .map_err(domain)?;
-    let client = endpoint.sequencer().await?;
     let created = match client.create_link(prepared.link).await {
         Ok(created) => created,
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {

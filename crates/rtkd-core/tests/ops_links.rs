@@ -489,3 +489,57 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
     api.close().await;
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published() {
+    let (state, runtime, server, solo, _info) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let expiry = runtime
+        .endpoint()
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_days(2));
+    let request = LinkCreateRequest {
+        passphrase_transfer: None,
+        uses: None,
+        shortener: None,
+        space: solo,
+        level: LinkLevel::L0,
+        verb: rtk_policy::LinkVerb::View,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![],
+        expiry,
+        rights: vec![],
+        gateway: None,
+        approval: None,
+    };
+    // A handle exists only while its space is Unlisted or Listed (§13.9). The refusal is typed,
+    // no admission key is published for the attempt, and nothing is created.
+    let refused = api.call::<ops::LinkCreate>(&request).await;
+    assert!(
+        matches!(
+            refused.reply,
+            rtk_api::dto::Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "{:?}",
+        refused.reply
+    );
+    assert!(
+        runtime.endpoint().admission_public_key(solo).await.is_err(),
+        "a refused handle publishes no key"
+    );
+    let page = completed(
+        api.call::<ops::LinkList>(&PageRequest {
+            space: Some(solo),
+            cursor: None,
+            limit: 10,
+        })
+        .await,
+    );
+    assert!(page.items.is_empty());
+
+    api.close().await;
+    server.shutdown().await;
+}
