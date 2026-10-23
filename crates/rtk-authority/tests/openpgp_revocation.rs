@@ -28,9 +28,13 @@ struct World {
     compromised: bool,
     /// When the world began: every binding made before the clock moves is valid from here.
     start: Timestamp,
+    /// Times (seconds) at which each new key also signs a compromise revocation.
+    dated: Vec<u32>,
 }
 /// How long every binding in these worlds is valid for.
 const LIFETIME: DurationMs = DurationMs::from_days(30);
+/// The time between the KT entries of a world that spreads them out.
+const STEP: DurationMs = DurationMs::from_millis(1_000_000);
 impl World {
     async fn new() -> Self {
         Self::build(Fixture::new(), false).await
@@ -60,6 +64,7 @@ impl World {
             a,
             padding: 0,
             compromised,
+            dated: Vec::new(),
         }
     }
     /// A new OpenPGP key bound to the principal, polled from `url`; `with_certificate` is
@@ -88,6 +93,7 @@ impl World {
             &controllers[0],
             subkey,
             self.compromised,
+            &self.dated,
         );
         let KeyMaterial::OpenPgp { fingerprint, .. } = &key.material else {
             unreachable!("an OpenPGP key")
@@ -189,8 +195,8 @@ impl World {
         let id = key.material.id().unwrap();
         Ok((key, id))
     }
-    /// Whether KT shows the binding revoked, and with a compromise time.
-    async fn state(&self, id: ControllerKeyId) -> (bool, bool) {
+    /// The binding as KT publishes it for the principal.
+    async fn published(&self, id: ControllerKeyId) -> rtk_kt::ExternalKeyRoleBinding {
         let LookupResult::Found(found) = self
             .a
             .kt_lookup(LookupIdentifier::Principal(self.principal))
@@ -204,13 +210,71 @@ impl World {
             .attributes
             .iter()
             .find_map(|attribute| match attribute {
-                KtAttribute::ExternalKeyRole(binding) if binding.key_fingerprint == id.0 => Some((
-                    binding.revoked_at.is_some(),
-                    binding.compromised_since.is_some(),
-                )),
+                KtAttribute::ExternalKeyRole(binding) if binding.key_fingerprint == id.0 => {
+                    Some(binding.clone())
+                }
                 _ => None,
             })
             .expect("the binding is published")
+    }
+    /// Whether KT shows the binding revoked, and with a compromise time.
+    async fn state(&self, id: ControllerKeyId) -> (bool, bool) {
+        let binding = self.published(id).await;
+        (
+            binding.revoked_at.is_some(),
+            binding.compromised_since.is_some(),
+        )
+    }
+    /// The controllers' threshold statement ending the binding, which states no compromise.
+    async fn revoke_by_controllers(&mut self, id: ControllerKeyId) -> Result<AuthorityEvent> {
+        let now = self.f.clock.now();
+        let mut revocation = [0; 16];
+        revocation.copy_from_slice(&id.0[..16]);
+        revocation[0] &= 0x7f; // the high half of the ID space is the authority's own
+        let request = BindingRevocation {
+            revoke: Revoke {
+                id: RevocationId::from_bytes(revocation),
+                target: RevocationTarget::ExternalBinding {
+                    principal: self.principal,
+                    key: id,
+                },
+                compromised_since: None,
+            },
+            issued_at: now,
+            expiry: now.saturating_add(DurationMs::from_hours(1)),
+        };
+        let signatures = self.f.controllers[&self.principal]
+            .iter()
+            .map(|key| {
+                (
+                    key.verifying_key(),
+                    key.sign(request.statement_class(), &request).unwrap(),
+                )
+            })
+            .collect();
+        self.a
+            .revoke_binding_by_controllers(request, signatures)
+            .await
+    }
+    /// The key under test is bound when the world begins; two more bindings follow, then the
+    /// controllers revoke the key, each a step after the one before. The key's compromise
+    /// revocations are dated half a step, one and a half and two and a half steps in, so each
+    /// falls between two of those KT entries and so at a different KT position.
+    async fn revoked_first(&mut self) -> (openpgp::Fixture, ControllerKeyId) {
+        let at = |halves: u64| {
+            let offset = DurationMs::from_millis(halves * STEP.as_millis() / 2);
+            (self.start.saturating_add(offset).as_millis() / 1_000) as u32
+        };
+        self.dated = vec![at(1), at(3), at(5)];
+        let (key, id) = self.bind(true, SOURCE, true).await;
+        self.dated.clear();
+        for _ in 0..2 {
+            self.f.clock.advance(STEP);
+            self.bind(true, SOURCE, true).await;
+        }
+        self.f.clock.advance(STEP);
+        self.revoke_by_controllers(id).await.unwrap();
+        (key, id)
     }
     /// The external-binding revocations the authority has published on its feed, with the time of
     /// compromise each states.
@@ -446,7 +510,7 @@ async fn evidence_that_is_not_genuine_is_refused_live_at_expiry_and_after_it() {
 }
 
 #[tokio::test]
-async fn an_expired_binding_still_authorizes_nothing_and_takes_evidence_only_once() {
+async fn an_expired_binding_still_authorizes_nothing_and_takes_no_repeat_of_its_evidence() {
     let mut w = World::compromised().await;
     let (network, url, document) = source().await;
     let (key, id) = w.bind(true, &url, true).await;
@@ -468,19 +532,179 @@ async fn an_expired_binding_still_authorizes_nothing_and_takes_evidence_only_onc
             .outcome(),
         Outcome::PolicyDenied
     );
-    // Evidence is still taken, once: after the binding is revoked a second document adds
-    // nothing, and anyone could otherwise make the authority journal it again and again.
+    // Evidence is still taken. After the binding is revoked, the same compromise again says
+    // nothing KT lacks: it is accepted and journals nothing.
     w.submit(id, &key.primary_revocation).await.unwrap();
     let head = w.a.journal_head().await.unwrap();
+    w.submit(id, &key.revoked_certificate).await.unwrap();
+    assert_eq!(w.a.journal_head().await.unwrap(), head);
+    assert_eq!(w.revocations().await, vec![(id, Some(compromise()))]);
+    assert_eq!(w.state(id).await, (true, true));
+}
+
+#[tokio::test]
+async fn a_compromise_arriving_after_the_controllers_revoked_the_binding_is_still_recorded() {
+    let mut w = World::compromised().await;
+    let (key, id) = w.revoked_first().await;
+    let revoked = w.published(id).await;
+    let revoked_at = revoked.revoked_at.expect("the controllers revoked it");
+    assert_eq!(revoked.compromised_since, None);
+
+    // Genuine compromise evidence, dated between the second and third KT entries.
+    let (when, document) = &key.dated_compromises[1];
+    w.submit(id, document).await.unwrap();
+
+    let after = w.published(id).await;
+    let point = after
+        .compromised_since
+        .expect("the compromise point is recorded");
     assert_eq!(
-        w.submit(id, &key.revoked_certificate)
+        after.revoked_at,
+        Some(revoked_at),
+        "the revocation stands where it was"
+    );
+    assert!(point < revoked_at);
+    // The historical classification KT gives statements by the key: what was sequenced before the
+    // compromise stands, from the compromise to the revocation is suspect, and after it nothing is.
+    let now = w.f.clock.now();
+    assert_eq!(
+        rtk_kt::classify_role_binding(&after, point - 1, now),
+        Ok(rtk_kt::RoleBindingState::Active)
+    );
+    for position in [point, revoked_at - 1] {
+        assert_eq!(
+            rtk_kt::classify_role_binding(&after, position, now),
+            Ok(rtk_kt::RoleBindingState::Suspect),
+            "position {position}"
+        );
+    }
+    assert!(rtk_kt::classify_role_binding(&after, revoked_at, now).is_err());
+    // The feed carries the revocation and then the compromise, with its time.
+    assert_eq!(
+        w.revocations().await,
+        vec![
+            (id, None),
+            (id, Some(Timestamp::from_millis(u64::from(*when) * 1_000)))
+        ]
+    );
+    // Nothing here authorizes the key again.
+    assert_eq!(
+        w.a.external_status(w.principal, id)
             .await
             .unwrap_err()
             .outcome(),
         Outcome::PolicyDenied
     );
-    assert_eq!(w.a.journal_head().await.unwrap(), head);
-    assert_eq!(w.revocations().await, vec![(id, Some(compromise()))]);
+}
+
+#[tokio::test]
+async fn an_earlier_compromise_point_narrows_the_suspect_range_and_nothing_else_is_journaled() {
+    let mut w = World::compromised().await;
+    let (key, id) = w.revoked_first().await;
+    let revoked_at = w.published(id).await.revoked_at;
+    let [early, mid, late] = [0, 1, 2].map(|n| key.dated_compromises[n].1.clone());
+
+    // The latest point first, then each earlier one, which moves the boundary back every time.
+    let mut points = Vec::new();
+    for document in [&late, &mid, &early] {
+        w.submit(id, document).await.unwrap();
+        points.push(w.published(id).await.compromised_since.unwrap());
+    }
+    assert!(points[2] < points[1] && points[1] < points[0], "{points:?}");
+    assert_eq!(w.published(id).await.revoked_at, revoked_at);
+
+    // Now the same evidence again, and every later point: nothing is journaled.
+    let head = w.a.journal_head().await.unwrap();
+    let events = w.revocations().await;
+    assert_eq!(events.len(), 4, "the revocation and the three points");
+    for (what, document) in [
+        ("the same evidence again", &early),
+        ("a later point", &mid),
+        ("a later point still", &late),
+    ] {
+        w.submit(id, document)
+            .await
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert_eq!(w.a.journal_head().await.unwrap(), head, "{what}");
+    }
+    assert_eq!(w.revocations().await, events);
+    assert_eq!(w.published(id).await.compromised_since, Some(points[2]));
+}
+
+#[tokio::test]
+async fn evidence_for_a_revoked_binding_is_judged_as_strictly_as_for_a_live_one() {
+    let mut w = World::compromised().await;
+    let (key, id) = w.revoked_first().await;
+    let (other, _) = w.bind(true, SOURCE, true).await;
+    let before = w.a.journal_head().await.unwrap();
+    for (form, document, outcome) in [
+        (
+            "signed by an unrelated key",
+            key.forged_revocation.clone(),
+            Outcome::SignatureInvalid,
+        ),
+        (
+            "not a revocation signature",
+            key.not_a_revocation.clone(),
+            Outcome::SignatureInvalid,
+        ),
+        (
+            "another key's genuine revocation",
+            key.other_keys_revocation.clone(),
+            Outcome::SignatureInvalid,
+        ),
+        (
+            "another binding's revocation",
+            other.primary_revocation.clone(),
+            Outcome::SignatureInvalid,
+        ),
+        (
+            "the live certificate",
+            key.certificate.clone(),
+            Outcome::PolicyDenied,
+        ),
+        (
+            "garbage",
+            "-----BEGIN PGP SIGNATURE-----\n\nAAAA\n-----END PGP SIGNATURE-----".into(),
+            Outcome::Malformed,
+        ),
+        (
+            "a compromise time still ahead",
+            key.future_compromise.clone(),
+            Outcome::PolicyDenied,
+        ),
+    ] {
+        let error = w.submit(id, &document).await.unwrap_err();
+        assert_eq!(error.outcome(), outcome, "{form}");
+    }
+    assert_eq!(w.a.journal_head().await.unwrap(), before);
+    assert_eq!(w.state(id).await, (true, false));
+
+    // A genuine revocation that states no compromise adds nothing to a binding already revoked.
+    w.submit(id, &key.plain_revocation).await.unwrap();
+    assert_eq!(w.a.journal_head().await.unwrap(), before);
+    assert_eq!(w.state(id).await, (true, false));
+
+    // Once a point is known, a future-dated one is still refused and not mistaken for a repeat.
+    w.submit(id, &key.dated_compromises[1].1).await.unwrap();
+    let known = w.a.journal_head().await.unwrap();
+    assert_eq!(
+        w.submit(id, &key.future_compromise)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(w.a.journal_head().await.unwrap(), known);
+}
+
+#[tokio::test]
+async fn a_binding_revoked_by_the_controllers_and_then_expired_still_takes_a_compromise() {
+    let mut w = World::compromised().await;
+    let (key, id) = w.revoked_first().await;
+    w.f.clock
+        .set(w.expiry().saturating_add(DurationMs::from_days(1)));
+    w.submit(id, &key.dated_compromises[1].1).await.unwrap();
     assert_eq!(w.state(id).await, (true, true));
 }
 

@@ -61,6 +61,10 @@ pub struct Fixture {
     /// The key's own compromise revocation, created at `FUTURE_COMPROMISE`: valid as a
     /// signature, impossible as a fact until the clock gets there.
     pub future_compromise: String,
+    /// A genuine primary-key revocation that gives no reason, so states no compromise.
+    pub plain_revocation: String,
+    /// The primary key's compromise revocation signed at each requested time, in order.
+    pub dated_compromises: Vec<(u32, String)>,
 }
 
 fn armored(signature: Signature) -> String {
@@ -156,6 +160,7 @@ impl Fixture {
         controller: &SigningKey,
         subkey: bool,
         compromised: bool,
+        dated: &[u32],
     ) -> (Self, rtk_crypto::Signature) {
         let (primary, secret) = primary_key(rng);
         let mut flags = KeyFlags::default();
@@ -300,6 +305,19 @@ impl Fixture {
         // A genuine compromise revocation that claims a compromise long after the fixtures'
         // clocks: a time the authority has not reached, which it cannot record.
         let future = key_revocation(rng, &secret, &primary, true, FUTURE_COMPROMISE);
+        // The same genuine revocation without a reason: it ends the binding and states no
+        // compromise. And the key's compromise revocation signed at each time asked for, to place
+        // the compromise among the entries KT holds.
+        let plain = key_revocation(rng, &secret, &primary, false, REVOKED_AT as u32);
+        let dated = dated
+            .iter()
+            .map(|&at| {
+                (
+                    at,
+                    armored(key_revocation(rng, &secret, &primary, true, at)),
+                )
+            })
+            .collect();
         (
             Self {
                 material,
@@ -316,6 +334,8 @@ impl Fixture {
                 not_a_revocation: armored(direct),
                 other_keys_revocation: armored(other),
                 future_compromise: armored(future),
+                plain_revocation: armored(plain),
+                dated_compromises: dated,
             },
             controller_signature,
         )

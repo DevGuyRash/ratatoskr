@@ -681,24 +681,48 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let position = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
         Ok((binding, position))
     }
-    /// The binding a revocation is submitted against. Everything that makes a binding current is
-    /// asked except that its window is still open: expiry ends what the key may do from then on,
-    /// not the compromise of what it signed while the binding was live, and KT can mark that
-    /// range suspect only if it learns the time (PRD §4.11). A binding that is already revoked
-    /// takes no further evidence, which bounds the entries repeated submissions could add.
+    /// The binding evidence is submitted against, and the KT position it was read at. Everything
+    /// that makes a binding current is asked except two things that evidence may still bear on:
+    /// whether its window is still open, and whether it was already revoked. Expiry ends what the
+    /// key may do from then on, and a revocation ends it from the head it was sequenced at;
+    /// neither ends the compromise of what the key signed while the binding was live, and KT can
+    /// mark that range suspect only if it learns the time (PRD §4.7, §4.11).
     #[cfg(feature = "openpgp")]
-    async fn require_revocable_external_binding(
+    async fn external_binding_for_evidence(
         &self,
         principal: PrincipalId,
         id: ControllerKeyId,
-    ) -> Result<()> {
+    ) -> Result<(rtk_kt::ExternalKeyRoleBinding, u64)> {
         let (binding, position) = self.external_binding(principal, id).await?;
-        // Judged at the last instant of the window when the window has closed.
+        // Judged as if unrevoked, at the last instant of the window when the window has closed.
         let now = self.clock.now();
         let last_live = binding.expires_at.map_or(now, |expiry| {
             now.min(Timestamp::from_millis(expiry.as_millis().saturating_sub(1)))
         });
-        rtk_kt::verify_role_binding(&binding, position, last_live).map_err(|_| denied())
+        let unrevoked = rtk_kt::ExternalKeyRoleBinding {
+            revoked_at: None,
+            compromised_since: None,
+            ..binding.clone()
+        };
+        rtk_kt::verify_role_binding(&unrevoked, position, last_live).map_err(|_| denied())?;
+        Ok((binding, position))
+    }
+    /// Whether verified evidence says anything KT does not already hold about a binding that is
+    /// already revoked: a compromise point it lacks, or one earlier than the one it has. The role
+    /// stays revoked from the head where it was first revoked; only the range of statements
+    /// marked suspect can change, and only by growing, so the entries evidence can add are
+    /// bounded by the history that precedes the revocation.
+    #[cfg(feature = "openpgp")]
+    async fn narrows_compromise(
+        &self,
+        binding: &rtk_kt::ExternalKeyRoleBinding,
+        compromised_since: Option<Timestamp>,
+    ) -> Result<bool> {
+        let Some(time) = compromised_since else {
+            return Ok(false);
+        };
+        let point = self.kt_position_after(time).await?;
+        Ok(binding.compromised_since.is_none_or(|known| point < known))
     }
     #[cfg(feature = "openpgp")]
     async fn record_external_revocation(
@@ -757,8 +781,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         document: Vec<u8>,
     ) -> Result<()> {
         let mut tx = self.begin_kt().await?;
-        self.require_revocable_external_binding(principal, id)
-            .await?;
+        let (binding, _) = self.external_binding_for_evidence(principal, id).await?;
         let watch: Watch = self
             .db
             .read(key("monitor", &(principal, id))?)
@@ -772,6 +795,21 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             })?
             .await??
             .ok_or_else(denied)?;
+        if revocation
+            .compromised_since
+            .is_some_and(|t| t > self.clock.now())
+        {
+            return Err(denied());
+        }
+        // Evidence for a binding that is already revoked is genuine and is accepted, but it is
+        // journaled only when it adds a restrictive fact; a repeat or a later point adds nothing.
+        if binding.revoked_at.is_some()
+            && !self
+                .narrows_compromise(&binding, revocation.compromised_since)
+                .await?
+        {
+            return Ok(());
+        }
         self.record_external_revocation(principal, id, revocation, &mut tx)
             .await?;
         self.commit_kt(tx).await

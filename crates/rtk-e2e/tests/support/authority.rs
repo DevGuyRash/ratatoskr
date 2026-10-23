@@ -770,6 +770,7 @@ impl Org {
             &human.controllers[0],
             subkey,
             true,
+            &[],
         );
         let KeyMaterial::OpenPgp { fingerprint, .. } = &key.material else {
             unreachable!("an OpenPGP key")

@@ -86,8 +86,9 @@ pub enum AuthorityRequest {
         principal: PrincipalId,
         key: ControllerKeyId,
     },
-    /// Anyone may submit an OpenPGP revocation certificate for a bound key. A valid one revokes
-    /// the binding with no further authorization; any other document has no effect.
+    /// Anyone may submit an OpenPGP revocation for a bound key. A valid one revokes the binding
+    /// with no further authorization, or, for a binding already revoked, adds the compromise
+    /// point it states when KT lacks it or holds a later one; any other document has no effect.
     SubmitExternalRevocation {
         principal: PrincipalId,
         key: ControllerKeyId,
