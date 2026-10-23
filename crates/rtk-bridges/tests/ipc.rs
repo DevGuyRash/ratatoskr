@@ -245,6 +245,27 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 
+/// The evidence an email bridge ships on: the whole first wave's notify stream first, then the
+/// email ingest/mirror record (PRD §25 E3).
+#[cfg(feature = "openpgp")]
+fn mail_milestones(at: Timestamp, record: &str) -> rtk_bridges::platform::Milestones {
+    let mut milestones = rtk_bridges::platform::Milestones::default();
+    let mut ship = |platform, stage| {
+        milestones
+            .record(rtk_bridges::platform::Milestone {
+                platform,
+                stage,
+                test_record: record.into(),
+                at,
+            })
+            .unwrap()
+    };
+    for platform in Platform::FIRST_WAVE {
+        ship(platform, rtk_bridges::platform::Stage::NotifyEgress);
+    }
+    ship(Platform::Email, rtk_bridges::platform::Stage::IngestMirror);
+    milestones
+}
 #[cfg(feature = "openpgp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
@@ -292,24 +313,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         placement: rtk_labels::inventory::Placement::EndpointLocal,
         expires: pki.now().saturating_add(DurationMs::from_hours(1)),
     };
-    let mut milestones = rtk_bridges::platform::Milestones::default();
-    milestones
-        .record(rtk_bridges::platform::Milestone {
-            platform: Platform::Email,
-            stage: rtk_bridges::platform::Stage::NotifyEgress,
-            test_record: "mail notify prerequisite".into(),
-            at: pki.now(),
-        })
-        .unwrap();
-
-    milestones
-        .record(rtk_bridges::platform::Milestone {
-            platform: Platform::Email,
-            stage: rtk_bridges::platform::Stage::IngestMirror,
-            test_record: "mail pipeline".into(),
-            at: pki.now(),
-        })
-        .unwrap();
+    let milestones = mail_milestones(pki.now(), "mail pipeline");
     let checks = RegistrationChecks {
         caller: member.principal,
         authority: Ok(()),
@@ -560,20 +564,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         placement: rtk_labels::inventory::Placement::EndpointLocal,
         expires: pki.now().saturating_add(DurationMs::from_hours(1)),
     };
-    let mut evidence = rtk_bridges::platform::Milestones::default();
-    for stage in [
-        rtk_bridges::platform::Stage::NotifyEgress,
-        rtk_bridges::platform::Stage::IngestMirror,
-    ] {
-        evidence
-            .record(rtk_bridges::platform::Milestone {
-                platform: Platform::Email,
-                stage,
-                test_record: "mail native attachment fixture".into(),
-                at: pki.now(),
-            })
-            .unwrap();
-    }
+    let evidence = mail_milestones(pki.now(), "mail native attachment fixture");
     let checks = RegistrationChecks {
         caller: member.principal,
         authority: Ok(()),
