@@ -570,6 +570,11 @@ pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError
 // Each line is one user-facing operation, including commands that remain build-gated.
 // Adding a row updates dispatch, typed client bindings and both generated documents.
 catalogue! {
+    ExtAuthorize: "ext.authorize", 1, ExtensionAuthorizeRequest => Committed, Identity, false, "Sequence a space creator's extension grant and operation rights for a member, keeping the member's other authority.";
+    ExtInstall: "ext.install", 1, ExtensionInstallRequest => ExtensionInstallation, Registration, false, "Start an operator-provisioned extension for this endpoint, declared as a plaintext recipient before it can receive anything; installing grants no capability.";
+    ExtGrant: "ext.grant", 1, ExtensionGrantRequest => RequestView, Request, false, "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation.";
+    ExtInvoke: "ext.invoke", 1, ExtensionInvokeRequest => ExtensionInvocation, Request, false, "Execute a held extension request in the isolated extension process under separately verified grants.";
+    ExtSwap: "ext.swap", 1, ExtensionSwapRequest => ExtensionSwap, Registration, false, "Hot-swap an extension to another provisioned module: quiesce, revoke, migrate, then activate or roll back under a fresh generation.";
     SpaceInventory: "space.inventory", 1, SpaceRequest => SpaceInventoryResult, Read, false, "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.";
     SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
     EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";

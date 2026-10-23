@@ -413,6 +413,36 @@
     "response": "ed4d6a75af3336c2d51966327abc7b5d3c5c7c52606dc0f3f40091d158226b6b",
     "schema": "cli.json.explain/5"
   },
+  "ext.authorize": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "fbeff60efbb4a3323f86f1178407562af717a66cbe3ad26d277307405ca2eb89",
+    "response": "bebcb767a2447a7226cdf98e52425d1084d18ca118c0c51a0de3fa9aca607dd1",
+    "schema": "cli.json.ext.authorize/1"
+  },
+  "ext.grant": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "c7f48a6f12bb1dbc208faa11832a42f928e99c00e61bfcb3a38e06f53cb14bbd",
+    "response": "b4b22c947872f2bfa2b509c4fcf28e09cd32c6ff46e6b4976b6fb4da19f28d38",
+    "schema": "cli.json.ext.grant/1"
+  },
+  "ext.install": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "0d8bfbbb56cc111aad507139ee2f415a3f6f955ec3dda2466ff4867a7cd730bd",
+    "response": "40d683bc7e4a48e24a056bf0e20af5e5757e3bdcae1cec878243945e51232a56",
+    "schema": "cli.json.ext.install/1"
+  },
+  "ext.invoke": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "fa129b426a01d1ffb5d7745f1750a9b8dbb239f7e224510b24ca3f52c1c14573",
+    "response": "2838eaa8f166abb8d9df65bef70678e1bfe75ebe7d7ef5c872748a1674ca3410",
+    "schema": "cli.json.ext.invoke/1"
+  },
+  "ext.swap": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "8ddd3bd6d0758007909ff2882f55333c82d942ed56726efccb0cafb3de54c5fc",
+    "response": "5a63ef67ae1f41f4ea659b1bd3bad2ba8fa07901cd7da89007e8c6de4d38a896",
+    "schema": "cli.json.ext.swap/1"
+  },
   "floor": {
     "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
     "request": "cd1ba636815581165bf7d63421af217dd4e55d37954be54102a5e7dca5b7b8d4",

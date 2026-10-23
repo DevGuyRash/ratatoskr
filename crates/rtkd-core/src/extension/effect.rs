@@ -1,0 +1,209 @@
+//! External effects of an extension invocation (PRD §16.2, §16.4, §10; spec 12 §16).
+//!
+//! The sandboxed child asks for a network effect; this endpoint process, which holds the
+//! request's authority and the journal key, decides whether it may happen. It checks the call
+//! against what it admitted, then runs it through the one effect runner: signed attempt
+//! journaled and acknowledged before the first byte, one call, durable outcome. The extension
+//! process never opens a socket and never sees a key, an idempotency key or a journal receipt.
+use rtk_proto::OutcomeStatus;
+use rtk_sdk::{
+    BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
+    Endpoint, ExternalDeclaration, ExternalSystem, HttpSystem, LookupAnswer,
+};
+use rtk_types::{
+    E3Stance, EffectClass, Generation, HasOutcome, MessageRef, Outcome, RegistrationId, RequestId,
+};
+use rtk_wasm::{
+    Capability, GatewayExecution, InvocationScope,
+    ipc::{EffectAnswer, EffectCall},
+};
+use zeroize::Zeroizing;
+
+/// What the endpoint admitted for one invocation. The child's effect call must match it.
+pub(crate) struct Admitted {
+    pub instance: RegistrationId,
+    pub generation: Generation,
+    pub scope: InvocationScope,
+    pub message: MessageRef,
+    pub class: EffectClass,
+    pub stance: E3Stance,
+    pub duplicate_tolerant: bool,
+    /// The grant requests this invocation was admitted under, and the origin each confers.
+    pub grants: Vec<(RequestId, Capability)>,
+}
+
+fn declaration(duplicate_tolerant: bool) -> ExternalDeclaration {
+    // A guest-chosen origin offers no durable keys or lookup, so it never earns E2 (§10.2).
+    ExternalDeclaration {
+        durable_external_keys: false,
+        external_lookup: false,
+        external_retention: rtk_types::DurationMs::ZERO,
+        duplicate_tolerant,
+    }
+}
+
+struct NetworkSystem {
+    http: HttpSystem,
+    target: String,
+    body: Zeroizing<Vec<u8>>,
+    message: MessageRef,
+    duplicate_tolerant: bool,
+}
+impl ExternalSystem for NetworkSystem {
+    fn declaration(&self) -> ExternalDeclaration {
+        declaration(self.duplicate_tolerant)
+    }
+    fn target(&self) -> &str {
+        &self.target
+    }
+    fn disclosure(&self) -> Option<Disclosure> {
+        // The message plaintext leaves the group to the pinned destination (§7.10, §16.2a).
+        Some(Disclosure {
+            object: rtk_proto::DisclosedObject::Message(self.message),
+            path: rtk_proto::DisclosurePath::Projection,
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            host_operated: false,
+            expiry: None,
+        })
+    }
+    async fn call(&self, permit: &EffectPermit, operation: &str, _: &[u8]) -> CallResult {
+        // The body is the guest's; the attempt commits to the request's own arguments and target.
+        self.http.call(permit, operation, &self.body).await
+    }
+    async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
+        LookupAnswer::Unknown
+    }
+}
+
+/// Perform the effect the child asked for, or refuse it. Refusal is always typed.
+pub(crate) async fn perform(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    network: &rtk_net::Network,
+    admitted: &Admitted,
+    call: EffectCall,
+) -> EffectAnswer {
+    match run(endpoint, client, network, admitted, call).await {
+        Ok(execution) => EffectAnswer::Executed(execution),
+        Err(outcome) => EffectAnswer::Refused(outcome),
+    }
+}
+
+async fn run(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    network: &rtk_net::Network,
+    admitted: &Admitted,
+    call: EffectCall,
+) -> Result<GatewayExecution, Outcome> {
+    let context = &call.context;
+    if context.instance != admitted.instance
+        || context.generation != admitted.generation
+        || context.scope != admitted.scope
+        || context.class != admitted.class
+        || context.stance != admitted.stance
+        || admitted.class != EffectClass::E3
+    {
+        return Err(Outcome::PolicyDenied);
+    }
+    let destination = rtk_net::Destination::parse(&call.network.destination)
+        .map_err(|_| Outcome::PolicyDenied)?;
+    if destination.protocol() != rtk_net::Protocol::Https {
+        return Err(Outcome::PolicyDenied);
+    }
+    let origin = destination.origin().as_str().to_owned();
+    // Authority is rechecked here, at the action boundary: the request, and each grant that
+    // confers this origin, must still verify now.
+    endpoint
+        .verified_request(admitted.scope.space, admitted.scope.request)
+        .await
+        .map_err(|error| error.outcome())?;
+    let mut granted = false;
+    for (source, capability) in &admitted.grants {
+        if matches!(capability, Capability::Network { origin: pinned } if *pinned == origin) {
+            endpoint
+                .verified_request(admitted.scope.space, *source)
+                .await
+                .map_err(|error| error.outcome())?;
+            granted = true;
+        }
+    }
+    if !granted {
+        return Err(Outcome::CapabilityAbsent);
+    }
+    endpoint
+        .authorize_egress_destination(
+            admitted.scope.space,
+            super::service::fetch_service(&origin)?,
+        )
+        .await
+        .map_err(|error| error.outcome())?;
+    let limit = call
+        .network
+        .response_limit
+        .min(rtk_types::defaults::RESPONSE_BODY_READ_MAX as u32)
+        .max(1) as usize;
+    let body = Zeroizing::new(call.network.body.clone());
+    let system = NetworkSystem {
+        http: HttpSystem::new(
+            network.clone(),
+            rtk_net::Limits {
+                request_bytes: body.len().max(1),
+                response_bytes: limit,
+                ..Default::default()
+            },
+            EffectTarget {
+                effect_url: call.network.destination.clone(),
+                lookup_url: None,
+                declaration: declaration(admitted.duplicate_tolerant),
+            },
+        ),
+        target: call.network.destination.clone(),
+        body,
+        message: admitted.message,
+        duplicate_tolerant: admitted.duplicate_tolerant,
+    };
+    let runner = EffectRunner::new(endpoint.clone());
+    let space = admitted.scope.space;
+    let request = admitted.scope.request;
+    let result = runner
+        .run(client, space, request, &system)
+        .await
+        .map_err(|error| error.outcome())?;
+    let (status, outcome, output) = match result {
+        EffectOutcome::Done { response, .. } => {
+            (OutcomeStatus::Done, None, Zeroizing::new(response.body))
+        }
+        EffectOutcome::FailedDefinite { .. } => (
+            OutcomeStatus::FailedDefinite,
+            Some(Outcome::Failed),
+            Zeroizing::new(Vec::new()),
+        ),
+        EffectOutcome::OutcomeUnknown { reason } => (
+            OutcomeStatus::Unknown,
+            Some(Outcome::OutcomeUnknown { reason }),
+            Zeroizing::new(Vec::new()),
+        ),
+        EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => (
+            OutcomeStatus::Unknown,
+            Some(Outcome::OutcomeUnknown { reason: None }),
+            Zeroizing::new(Vec::new()),
+        ),
+    };
+    // The journal, not this reply, is the record of the attempt. Name the attempt the runner
+    // acknowledged so the extension's swap report can list it while its outcome is unknown.
+    let attempt = runner
+        .attempt_records(space, request)
+        .await
+        .map_err(|error| error.outcome())?
+        .into_iter()
+        .next_back()
+        .ok_or(Outcome::JournalUnavailable)?
+        .statement;
+    Ok(GatewayExecution {
+        attempt,
+        status,
+        outcome,
+        output,
+    })
+}

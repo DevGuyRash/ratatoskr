@@ -155,8 +155,19 @@ fn main() {
     };
     std::process::exit(code);
 }
+/// Logs go to stderr. Nothing secret is ever logged; the default shows warnings and the logs an
+/// operator's extension module declared for export (PRD §16.2d).
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,rtk_extension=info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
 fn entry() -> Result<()> {
     let cli = Cli::parse();
+    init_logging();
     #[cfg(target_os = "linux")]
     if let Command::Broker {
         parent_pid: Some(parent),
@@ -171,6 +182,14 @@ fn entry() -> Result<()> {
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
             bootstrap,
             rtkd_core::custody::run,
+        ));
+    }
+    #[cfg(unix)]
+    if matches!(cli.command, Command::ExtHost) {
+        let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::ExtHost)?;
+        return runtime()?.block_on(rtkd_core::supervisor::run_child(
+            bootstrap,
+            rtkd_core::extension::ext_host,
         ));
     }
     #[cfg(unix)]
@@ -465,12 +484,14 @@ fn entry() -> Result<()> {
             Outcome::CapabilityAbsent,
             "custodian IPC construction",
         )),
-        Command::ExtHost | Command::Authority | Command::Witness { .. } | Command::Verifier => {
-            Err(Error::refused(
-                Outcome::TargetUnavailable,
-                "role requires authenticated deployment configuration",
-            ))
-        }
+        Command::ExtHost => Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "extension process isolation construction",
+        )),
+        Command::Authority | Command::Witness { .. } | Command::Verifier => Err(Error::refused(
+            Outcome::TargetUnavailable,
+            "role requires authenticated deployment configuration",
+        )),
     }
 }
 fn runtime() -> Result<tokio::runtime::Runtime> {

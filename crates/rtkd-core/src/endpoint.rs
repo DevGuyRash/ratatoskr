@@ -58,6 +58,8 @@ pub struct EndpointRuntime {
     broker: Arc<Mutex<Option<BrokerSession>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
     keystore: Option<Arc<FileKeyStore>>,
+    /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
+    extensions: Option<Arc<crate::extension::Extensions>>,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
             Arc<crate::identity_authority::LocalAuthority>,
@@ -183,6 +185,13 @@ impl EndpointRuntime {
                 release_signers: local_trust.release_signers.clone(),
             },
         );
+        // Extension operations are registered with the rights, effect class and approval
+        // requirement of their signed manifests before the registry is fixed (PRD §6.4, §16.4).
+        let catalog = crate::extension::Catalog::load(state_dir)?;
+        let mut operations = OperationRegistry::core();
+        if let Some(catalog) = &catalog {
+            catalog.register_operations(&mut operations)?;
+        }
         let endpoint = Endpoint::open_or_create(
             EndpointStore::open(state_dir.join("endpoint.db")).map_err(domain)?,
             EndpointConfig {
@@ -192,7 +201,7 @@ impl EndpointRuntime {
                 pool,
                 profiles: approved_profiles(&release)?,
                 trust,
-                operations: OperationRegistry::core(),
+                operations,
                 wake: rtk_sdk::WakeLimits::default(),
             },
         )
@@ -292,6 +301,20 @@ impl EndpointRuntime {
         )
         .await?;
         runtime.keystore = Some(keystore);
+        if let Some(catalog) = catalog {
+            // Provisioning a module is the operator's decision that this endpoint executes
+            // its operations and accepts the grants of its capabilities.
+            runtime
+                .endpoint
+                .allow_operations(catalog.dispatchable_operations())
+                .await
+                .map_err(domain)?;
+            runtime.extensions = Some(Arc::new(crate::extension::Extensions::new(
+                catalog,
+                std::env::current_exe()?,
+                state_dir.to_owned(),
+            )?));
+        }
         if let Some(config) = monitoring {
             *runtime.monitor.lock().await = Some(crate::monitoring::Monitor::start(
                 runtime.endpoint.clone(),
@@ -325,6 +348,7 @@ impl EndpointRuntime {
                 remote: None,
             }))),
             keystore: None,
+            extensions: None,
             monitor: Default::default(),
             identity_authority: Default::default(),
         })
@@ -333,7 +357,20 @@ impl EndpointRuntime {
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
+    /// The extension service, when the operator provisioned modules for this endpoint.
+    pub fn extensions(&self) -> Result<&Arc<crate::extension::Extensions>> {
+        self.extensions.as_ref().ok_or_else(|| {
+            Error::refused(
+                rtk_types::Outcome::TargetUnavailable,
+                "no extension modules are provisioned",
+            )
+        })
+    }
     pub async fn stop_monitoring(&self) {
+        if let Some(extensions) = &self.extensions {
+            let client = self.sequencer().await.ok();
+            extensions.shutdown(&self.endpoint, client.as_deref()).await;
+        }
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
         }

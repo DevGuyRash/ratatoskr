@@ -6,7 +6,15 @@
 #![cfg(unix)]
 
 mod broker;
+mod catalog;
+mod child;
+mod effect;
+mod service;
 pub use broker::{BrokerProvision, load_broker_policy};
+pub(crate) use catalog::{Catalog, grant_name};
+pub use catalog::{EndpointProvision, NetworkProvision, PinnedPackage};
+pub use child::ext_host;
+pub use service::{Extensions, Installation, Invocation, SwapPlan, Swapped};
 
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};

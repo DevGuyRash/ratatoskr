@@ -1,0 +1,1110 @@
+//! The extension service of one endpoint (PRD §16.1–16.7; spec 12 §16).
+//!
+//! Each (space, namespace) gets its own instance in its own sandboxed `rtkd ext-host` process,
+//! so plaintext of one space never shares a process, handle table or state blob with another's.
+//! The endpoint process never loads extension code. It authorizes, declares and records; the
+//! child meters and executes.
+use super::catalog::{Catalog, PinnedPackage, grant_name};
+use super::effect::{Admitted, perform};
+use crate::{
+    Error, Result,
+    process::ProcessRole,
+    supervisor::{ChildSpec, RestartPolicy, RoleHandle, RoleState, Supervisor, SupervisorPlan},
+};
+use rtk_labels::inventory::{Destination, DestinationKind, EgressDeclaration, Placement};
+use rtk_policy::Right;
+use rtk_proto::{OutcomeStatus, ResultStatus};
+use rtk_sdk::{BrokerClient, EffectRunner, Endpoint};
+use rtk_types::{
+    DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
+    SpaceId,
+};
+use rtk_wasm::{
+    Capability, Declaration, ExtensionPackage, Grant, GrantAuthority, InstanceCheckpoint,
+    InvocationInput, InvocationResult, InvocationScope, SwapStatus,
+    ipc::{Command, EffectAnswer, Response, decode_response, encode_command},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+const BROKER_WAIT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(10);
+/// More grants than this are not one invocation's authority.
+const MAX_GRANTS: usize = 64;
+
+/// What survives a restart of one instance: the generation it must exceed, the module it was
+/// running, the state it committed, and the destinations it declared (so a crash cannot leave
+/// a plaintext recipient declared that no longer exists).
+#[derive(Serialize, Deserialize)]
+enum Record {
+    V1 {
+        generation: Generation,
+        module_hash: Option<[u8; 32]>,
+        checkpoint: Option<InstanceCheckpoint>,
+        declared: Vec<Destination>,
+    },
+}
+impl Default for Record {
+    fn default() -> Self {
+        Self::V1 {
+            generation: Generation(0),
+            module_hash: None,
+            checkpoint: None,
+            declared: Vec::new(),
+        }
+    }
+}
+
+fn domain(error: impl HasOutcome) -> Error {
+    Error::refused(error.outcome(), "extension")
+}
+
+/// What `ext.install` reports.
+pub struct Installation {
+    pub instance: RegistrationId,
+    pub namespace: String,
+    pub declaration: Declaration,
+}
+
+/// A running, installed instance: which incarnation of its child holds which generation.
+#[derive(Clone)]
+struct Live {
+    pid: u32,
+    incarnation: u32,
+    package: PinnedPackage,
+    declaration: Declaration,
+}
+struct Instance {
+    id: RegistrationId,
+    space: SpaceId,
+    supervisor: tokio::sync::Mutex<Option<Supervisor>>,
+    role: RoleHandle,
+    /// Serializes install, swap and shutdown; an invocation never takes it.
+    lifecycle: tokio::sync::Mutex<()>,
+    live: Mutex<Option<Live>>,
+    /// Requests running now, so a swap can name the effects they started.
+    active: Mutex<std::collections::BTreeSet<RequestId>>,
+}
+struct Active<'a>(&'a Instance, RequestId);
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+impl Instance {
+    async fn exchange(&self, command: Command) -> Result<Response> {
+        let frame = encode_command(&command).map_err(domain)?;
+        let reply = self.role.call(frame.to_vec()).await?;
+        decode_response(&reply).map_err(domain)
+    }
+    async fn unit(&self, command: Command) -> Result<()> {
+        match self.exchange(command).await? {
+            Response::Ok => Ok(()),
+            Response::Refused(error) => Err(domain(error)),
+            _ => Err(Error::malformed("extension control reply")),
+        }
+    }
+    /// The instance as it is installed in the child that is running now, or `None` when that
+    /// child has been replaced since: a replaced child holds no installation at all.
+    fn running(&self) -> Option<Live> {
+        let live = self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        matches!(
+            self.role.state(),
+            RoleState::Running { pid, incarnation, .. }
+                if pid == live.pid && incarnation == live.incarnation
+        )
+        .then_some(live)
+    }
+}
+
+/// The extensions an operator provisioned for one endpoint, and their running instances.
+pub struct Extensions {
+    catalog: Arc<Catalog>,
+    executable: PathBuf,
+    state_dir: PathBuf,
+    clock: Arc<dyn rtk_env::Clock>,
+    network: rtk_net::Network,
+    instances: tokio::sync::Mutex<BTreeMap<(SpaceId, String), Arc<Instance>>>,
+    /// Whether stale declarations from a previous process were retired.
+    recovered: tokio::sync::Mutex<bool>,
+}
+
+impl Extensions {
+    pub(crate) fn new(
+        catalog: Arc<Catalog>,
+        executable: PathBuf,
+        state_dir: PathBuf,
+    ) -> Result<Self> {
+        let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
+        Ok(Self {
+            network: catalog.network(clock.clone())?,
+            catalog,
+            executable,
+            state_dir,
+            clock,
+            instances: Default::default(),
+            recovered: Default::default(),
+        })
+    }
+
+    pub(crate) fn conferrable_rights(&self) -> std::collections::BTreeSet<Right> {
+        self.catalog.conferrable_rights()
+    }
+
+    fn instance_id(device: DeviceId, space: SpaceId, namespace: &str) -> Result<RegistrationId> {
+        let digest = rtk_proto::tagged_digest(
+            "ratatoskr.extension.instance/1",
+            &(device, space, namespace),
+        )
+        .map_err(domain)?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        Ok(RegistrationId::from_bytes(id))
+    }
+
+    async fn record(endpoint: &Endpoint, space: SpaceId, id: RegistrationId) -> Result<Record> {
+        match endpoint.extension_record(space, id).await.map_err(domain)? {
+            None => Ok(Record::default()),
+            Some(bytes) => rtk_codec::from_slice(&bytes)
+                .map_err(|_| Error::malformed("extension instance record")),
+        }
+    }
+    async fn save(
+        endpoint: &Endpoint,
+        space: SpaceId,
+        id: RegistrationId,
+        record: &Record,
+    ) -> Result<()> {
+        let bytes = Zeroizing::new(
+            rtk_codec::to_vec(record).map_err(|_| Error::malformed("extension instance record"))?,
+        );
+        endpoint
+            .store_extension_record(space, id, bytes)
+            .await
+            .map_err(domain)
+    }
+
+    /// Retire the declarations an earlier process left behind, one record at a time: a record
+    /// that cannot be retired now stays recorded for the next attempt and does not stop the pass.
+    async fn recover(&self, endpoint: &Endpoint, client: &BrokerClient) {
+        let mut recovered = self.recovered.lock().await;
+        if *recovered {
+            return;
+        }
+        let Ok(instances) = endpoint.extension_instances().await else {
+            return;
+        };
+        let mut clean = true;
+        for (space, id) in instances {
+            let item = async {
+                let Record::V1 { declared, .. } = Self::record(endpoint, space, id).await?;
+                if declared.is_empty() {
+                    return Ok::<(), Error>(());
+                }
+                declare(endpoint, client, space, &declared, &[], false).await?;
+                let mut record = Self::record(endpoint, space, id).await?;
+                let Record::V1 { declared, .. } = &mut record;
+                declared.clear();
+                Self::save(endpoint, space, id, &record).await
+            };
+            if let Err(error) = item.await {
+                clean = false;
+                tracing::warn!(outcome = %error.outcome(), "extension declaration cleanup deferred");
+            }
+        }
+        *recovered = clean;
+    }
+
+    /// Install the namespace's initial module in `space`, or report the running installation.
+    /// The module is declared as a plaintext recipient, with its egress endpoints, before it is
+    /// told it is declared; installation itself confers no capability (PRD §16.4).
+    pub async fn install(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        space: SpaceId,
+        namespace: &str,
+    ) -> Result<Installation> {
+        require_install_right(endpoint, space, principal).await?;
+        self.recover(endpoint, client).await;
+        let instance = self.instance(endpoint.device(), space, namespace).await?;
+        let _lifecycle = instance.lifecycle.lock().await;
+        if let Some(live) = instance.running() {
+            return Ok(Installation {
+                instance: instance.id,
+                namespace: namespace.to_owned(),
+                declaration: live.declaration,
+            });
+        }
+        instance.role.clone().start().await?;
+        let result = self
+            .install_locked(endpoint, client, space, namespace, &instance)
+            .await;
+        if result.is_err() {
+            // A child that took part in a failed installation is never reused: the next
+            // attempt starts a fresh process under a fresh generation.
+            let _ = instance.role.clone().stop().await;
+        }
+        result
+    }
+
+    async fn install_locked(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        space: SpaceId,
+        namespace: &str,
+        instance: &Instance,
+    ) -> Result<Installation> {
+        let mut record = Self::record(endpoint, space, instance.id).await?;
+        let Record::V1 {
+            generation,
+            module_hash,
+            checkpoint,
+            declared,
+        } = &mut record;
+        let pinned = match module_hash {
+            Some(hash) => self.catalog.by_hash(namespace, hash),
+            None => self.catalog.initial(namespace),
+        }
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "extension module"))?
+        .clone();
+        // The generation is durable before anything is installed under it, so a grant made
+        // for an earlier incarnation can never match this one (PRD §16.4).
+        *generation = generation
+            .next()
+            .ok_or_else(|| Error::refused(Outcome::Fenced, "extension generation"))?;
+        let (generation, checkpoint, previous) =
+            (*generation, checkpoint.clone(), declared.clone());
+        Self::save(endpoint, space, instance.id, &record).await?;
+        let RoleState::Running {
+            pid, incarnation, ..
+        } = instance.role.clone().wait_running().await?
+        else {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "extension process",
+            ));
+        };
+        let declaration = match instance
+            .exchange(Command::Install {
+                instance: instance.id,
+                package: pinned.package.clone(),
+                pin: pinned.pin,
+                budgets: self.catalog.provision().budgets,
+                generation,
+            })
+            .await?
+        {
+            Response::Installed(declaration) => declaration,
+            Response::Refused(error) => return Err(domain(error)),
+            _ => return Err(Error::malformed("extension install reply")),
+        };
+        if let Some(checkpoint) = checkpoint {
+            instance
+                .unit(Command::RestoreCheckpoint(checkpoint))
+                .await?;
+        }
+        let added = destinations(space, &pinned.package, &declaration)?;
+        declare(
+            endpoint,
+            client,
+            space,
+            &previous,
+            &added,
+            pinned.package.manifest.state.is_some(),
+        )
+        .await?;
+        let mut record = Self::record(endpoint, space, instance.id).await?;
+        let Record::V1 {
+            declared,
+            module_hash,
+            ..
+        } = &mut record;
+        (*declared, *module_hash) = (added, Some(pinned.pin));
+        Self::save(endpoint, space, instance.id, &record).await?;
+        instance.unit(Command::Declare(declaration.clone())).await?;
+        *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
+            pid,
+            incarnation,
+            package: pinned,
+            declaration: declaration.clone(),
+        });
+        Ok(Installation {
+            instance: instance.id,
+            namespace: namespace.to_owned(),
+            declaration,
+        })
+    }
+
+    async fn instance(
+        &self,
+        device: DeviceId,
+        space: SpaceId,
+        namespace: &str,
+    ) -> Result<Arc<Instance>> {
+        if self.catalog.initial(namespace).is_none() {
+            return Err(Error::refused(Outcome::NotFound, "extension namespace"));
+        }
+        let mut instances = self.instances.lock().await;
+        if let Some(instance) = instances.get(&(space, namespace.to_owned())) {
+            return Ok(instance.clone());
+        }
+        if instances.len() >= 32 {
+            return Err(Error::refused(Outcome::Overloaded, "extension instances"));
+        }
+        let supervisor = Supervisor::start_in(
+            SupervisorPlan {
+                executable: self.executable.clone(),
+                children: vec![ChildSpec {
+                    role: ProcessRole::ExtHost,
+                    required: true,
+                }],
+            },
+            RestartPolicy {
+                start_timeout: Duration::from_secs(15),
+                call_timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
+            self.clock.clone(),
+            self.state_dir.clone(),
+        )?;
+        let instance = Arc::new(Instance {
+            id: Self::instance_id(device, space, namespace)?,
+            space,
+            role: supervisor.role(ProcessRole::ExtHost)?,
+            supervisor: tokio::sync::Mutex::new(Some(supervisor)),
+            lifecycle: Default::default(),
+            live: Default::default(),
+            active: Default::default(),
+        });
+        instances.insert((space, namespace.to_owned()), instance.clone());
+        Ok(instance)
+    }
+}
+
+/// A grant request that verified now, as the child will be told of it.
+struct Granted {
+    source: RequestId,
+    authority: GrantAuthority,
+    grant: Grant,
+}
+
+/// What `ext.swap` is asked to do.
+pub struct SwapPlan {
+    pub space: SpaceId,
+    pub namespace: String,
+    /// The pinned module to run next.
+    pub module_hash: [u8; 32],
+    /// The grant requests that authorize the next generation.
+    pub grants: Vec<RequestId>,
+}
+
+/// What `ext.swap` returns: the generation now running and every external attempt of the old
+/// generation that is not known to be finished.
+pub struct Swapped {
+    pub old_generation: Generation,
+    pub generation: Generation,
+    /// Why the swap rolled back, if it did.
+    pub cause: Option<Outcome>,
+    pub effects: Vec<rtk_proto::AttemptRecord>,
+}
+
+/// What `ext.invoke` returns: the guest's value and tagged output, and the result message that
+/// closed the request.
+pub struct Invocation {
+    pub result: InvocationResult,
+    pub completion: Option<MessageRef>,
+}
+
+impl Extensions {
+    async fn running(&self, space: SpaceId, namespace: &str) -> Result<(Arc<Instance>, Live)> {
+        let instance = self
+            .instances
+            .lock()
+            .await
+            .get(&(space, namespace.to_owned()))
+            .cloned()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "extension not installed"))?;
+        let live = instance.running().ok_or_else(|| {
+            Error::refused(Outcome::TargetUnavailable, "extension process was replaced")
+        })?;
+        Ok((instance, live))
+    }
+
+    /// Verify each named `ext:grant:<capability>` request now and turn it into the child's
+    /// grant. Every grant is bound to this instance, its current generation, this space, the
+    /// request's own sender and operation; a one-invocation grant is spent here, durably.
+    #[allow(clippy::too_many_arguments)]
+    async fn grants(
+        endpoint: &Endpoint,
+        instance: &Instance,
+        live: &Live,
+        requester: PrincipalId,
+        operation: Option<&rtk_types::ExtensionKind>,
+        invocation: Option<RequestId>,
+        sources: &[RequestId],
+        generation: Generation,
+    ) -> Result<Vec<Granted>> {
+        let mut seen = std::collections::BTreeSet::new();
+        if sources.len() > MAX_GRANTS || !sources.iter().all(|source| seen.insert(*source)) {
+            return Err(Error::malformed("extension grants"));
+        }
+        let mut grants = Vec::new();
+        let mut spent = Vec::new();
+        for source in sources {
+            let held = endpoint
+                .verified_request(instance.space, *source)
+                .await
+                .map_err(|error| Error::refused(error.outcome(), "extension grant authority"))?;
+            let grant: Grant = rtk_codec::from_slice(&held.arguments)
+                .map_err(|_| Error::malformed("extension grant"))?;
+            let manifest = &live.package.package.manifest;
+            if grant_name(&grant.capability)
+                .is_none_or(|name| held.operation != format!("ext:grant:{name}"))
+                || grant.instance != instance.id
+                || grant.generation != generation
+                || grant.space != instance.space
+                || grant.principal != requester
+                || operation.is_some_and(|operation| &grant.operation != operation)
+                || grant
+                    .invocation
+                    .is_some_and(|bound| Some(bound) != invocation)
+                || !manifest.capabilities.contains(&grant.capability)
+                || manifest.operation(&grant.operation).is_err()
+                || endpoint.now() >= grant.expires_at
+            {
+                return Err(Error::denied("extension grant scope"));
+            }
+            if let Capability::Network { origin } = &grant.capability {
+                let canonical = rtk_net::Origin::parse(origin)
+                    .map(|parsed| parsed.as_str() == origin && origin.starts_with("https://"))
+                    .unwrap_or(false);
+                if !canonical {
+                    return Err(Error::denied("extension network origin"));
+                }
+            }
+            if let Some(bound) = grant.invocation {
+                spent.push((*source, bound));
+            }
+            grants.push(Granted {
+                source: *source,
+                authority: GrantAuthority {
+                    space: grant.space,
+                    principal: grant.principal,
+                    operations: [grant.operation.clone()].into(),
+                    capabilities: [grant.capability.clone()].into(),
+                    expires_at: grant.expires_at,
+                },
+                grant,
+            });
+        }
+        // Only a complete, verified set spends anything.
+        for (source, bound) in spent {
+            endpoint
+                .consume_extension_grant(instance.space, source, bound)
+                .await
+                .map_err(|error| Error::refused(error.outcome(), "extension grant spent"))?;
+        }
+        Ok(grants)
+    }
+
+    /// Execute the held request for an extension operation (PRD §16.2–16.4). The request's
+    /// own authority is the only authority the guest has, plus the grants named here.
+    pub async fn invoke(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+        sources: Vec<RequestId>,
+    ) -> Result<Invocation> {
+        self.recover(endpoint, client).await;
+        let held = endpoint
+            .verified_request(space, request)
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "extension request authority"))?;
+        let operation: rtk_types::ExtensionKind = held
+            .operation
+            .parse()
+            .map_err(|_| Error::refused(Outcome::NotFound, "extension operation"))?;
+        let (instance, live) = self.running(space, operation.namespace()).await?;
+        let descriptor = live
+            .package
+            .package
+            .manifest
+            .operation(&operation)
+            .map_err(domain)?
+            .clone();
+        // The registry the request was authorized under must be the module's own definition.
+        if held.effect_class != descriptor.effective_class()
+            || held.e3_stance != descriptor.effective_stance()
+        {
+            return Err(Error::denied("extension operation definition"));
+        }
+        let grants = Self::grants(
+            endpoint,
+            &instance,
+            &live,
+            held.requester,
+            Some(&operation),
+            Some(request),
+            &sources,
+            live.declaration.generation,
+        )
+        .await?;
+        let runner = EffectRunner::new(endpoint.clone());
+        let current = endpoint
+            .request_snapshot(space, request)
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "extension request"))?;
+        if current
+            .claim
+            .is_none_or(|claim| claim.0 != endpoint.device())
+        {
+            let generation = current
+                .claim
+                .map_or(Some(Generation(1)), |claim| claim.1.next())
+                .ok_or_else(|| Error::refused(Outcome::Fenced, "extension claim generation"))?;
+            runner
+                .claim(client, space, request, generation)
+                .await
+                .map_err(|error| Error::refused(error.outcome(), "extension claim"))?;
+        }
+        // The commit point: from here the request's approvals are spent.
+        endpoint
+            .authorize_tool(
+                held.message,
+                held.operation.clone(),
+                held.arguments.to_vec(),
+            )
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "extension request authority"))?;
+        let admitted = Admitted {
+            instance: instance.id,
+            generation: live.declaration.generation,
+            scope: InvocationScope {
+                space,
+                principal: held.requester,
+                request,
+                operation: operation.clone(),
+            },
+            message: held.message,
+            class: descriptor.effective_class(),
+            stance: descriptor.effective_stance(),
+            duplicate_tolerant: descriptor.duplicate_tolerant,
+            grants: grants
+                .iter()
+                .map(|granted| (granted.source, granted.grant.capability.clone()))
+                .collect(),
+        };
+        instance
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request);
+        let _active = Active(&instance, request);
+        let capabilities = live.package.package.manifest.capabilities.clone();
+        for capability in capabilities {
+            instance.unit(Command::Revoke(capability)).await?;
+        }
+        for granted in grants {
+            instance
+                .unit(Command::Grant {
+                    authority: granted.authority,
+                    grant: granted.grant,
+                })
+                .await?;
+        }
+        let input = if live
+            .package
+            .package
+            .manifest
+            .capabilities
+            .contains(&Capability::Plaintext)
+        {
+            InvocationInput::Endpoint {
+                header: None,
+                plaintext: Zeroizing::new(held.arguments.to_vec()),
+            }
+        } else {
+            InvocationInput::Empty
+        };
+        match instance
+            .exchange(Command::Invoke {
+                scope: admitted.scope.clone(),
+                input,
+            })
+            .await?
+        {
+            Response::Started(id) if id == request => {}
+            Response::Refused(error) => return Err(domain(error)),
+            _ => return Err(Error::malformed("extension invoke reply")),
+        }
+        let mut performed = false;
+        let result = loop {
+            match instance.exchange(Command::Collect { request }).await? {
+                Response::Pending(id) if id == request => tokio::time::sleep(POLL).await,
+                Response::Effect { request: id, call } if id == request => {
+                    let answer = if std::mem::replace(&mut performed, true) {
+                        EffectAnswer::Refused(Outcome::PolicyDenied)
+                    } else {
+                        perform(endpoint, client, &self.network, &admitted, call).await
+                    };
+                    instance.unit(Command::Effect { request, answer }).await?;
+                }
+                Response::Completed(result) => break result,
+                Response::Refused(error) => return Err(domain(error)),
+                _ => return Err(Error::malformed("extension collect reply")),
+            }
+        };
+        // Exported logs are a declared destination; nothing else reaches tracing.
+        if let Ok(logs) = result.logs_for_export("tracing") {
+            for log in logs {
+                tracing::info!(target: "rtk_extension", extension = %instance.id, message = %log);
+            }
+        }
+        if !performed {
+            let body = rtk_codec::to_vec(&(result.value, &result.output))
+                .map_err(|_| Error::malformed("extension output"))?;
+            let outbox = endpoint
+                .send_result(space, held.thread, request, ResultStatus::Completed, body)
+                .await
+                .map_err(domain)?;
+            client
+                .wait_accepted(outbox, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+        }
+        let completion = endpoint
+            .request_snapshot(space, request)
+            .await
+            .map_err(domain)?
+            .and_then(|snapshot| snapshot.result)
+            .map(|(_, message)| message);
+        if performed && completion.is_none() {
+            // The attempt is journaled and its outcome is not known: the reconciler owns it.
+            return Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "extension external effect",
+            ));
+        }
+        self.checkpoint(endpoint, &instance).await?;
+        Ok(Invocation { result, completion })
+    }
+
+    /// Replace the running module of `namespace` with another provisioned one (PRD §16.5):
+    /// validate, quiesce, revoke, migrate, then activate under a new generation, or roll back to
+    /// the old module and its pre-migration state under a fresh one. `sources` are the grant
+    /// requests that authorize the next generation, including any capability the new module adds.
+    pub async fn swap(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        plan: SwapPlan,
+    ) -> Result<Swapped> {
+        let SwapPlan {
+            space,
+            namespace,
+            module_hash,
+            grants: sources,
+        } = plan;
+        let namespace = namespace.as_str();
+        require_install_right(endpoint, space, principal).await?;
+        let (instance, live) = self.running(space, namespace).await?;
+        let _lifecycle = instance.lifecycle.lock().await;
+        // The pinned catalog is the only source of code; a hash it does not hold is not found.
+        let candidate = self
+            .catalog
+            .by_hash(namespace, &module_hash)
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "extension module"))?
+            .clone();
+        if candidate.pin == live.package.pin {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "extension already running",
+            ));
+        }
+        let old_generation = live.declaration.generation;
+        let next = old_generation
+            .next()
+            .ok_or_else(|| Error::refused(Outcome::Fenced, "extension generation"))?;
+        let rollback = next
+            .next()
+            .ok_or_else(|| Error::refused(Outcome::Fenced, "extension generation"))?;
+        // Every grant is bound to the next generation, so none issued for the running one
+        // carries over, and a capability the new module adds needs its own (§16.4).
+        let granted = Self::grants(
+            endpoint,
+            &instance,
+            &Live {
+                package: candidate.clone(),
+                ..live.clone()
+            },
+            principal,
+            None,
+            None,
+            &sources,
+            next,
+        )
+        .await?;
+        // A capability the running module lacks is never implied by the update (§16.4): refuse
+        // before anything is declared or stopped.
+        let live_capabilities = &live.package.package.manifest.capabilities;
+        for added in candidate
+            .package
+            .manifest
+            .capabilities
+            .difference(live_capabilities)
+        {
+            if !granted
+                .iter()
+                .any(|granted| &granted.grant.capability == added)
+            {
+                return Err(Error::denied("extension capability expansion"));
+            }
+        }
+        let grants: Vec<(GrantAuthority, Grant)> = granted
+            .into_iter()
+            .map(|granted| (granted.authority, granted.grant))
+            .collect();
+        let declaration = Declaration::for_module(
+            instance.id,
+            next,
+            &candidate.package.manifest,
+            candidate.pin,
+        );
+        let old_destinations = destinations(space, &live.package.package, &live.declaration)?;
+        let new_destinations = destinations(space, &candidate.package, &declaration)?;
+        // The next generation can never reuse a number an earlier incarnation held, even if
+        // this process dies mid-swap; the old module stays recorded until the swap is known.
+        let mut record = Self::record(endpoint, space, instance.id).await?;
+        let Record::V1 { generation, .. } = &mut record;
+        *generation = (*generation).max(rollback);
+        Self::save(endpoint, space, instance.id, &record).await?;
+        // Declared before the new module can hold the capability that needs declaring.
+        declare(
+            endpoint,
+            client,
+            space,
+            &old_destinations,
+            &new_destinations,
+            candidate.package.manifest.state.is_some(),
+        )
+        .await?;
+        let mut record = Self::record(endpoint, space, instance.id).await?;
+        let Record::V1 { declared, .. } = &mut record;
+        *declared = new_destinations.clone();
+        Self::save(endpoint, space, instance.id, &record).await?;
+        let quiesce = self
+            .catalog
+            .provision()
+            .budgets
+            .invocation
+            .wall_clock
+            .min(rtk_types::DurationMs::from_secs(10));
+        let mut report = match instance
+            .exchange(Command::Swap {
+                package: candidate.package.clone(),
+                pin: candidate.pin,
+                grants,
+                declaration: Some(declaration.clone()),
+                quiesce,
+            })
+            .await?
+        {
+            Response::Swapped(report) => report,
+            Response::Refused(error) => return Err(domain(error)),
+            _ => return Err(Error::malformed("extension swap reply")),
+        };
+        // An effect still in flight in this process started under the old generation: the swap
+        // does not revoke it, and the report names it (§16.5).
+        let runner = EffectRunner::new(endpoint.clone());
+        let active: Vec<RequestId> = instance
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        for running in active {
+            let finished: std::collections::BTreeSet<_> = runner
+                .outcome_records(space, running)
+                .await
+                .map(|records| {
+                    records
+                        .into_iter()
+                        .filter(|record| record.statement.status != OutcomeStatus::Unknown)
+                        .map(|record| record.statement.attempt_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for attempt in runner
+                .attempt_records(space, running)
+                .await
+                .unwrap_or_default()
+            {
+                let attempt = attempt.statement;
+                if !finished.contains(&attempt.attempt_id)
+                    && !report
+                        .effects
+                        .iter()
+                        .any(|seen| seen.attempt.attempt_id == attempt.attempt_id)
+                {
+                    report.effects.push(rtk_wasm::EffectReport {
+                        generation: old_generation,
+                        attempt,
+                        status: OutcomeStatus::Unknown,
+                        outcome: Some(Outcome::OutcomeUnknown { reason: None }),
+                    });
+                }
+            }
+        }
+        let activated = matches!(report.status, SwapStatus::Activated);
+        let (package, destinations_now, module_hash_now) = if activated {
+            (candidate.clone(), new_destinations.clone(), candidate.pin)
+        } else {
+            (live.package.clone(), old_destinations, live.package.pin)
+        };
+        let declaration_now = Declaration::for_module(
+            instance.id,
+            report.generation,
+            &package.package.manifest,
+            package.pin,
+        );
+        if !activated {
+            // The old module is back under a fresh generation with no grants; its own
+            // declaration is what the inventory must say again.
+            declare(
+                endpoint,
+                client,
+                space,
+                &new_destinations,
+                &destinations_now,
+                package.package.manifest.state.is_some(),
+            )
+            .await?;
+            instance
+                .unit(Command::Declare(declaration_now.clone()))
+                .await?;
+        }
+        let mut record = Self::record(endpoint, space, instance.id).await?;
+        let Record::V1 {
+            declared,
+            module_hash,
+            ..
+        } = &mut record;
+        (*declared, *module_hash) = (destinations_now, Some(module_hash_now));
+        Self::save(endpoint, space, instance.id, &record).await?;
+        *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
+            package,
+            declaration: declaration_now,
+            ..live
+        });
+        self.checkpoint(endpoint, &instance).await?;
+        Ok(Swapped {
+            old_generation: report.old_generation,
+            generation: report.generation,
+            cause: match &report.status {
+                SwapStatus::Activated => None,
+                SwapStatus::RolledBack { cause } => Some(cause.outcome()),
+            },
+            effects: report
+                .effects
+                .into_iter()
+                .map(|effect| effect.attempt)
+                .collect(),
+        })
+    }
+
+    /// Record what the guest committed so a restarted process resumes from it.
+    async fn checkpoint(&self, endpoint: &Endpoint, instance: &Instance) -> Result<()> {
+        let checkpoint = match instance.exchange(Command::Checkpoint).await? {
+            Response::Checkpoint(checkpoint) => checkpoint,
+            Response::Refused(error) => return Err(domain(error)),
+            _ => return Err(Error::malformed("extension checkpoint reply")),
+        };
+        let mut record = Self::record(endpoint, instance.space, instance.id).await?;
+        let Record::V1 {
+            checkpoint: saved, ..
+        } = &mut record;
+        *saved = Some(checkpoint);
+        Self::save(endpoint, instance.space, instance.id, &record).await
+    }
+
+    /// Stop every instance and retire what it declared. A declaration that cannot be retired
+    /// now stays in its record and is retired by the next process.
+    pub async fn shutdown(&self, endpoint: &Endpoint, client: Option<&BrokerClient>) {
+        let instances = std::mem::take(&mut *self.instances.lock().await);
+        for instance in instances.into_values() {
+            let _lifecycle = instance.lifecycle.lock().await;
+            let _ = instance.exchange(Command::Shutdown).await;
+            if let Some(supervisor) = instance.supervisor.lock().await.take() {
+                let _ = supervisor.shutdown().await;
+            }
+            if let Some(client) = client {
+                let retired = async {
+                    let Record::V1 { declared, .. } =
+                        Self::record(endpoint, instance.space, instance.id).await?;
+                    declare(endpoint, client, instance.space, &declared, &[], false).await?;
+                    let mut record = Self::record(endpoint, instance.space, instance.id).await?;
+                    let Record::V1 { declared, .. } = &mut record;
+                    declared.clear();
+                    Self::save(endpoint, instance.space, instance.id, &record).await
+                };
+                if let Err(error) = retired.await {
+                    tracing::warn!(outcome = %error.outcome(), "extension declaration retained for cleanup");
+                }
+            }
+        }
+    }
+}
+
+async fn require_install_right(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    principal: PrincipalId,
+) -> Result<()> {
+    let required = Right::new("ext:install").map_err(domain)?;
+    let view = endpoint
+        .authority_view(space, principal)
+        .await
+        .map_err(domain)?;
+    if view.rights.iter().any(|right| right.covers(&required)) {
+        Ok(())
+    } else {
+        Err(Error::denied("extension install right"))
+    }
+}
+
+/// The inventory identity of a network origin the extension is declared to reach.
+pub(super) fn fetch_service(
+    origin: &str,
+) -> std::result::Result<rtk_labels::inventory::DestinationId, Outcome> {
+    destination(origin.to_owned(), DestinationKind::FetchService)
+        .map(|destination| destination.id)
+        .map_err(|error| error.outcome())
+}
+
+fn destination(name: String, kind: DestinationKind) -> Result<Destination> {
+    let mut destination = Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name,
+        kind,
+        placement: Placement::EndpointLocal,
+    };
+    destination.id = destination.expected_id().map_err(domain)?;
+    Ok(destination)
+}
+
+/// The member's declaration of this module: the plaintext recipient itself when it receives
+/// plaintext, and every destination its manifest and capabilities can carry data to (§16.2a).
+fn destinations(
+    space: SpaceId,
+    package: &ExtensionPackage,
+    declaration: &Declaration,
+) -> Result<Vec<Destination>> {
+    let manifest = &package.manifest;
+    let mut list = Vec::new();
+    if declaration.plaintext_recipient {
+        let hash: String = declaration
+            .module_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        list.push(destination(
+            format!("{} {hash}", manifest.namespace),
+            DestinationKind::PlaintextExtension,
+        )?);
+    }
+    for name in &declaration.destinations {
+        let kind = if manifest.log_destinations.contains(name) {
+            DestinationKind::Telemetry
+        } else if manifest.output_destinations.contains(name) {
+            DestinationKind::Projection { space }
+        } else {
+            DestinationKind::FetchService
+        };
+        list.push(destination(name.clone(), kind)?);
+    }
+    Ok(list)
+}
+
+/// Replace `removed` with `added` in this device's signed declaration for `space`, keeping
+/// everything else the member declared, and wait until the broker has sequenced it.
+async fn declare(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    space: SpaceId,
+    removed: &[Destination],
+    added: &[Destination],
+    persists_plaintext_to_disk: bool,
+) -> Result<()> {
+    let info = endpoint.space_info(space).await.map_err(domain)?;
+    let identity = endpoint.identity().await.map_err(domain)?;
+    let own = endpoint
+        .gateway_inventories(space)
+        .await
+        .map_err(domain)?
+        .into_iter()
+        .find(|inventory| inventory.declaration.statement.device == endpoint.device());
+    let now = endpoint.now();
+    let mut declaration = own.map_or_else(
+        || EgressDeclaration {
+            space,
+            member: identity.certificate.statement.principal,
+            device: endpoint.device(),
+            policy_generation: info.policy_generation,
+            issued_at: now,
+            refresh_interval: rtk_types::DurationMs::from_days(1),
+            destinations: Vec::new(),
+            persists_plaintext_to_disk: false,
+            user_backup: false,
+            backup_includes_custodian_keys: false,
+            unmediated_paths: Vec::new(),
+            unknown_paths: Vec::new(),
+        },
+        |inventory| inventory.declaration.statement,
+    );
+    declaration.policy_generation = info.policy_generation;
+    declaration.issued_at = now;
+    declaration.persists_plaintext_to_disk |= persists_plaintext_to_disk;
+    declaration
+        .destinations
+        .retain(|kept| !removed.iter().any(|old| old.id == kept.id));
+    for item in added {
+        if !declaration
+            .destinations
+            .iter()
+            .any(|kept| kept.id == item.id)
+        {
+            declaration.destinations.push(item.clone());
+        }
+    }
+    let outbox = endpoint
+        .publish_egress_declaration(declaration, None)
+        .await
+        .map_err(domain)?;
+    client
+        .wait_accepted(outbox, BROKER_WAIT)
+        .await
+        .map_err(domain)?;
+    Ok(())
+}
