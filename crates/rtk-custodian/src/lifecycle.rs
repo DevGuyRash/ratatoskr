@@ -216,13 +216,12 @@ impl Custodian {
                     recovery: Some(&recovery),
                     custodian: Some(self.inner.keys.custodian_id()),
                     version: state.registry.version(record.version),
-                    // An open issuance closure, or authority AF5 detected that the issuer
-                    // still lists (§7.11 closure semantics 4, AF5).
+                    // An open issuance closure, AF5's detections included (§7.11 closure
+                    // semantics 4, AF5).
                     authority_possibly_live: state
                         .issuance
                         .book
-                        .authority_possibly_live(record.lineage, self.now())
-                        || Self::authority_detected(state, record.bundle.policy.handle),
+                        .authority_possibly_live(record.lineage, self.now()),
                 },
             );
             let mut labels = panel.handle.labels().to_vec();

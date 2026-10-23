@@ -944,7 +944,11 @@ async fn held_back(
     let release = Arc::new(tokio::sync::Notify::new());
     let fake = Fake::start(ca, {
         let (entered, release) = (entered.clone(), release.clone());
-        move |_| {
+        move |seen| {
+            // The custodian's AF5 listing at acceptance is answered at once: only uses wait.
+            if seen.path == "/v1/keys" {
+                return Reply::Json(200, json!({"keys": []}));
+            }
             entered.notify_one();
             Reply::Wait(release.clone(), Box::new(reply()))
         }
@@ -2224,112 +2228,243 @@ async fn a_rotation_keeps_the_lineage_and_retires_the_old_generation() {
     );
 }
 
-/// SEC-7.11-ORP-AF (AF5, AT-71): the custodian lists the issuer authority the adapter declares
-/// enumerable. What the issuer lists when the watch is armed is known; a key that appears at the
-/// issuer outside the gate is detected at the first listing after it, within
-/// `orp-monitor-cadence`, recorded in the signed use ledger, and the handle shows "authority
-/// possibly live" until the issuer no longer lists it. A listing is not repeated before its
-/// cadence, and one credential whose listing fails does not stop the others.
+/// Whether the handle panel shows "authority possibly live".
+async fn possibly_live(custodian: &Custodian, handle: rtk_types::SecretHandleId) -> bool {
+    custodian
+        .explain(handle)
+        .await
+        .unwrap()
+        .handle
+        .labels()
+        .contains(&rtk_secrets::labels::AUTHORITY_POSSIBLY_LIVE.to_owned())
+}
+
+/// The counts of every AF5 detection in the signed use ledger of `handle`.
+async fn detections(custodian: &Custodian, handle: rtk_types::SecretHandleId) -> Vec<u64> {
+    custodian
+        .ledger(handle, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.statement.event {
+            LedgerEvent::AuthorityDetected { count } => Some(count),
+            _ => None,
+        })
+        .collect()
+}
+
+/// SEC-7.11-ORP-AF (AF5, AT-71): "The custodian diffs issuer-side authority sets ... against
+/// what the gate created, at least every `orp-monitor-cadence`." What the gate created comes
+/// from its own record: the inventory the custodian listed with the credential when it accepted
+/// it, before any use. A key minted at the issuer after the activation is detected at the first
+/// listing, within the cadence, recorded in the signed use ledger, and held "authority possibly
+/// live" in the permanent issuance quarantine: an issuer that stops listing it is no evidence
+/// that it is dead, and a key it lists again is not detected twice.
 #[tokio::test]
-async fn af5_detects_issuer_authority_the_gate_did_not_create() {
+async fn af5_reports_from_the_first_listing_what_the_gate_did_not_create() {
     let world = World::start(true).await;
-    let now = world.env.now();
-    let mut handles = Vec::new();
-    for _ in 0..2 {
-        let value = bearer();
+    world.acme.lock().unwrap().listed = vec!["key-1".into()];
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    assert_eq!(
+        world.fake.listings(),
+        1,
+        "listed at acceptance, before any use"
+    );
+    // A key minted at the issuer outside the gate, after the credential became usable.
+    world.acme.lock().unwrap().listed.push("key-2".into());
+    world.custodian.monitor_authority().await.unwrap();
+    assert_eq!(
+        world.fake.listings(),
+        1,
+        "not listed again before its cadence"
+    );
+    world
+        .env
+        .clock
+        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+    world.custodian.monitor_authority().await.unwrap();
+    assert_eq!(world.fake.listings(), 2);
+    assert_eq!(detections(&world.custodian, policy.handle).await, vec![1]);
+    assert!(possibly_live(&world.custodian, policy.handle).await);
+    // The issuer stops listing it, then lists it again: still possibly live, detected once.
+    for listed in [vec!["key-1"], vec!["key-1", "key-2"]] {
+        world.acme.lock().unwrap().listed = listed.into_iter().map(str::to_owned).collect();
         world
-            .acme
-            .lock()
-            .unwrap()
-            .keys
-            .push(String::from_utf8(value.clone()).unwrap());
+            .env
+            .clock
+            .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+        world.custodian.monitor_authority().await.unwrap();
+        assert!(possibly_live(&world.custodian, policy.handle).await);
+        assert_eq!(detections(&world.custodian, policy.handle).await, vec![1]);
+    }
+}
+
+/// SEC-7.11-ORP-AF: without a record from acceptance (its listing failed), nothing the issuer
+/// lists counts as created by the gate: the first listing that succeeds reports every item.
+#[tokio::test]
+async fn af5_without_an_acceptance_inventory_reports_everything_listed() {
+    let world = World::start(true).await;
+    world.acme.lock().unwrap().listing_fails = true;
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    assert!(!possibly_live(&world.custodian, policy.handle).await);
+    {
+        let mut acme = world.acme.lock().unwrap();
+        acme.listing_fails = false;
+        acme.listed = vec!["key-1".into(), "key-2".into()];
+    }
+    world
+        .env
+        .clock
+        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+    world.custodian.monitor_authority().await.unwrap();
+    assert_eq!(detections(&world.custodian, policy.handle).await, vec![2]);
+    assert!(possibly_live(&world.custodian, policy.handle).await);
+}
+
+/// SEC-7.11-ORP-AF: every destination where an adapter lists enumerable authority is watched,
+/// not only the first one a policy names. Listings run concurrently, each within its own
+/// deadline: an issuer slower than that deadline delays no other destination's listing, a pass
+/// over several slow issuers takes about one deadline, and the slow one is listed again, and
+/// its mint detected, once it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn af5_watches_every_destination_and_a_slow_issuer_delays_no_other() {
+    let mut env = Env::new();
+    env.key_store = key_file(env.dir.path());
+    let ca = rtk_testkit::TestCa::new();
+    let (first, second) = (
+        Arc::new(Mutex::new(Acme::default())),
+        Arc::new(Mutex::new(Acme::default())),
+    );
+    let fast = Fake::start(&ca, acme(first.clone())).await;
+    let slow = Fake::start(&ca, acme(second.clone())).await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[fast.origin.as_str(), slow.origin.as_str()],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let value = bearer();
+        for state in [&first, &second] {
+            state
+                .lock()
+                .unwrap()
+                .keys
+                .push(String::from_utf8(value.clone()).unwrap());
+        }
+        // One credential, two destinations: an order write at one origin, a read at the other.
         let policy = policy(
-            &world.creator,
-            world.key(),
+            &creator,
+            custodian.identity().custodian_key,
             SecretKind::Token,
-            vec![create_order(world.fake.destination())],
+            vec![
+                create_order(fast.destination()),
+                get_order(slow.destination(), MraClass::Mra3, None),
+            ],
             Some(5),
-            now,
+            env.now(),
         );
-        import(&world.custodian, &world.creator, &policy, &value, now).await;
+        import(&custodian, &creator, &policy, &value, env.now()).await;
         handles.push(policy.handle);
     }
-    world.acme.lock().unwrap().listed = vec!["key-1".into(), "key-2".into()];
-    let listings = || {
-        world
-            .fake
-            .seen()
-            .iter()
-            .filter(|seen| seen.path == "/v1/keys")
-            .count()
+    assert_eq!(fast.listings(), 3, "each credential's first destination");
+    assert_eq!(slow.listings(), 3, "and its second");
+    // Every listing at the slow issuer now outlasts the listing deadline.
+    second.lock().unwrap().delay_ms = 15_000;
+    second.lock().unwrap().listed = vec!["minted".into()];
+    env.clock.advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+    let started = Instant::now();
+    custodian.monitor_authority().await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(14),
+        "three slow listings ran side by side within one deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        fast.listings(),
+        6,
+        "the slow issuer delayed no other listing"
+    );
+    assert_eq!(slow.listings(), 6, "the slow issuer was asked");
+    for handle in &handles {
+        assert!(detections(&custodian, *handle).await.is_empty());
+    }
+    // It answers again: still due, it is listed at the next pass and its mint detected.
+    second.lock().unwrap().delay_ms = 0;
+    custodian.monitor_authority().await.unwrap();
+    assert_eq!(fast.listings(), 6, "the fast destination is not due again");
+    assert_eq!(slow.listings(), 9);
+    for handle in &handles {
+        assert_eq!(detections(&custodian, *handle).await, vec![1]);
+    }
+}
+
+/// SEC-7.11-ORP-AF: the custodian admits no more watched destinations than it can list within
+/// the cadence when every listing takes its whole deadline (128); the credential that would
+/// exceed that is refused `overloaded`, and nothing of it is held.
+#[tokio::test]
+async fn af5_refuses_more_destinations_than_it_can_list_within_the_cadence() {
+    let world = World::start(true).await;
+    let destination = |index: usize| Destination::Origin {
+        origin: format!("https://issuer-{index}.test"),
+        identity_pin: [9; 32],
     };
-    let possibly_live = |handle| {
-        let custodian = &world.custodian;
+    let accept = |index: usize| {
+        let world = &world;
         async move {
-            custodian
-                .explain(handle)
-                .await
-                .unwrap()
-                .handle
-                .labels()
-                .contains(&rtk_secrets::labels::AUTHORITY_POSSIBLY_LIVE.to_owned())
+            let policy = policy(
+                &world.creator,
+                world.key(),
+                SecretKind::Token,
+                vec![
+                    create_order(destination(2 * index)),
+                    get_order(destination(2 * index + 1), MraClass::Mra3, None),
+                ],
+                Some(5),
+                world.env.now(),
+            );
+            // Generated in custody: no import counts against N_import.
+            let request = world.creator.request(
+                &policy,
+                IngestOrigin::Generate,
+                world.key(),
+                0,
+                world.env.now(),
+            );
+            let payload = sealed(
+                world
+                    .custodian
+                    .generate(
+                        &world.creator.context(),
+                        request,
+                        rtk_custodian::protocol::GenerateSpec::Token { bytes: 32 },
+                    )
+                    .await,
+            );
+            (
+                policy.handle,
+                world
+                    .custodian
+                    .accept(payload, world.creator.facts(IngestOrigin::Generate))
+                    .await,
+            )
         }
     };
-    let detections = |handle| {
-        let custodian = &world.custodian;
-        async move {
-            custodian
-                .ledger(handle, 0)
-                .await
-                .unwrap()
-                .into_iter()
-                .filter_map(|entry| match entry.statement.event {
-                    LedgerEvent::AuthorityDetected { count } => Some(count),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        }
-    };
-    // Armed: the keys the issuer already lists are the creator's own.
-    world.custodian.monitor_authority().await.unwrap();
-    assert_eq!(listings(), 2);
-    assert!(!possibly_live(handles[0]).await);
-    // A key minted at the issuer outside the gate; not listed again before the cadence.
-    world.acme.lock().unwrap().listed.push("key-3".into());
-    world.custodian.monitor_authority().await.unwrap();
-    assert_eq!(listings(), 2, "no listing before the cadence");
-    world
-        .env
-        .clock
-        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
-    world.custodian.monitor_authority().await.unwrap();
-    assert_eq!(listings(), 4);
-    for handle in &handles {
-        assert_eq!(
-            detections(*handle).await,
-            vec![1],
-            "detected and recorded once"
-        );
-        assert!(possibly_live(*handle).await);
+    // Two destinations each: 64 credentials fill the 128 watched destinations.
+    for index in 0..64 {
+        accept(index).await.1.unwrap();
     }
-    // Revoked at the issuer: no longer possibly live. A failing listing leaves the watch as it
-    // was and does not stop the pass.
-    world.acme.lock().unwrap().listed.pop();
-    world.acme.lock().unwrap().listing_fails = true;
-    world
-        .env
-        .clock
-        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
-    world.custodian.monitor_authority().await.unwrap();
-    assert_eq!(listings(), 6, "every credential's listing ran");
-    assert!(possibly_live(handles[0]).await);
-    world.acme.lock().unwrap().listing_fails = false;
-    world.custodian.monitor_authority().await.unwrap();
-    assert_eq!(listings(), 8, "a failed listing is retried next pass");
-    for handle in &handles {
-        assert!(!possibly_live(*handle).await);
-        assert_eq!(detections(*handle).await, vec![1]);
-    }
+    let (handle, refused) = accept(64).await;
+    assert_eq!(refused.unwrap_err().outcome, Outcome::Overloaded);
+    assert!(world.custodian.explain(handle).await.is_err());
 }
 
 /// SEC-7.11-ROTATE: a rotation is the creator's own. A newer generation of a held handle that is

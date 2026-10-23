@@ -304,18 +304,15 @@ pub(crate) struct IssuedSecret {
     pub aborted: bool,
 }
 
-/// AF5 (§7.11): the issuer-side authority a credential's adapter declares enumerable, as the
-/// custodian last listed it, against what the gate created. Authority listed when the watch was
-/// armed is the creator's own and known; authority that appears afterwards without the gate
-/// having created it is detected, and held possibly live until the issuer no longer lists it.
-#[derive(Clone, Serialize, Deserialize)]
+/// AF5 (§7.11): each issuer-side authority target of a credential (an adapter that lists its
+/// issuer's enumerable authority, at an origin the policy pins), with what the gate created there
+/// and when it was last listed. The gate's record of a target is the inventory it listed at
+/// acceptance, before any use of the credential; a target without one records nothing. Detected
+/// authority lives in the issuance book, never here.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct AuthorityWatch {
-    /// The pinned origin listed.
-    pub origin: String,
-    /// The cadence and the authority known to the gate.
-    pub monitor: rtk_secrets::issuance::AuthorityMonitor,
-    /// Detected authority the issuer still lists.
-    pub detected: std::collections::BTreeSet<rtk_secrets::AuthorityHandleId>,
+    /// The cadence and the authority known to the gate, by adapter and origin.
+    pub targets: BTreeMap<(String, String), rtk_secrets::issuance::AuthorityMonitor>,
 }
 
 /// Principal and scope returned by the authenticated issuer for this exact version.

@@ -220,6 +220,22 @@ impl<'s> Txn<'s> {
         (releases, registry.ledgers_mut())
     }
 
+    /// How many AF5 targets the staged state watches for handles other than `except`.
+    pub(crate) fn watched_targets(&self, except: &SecretHandleId) -> usize {
+        let base = self
+            .base
+            .authority
+            .iter()
+            .filter(|(id, _)| *id != except && !self.authority.contains_key(*id))
+            .map(|(_, watch)| watch.targets.len());
+        let staged = self
+            .authority
+            .iter()
+            .filter(|(id, _)| *id != except)
+            .filter_map(|(_, watch)| watch.as_ref().map(|watch| watch.targets.len()));
+        base.chain(staged).sum()
+    }
+
     /// Every handle as staged.
     pub(crate) fn handle_ids(&self) -> BTreeSet<SecretHandleId> {
         let mut ids: BTreeSet<_> = self.base.handles.keys().copied().collect();

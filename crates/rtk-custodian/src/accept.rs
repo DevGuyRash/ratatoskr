@@ -229,6 +229,43 @@ impl Custodian {
             ));
         }
         let entropy = crate::entropy::estimate_kind(value.expose(), policy.evidence.kind);
+        // AF5 (§7.11): before a new credential, or a newer generation of one, can be used here,
+        // the custodian lists the issuer authority each of its destinations can reach. That
+        // inventory is the gate's own record of what existed before its first use.
+        let targets = self.authority_targets(&policy);
+        let inventory = if targets.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            let (fresh, watched) = self
+                .read(|state, _| {
+                    Ok((
+                        state
+                            .handles
+                            .get(&policy.handle)
+                            .is_none_or(|held| policy.generation > held.bundle.policy.generation),
+                        state
+                            .authority
+                            .get(&policy.handle)
+                            .map(|watch| watch.targets.keys().cloned().collect::<BTreeSet<_>>())
+                            .unwrap_or_default(),
+                    ))
+                })
+                .await?;
+            let unlisted: Vec<_> = targets
+                .iter()
+                .filter(|target| !watched.contains(&target.key()))
+                .cloned()
+                .collect();
+            if fresh && !unlisted.is_empty() {
+                let copy = crate::value::SecretValue::new(zeroize::Zeroizing::new(
+                    value.expose().to_vec(),
+                ));
+                self.accepted_inventory(policy.handle, unlisted, std::sync::Arc::new(copy))
+                    .await
+            } else {
+                std::collections::BTreeMap::new()
+            }
+        };
         let my_id = self.inner.keys.custodian_id();
         let custodians: BTreeSet<_> = policy.recipients.iter().map(|r| r.custodian).collect();
         if !custodians.contains(&my_id) {
@@ -303,6 +340,16 @@ impl Custodian {
                     if txn.registry().slot_terminated(policy.handle) {
                         return Err(Error::denied("expired, revoked or burned handle"));
                     }
+                    // AF5 admission comes first: a credential the custodian cannot watch within
+                    // the cadence changes nothing.
+                    let others = txn.watched_targets(&policy.handle);
+                    let watch = Self::accepted_watch(
+                        txn.authority_watch(&policy.handle),
+                        others,
+                        &targets,
+                        inventory.clone(),
+                        now,
+                    )?;
                     let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
                     let version = version_id(policy.handle, policy.generation);
@@ -476,6 +523,13 @@ impl Custodian {
                         },
                     };
                     txn.put_handle(policy.handle, record.clone());
+                    match watch {
+                        Some(watch) => txn.put_authority_watch(policy.handle, watch),
+                        None if txn.authority_watch(&policy.handle).is_some() => {
+                            txn.remove_authority_watch(policy.handle)
+                        }
+                        None => {}
+                    }
                     // Twin gating: arm the primary's MRA-2 read when both halves are held here.
                     let pair = match facts.twin_of {
                         Some(primary) => txn

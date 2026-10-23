@@ -1,65 +1,207 @@
-//! AF5, amplification detection (PRD §7.11 "ORP detection and bounds", the AF1–AF5 list and
-//! the misclassification table; §3.9 `orp-monitor-cadence`; spec 06 §3.17, AT-71).
+//! AF5, amplification detection (PRD §7.11 "ORP detection and bounds", the AF1–AF5 list, the
+//! misclassification table and closure semantics; §3.9 `orp-monitor-cadence`; spec 06 §3.17,
+//! AT-71).
 //!
-//! For every live credential whose adapter declares an issuer-side authority type enumerable,
-//! the custodian lists that authority at the policy's pinned origin, with the credential, at
-//! least every `orp-monitor-cadence`, and diffs it against what the gate created. Authority the
-//! issuer lists when the watch is armed is the creator's own and known. Authority that appears
-//! afterwards without the gate having created it is detected: recorded in the signed use ledger
-//! and held possibly live on the handle until the issuer no longer lists it. Detection, not
-//! prevention. Listing is custodian-initiated cleanup: it releases nothing to any cell, is never
-//! charged, and is never blocked by an exhausted ledger. A failure for one credential is logged
-//! and leaves every other credential's listing to run.
+//! A credential's issuer-side authority is watched at every destination its policy names for an
+//! adapter that declares that authority enumerable: one target per adapter and pinned origin.
+//! The diff is against what the gate created, from the gate's own records only:
+//! - the inventory the custodian listed, with the credential, when it accepted the credential and
+//!   before any use of it was possible (authority that existed before the gate could exercise the
+//!   credential cannot have been amplified through it);
+//! - authority the gate's issuance protocols emitted, held in the issuance book.
+//!
+//! A target whose inventory could not be listed at acceptance has no such record, and every item
+//! its issuer lists that the book does not hold is reported. Authority the issuer lists that the
+//! gate did not create joins the permanent issuance quarantine book (closure semantics 4): its
+//! closure stays open, and the handle shows "authority possibly live", until each item is
+//! confirmed revoked. An item the issuer stops listing is not evidence of its death. Each
+//! detection is also recorded in the signed use ledger.
+//!
+//! Every target is listed at least every `orp-monitor-cadence`. Listings run concurrently, each
+//! within its own deadline, so one slow or failing issuer delays no other target; the custodian
+//! admits no more targets than it can list within the cadence when every listing takes its whole
+//! deadline. Listing is custodian-initiated cleanup: it releases nothing to any cell, is never
+//! charged, and is never blocked by an exhausted ledger. Detection, not prevention.
 use crate::adapter::{AuthorityListing, HttpPlan};
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::state::{AuthorityWatch, LedgerEvent, UseLedgerEntry};
-use rtk_secrets::AuthorityHandleId;
-use rtk_secrets::issuance::AuthorityMonitor;
-use rtk_secrets::policy::{Destination, UseForm};
-use rtk_types::{SecretHandleId, defaults};
-use std::collections::BTreeSet;
+use crate::value::SecretValue;
+use rtk_secrets::issuance::{AuthorityMonitor, Intent};
+use rtk_secrets::policy::{Destination, UseForm, UsePolicy};
+use rtk_secrets::{AuthorityHandleId, IssuanceId};
+use rtk_types::{DurationMs, Outcome, SecretHandleId, Timestamp, defaults};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// The most identifiers one listing may hold.
 const MAX_LISTED: usize = 4096;
 /// The longest identifier kept.
 const MAX_ID_BYTES: usize = 512;
+/// How long one listing may take; past it, the listing failed for this pass.
+const LISTING_DEADLINE: Duration = Duration::from_secs(10);
+/// How many listings run at once.
+const CONCURRENT_LISTINGS: usize = 32;
+/// How often the monitor wakes to list what is due.
+const TICK: Duration = Duration::from_secs(20);
+/// The most targets this custodian watches. When every listing takes its whole deadline, a pass
+/// over all of them takes `MAX_TARGETS / CONCURRENT_LISTINGS` deadlines (40 s).
+pub(crate) const MAX_TARGETS: usize = 128;
+/// How long before its cadence runs out a target is listed again: a wake-up interval plus the
+/// longest pass, so even the slowest pass lists it within the cadence.
+const MARGIN: DurationMs = DurationMs::from_secs(
+    TICK.as_secs() + (MAX_TARGETS / CONCURRENT_LISTINGS) as u64 * LISTING_DEADLINE.as_secs(),
+);
 
-/// One credential to list: its handle, adapter, origin and the clause that names them.
-struct Target {
-    handle: SecretHandleId,
+/// One watched destination of a credential: an adapter that lists its issuer's authority, at a
+/// pinned origin the credential's policy names.
+#[derive(Clone)]
+pub(crate) struct Target {
     adapter: String,
-    destination: Destination,
     origin: String,
+    destination: Destination,
     listing: AuthorityListing,
-    due: bool,
+}
+
+impl Target {
+    pub(crate) fn key(&self) -> (String, String) {
+        (self.adapter.clone(), self.origin.clone())
+    }
 }
 
 impl Custodian {
-    /// The AF5 owner (§7.11): one pass at once, then one at least twice per
-    /// `orp-monitor-cadence`, so every watch is listed within its cadence, until `stop`.
+    /// Every destination of `policy` where an installed adapter lists enumerable issuer
+    /// authority, once per adapter and origin.
+    pub(crate) fn authority_targets(&self, policy: &UsePolicy) -> Vec<Target> {
+        let mut targets: BTreeMap<(String, String), Target> = BTreeMap::new();
+        for clause in &policy.uses {
+            let UseForm::Bound { adapter, .. } = &clause.form else {
+                continue;
+            };
+            let Destination::Origin { origin, .. } = &clause.destination else {
+                continue;
+            };
+            let Some(listing) = self
+                .inner
+                .adapters
+                .get(adapter)
+                .and_then(|bound| bound.manifest().authority)
+            else {
+                continue;
+            };
+            targets
+                .entry((adapter.clone(), origin.clone()))
+                .or_insert_with(|| Target {
+                    adapter: adapter.clone(),
+                    origin: origin.clone(),
+                    destination: clause.destination.clone(),
+                    listing,
+                });
+        }
+        targets.into_values().collect()
+    }
+
+    /// The inventory each of `targets` lists now, with `value`, before the gate can use it: the
+    /// watch of an accepted credential. A target that could not be listed has no inventory, and
+    /// later listings report everything the gate did not create there.
+    pub(crate) async fn accepted_inventory(
+        &self,
+        handle: SecretHandleId,
+        targets: Vec<Target>,
+        value: Arc<SecretValue>,
+    ) -> BTreeMap<(String, String), Option<BTreeSet<AuthorityHandleId>>> {
+        let mut listings = tokio::task::JoinSet::new();
+        for target in targets {
+            let (custodian, value) = (self.clone(), value.clone());
+            listings.spawn(async move {
+                let listed = match tokio::time::timeout(
+                    LISTING_DEADLINE,
+                    custodian.list(handle, &target, &value),
+                )
+                .await
+                {
+                    Ok(Ok(listed)) => Some(listed),
+                    Ok(Err(error)) => {
+                        tracing::warn!(outcome = %error.outcome, "AF5: an accepted credential's issuer authority could not be listed");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "AF5: an accepted credential's issuer authority listing timed out"
+                        );
+                        None
+                    }
+                };
+                (target.key(), listed)
+            });
+        }
+        let mut inventory = BTreeMap::new();
+        while let Some(joined) = listings.join_next().await {
+            if let Ok((key, listed)) = joined {
+                inventory.insert(key, listed);
+            }
+        }
+        inventory
+    }
+
+    /// The watch of an accepted credential: the held watch's targets, and the inventory of every
+    /// target not watched yet. A newer generation never replaces a held target's record, so
+    /// authority minted before it is still reported. Refused with `overloaded` when the custodian
+    /// would watch more targets than it can list within the cadence.
+    pub(crate) fn accepted_watch(
+        held: Option<&AuthorityWatch>,
+        others: usize,
+        targets: &[Target],
+        inventory: BTreeMap<(String, String), Option<BTreeSet<AuthorityHandleId>>>,
+        now: Timestamp,
+    ) -> Result<Option<AuthorityWatch>> {
+        let mut watch = held.cloned().unwrap_or_default();
+        let keys: BTreeSet<_> = targets.iter().map(Target::key).collect();
+        watch.targets.retain(|key, _| keys.contains(key));
+        for (key, listed) in inventory {
+            if watch.targets.contains_key(&key) || !keys.contains(&key) {
+                continue;
+            }
+            let mut monitor = AuthorityMonitor::new(defaults::ORP_MONITOR_CADENCE, now)?;
+            for id in listed.into_iter().flatten() {
+                monitor.gate_created(id);
+            }
+            watch.targets.insert(key, monitor);
+        }
+        if others + watch.targets.len() > MAX_TARGETS {
+            return Err(Error::new(
+                Outcome::Overloaded,
+                "AF5 cannot list more issuer authority within its cadence",
+            ));
+        }
+        Ok((!watch.targets.is_empty()).then_some(watch))
+    }
+
+    /// The AF5 owner (§7.11): every `TICK`, list every target that is due, so each one is listed
+    /// at least every `orp-monitor-cadence`, until `stop`.
     pub async fn run_authority_monitor(&self, stop: impl Future<Output = ()>) {
         tokio::pin!(stop);
-        let tick = std::time::Duration::from_millis(defaults::ORP_MONITOR_CADENCE.as_millis() / 2);
         loop {
             if let Err(error) = self.monitor_authority().await {
                 tracing::warn!(outcome = %error.outcome, "AF5 authority pass did not run");
             }
             tokio::select! {
                 _ = &mut stop => return,
-                _ = tokio::time::sleep(tick) => {}
+                _ = tokio::time::sleep(TICK) => {}
             }
         }
     }
 
-    /// One AF5 pass over every live credential whose adapter lists enumerable issuer authority
-    /// and whose watch is due. Each credential's failure is logged; the pass goes on.
+    /// One AF5 pass: list every due target of every live credential, `CONCURRENT_LISTINGS` at a
+    /// time and each within its own deadline. A target's failure is logged and leaves it due; the
+    /// pass goes on.
     pub async fn monitor_authority(&self) -> Result<()> {
         let now = self.now();
-        let targets = self
+        let due = self
             .read(|state, _| {
-                let mut targets = Vec::new();
+                let mut due = Vec::new();
                 for (handle, record) in &state.handles {
                     if record.revoked
                         || record.envelope.is_none()
@@ -67,75 +209,61 @@ impl Custodian {
                     {
                         continue;
                     }
-                    let found = record.bundle.policy.uses.iter().find_map(|clause| {
-                        let UseForm::Bound { adapter, .. } = &clause.form else {
-                            return None;
-                        };
-                        let Destination::Origin { origin, .. } = &clause.destination else {
-                            return None;
-                        };
-                        let listing = self.inner.adapters.get(adapter)?.manifest().authority?;
-                        Some((
-                            adapter.clone(),
-                            clause.destination.clone(),
-                            origin.clone(),
-                            listing,
-                        ))
-                    });
-                    let Some((adapter, destination, origin, listing)) = found else {
-                        continue;
-                    };
-                    let due = state
-                        .authority
-                        .get(handle)
-                        .is_none_or(|watch| watch.origin != origin || watch.monitor.due(now));
-                    targets.push(Target {
-                        handle: *handle,
-                        adapter,
-                        destination,
-                        origin,
-                        listing,
-                        due,
-                    });
+                    let watch = state.authority.get(handle);
+                    for target in self.authority_targets(&record.bundle.policy) {
+                        let listed_lately = watch
+                            .and_then(|watch| watch.targets.get(&target.key()))
+                            .is_some_and(|monitor| !monitor.due(now.saturating_add(MARGIN)));
+                        if !listed_lately {
+                            due.push((*handle, target));
+                        }
+                    }
                 }
-                Ok(targets)
+                Ok(due)
             })
             .await?;
-        for target in targets.into_iter().filter(|target| target.due) {
-            if let Err(error) = self.watch_authority(&target).await {
-                tracing::warn!(
-                    handle = %target.handle,
-                    outcome = %error.outcome,
-                    "AF5 issuer authority listing failed; it is retried next pass"
-                );
+        let mut listings = tokio::task::JoinSet::new();
+        let mut pending = due.into_iter();
+        loop {
+            while listings.len() < CONCURRENT_LISTINGS
+                && let Some((handle, target)) = pending.next()
+            {
+                let custodian = self.clone();
+                listings.spawn(async move {
+                    let watched =
+                        tokio::time::timeout(LISTING_DEADLINE, custodian.watch(handle, &target))
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(Error::unknown("the issuer authority listing timed out"))
+                            });
+                    if let Err(error) = watched {
+                        tracing::warn!(
+                            handle = %handle,
+                            outcome = %error.outcome,
+                            "AF5 issuer authority listing failed; it is retried while due"
+                        );
+                    }
+                });
+            }
+            if listings.join_next().await.is_none() {
+                return Ok(());
             }
         }
-        Ok(())
     }
 
-    /// List one credential's issuer authority and record what the gate did not create.
-    async fn watch_authority(&self, target: &Target) -> Result<()> {
-        let (envelope, policy) = self
-            .read(|state, _| {
-                let record = state
-                    .handles
-                    .get(&target.handle)
-                    .ok_or_else(|| Error::denied("handle no longer held"))?;
-                Ok((
-                    record
-                        .envelope
-                        .clone()
-                        .ok_or_else(|| Error::denied("secret burned here"))?,
-                    record.bundle.policy.clone(),
-                ))
-            })
-            .await?;
+    /// List one target's issuer authority with `handle`'s credential, by the adapter's declared
+    /// route.
+    async fn list(
+        &self,
+        handle: SecretHandleId,
+        target: &Target,
+        value: &SecretValue,
+    ) -> Result<BTreeSet<AuthorityHandleId>> {
         let adapter = self
             .inner
             .adapters
             .get(&target.adapter)
             .ok_or_else(|| Error::denied("adapter not installed"))?;
-        let value = self.open_envelope(envelope, policy).await?;
         let plan = HttpPlan {
             method: ::http::Method::GET,
             path: target.listing.path.to_owned(),
@@ -148,54 +276,98 @@ impl Custodian {
         };
         // The listing goes only to the custodian: nothing of it reaches a cell.
         let received = crate::usepath::Received::new(crate::usepath::Check::Unchecked);
-        let (_, body) = self
+        let (status, body) = self
             .send_http(
                 adapter.manifest(),
                 &target.destination,
                 &plan,
-                &value,
+                value,
                 &received,
             )
             .await?;
-        drop(value);
-        let listed = listed(&body, &target.listing)?
+        if !(200..300).contains(&status) {
+            return Err(crate::adapter::schema::fixed_error());
+        }
+        listed(&body, &target.listing)?
             .into_iter()
-            .map(|id| authority_id(&target.origin, &target.adapter, &id))
-            .collect::<Result<BTreeSet<_>>>()?;
+            .map(|id| authority_id(handle, &target.origin, &target.adapter, &id))
+            .collect()
+    }
+
+    /// List one target of a held credential and quarantine what the gate did not create.
+    async fn watch(&self, handle: SecretHandleId, target: &Target) -> Result<()> {
+        let (envelope, policy) = self
+            .read(|state, _| {
+                let record = state
+                    .handles
+                    .get(&handle)
+                    .ok_or_else(|| Error::denied("handle no longer held"))?;
+                Ok((
+                    record
+                        .envelope
+                        .clone()
+                        .ok_or_else(|| Error::denied("secret burned here"))?,
+                    record.bundle.policy.clone(),
+                ))
+            })
+            .await?;
+        let value = self.open_envelope(envelope, policy).await?;
+        let listed = self.list(handle, target, &value).await?;
+        drop(value);
         let keys = &self.inner.keys;
         let now = self.now();
+        let key = target.key();
         self.transact(|txn, _| {
-            let Some(record) = txn.handle(&target.handle).cloned() else {
+            let Some(record) = txn.handle(&handle).cloned() else {
                 return Ok(());
             };
-            let watch = match txn.authority_watch(&target.handle) {
-                Some(watch) if watch.origin == target.origin => watch.clone(),
-                // Armed now, or re-armed for a new origin: what the issuer lists is known.
-                _ => {
-                    let mut monitor = AuthorityMonitor::new(defaults::ORP_MONITOR_CADENCE, now)?;
-                    for id in &listed {
-                        monitor.gate_created(*id);
-                    }
-                    AuthorityWatch {
-                        origin: target.origin.clone(),
-                        monitor,
-                        detected: BTreeSet::new(),
-                    }
+            let mut watch = txn.authority_watch(&handle).cloned().unwrap_or_default();
+            // A target with no record from acceptance (a policy accepted before AF5 watched it)
+            // has no inventory: everything its issuer lists that the gate did not create is
+            // reported.
+            let monitor = match watch.targets.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(AuthorityMonitor::new(defaults::ORP_MONITOR_CADENCE, now)?)
                 }
             };
-            let mut watch = watch;
-            let unexpected = watch.monitor.diff(&listed, true, now)?;
-            let appeared = unexpected.difference(&watch.detected).count() as u64;
-            // Held possibly live only while the issuer still lists it.
-            watch.detected = unexpected;
-            if appeared > 0 {
+            let unexpected = monitor.diff(&listed, true, now)?;
+            let book = &mut txn.issuance_mut().book;
+            let instance = IssuanceId(
+                rtk_proto::tagged_digest(
+                    "ratatoskr.secret.af5-detection",
+                    &(handle, &key.0, &key.1, now),
+                )?[..16]
+                    .try_into()
+                    .map_err(|_| Error::failed("detection identifier"))?,
+            );
+            let quarantined = book.quarantine_detected(
+                Intent {
+                    instance,
+                    issuer: target.origin.clone(),
+                    idempotency_key: None,
+                    lineage: record.lineage,
+                },
+                target
+                    .listing
+                    .types
+                    .iter()
+                    .map(|kind| (*kind).to_owned())
+                    .collect(),
+                &unexpected,
+                record.bundle.policy.digest()?,
+                now,
+            )?;
+            if !quarantined.is_empty() {
                 txn.record(
                     keys,
                     UseLedgerEntry {
                         seq: 0,
                         use_class: None,
-                        handle: target.handle,
-                        event: LedgerEvent::AuthorityDetected { count: appeared },
+                        handle,
+                        event: LedgerEvent::AuthorityDetected {
+                            count: quarantined.len() as u64,
+                        },
                         use_name: String::new(),
                         destination: target.origin.clone(),
                         stamp: None,
@@ -208,22 +380,14 @@ impl Custodian {
                 )?;
                 tracing::warn!(
                     handle = %record.bundle.policy.handle,
-                    appeared,
+                    appeared = quarantined.len(),
                     "AF5: the issuer lists authority the gate did not create"
                 );
             }
-            txn.put_authority_watch(target.handle, watch);
+            txn.put_authority_watch(handle, watch);
             Ok(())
         })
         .await
-    }
-
-    /// Whether AF5 holds authority of this handle's issuer possibly live.
-    pub(crate) fn authority_detected(state: &crate::state::State, handle: SecretHandleId) -> bool {
-        state
-            .authority
-            .get(&handle)
-            .is_some_and(|watch| !watch.detected.is_empty())
     }
 }
 
@@ -253,10 +417,17 @@ fn listed(body: &[u8], listing: &AuthorityListing) -> Result<Vec<String>> {
         .collect()
 }
 
-/// The issuer-side authority item, named by its origin, adapter and the issuer's identifier.
-fn authority_id(origin: &str, adapter: &str, id: &str) -> Result<AuthorityHandleId> {
+/// The issuer-side authority item one credential's listing names, by the credential's handle,
+/// the origin, the adapter and the issuer's identifier: each credential's watch quarantines what
+/// it lists, so every handle that can reach an item shows it possibly live.
+fn authority_id(
+    handle: SecretHandleId,
+    origin: &str,
+    adapter: &str,
+    id: &str,
+) -> Result<AuthorityHandleId> {
     Ok(AuthorityHandleId(rtk_proto::tagged_digest(
         "ratatoskr.secret.issuer-authority",
-        &(origin, adapter, id),
+        &(handle, origin, adapter, id),
     )?))
 }
