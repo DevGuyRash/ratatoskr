@@ -37,6 +37,8 @@ const BROKER_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
 /// More grants than this are not one invocation's authority.
 const MAX_GRANTS: usize = 64;
+/// How long the child may keep a grant that was presented for one request.
+const GRANT_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
 
 /// What survives a restart of one instance: the generation it must exceed, the module it was
 /// running, the state it committed, and the destinations it declared (so a crash cannot leave
@@ -88,16 +90,49 @@ struct Instance {
     /// Serializes install, swap and shutdown; an invocation never takes it.
     lifecycle: tokio::sync::Mutex<()>,
     live: Mutex<Option<Live>>,
-    /// Requests running now, so a swap can name the effects they started.
-    active: Mutex<std::collections::BTreeSet<RequestId>>,
+    running: Mutex<Running>,
+}
+/// Requests running now, so a swap can wait for them and name the effects they started, and
+/// whether a swap has begun and no new request may start (§16.5 step 2).
+#[derive(Default)]
+struct Running {
+    quiescing: bool,
+    requests: std::collections::BTreeSet<RequestId>,
 }
 struct Active<'a>(&'a Instance, RequestId);
+/// Lets new requests start again when a swap ends, however it ends.
+struct Resume<'a>(&'a Instance);
+impl Drop for Resume<'_> {
+    fn drop(&mut self) {
+        self.0
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiescing = false;
+    }
+}
+impl Instance {
+    /// Admit a request unless a swap is quiescing this instance. The check and the insertion
+    /// are one step, so a request is either waited for by the swap or refused.
+    fn admit(&self, request: RequestId) -> Result<Active<'_>> {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if running.quiescing {
+            return Err(Error::refused(
+                Outcome::Overloaded,
+                "extension is being swapped",
+            ));
+        }
+        running.requests.insert(request);
+        Ok(Active(self, request))
+    }
+}
 impl Drop for Active<'_> {
     fn drop(&mut self) {
         self.0
-            .active
+            .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .requests
             .remove(&self.1);
     }
 }
@@ -240,6 +275,16 @@ impl Extensions {
         space: SpaceId,
         namespace: &str,
     ) -> Result<Installation> {
+        // Where the sandbox cannot be built, or the operator chose a runtime this build lacks,
+        // the refusal is `capability-absent`, never a weaker place to run (§16.6, §16.7).
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(Error::absent("extension process isolation"));
+        }
+        self.catalog
+            .provision()
+            .runtime
+            .host()
+            .map_err(|error| Error::refused(error.outcome(), "extension runtime"))?;
         require_install_right(endpoint, space, principal).await?;
         self.recover(endpoint, client).await;
         let instance = self.instance(endpoint.device(), space, namespace).await?;
@@ -391,7 +436,7 @@ impl Extensions {
             supervisor: tokio::sync::Mutex::new(Some(supervisor)),
             lifecycle: Default::default(),
             live: Default::default(),
-            active: Default::default(),
+            running: Default::default(),
         });
         instances.insert((space, namespace.to_owned()), instance.clone());
         Ok(instance)
@@ -614,17 +659,15 @@ impl Extensions {
                 .map(|granted| (granted.source, granted.grant.capability.clone()))
                 .collect(),
         };
-        instance
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(request);
-        let _active = Active(&instance, request);
-        let capabilities = live.package.package.manifest.capabilities.clone();
-        for capability in capabilities {
-            instance.unit(Command::Revoke(capability)).await?;
-        }
-        for granted in grants {
+        let _active = instance.admit(request)?;
+        // The child learns each grant as spent on this one request and for a short window, so
+        // nothing a request presented can authorize another, and a grant revoked afterwards is
+        // never found alive. Other requests keep running: nothing is revoked here.
+        let until = endpoint.now().saturating_add(GRANT_WINDOW);
+        for mut granted in grants {
+            granted.grant.invocation = Some(request);
+            granted.grant.expires_at = granted.grant.expires_at.min(until);
+            granted.authority.expires_at = granted.authority.expires_at.min(until);
             instance
                 .unit(Command::Grant {
                     authority: granted.authority,
@@ -658,20 +701,39 @@ impl Extensions {
             _ => return Err(Error::malformed("extension invoke reply")),
         }
         let mut performed = false;
-        let result = loop {
-            match instance.exchange(Command::Collect { request }).await? {
-                Response::Pending(id) if id == request => tokio::time::sleep(POLL).await,
-                Response::Effect { request: id, call } if id == request => {
-                    let answer = if std::mem::replace(&mut performed, true) {
-                        EffectAnswer::Refused(Outcome::PolicyDenied)
-                    } else {
-                        perform(endpoint, client, &self.network, &admitted, call).await
-                    };
-                    instance.unit(Command::Effect { request, answer }).await?;
+        let collecting = async {
+            loop {
+                match instance.exchange(Command::Collect { request }).await? {
+                    Response::Pending(id) if id == request => tokio::time::sleep(POLL).await,
+                    Response::Effect { request: id, call } if id == request => {
+                        let answer = if std::mem::replace(&mut performed, true) {
+                            EffectAnswer::Refused(Outcome::PolicyDenied)
+                        } else {
+                            perform(endpoint, client, &self.network, &admitted, call).await
+                        };
+                        instance.unit(Command::Effect { request, answer }).await?;
+                    }
+                    Response::Completed(result) => return Ok(result),
+                    Response::Refused(error) => return Err(domain(error)),
+                    _ => return Err(Error::malformed("extension collect reply")),
                 }
-                Response::Completed(result) => break result,
-                Response::Refused(error) => return Err(domain(error)),
-                _ => return Err(Error::malformed("extension collect reply")),
+            }
+        };
+        // The child enforces the wall-clock budget. This bound covers a child that does not: it
+        // is killed, which is the hard backstop for a host that cannot be cancelled (§16.3, §16.6).
+        let patience = std::time::Duration::from_millis(
+            self.catalog
+                .provision()
+                .budgets
+                .invocation
+                .wall_clock
+                .as_millis(),
+        ) + std::time::Duration::from_secs(40);
+        let result = match tokio::time::timeout(patience, collecting).await {
+            Ok(finished) => finished?,
+            Err(_) => {
+                let _ = instance.role.clone().stop().await;
+                return Err(Error::refused(Outcome::TimedOut, "extension invocation"));
             }
         };
         // Exported logs are a declared destination; nothing else reaches tracing.
@@ -698,6 +760,8 @@ impl Extensions {
             .map_err(domain)?
             .and_then(|snapshot| snapshot.result)
             .map(|(_, message)| message);
+        // What the guest committed, and any attempt whose outcome is unknown, survive a restart.
+        let kept = self.checkpoint(endpoint, &instance).await;
         if performed && completion.is_none() {
             // The attempt is journaled and its outcome is not known: the reconciler owns it.
             return Err(Error::refused(
@@ -705,7 +769,7 @@ impl Extensions {
                 "extension external effect",
             ));
         }
-        self.checkpoint(endpoint, &instance).await?;
+        kept?;
         Ok(Invocation { result, completion })
     }
 
@@ -820,13 +884,34 @@ impl Extensions {
             .invocation
             .wall_clock
             .min(rtk_types::DurationMs::from_secs(10));
+        // Stop new requests, then let those running finish: they may be waiting on this process
+        // for an effect, which the child cannot be told of while it is busy swapping.
+        instance
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiescing = true;
+        let _resume = Resume(&instance);
+        let drain_until =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(quiesce.as_millis());
+        while !instance
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .is_empty()
+            && tokio::time::Instant::now() < drain_until
+        {
+            tokio::time::sleep(POLL).await;
+        }
         let mut report = match instance
             .exchange(Command::Swap {
                 package: candidate.package.clone(),
                 pin: candidate.pin,
                 grants,
                 declaration: Some(declaration.clone()),
-                quiesce,
+                // Whatever outlived the drain is cancelled promptly.
+                quiesce: rtk_types::DurationMs::from_secs(1),
             })
             .await?
         {
@@ -834,13 +919,21 @@ impl Extensions {
             Response::Refused(error) => return Err(domain(error)),
             _ => return Err(Error::malformed("extension swap reply")),
         };
+        // Grants given to the swap prove the expansion was authorized; they do not stay live.
+        // Each request presents its own, so the next generation starts with none.
+        if matches!(report.status, SwapStatus::Activated) {
+            for capability in candidate.package.manifest.capabilities.clone() {
+                instance.unit(Command::Revoke(capability)).await?;
+            }
+        }
         // An effect still in flight in this process started under the old generation: the swap
         // does not revoke it, and the report names it (§16.5).
         let runner = EffectRunner::new(endpoint.clone());
         let active: Vec<RequestId> = instance
-            .active
+            .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .requests
             .iter()
             .copied()
             .collect();

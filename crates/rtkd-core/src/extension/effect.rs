@@ -112,6 +112,13 @@ async fn run(
         return Err(Outcome::PolicyDenied);
     }
     let origin = destination.origin().as_str().to_owned();
+    // The network policy decides before anything is journaled: a destination it refuses (a
+    // private address the operator did not allow, a port, a name that resolves badly) never
+    // becomes an attempt. The send validates again, so a changed DNS answer is refused too.
+    network
+        .validate(destination.clone(), rtk_net::Limits::default())
+        .await
+        .map_err(|error| error.outcome())?;
     // Authority is rechecked here, at the action boundary: the request, and each grant that
     // confers this origin, must still verify now.
     endpoint
@@ -193,11 +200,9 @@ async fn run(
     // The journal, not this reply, is the record of the attempt. Name the attempt the runner
     // acknowledged so the extension's swap report can list it while its outcome is unknown.
     let attempt = runner
-        .attempt_records(space, request)
+        .journaled_attempt(space, request)
         .await
         .map_err(|error| error.outcome())?
-        .into_iter()
-        .next_back()
         .ok_or(Outcome::JournalUnavailable)?
         .statement;
     Ok(GatewayExecution {

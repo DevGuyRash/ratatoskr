@@ -358,24 +358,7 @@ fn completed_or_queued(reply: Reply<SendResult>) {
 
 /// Writes the operator's catalog before the daemon starts: the registry is fixed at start.
 fn provision(state: &std::path::Path, packages: Vec<ExtensionPackage>, budgets: Budgets) {
-    let provision = rtkd_core::extension::EndpointProvision {
-        signer: signer().verifying_key(),
-        runtime: Runtime::Wasmi,
-        budgets,
-        packages: packages
-            .into_iter()
-            .map(|package| rtkd_core::extension::PinnedPackage {
-                pin: rtk_crypto::sha256(&package.wasm),
-                package,
-            })
-            .collect(),
-        network: Default::default(),
-    };
-    std::fs::write(
-        state.join("extensions.rce"),
-        rtk_codec::to_vec(&provision).unwrap(),
-    )
-    .unwrap();
+    provision_with_network(state, packages, budgets, Default::default());
 }
 fn state_and_output() -> Manifest {
     let mut definition = manifest(
@@ -721,6 +704,16 @@ async fn the_recipient_is_declared_before_use_and_a_restart_keeps_state_but_revi
 
     // Declared as a plaintext recipient, with its destinations, before any message exists.
     let declaration = e.declared().await;
+    let line = completed(
+        e.daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest { space: e.space })
+            .await,
+    )
+    .declared_destinations;
+    assert!(
+        line.contains("test.ext ") && line.contains("projection to space:"),
+        "the member's declared-destinations line names the extension: {line}"
+    );
     assert!(declaration.persists_plaintext_to_disk);
     assert!(declaration.destinations.iter().any(|d| {
         d.kind == DestinationKind::PlaintextExtension && d.name.starts_with("test.ext ")
@@ -1258,4 +1251,576 @@ fn counter(reply: Reply<ExtensionInvocation>) -> u8 {
             outcome, reason, ..
         } => panic!("invocation refused: {outcome}: {reason:?}"),
     }
+}
+
+// ---- network effects --------------------------------------------------------------------
+
+fn escaped(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("\\{byte:02x}")).collect()
+}
+fn origin_of(url: &str) -> String {
+    rtk_net::Destination::parse(url)
+        .unwrap()
+        .origin()
+        .as_str()
+        .to_owned()
+}
+/// A module whose operations each make one fixed HTTPS POST and emit what came back. Its
+/// operations declare no effect class, so each is an E3 at-most-once effect (AT-EXT-20).
+fn network_module(calls: &[(&str, &str, u32)], origins: &[String], tag: u8) -> ExtensionPackage {
+    let mut exports = String::new();
+    let mut operations = Vec::new();
+    let mut offset = 0;
+    let mut data = String::new();
+    for (name, url, limit) in calls {
+        let request = rtk_codec::to_vec(&rtk_wasm::NetworkRequest {
+            destination: (*url).into(),
+            body: b"payload".to_vec(),
+            response_limit: *limit,
+        })
+        .unwrap();
+        data.push_str(&format!(
+            r#"(data (i32.const {offset}) "{}")"#,
+            escaped(&request)
+        ));
+        exports.push_str(&format!(
+            r#"(func (export "{name}") (result i32) (local $h i64) (local $n i64)
+                 (local.set $h (call $http (i64.const {offset}) (i64.const {}) (i64.const 0)))
+                 (local.set $n (call $buffer_read (local.get $h) (i64.const 8192) (i64.const 256)))
+                 (drop (call $emit (i64.const 8192) (local.get $n) (i64.const 0)))
+                 (i32.const 0))"#,
+            request.len()
+        ));
+        let mut op = operation(&format!("test.net.{name}"), &["test:run"]);
+        op.export = (*name).into();
+        op.effect_class = None;
+        operations.push(op);
+        offset += 1024;
+    }
+    let mut definition = manifest(
+        Side::Endpoint,
+        origins
+            .iter()
+            .map(|origin| Capability::Network {
+                origin: origin.clone(),
+            })
+            .chain([Capability::Output]),
+        operations,
+    );
+    definition.namespace = "test.net".into();
+    definition.output_destinations = ["request-result".to_owned()].into();
+    let mut wasm = wat::parse_str(format!(
+        r#"(module {imports} (memory (export "memory") 1) {data} {exports}
+             (func (export "health_check") (result i32) i32.const 0))"#,
+        imports = hosts(&["http", "buffer_read", "emit"])
+    ))
+    .unwrap();
+    // A custom section gives each variant its own pinned bytes without changing behavior.
+    wasm.extend_from_slice(&[0, 2, 1, tag]);
+    ExtensionPackage::sign(definition, wasm, &signer()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_extension_reaches_only_its_pinned_origins_through_the_journal_and_the_network_policy() {
+    use rtk_testkit::{Reply as SinkReply, TestCa, WebhookSink, destinations::Redirector};
+    let ca = TestCa::new();
+    let pinned = WebhookSink::start(&ca).await;
+    let private = WebhookSink::start(&ca).await;
+    let redirecting = Redirector::start(
+        &ca,
+        http::StatusCode::FOUND,
+        http::HeaderValue::from_str(&pinned.url()).unwrap(),
+    )
+    .await;
+    let (pinned_origin, private_origin, redirect_origin) = (
+        origin_of(&pinned.url()),
+        origin_of(&private.url()),
+        origin_of(&redirecting.url()),
+    );
+    // The operator grants exactly two loopback origins as internal destinations. The third is
+    // reachable by the module's declared capability and refused only by the network policy.
+    let module = network_module(
+        &[
+            ("pinned", &pinned.url(), 4096),
+            ("capped", &pinned.url(), 16),
+            ("private", &private.url(), 4096),
+            ("redirect", &redirecting.url(), 4096),
+        ],
+        &[
+            pinned_origin.clone(),
+            private_origin.clone(),
+            redirect_origin.clone(),
+        ],
+        b'1',
+    );
+    let state = tempfile::tempdir().unwrap();
+    let mut budgets = Budgets::default();
+    budgets.instance.external_requests = 3;
+    provision_with_network(
+        state.path(),
+        vec![module],
+        budgets,
+        rtkd_core::extension::NetworkProvision {
+            ca: vec![ca.cert_der().to_vec()],
+            internal: vec![
+                (pinned_origin.clone(), vec!["127.0.0.1".parse().unwrap()]),
+                (redirect_origin.clone(), vec!["127.0.0.1".parse().unwrap()]),
+            ],
+        },
+    );
+    // An E3 dispatch is `ask` by default. The recipient consents to it the way an operator
+    // does, through the endpoint, before the real process starts (PRD §12.9).
+    consent_to_dispatch(state.path()).await;
+    let daemon = Daemon::resume(state).await;
+    let up = up(&daemon).await;
+    let e = Endpoint {
+        thread: main_thread(&daemon, up.solo.space).await,
+        space: up.solo.space,
+        principal: up.principal,
+        daemon,
+    };
+    e.authorize(&[
+        "test:run",
+        "ext:install",
+        "ext:grant:network",
+        "ext:grant:output",
+    ])
+    .await;
+    let installation = e.install_namespace("test.net").await;
+    // The egress endpoints are declared, with the module, before any call.
+    assert!(installation.destinations.contains(&pinned_origin));
+    let declaration = e.declared().await;
+    for origin in [&pinned_origin, &private_origin, &redirect_origin] {
+        assert!(
+            declaration.destinations.iter().any(|d| &d.name == origin),
+            "{origin} is a declared egress endpoint"
+        );
+    }
+
+    let mut tag = 10u8;
+    let mut call = |operation: &'static str, origin: &str| {
+        tag += 10;
+        (tag, operation, origin.to_owned())
+    };
+    async fn run(
+        e: &Endpoint,
+        installation: &ExtensionInstallation,
+        (tag, operation, origin): (u8, &str, String),
+    ) -> Reply<ExtensionInvocation> {
+        let operation = format!("test.net.{operation}");
+        let request = e.submit_to(&operation, tag, serde_json::json!({})).await;
+        let grants = vec![
+            e.grant(e.grant_request_for(
+                &operation,
+                installation,
+                tag + 2,
+                ExtensionCapability::Network { origin },
+                Some(request),
+            ))
+            .await,
+            e.grant(e.grant_request_for(
+                &operation,
+                installation,
+                tag + 4,
+                ExtensionCapability::Output,
+                Some(request),
+            ))
+            .await,
+        ];
+        e.invoke(request, grants).await
+    }
+
+    // The pinned origin is reached once, journaled first, and its answer comes back tagged.
+    let reached = match run(&e, &installation, call("pinned", &pinned_origin)).await {
+        Reply::Completed { result } => result,
+        Reply::Reported {
+            outcome, reason, ..
+        } => {
+            panic!("pinned call refused: {outcome}: {reason:?}")
+        }
+    };
+    assert!(
+        reached.completion.is_some(),
+        "the request is closed by a sequenced result"
+    );
+    assert_eq!(reached.output[0].trust_floor, ExtensionTrustFloor::External);
+    let seen = pinned.wait_for(1, std::time::Duration::from_secs(5)).await;
+    assert_eq!(seen[0].body.as_ref(), b"payload");
+    assert!(seen[0].headers.contains_key("idempotency-key"));
+
+    // A grant for one origin does not reach another: no connection is made.
+    let other = outcome_of(run(&e, &installation, call("private", &pinned_origin)).await);
+    assert_eq!(other, Outcome::CapabilityAbsent);
+    assert!(private.deliveries().is_empty());
+
+    // Declared and granted, but a private address the operator did not allow is refused by
+    // the network policy before a byte is sent.
+    let refused = outcome_of(run(&e, &installation, call("private", &private_origin)).await);
+    assert_eq!(refused, Outcome::PolicyDenied);
+    assert!(
+        private.deliveries().is_empty(),
+        "nothing reached the private address"
+    );
+
+    // A redirect is a response, never a second request.
+    let redirected = outcome_of(run(&e, &installation, call("redirect", &redirect_origin)).await);
+    assert!(
+        matches!(redirected, Outcome::OutcomeUnknown { .. }),
+        "{redirected}"
+    );
+    assert_eq!(
+        pinned.deliveries().len(),
+        1,
+        "the redirect was not followed"
+    );
+
+    // The response is capped at the size the guest asked for and the host allows.
+    pinned.queue_reply(SinkReply::Slow {
+        chunks: 200,
+        every: std::time::Duration::from_millis(1),
+    });
+    let capped = outcome_of(run(&e, &installation, call("capped", &pinned_origin)).await);
+    assert!(matches!(capped, Outcome::OutcomeUnknown { .. }), "{capped}");
+    // The same answer within the cap is delivered whole: the cap, not the sink, stopped it.
+    pinned.queue_reply(SinkReply::Slow {
+        chunks: 200,
+        every: std::time::Duration::from_millis(1),
+    });
+    let whole = match run(&e, &installation, call("pinned", &pinned_origin)).await {
+        Reply::Completed { result } => result,
+        Reply::Reported { outcome, .. } => panic!("pinned call refused: {outcome}"),
+    };
+    assert_eq!(whole.output[0].bytes.len(), 200);
+
+    // Requests per window are metered per destination, across invocations.
+    let metered = outcome_of(run(&e, &installation, call("pinned", &pinned_origin)).await);
+    assert_eq!(
+        metered,
+        Outcome::ExtensionBudgetExceeded {
+            axis: rtk_types::MeterAxis::ExternalRequests
+        }
+    );
+}
+fn provision_with_network(
+    state: &std::path::Path,
+    packages: Vec<ExtensionPackage>,
+    budgets: Budgets,
+    network: rtkd_core::extension::NetworkProvision,
+) {
+    provision_runtime(state, Runtime::Wasmi, packages, budgets, network);
+}
+fn provision_runtime(
+    state: &std::path::Path,
+    runtime: Runtime,
+    packages: Vec<ExtensionPackage>,
+    budgets: Budgets,
+    network: rtkd_core::extension::NetworkProvision,
+) {
+    let provision = rtkd_core::extension::EndpointProvision {
+        signer: signer().verifying_key(),
+        runtime,
+        budgets,
+        packages: packages
+            .into_iter()
+            .map(|package| rtkd_core::extension::PinnedPackage {
+                pin: rtk_crypto::sha256(&package.wasm),
+                package,
+            })
+            .collect(),
+        network,
+    };
+    std::fs::write(
+        state.join("extensions.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+}
+async fn consent_to_dispatch(state: &std::path::Path) {
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let now = runtime.endpoint().now();
+    let rule = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Allow,
+        None,
+        rtk_proto::ConsentScope::Global,
+        Some(now.saturating_add(DurationMs::from_days(1))),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    runtime
+        .endpoint()
+        .configure_consent(
+            Some(rtk_proto::ConsentManifest {
+                principal: runtime.principal(),
+                version: 1,
+                base_version: None,
+                rules: vec![rule],
+                issued_at: now,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// A running daemon with a loopback sink as the module's one pinned, operator-allowed origin.
+struct Networked {
+    e: Endpoint,
+    installation: ExtensionInstallation,
+    sink: rtk_testkit::WebhookSink,
+    origin: String,
+    first: ExtensionPackage,
+    second: ExtensionPackage,
+}
+async fn networked(budgets: Budgets) -> Networked {
+    use rtk_testkit::{TestCa, WebhookSink};
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    let origin = origin_of(&sink.url());
+    let calls = [("pinned", sink.url(), 4096)];
+    let calls: Vec<(&str, &str, u32)> =
+        calls.iter().map(|(n, u, l)| (*n, u.as_str(), *l)).collect();
+    let first = network_module(&calls, std::slice::from_ref(&origin), b'1');
+    let second = network_module(&calls, std::slice::from_ref(&origin), b'2');
+    let state = tempfile::tempdir().unwrap();
+    provision_with_network(
+        state.path(),
+        vec![first.clone(), second.clone()],
+        budgets,
+        rtkd_core::extension::NetworkProvision {
+            ca: vec![ca.cert_der().to_vec()],
+            internal: vec![(origin.clone(), vec!["127.0.0.1".parse().unwrap()])],
+        },
+    );
+    consent_to_dispatch(state.path()).await;
+    let daemon = Daemon::resume(state).await;
+    let up = up(&daemon).await;
+    let e = Endpoint {
+        thread: main_thread(&daemon, up.solo.space).await,
+        space: up.solo.space,
+        principal: up.principal,
+        daemon,
+    };
+    e.authorize(&[
+        "test:run",
+        "ext:install",
+        "ext:grant:network",
+        "ext:grant:output",
+    ])
+    .await;
+    let installation = e.install_namespace("test.net").await;
+    Networked {
+        e,
+        installation,
+        sink,
+        origin,
+        first,
+        second,
+    }
+}
+impl Networked {
+    async fn call(&self, tag: u8) -> (RequestId, Vec<RequestId>) {
+        let request = self
+            .e
+            .submit_to("test.net.pinned", tag, serde_json::json!({}))
+            .await;
+        let grants = vec![
+            self.e
+                .grant(self.e.grant_request_for(
+                    "test.net.pinned",
+                    &self.installation,
+                    tag + 2,
+                    ExtensionCapability::Network {
+                        origin: self.origin.clone(),
+                    },
+                    Some(request),
+                ))
+                .await,
+            self.e
+                .grant(self.e.grant_request_for(
+                    "test.net.pinned",
+                    &self.installation,
+                    tag + 4,
+                    ExtensionCapability::Output,
+                    Some(request),
+                ))
+                .await,
+        ];
+        (request, grants)
+    }
+    async fn swap_to(&self, module: &ExtensionPackage) -> Response<ExtensionSwap> {
+        self.e
+            .daemon
+            .call::<ops::ExtSwap>(&ExtensionSwapRequest {
+                space: self.e.space,
+                namespace: "test.net".into(),
+                module_hash: rtk_crypto::sha256(&module.wasm).to_vec(),
+                grants: Vec::new(),
+            })
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unknown() {
+    use rtk_testkit::Reply as SinkReply;
+    let mut budgets = Budgets::default();
+    budgets.invocation.wall_clock = DurationMs::from_secs(8);
+    let n = networked(budgets).await;
+
+    // A swap issued while a call is mid-effect waits for it instead of cutting it off: the
+    // effect completes and is closed by its sequenced result.
+    n.sink
+        .set_reply(SinkReply::Delay(std::time::Duration::from_secs(2)));
+    let (request, grants) = n.call(10).await;
+    let (invoked, swapped) = tokio::join!(n.e.invoke(request, grants), async {
+        n.sink.wait_for(1, std::time::Duration::from_secs(20)).await;
+        n.swap_to(&n.second).await
+    });
+    let Reply::Completed { result } = invoked else {
+        panic!("the in-flight call must finish: {invoked:?}")
+    };
+    assert!(result.completion.is_some());
+    let swapped = completed(swapped);
+    assert!(!swapped.rolled_back);
+    assert!(
+        swapped.outstanding_effects.is_empty(),
+        "the finished effect is not outstanding"
+    );
+
+    // An effect whose outcome cannot be told stays in the attempt journal. The swap does not
+    // revoke it, and its report names it, whichever generation the call began in.
+    n.sink.set_reply(SinkReply::Fail(503));
+    let after = Generation(swapped.generation.0);
+    let mut at = n.installation.clone();
+    at.generation = after;
+    let ambiguous =
+        n.e.submit_to("test.net.pinned", 40, serde_json::json!({}))
+            .await;
+    let grants = vec![
+        n.e.grant(n.e.grant_request_for(
+            "test.net.pinned",
+            &at,
+            42,
+            ExtensionCapability::Network {
+                origin: n.origin.clone(),
+            },
+            Some(ambiguous),
+        ))
+        .await,
+        n.e.grant(n.e.grant_request_for(
+            "test.net.pinned",
+            &at,
+            44,
+            ExtensionCapability::Output,
+            Some(ambiguous),
+        ))
+        .await,
+    ];
+    let unknown = outcome_of(n.e.invoke(ambiguous, grants).await);
+    assert!(
+        matches!(unknown, Outcome::OutcomeUnknown { .. }),
+        "{unknown}"
+    );
+    let again = completed(n.swap_to(&n.first).await);
+    assert_eq!(again.outstanding_effects.len(), 1);
+    let attempt = again.outstanding_effects[0].decode().unwrap();
+    assert_eq!(attempt.request_id, ambiguous);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_invocations_beyond_the_instance_budget_are_refused_with_the_concurrency_axis() {
+    use rtk_testkit::Reply as SinkReply;
+    let mut budgets = Budgets::default();
+    budgets.instance.concurrency = 2;
+    budgets.invocation.wall_clock = DurationMs::from_secs(8);
+    let n = networked(budgets).await;
+    n.sink
+        .set_reply(SinkReply::Delay(std::time::Duration::from_secs(2)));
+    let (first, first_grants) = n.call(10).await;
+    let (second, second_grants) = n.call(30).await;
+    let (a, b) = tokio::join!(n.e.invoke(first, first_grants), async {
+        n.sink.wait_for(1, std::time::Duration::from_secs(20)).await;
+        n.e.invoke(second, second_grants).await
+    });
+    assert!(
+        matches!(a, Reply::Completed { .. }),
+        "the first call finishes: {a:?}"
+    );
+    assert_eq!(
+        outcome_of(b),
+        Outcome::ExtensionBudgetExceeded {
+            axis: rtk_types::MeterAxis::Concurrency
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_extension_process_stops_nothing_else_and_returns_under_a_fresh_generation() {
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    e.authorize(&ALL_RIGHTS).await;
+    let first = e.install().await;
+    let grants = e.generation_grants(&first, first.generation, 10).await;
+    assert_eq!(counter(e.run_counter(20, grants.clone()).await), 1);
+
+    let daemon = e.daemon.process.as_ref().unwrap().child.id();
+    let host = children_of(daemon)
+        .into_iter()
+        .find(|pid| command_line(*pid).contains("ext-host"))
+        .expect("the extension process");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(host as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    // The fault is that one instance's: its next request is refused and the daemon serves on.
+    assert_eq!(
+        outcome_of(e.run_counter(30, grants).await),
+        Outcome::TargetUnavailable
+    );
+    completed(e.daemon.call::<ops::DaemonStatus>(&Empty {}).await);
+    let again = e.install().await;
+    assert!(again.generation > first.generation);
+    assert_eq!(again.instance, first.instance);
+
+    // Its committed state survived the process, and nothing from before it was carried over.
+    let fresh = e.generation_grants(&again, again.generation, 40).await;
+    assert_eq!(counter(e.run_counter(50, fresh).await), 2);
+    drop(e.daemon.process.take());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
+    let state = tempfile::tempdir().unwrap();
+    provision_runtime(
+        state.path(),
+        Runtime::Wasmtime,
+        vec![package(state_and_output(), ECHO)],
+        Budgets::default(),
+        Default::default(),
+    );
+    let daemon = Daemon::resume(state).await;
+    let up = up(&daemon).await;
+    let e = Endpoint {
+        thread: main_thread(&daemon, up.solo.space).await,
+        space: up.solo.space,
+        principal: up.principal,
+        daemon,
+    };
+    e.authorize(&ALL_RIGHTS).await;
+    let installed = e
+        .daemon
+        .call::<ops::ExtInstall>(&ExtensionInstallRequest {
+            space: e.space,
+            namespace: "test.ext".into(),
+        })
+        .await;
+    assert_eq!(outcome_of(installed.reply), Outcome::CapabilityAbsent);
 }

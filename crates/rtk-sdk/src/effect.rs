@@ -1245,6 +1245,18 @@ impl EffectRunner {
         Ok(known)
     }
 
+    /// The signed attempt record this device journaled for the request's effect, once the
+    /// journal has acknowledged it (§10.3). A reader that must name the attempt of an effect it
+    /// just ran uses this: the recovered-record table only fills from a journal replay.
+    pub async fn journaled_attempt(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<Signed<AttemptRecord>>> {
+        let log = self.log(space, request).await?;
+        Ok(log.record.filter(|_| log.record_acked))
+    }
+
     /// Authenticated attempt records for diagnostics; copies that fail device verification are
     /// omitted. The returned records contain metadata and commitments only.
     pub async fn attempt_records(
