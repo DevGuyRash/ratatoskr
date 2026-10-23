@@ -225,11 +225,7 @@ fn scope(input: &PlanInput<'_>, long: &str, expiry_ms: i64) -> Result<Timestamp>
 
 fn alias(input: &PlanInput<'_>) -> Result<String> {
     let key = input.ext_key.ok_or_else(outside)?;
-    let mut bytes = b"ratatoskr.shlink.custody-alias/1".to_vec();
-    bytes.extend_from_slice(&key.0);
-    Ok(data_encoding::BASE32_NOPAD
-        .encode(&rtk_crypto::sha256(&bytes))
-        .to_ascii_lowercase())
+    Ok(rtk_links::shortener::custody_alias(&key))
 }
 
 fn check_slug(slug: &str) -> Result<()> {
