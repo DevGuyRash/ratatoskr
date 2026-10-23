@@ -125,6 +125,59 @@ pub async fn read(
         .collect())
 }
 
+/// Dialogue messages read per page. A page bounds the work of one read; it never bounds how
+/// long a conversation may be.
+const PAGE: usize = 256;
+
+/// The first answer `choose` finds among the dialogue messages after `after`, reading page by
+/// page until it finds one or the log ends.
+pub async fn find<T>(
+    endpoint: &Endpoint,
+    space: rtk_types::SpaceId,
+    mut after: Seq,
+    mut choose: impl FnMut(&ControlRecord, &Dialogue) -> Option<T>,
+) -> Result<Option<T>> {
+    loop {
+        let page = read(endpoint, space, after, PAGE).await?;
+        let Some((last, _)) = page.last() else {
+            return Ok(None);
+        };
+        after = last.message.seq;
+        let full = page.len() == PAGE;
+        for (record, dialogue) in &page {
+            if let Some(dialogue) = dialogue
+                && let Some(found) = choose(record, dialogue)
+            {
+                return Ok(Some(found));
+            }
+        }
+        if !full {
+            return Ok(None);
+        }
+    }
+}
+
+/// Every dialogue message after `after`, page by page.
+pub async fn read_all(
+    endpoint: &Endpoint,
+    space: rtk_types::SpaceId,
+    mut after: Seq,
+) -> Result<Vec<(ControlRecord, Option<Dialogue>)>> {
+    let mut all = Vec::new();
+    loop {
+        let page = read(endpoint, space, after, PAGE).await?;
+        let Some((last, _)) = page.last() else {
+            return Ok(all);
+        };
+        after = last.message.seq;
+        let full = page.len() == PAGE;
+        all.extend(page);
+        if !full {
+            return Ok(all);
+        }
+    }
+}
+
 /// The registration a dialogue message is about.
 impl Dialogue {
     pub fn registration(&self) -> RegistrationId {
@@ -159,6 +212,10 @@ use crate::store::key;
 use rtk_sdk::{EffectOutcome, EffectRunner};
 use rtk_types::RequestId;
 
+/// Dialogue messages one page of a serving pass reads, and the pages a pass reads.
+const SERVE_PAGE: usize = 32;
+const PASS_PAGES: usize = 8;
+
 /// What one pass over a bridge's dialogue did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DialogueReport {
@@ -192,7 +249,23 @@ impl<T: PlatformTransport> Bridge<T> {
         let me = self.principal().await?;
         let cursor_key = key("dialogue-cursor", &config.id)?;
         let mut cursor: Seq = self.store.get(cursor_key.clone()).await?.unwrap_or(Seq(0));
-        for (record, dialogue) in read(&self.endpoint, config.space, cursor, 32).await? {
+        // A pass reads a bounded number of pages, so one busy space cannot hold the loop; the
+        // cursor carries the rest to the next pass.
+        let mut records = Vec::new();
+        let mut from = cursor;
+        for _ in 0..PASS_PAGES {
+            let page = read(&self.endpoint, config.space, from, SERVE_PAGE).await?;
+            let full = page.len() == SERVE_PAGE;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            from = last.message.seq;
+            records.extend(page);
+            if !full {
+                break;
+            }
+        }
+        for (record, dialogue) in records {
             let verdict = match dialogue {
                 _ if record.sender == me => Ok(()),
                 Some(Dialogue::LinkRequest {

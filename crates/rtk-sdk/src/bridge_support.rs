@@ -39,6 +39,9 @@ pub struct BridgeMessage {
     pub derivative_policy: DerivativePolicy,
 }
 
+/// Messages read per key-range page when scanning a space's log for control records.
+const CONTROL_PAGE: usize = 256;
+
 impl Endpoint {
     /// Facts about a message this endpoint holds, after the retention gate: a burned or hidden
     /// message returns the gate's typed outcome and no notice or post may follow it.
@@ -289,45 +292,57 @@ impl Endpoint {
             if !record.policy.holds(ctx.principal()?, "read") {
                 return Ok(Vec::new());
             }
+            // Read the log in bounded key-range pages from `after`: no earlier message is
+            // loaded, and a long conversation costs pages, not a lifetime limit.
             let mut out = Vec::new();
-            for (_, held) in ctx.tx.scan::<crate::receive::MessageRecord>(
-                crate::store::kind::MESSAGE,
-                space.as_bytes(),
-            )? {
-                if out.len() >= limit {
+            let mut cursor = crate::store::seq_key(space, after);
+            'pages: loop {
+                let page = ctx.tx.scan_after::<crate::receive::MessageRecord>(
+                    crate::store::kind::MESSAGE,
+                    space.as_bytes(),
+                    Some(&cursor),
+                    CONTROL_PAGE,
+                )?;
+                let Some((last, _)) = page.last() else {
                     break;
-                }
-                if held.header.statement.kind != Kind::Control
-                    || held.annotation.statement.seq <= after
-                    || !matches!(
-                        held.status,
-                        crate::receive::MessageStatus::Validated
-                            | crate::receive::MessageStatus::Own
-                    )
-                {
-                    continue;
-                }
-                let Some(body) =
-                    crate::receive::message_body(ctx.tx, space, held.annotation.statement.seq)?
-                else {
-                    continue;
                 };
-                if let Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: observed,
-                    body,
-                }) = SealedBody::from_plaintext(&body)?.payload
-                    && observed == name
-                {
-                    out.push(ControlRecord {
-                        message: held.reference(),
-                        sender: held.sender,
-                        device: held
-                            .sender_certificate
-                            .as_ref()
-                            .map(|certificate| certificate.device)
-                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?,
+                cursor = last.clone();
+                for (_, held) in page {
+                    if out.len() >= limit {
+                        break 'pages;
+                    }
+                    if held.header.statement.kind != Kind::Control
+                        || held.annotation.statement.seq <= after
+                        || !matches!(
+                            held.status,
+                            crate::receive::MessageStatus::Validated
+                                | crate::receive::MessageStatus::Own
+                        )
+                    {
+                        continue;
+                    }
+                    let Some(body) =
+                        crate::receive::message_body(ctx.tx, space, held.annotation.statement.seq)?
+                    else {
+                        continue;
+                    };
+                    if let Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: observed,
                         body,
-                    });
+                    }) = SealedBody::from_plaintext(&body)?.payload
+                        && observed == name
+                    {
+                        out.push(ControlRecord {
+                            message: held.reference(),
+                            sender: held.sender,
+                            device: held
+                                .sender_certificate
+                                .as_ref()
+                                .map(|certificate| certificate.device)
+                                .ok_or(SdkError::Outcome(Outcome::NotVisible))?,
+                            body,
+                        });
+                    }
                 }
             }
             Ok(out)

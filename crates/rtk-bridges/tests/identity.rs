@@ -238,3 +238,65 @@ async fn a_typed_operation_from_a_linked_account_runs_only_after_its_principal_c
     .await;
     assert_eq!(again.err().map(|e| e.0), Some(Outcome::NotFound));
 }
+
+/// More dialogue than any one read returns: records of other attachments, from other members.
+async fn crowd(s: &Scenario) {
+    for n in 0..260u32 {
+        rtk_bridges::dialogue::send(
+            &s.alice.endpoint,
+            &s.a,
+            s.space,
+            &rtk_bridges::dialogue::Dialogue::LinkRequest {
+                registration: rtk_types::RegistrationId::from_bytes([0xEE; 16]),
+                account: rtk_bridges::identity::Account {
+                    platform: Platform::Slack,
+                    workspace: "team".into(),
+                    user: format!("U-{n}"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    crowd(&s).await;
+    // The challenge, the verdict and the proposal are all found past the first 256 records.
+    link_bob(&s).await;
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = rtk_bridges::store::BridgeStore::new(
+        rtk_store::EndpointStore::open(store_dir.path().join("principal.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    );
+    let command = s.slack_command("U-bob", "/deploy", "prod").await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    let proposals = until(&s.bob.endpoint, || async {
+        let held =
+            principal::operation_proposals(&s.bob.endpoint, &store, s.space, s.member.principal)
+                .await
+                .unwrap();
+        (!held.is_empty()).then_some(held)
+    })
+    .await;
+    let (proposal, _) = &proposals[0];
+    let confirmed = principal::confirm_operation(
+        &s.bob.endpoint,
+        &store,
+        s.space,
+        s.member.principal,
+        proposal.id,
+        Some(&confirmation(&s, proposal, CeremonyChannel::SeparateDevice)),
+        s.bob.endpoint.now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirmed.operation().name, "deploy");
+}

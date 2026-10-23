@@ -4,7 +4,7 @@
 //! Nothing here runs under the bridge's authority. A confirmation is checked against a device
 //! the endpoint's own authenticated chain lists for the principal; a proposal is accepted only
 //! from the bridge the attachment named, and only once.
-use crate::dialogue::{Dialogue, only_bridge, read, send};
+use crate::dialogue::{Dialogue, find, only_bridge, read_all, send};
 use crate::error::mapped;
 use crate::identity::{Account, ConfirmedOperation, EnrolledDevice, Operation, confirm};
 use crate::registration::{ATTACHMENT, Attachment};
@@ -46,19 +46,23 @@ pub async fn challenge(
     bridge: PrincipalId,
     request: MessageRef,
 ) -> Result<Option<Proposal>> {
-    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
-        if let Some(Dialogue::LinkChallenge {
-            request: answered,
-            proposal,
-            ..
-        }) = dialogue
-            && answered == request
-            && only_bridge(record.sender, bridge).is_ok()
-        {
-            return Ok(Some(proposal));
-        }
-    }
-    Ok(None)
+    // The bridge answers a request after it, so nothing earlier is read.
+    find(
+        endpoint,
+        space,
+        request.seq,
+        |record, dialogue| match dialogue {
+            Dialogue::LinkChallenge {
+                request: answered,
+                proposal,
+                ..
+            } if *answered == request && only_bridge(record.sender, bridge).is_ok() => {
+                Some(proposal.clone())
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 /// Send the code the human received on the platform, with the confirmation their enrolled
@@ -96,19 +100,22 @@ pub async fn link_result(
     bridge: PrincipalId,
     confirmation: MessageRef,
 ) -> Result<Option<Option<Outcome>>> {
-    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
-        if let Some(Dialogue::LinkResult {
-            confirmation: answered,
-            outcome,
-            ..
-        }) = dialogue
-            && answered == confirmation
-            && only_bridge(record.sender, bridge).is_ok()
-        {
-            return Ok(Some(outcome));
-        }
-    }
-    Ok(None)
+    find(
+        endpoint,
+        space,
+        confirmation.seq,
+        |record, dialogue| match dialogue {
+            Dialogue::LinkResult {
+                confirmation: answered,
+                outcome,
+                ..
+            } if *answered == confirmation && only_bridge(record.sender, bridge).is_ok() => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 /// Typed operations `bridge` proposed to this principal that no confirmation has used.
@@ -126,7 +133,7 @@ pub async fn operation_proposals(
         .statement
         .principal;
     let mut out = Vec::new();
-    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
+    for (record, dialogue) in read_all(endpoint, space, Seq(0)).await? {
         let Some(Dialogue::OperationProposal { proposal, .. }) = dialogue else {
             continue;
         };
@@ -204,38 +211,58 @@ pub async fn attachments(
     space: SpaceId,
 ) -> Result<Vec<(Attachment, bool)>> {
     let mut out = Vec::new();
-    for record in endpoint
-        .control_records(space, ATTACHMENT.into(), Seq(0), 64)
-        .await
-        .map_err(mapped)?
-    {
-        let Ok(attachment) = rtk_codec::from_slice::<Attachment>(&record.body) else {
-            continue;
-        };
-        // Only the registrant the journal names announces an attachment.
-        let status: rtk_broker::wire::BridgeStatus = match client
-            .request(
-                &rtk_broker::wire::BridgeGet {
-                    space,
-                    registration: attachment.declaration.registration,
-                },
-                std::time::Duration::from_secs(30),
-            )
+    let mut after = Seq(0);
+    loop {
+        let page = endpoint
+            .control_records(space, ATTACHMENT.into(), after, 64)
             .await
-        {
-            Ok(status) => status,
-            Err(rtk_sdk::SdkError::Outcome(Outcome::NotFound)) => continue,
-            Err(error) => return Err(mapped(error)),
+            .map_err(mapped)?;
+        let Some(last) = page.last() else {
+            return Ok(out);
         };
-        if status.registrant != record.sender
-            || attachment.declaration.registrant != record.sender
-            || attachment.declaration.space != space
-        {
-            continue;
+        after = last.message.seq;
+        let full = page.len() == 64;
+        for record in page {
+            announced(client, space, &record, &mut out).await?;
         }
+        if !full {
+            return Ok(out);
+        }
+    }
+}
+
+/// One announcement, listed if the journal agrees with it.
+async fn announced(
+    client: &BrokerClient,
+    space: SpaceId,
+    record: &rtk_sdk::ControlRecord,
+    out: &mut Vec<(Attachment, bool)>,
+) -> Result<()> {
+    let Ok(attachment) = rtk_codec::from_slice::<Attachment>(&record.body) else {
+        return Ok(());
+    };
+    // Only the registrant the journal names announces an attachment.
+    let status: rtk_broker::wire::BridgeStatus = match client
+        .request(
+            &rtk_broker::wire::BridgeGet {
+                space,
+                registration: attachment.declaration.registration,
+            },
+            std::time::Duration::from_secs(30),
+        )
+        .await
+    {
+        Ok(status) => status,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::NotFound)) => return Ok(()),
+        Err(error) => return Err(mapped(error)),
+    };
+    if status.registrant == record.sender
+        && attachment.declaration.registrant == record.sender
+        && attachment.declaration.space == space
+    {
         out.push((attachment, !status.removed));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Invitations into a bridged pair that `bridge` made for this principal and this endpoint has
@@ -252,7 +279,7 @@ pub async fn pair_invitations(
         .certificate
         .statement
         .principal;
-    let records = read(endpoint, space, Seq(0), 256).await?;
+    let records = read_all(endpoint, space, Seq(0)).await?;
     let answered: std::collections::BTreeSet<_> = records
         .iter()
         .filter_map(|(record, dialogue)| match dialogue {
@@ -352,7 +379,7 @@ pub async fn accept_pair_welcomes(
         .statement
         .principal;
     let mut joined = Vec::new();
-    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
+    for (record, dialogue) in read_all(endpoint, space, Seq(0)).await? {
         let Some(Dialogue::PairWelcome {
             space: pair,
             welcome,
@@ -381,13 +408,13 @@ pub async fn proposal(
     bridge: PrincipalId,
     proposal: ProposalId,
 ) -> Result<Option<Proposal>> {
-    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
-        if let Some(Dialogue::LinkChallenge { proposal: held, .. }) = dialogue
-            && held.id == proposal
-            && only_bridge(record.sender, bridge).is_ok()
+    find(endpoint, space, Seq(0), |record, dialogue| match dialogue {
+        Dialogue::LinkChallenge { proposal: held, .. }
+            if held.id == proposal && only_bridge(record.sender, bridge).is_ok() =>
         {
-            return Ok(Some(held));
+            Some(held.clone())
         }
-    }
-    Ok(None)
+        _ => None,
+    })
+    .await
 }

@@ -952,6 +952,47 @@ async fn an_adoption_interrupted_at_any_boundary_is_finished_and_never_stranded(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachments_are_listed_and_adopted_past_a_page_of_older_announcements() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    // Seventy announcements that name nothing real come before the attachment's own.
+    for _ in 0..70 {
+        let outbox = s
+            .alice
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                s.space,
+                s.alice
+                    .endpoint
+                    .space_info(s.space)
+                    .await
+                    .unwrap()
+                    .main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: rtk_bridges::registration::ATTACHMENT.into(),
+                    body: vec![0],
+                }),
+            ))
+            .await
+            .unwrap();
+        s.a.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+    }
+    Box::pin(s.admitted()).await;
+    let listed = rtk_bridges::principal::attachments(&s.alice.endpoint, &s.a, s.space)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|(attachment, live)| (attachment.declaration.registration, *live))
+            .collect::<Vec<_>>(),
+        [(s.id, true)]
+    );
+    // And the bridge adopts it from behind the same crowd.
+    s.adopted().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attachment_approval_is_a_single_use_ceremony_that_a_shell_cannot_confirm() {
     use rtk_proto::{CeremonyConfirmation, CeremonyDecision, Signed};
     let _serial = SERIAL.lock().await;

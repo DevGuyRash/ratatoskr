@@ -898,7 +898,9 @@ pub async fn challenged(s: &Scenario) -> (MessageRef, Proposal) {
         (report.handled > 0).then_some(())
     })
     .await;
+    // The bridge serves its dialogue in passes, so a busy space takes more than one.
     let proposal = until(&s.bob.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
         principal::challenge(&s.bob.endpoint, s.space, bridge, request)
             .await
             .unwrap()
