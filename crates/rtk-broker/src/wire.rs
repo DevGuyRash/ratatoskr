@@ -100,6 +100,11 @@ pub mod ops {
     pub const NOTIFY_GET: &str = "authority.notify-get";
     pub const NOTIFY_STATUS: &str = "authority.notify-status";
     pub const NOTIFY_REMOVED: &str = "authority.notify-removed";
+    pub const BRIDGE_DECLARE: &str = "authority.bridge-declare";
+    pub const BRIDGE_REMOVE: &str = "authority.bridge-remove";
+    pub const BRIDGE_GET: &str = "authority.bridge-get";
+    pub const BRIDGE_STATUS: &str = "authority.bridge-status";
+    pub const BRIDGE_REMOVED: &str = "authority.bridge-removed";
     pub const APPROVAL_CONSUMPTION: &str = "approval.consumption";
     pub const APPROVAL_CONSUMPTION_STATUS: &str = "approval.consumption-status";
     pub const AUTHORITY_HEADS: &str = "authority.heads";
@@ -637,6 +642,39 @@ pub struct NotifyRemoved {
     pub head: rtk_proto::JournalHead,
 }
 frame_body!(NotifyRemoved, AUTHORITY_CAP, ops::NOTIFY_REMOVED);
+/// Record a mirror or relay-sealed bridge attachment in the authority journal (PRD §17.6, §19).
+/// Only a space administrator declares one; the broker never sees the attachment's content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// Detach: an authority event committed before any further post may be made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// A member's read of an attachment's journaled state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeStatus {
+    pub registrant: PrincipalId,
+    pub removed: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(BridgeDeclare, AUTHORITY_CAP, ops::BRIDGE_DECLARE);
+frame_body!(BridgeRemove, AUTHORITY_CAP, ops::BRIDGE_REMOVE);
+frame_body!(BridgeGet, AUTHORITY_CAP, ops::BRIDGE_GET);
+frame_body!(BridgeStatus, AUTHORITY_CAP, ops::BRIDGE_STATUS);
+frame_body!(BridgeRemoved, AUTHORITY_CAP, ops::BRIDGE_REMOVED);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityHeadsRead {
     pub space: SpaceId,
