@@ -9,7 +9,7 @@
 use crate::error::mapped;
 use crate::identity::Identities;
 use crate::platform::Milestones;
-use crate::registration::{DECLARATION, Declaration, Local, Registration};
+use crate::registration::{ATTACHMENT, Attachment, Declaration, Local, Registration};
 use crate::store::{BridgeStore, get, key, put};
 use crate::{Error, Platform, Result};
 use rtk_crypto::SigningKey;
@@ -42,6 +42,15 @@ pub struct Bridge<T> {
     pub(crate) clock: Arc<dyn rtk_env::Clock>,
     pub(crate) signer: Arc<SigningKey>,
     pub(crate) milestones: Milestones,
+}
+
+/// What serving one space's admission handoffs did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Handoffs {
+    /// Registrations whose invitation this bridge answered with its consent.
+    pub answered: Vec<RegistrationId>,
+    /// This bridge joined the space.
+    pub joined: bool,
 }
 
 /// What an attachment scan decided about one declaration.
@@ -140,7 +149,7 @@ impl<T> Bridge<T> {
                 .unwrap_or(Seq(0));
             let records = self
                 .endpoint
-                .control_records(space, DECLARATION.into(), cursor, 32)
+                .control_records(space, ATTACHMENT.into(), cursor, 32)
                 .await
                 .map_err(mapped)?;
             for record in records {
@@ -166,11 +175,15 @@ impl<T> Bridge<T> {
         space: SpaceId,
         record: &rtk_sdk::ControlRecord,
     ) -> Result<Option<Adoption>> {
-        let Ok(declaration) = rtk_codec::from_slice::<Declaration>(&record.body) else {
+        let Ok(Attachment {
+            declaration,
+            bridge,
+        }) = rtk_codec::from_slice::<Attachment>(&record.body)
+        else {
             return Ok(None);
         };
         // An attachment names exactly one bridge endpoint; every other member ignores it.
-        if declaration.bridge != Some(me) {
+        if bridge != me {
             return Ok(None);
         }
         let id = declaration.registration;
@@ -329,6 +342,64 @@ impl<T> Bridge<T> {
             let _ = self.client.wait_accepted(outbox, WAIT).await;
         }
         Ok(())
+    }
+
+    /// Serve the admission handoffs of `space`, a space this bridge's operator serves: answer
+    /// each waiting invitation with the bridge's own signed consent (PRD §4.1 join consent,
+    /// §4.3), and join the space once the attacher has admitted it. The bridge's manifest
+    /// decides; an invitation it declines is left unanswered.
+    pub async fn serve_handoffs(&self, space: SpaceId) -> Result<Handoffs> {
+        let handoffs: rtk_broker::wire::BridgeHandoffs = self
+            .client
+            .request(&rtk_broker::wire::BridgeHandoffRead { space }, WAIT)
+            .await
+            .map_err(mapped)?;
+        let mut report = Handoffs::default();
+        for (registration, bytes) in handoffs.invitations {
+            let Ok(invitation) =
+                rtk_codec::from_slice::<rtk_proto::Signed<rtk_sdk::Invitation>>(&bytes)
+            else {
+                continue;
+            };
+            if invitation.statement.space != space {
+                continue;
+            }
+            let offer = match self.accept_invitation(invitation).await {
+                Ok(offer) => offer,
+                Err(error) if transient(&error.0) => return Err(error),
+                Err(error) => {
+                    tracing::debug!(outcome = %error.0, "attachment invitation not accepted");
+                    continue;
+                }
+            };
+            let _: rtk_broker::wire::Accepted = self
+                .client
+                .request(
+                    &rtk_broker::wire::BridgeHandoffSubmit {
+                        space,
+                        registration,
+                        invitation: None,
+                        offer: Some(rtk_codec::to_vec(&offer).map_err(crate::error::malformed)?),
+                        welcome: None,
+                        recipient: None,
+                    },
+                    WAIT,
+                )
+                .await
+                .map_err(mapped)?;
+            report.answered.push(registration);
+        }
+        for (_, bytes) in handoffs.welcomes {
+            // A welcome is applied once: a bridge that is already in the space has it.
+            if self.endpoint.space_info(space).await.is_ok() {
+                continue;
+            }
+            let welcome: rtk_sdk::Welcome =
+                rtk_codec::from_slice(&bytes).map_err(crate::error::malformed)?;
+            self.accept_welcome(welcome).await?;
+            report.joined = true;
+        }
+        Ok(report)
     }
 
     /// The bridge's own acceptance of an invitation to a space it will serve: the signed

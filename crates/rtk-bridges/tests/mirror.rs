@@ -25,6 +25,7 @@ use rtk_proto::{
     ConsentSubject, DerivativePolicy, DerivativeValue, PrincipalKind,
 };
 use rtk_sdk::{BridgeCandidate, BrokerClient};
+use rtk_types::HasOutcome as _;
 use rtk_types::{
     DurationMs, KeyCustody, MessageRef, RegistrationId, SecretHandleId, SpaceId, Timestamp,
 };
@@ -140,6 +141,7 @@ struct Scenario {
     bridge: Bridge<FakeTransport>,
     store: BridgeStore,
     attacher: Registration,
+    attacher_store: BridgeStore,
     _dirs: Vec<tempfile::TempDir>,
 }
 impl Scenario {
@@ -248,20 +250,6 @@ impl Scenario {
             )),
             milestones(),
         );
-        // Admission is the SDK's ordinary signed-consent path.
-        let invitation = alice
-            .endpoint
-            .invite(space, member.principal)
-            .await
-            .unwrap();
-        let offer = bridge.accept_invitation(invitation).await.unwrap();
-        let welcome = attach::admit(&alice.endpoint, &a, offer).await.unwrap();
-        bridge.accept_welcome(welcome).await.unwrap();
-        // The pre-send rule: each human confirms, on a separate device, that what they send
-        // now also reaches a bridge operated by a third party (PRD §4.3, §20.1).
-        for human in [&bob, &carol] {
-            acknowledge_growth(human, space, member.principal).await;
-        }
         let attacher_dir = tempfile::tempdir().unwrap();
         let attacher_store = BridgeStore::new(
             rtk_store::EndpointStore::open(attacher_dir.path().join("attacher.db")).unwrap(),
@@ -311,7 +299,7 @@ impl Scenario {
             .await
             .unwrap()
             .policy_generation;
-        for peer in [&bob, &carol, &member] {
+        for peer in [&bob, &carol] {
             sdk::eventually(&peer.endpoint, || async {
                 peer.endpoint
                     .space_info(space)
@@ -320,16 +308,37 @@ impl Scenario {
             })
             .await;
         }
-        let attacher = attach::attach(
+        let attacher = attach::begin(
             &alice.endpoint,
             &a,
-            attacher_store,
+            attacher_store.clone(),
             &milestones(),
             &plan,
             pki.now(),
         )
         .await
         .unwrap();
+        // The invitation and the bridge's consent cross the broker; the bridge is not yet a
+        // member and the operator names the space it serves.
+        attach::invite(&alice.endpoint, &a, &attacher)
+            .await
+            .unwrap();
+        assert_eq!(bridge.serve_handoffs(space).await.unwrap().answered, [id]);
+        assert_eq!(
+            attach::admit_offers(&alice.endpoint, &a, &attacher_store, space)
+                .await
+                .unwrap(),
+            [id]
+        );
+        assert!(bridge.serve_handoffs(space).await.unwrap().joined);
+        // The pre-send rule: each human confirms, on a separate device, that what they send
+        // now also reaches a bridge operated by a third party (PRD §4.3, §20.1).
+        for human in [&bob, &carol] {
+            acknowledge_growth(human, space, member.principal).await;
+        }
+        attach::publish(&alice.endpoint, &a, &attacher)
+            .await
+            .unwrap();
         Self {
             world,
             alice,
@@ -345,6 +354,7 @@ impl Scenario {
             bridge,
             store,
             attacher,
+            attacher_store,
             _dirs: vec![bridge_dir, attacher_dir],
         }
     }
@@ -716,7 +726,7 @@ async fn an_attachment_by_a_member_without_the_attach_right_is_refused() {
         rtk_store::EndpointStore::open(dir.path().join("carol.db")).unwrap(),
         s.world.pki.pool.clone(),
     );
-    let refused = attach::attach(
+    let refused = attach::begin(
         &s.carol.endpoint,
         &s.c,
         store,
@@ -733,4 +743,81 @@ async fn an_attachment_by_a_member_without_the_attach_right_is_refused() {
         "a plain member cannot attach a bridge"
     );
     assert_eq!(s.fake.count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_admission_handoff_belongs_to_the_registrant_and_the_named_bridge_alone() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    // Admitted once: a repeated pass finds nothing left to admit.
+    assert!(
+        attach::admit_offers(&s.alice.endpoint, &s.a, &s.attacher_store, s.space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A member who is not the registrant cannot leave an invitation for the bridge.
+    let refused =
+        s.c.request::<_, rtk_broker::wire::Accepted>(
+            &rtk_broker::wire::BridgeHandoffSubmit {
+                space: s.space,
+                registration: s.id,
+                invitation: Some(vec![1]),
+                offer: None,
+                welcome: None,
+                recipient: Some(s.member.principal),
+            },
+            sdk::WAIT,
+        )
+        .await;
+    assert_eq!(
+        refused.unwrap_err().outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+    // Nor can anyone but the named bridge answer it.
+    let refused =
+        s.c.request::<_, rtk_broker::wire::Accepted>(
+            &rtk_broker::wire::BridgeHandoffSubmit {
+                space: s.space,
+                registration: s.id,
+                invitation: None,
+                offer: Some(vec![1]),
+                welcome: None,
+                recipient: None,
+            },
+            sdk::WAIT,
+        )
+        .await;
+    assert_eq!(
+        refused.unwrap_err().outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+    // And once the attachment is removed no handoff is taken for it.
+    attach::detach(&s.alice.endpoint, &s.a, &registration_of(&s).await)
+        .await
+        .unwrap();
+    let refused =
+        s.a.request::<_, rtk_broker::wire::Accepted>(
+            &rtk_broker::wire::BridgeHandoffSubmit {
+                space: s.space,
+                registration: s.id,
+                invitation: Some(vec![2]),
+                offer: None,
+                welcome: None,
+                recipient: Some(s.member.principal),
+            },
+            sdk::WAIT,
+        )
+        .await;
+    assert_eq!(
+        refused.unwrap_err().outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+    drop(registration);
+}
+async fn registration_of(s: &Scenario) -> Registration {
+    Registration::open(s.attacher_store.clone(), s.id)
+        .await
+        .unwrap()
 }

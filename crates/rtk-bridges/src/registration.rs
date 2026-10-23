@@ -15,8 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
-/// The control name a registration's sequenced declaration carries.
+/// The control name a notify registration's sequenced declaration carries.
 pub const DECLARATION: &str = "rtk-bridges.registration";
+/// The control name a mirror or relay-sealed attachment's sequenced declaration carries.
+pub const ATTACHMENT: &str = "rtk-bridges.attachment";
 pub const MIRROR_APPROVAL: &str = "this platform keeps what it receives.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cadence {
@@ -98,10 +100,13 @@ pub struct Declaration {
     pub destination: Destination,
     pub expires: Timestamp,
     pub approval_text: String,
-    /// The bridge endpoint a mirror or relay-sealed attachment admits to the space; absent
-    /// for notify, which has no member bridge (PRD §17.6).
-    #[serde(default)]
-    pub bridge: Option<PrincipalId>,
+}
+/// A mirror or relay-sealed attachment as the space is told of it: the declaration, and the
+/// bridge endpoint it admitted to the space. Notify has no member bridge (PRD §17.6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attachment {
+    pub declaration: Declaration,
+    pub bridge: PrincipalId,
 }
 impl Config {
     pub fn approval_text(&self) -> String {
@@ -248,12 +253,20 @@ impl Registration {
         // Publishing is the assembler's journal-first authority + sealed egress declaration
         // operation. A failure never makes the local registration usable.
         journal
-            .declare(&ControlPayload::Domain {
-                name: DECLARATION.into(),
-                body: rtk_codec::to_vec(&reg.declaration_for(bridge)?).map_err(malformed)?,
+            .declare(&match bridge {
+                None => ControlPayload::Domain {
+                    name: DECLARATION.into(),
+                    body: rtk_codec::to_vec(&reg.declaration()?).map_err(malformed)?,
+                },
+                Some(bridge) => reg.attachment(bridge)?,
             })
             .await
             .map_err(mapped)?;
+        if let Some(bridge) = bridge {
+            reg.store
+                .put(key("attachment-bridge", &reg.config.id)?, bridge)
+                .await?;
+        }
         reg.store
             .put(
                 reg.key()?,
@@ -326,6 +339,24 @@ impl Registration {
         {
             return Err(Outcome::CapabilityAbsent.into());
         }
+        Self::persisted(config, store).await
+    }
+    /// A bridged pair's registration (PRD §6.11): made by the bridge itself when the pair space
+    /// is live. There is no attacher and no declaration to adopt; the pair's lock and the
+    /// bridge's own plaintext-recipient declaration are what name it.
+    pub async fn pair(config: Config, store: BridgeStore) -> Result<Self> {
+        if !matches!(config.mode, Mode::Mirror)
+            || !matches!(config.placement, Placement::Service { .. })
+            || matches!(config.platform, Platform::Voice)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        config.platform.require(config.credential)?;
+        check_id(&config.namespace)?;
+        check_id(&config.target)?;
+        Self::persisted(config, store).await
+    }
+    async fn persisted(config: Config, store: BridgeStore) -> Result<Self> {
         let reg = Self {
             lock: store.gate(config.id, false)?,
             ingest: store.ingest_gate(config.id)?,
@@ -373,10 +404,37 @@ impl Registration {
     pub async fn is_live(&self, now: Timestamp) -> bool {
         self.admit(now).await.is_ok()
     }
-    pub fn declaration(&self) -> Result<Declaration> {
-        self.declaration_for(None)
+    /// The sequenced announcement of a mirror or relay-sealed attachment that admitted `bridge`.
+    pub fn attachment(&self, bridge: PrincipalId) -> Result<ControlPayload> {
+        Ok(ControlPayload::Domain {
+            name: ATTACHMENT.into(),
+            body: rtk_codec::to_vec(&Attachment {
+                declaration: self.declaration()?,
+                bridge,
+            })
+            .map_err(malformed)?,
+        })
     }
-    fn declaration_for(&self, bridge: Option<PrincipalId>) -> Result<Declaration> {
+    /// Whether the bridge of this attachment has been admitted to the space.
+    pub async fn admitted(&self) -> Result<bool> {
+        Ok(self
+            .store
+            .get::<bool>(key("attachment-admitted", &self.config.id)?)
+            .await?
+            .unwrap_or(false))
+    }
+    pub(crate) async fn mark_admitted(&self) -> Result<()> {
+        self.store
+            .put(key("attachment-admitted", &self.config.id)?, true)
+            .await
+    }
+    /// The bridge endpoint an attacher admitted for this registration.
+    pub async fn bridge(&self) -> Result<Option<PrincipalId>> {
+        self.store
+            .get(key("attachment-bridge", &self.config.id)?)
+            .await
+    }
+    pub fn declaration(&self) -> Result<Declaration> {
         Ok(Declaration {
             registration: self.config.id,
             generation: self.config.generation,
@@ -386,7 +444,6 @@ impl Registration {
             destination: self.destination()?,
             expires: self.config.expires,
             approval_text: self.config.approval_text(),
-            bridge,
         })
     }
     pub fn destination(&self) -> Result<Destination> {

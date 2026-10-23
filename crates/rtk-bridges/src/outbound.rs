@@ -152,6 +152,12 @@ enum Body {
     },
     #[cfg_attr(not(feature = "openpgp"), allow(dead_code))]
     Mail(Vec<u8>),
+    /// A statement from the bridge itself to one platform account: the link code, what a
+    /// conversation start creates. It carries no author's content.
+    Direct {
+        user: String,
+        text: String,
+    },
 }
 #[derive(Clone, Serialize)]
 pub struct Delivery {
@@ -371,6 +377,21 @@ impl Delivery {
                 target,
                 notice: notice.clone(),
             },
+            Body::Direct { user, text } => {
+                #[cfg(feature = "email")]
+                if registration.config.platform == Platform::Email {
+                    return native_request(Request::Mail {
+                        from: from.into(),
+                        to: user.clone(),
+                        mime: crate::email::mirror_mail(from, user, text, &[])?,
+                    });
+                }
+                Request::Post {
+                    target: user.clone(),
+                    text: text.clone(),
+                    files: Vec::new(),
+                }
+            }
             Body::Post { text, files } => {
                 if matches!(registration.config.mode, Mode::RelaySealed) {
                     return Err(Outcome::CapabilityAbsent.into());
@@ -558,6 +579,37 @@ impl Delivery {
             body,
             carrier: None,
         }
+    }
+    /// A statement from the bridge to one platform account, about `about` in the registration's
+    /// space: it identifies the delivery in the ledger and discloses nothing of any author.
+    pub fn direct(
+        registration: &Registration,
+        about: MessageRef,
+        user: &str,
+        text: &str,
+        now: Timestamp,
+    ) -> Result<Self> {
+        crate::store::check_id(user)?;
+        if matches!(registration.config.mode, Mode::Notify { .. })
+            || about.space != registration.config.space
+            || text.is_empty()
+            || text.len() > platform_text_limit(registration.config.platform)
+            || !matches!(
+                registration.config.platform,
+                Platform::Slack | Platform::Email | Platform::Sms
+            )
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(Self::new(
+            registration,
+            about,
+            now,
+            Body::Direct {
+                user: user.into(),
+                text: text.into(),
+            },
+        ))
     }
     pub async fn burn_delete(
         registration: &Registration,

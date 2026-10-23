@@ -238,8 +238,9 @@ impl Approvals {
 }
 
 /// The attacher's authority-journal half. Declaring records the attachment for its
-/// administrator, then seals the declaration into the space; removal is committed to the
-/// independent authority journal before this returns (PRD §19).
+/// administrator in the authority journal; removal is committed to the independent journal
+/// before this returns (PRD §19). The sealed announcement follows the bridge's admission,
+/// because a member that joins later cannot read what was sealed before it joined.
 pub struct BridgeJournal<'a> {
     pub endpoint: &'a rtk_sdk::Endpoint,
     pub client: &'a rtk_sdk::BrokerClient,
@@ -247,12 +248,8 @@ pub struct BridgeJournal<'a> {
     pub registration: RegistrationId,
 }
 impl RegistrationJournal for BridgeJournal<'_> {
-    async fn declare(&self, declaration: &ControlPayload) -> rtk_webhooks::Result<()> {
-        use rtk_broker::registration::DeclarationPublisher;
+    async fn declare(&self, _declaration: &ControlPayload) -> rtk_webhooks::Result<()> {
         use rtk_types::HasOutcome;
-        let convert = |error: rtk_sdk::SdkError| {
-            rtk_webhooks::Error::new(error.outcome(), "bridge publication")
-        };
         let _: rtk_broker::wire::AuthorityAck = self
             .client
             .request(
@@ -263,14 +260,7 @@ impl RegistrationJournal for BridgeJournal<'_> {
                 std::time::Duration::from_secs(30),
             )
             .await
-            .map_err(convert)?;
-        crate::registration::EndpointPublisher {
-            endpoint: self.endpoint,
-            client: self.client,
-        }
-        .publish(self.space, declaration)
-        .await
-        .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "bridge declaration"))?;
+            .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "bridge publication"))?;
         Ok(())
     }
     async fn remove(&self, event: &AuthorityEvent) -> rtk_webhooks::Result<()> {
@@ -302,9 +292,11 @@ impl RegistrationJournal for BridgeJournal<'_> {
     }
 }
 
-/// Attach: every guard is re-decided now from the endpoint's own facts, so a stale answer
-/// from an earlier call cannot attach (PRD §5.1: stale authority may not attach a bridge).
-pub async fn attach(
+/// The first step of an attachment: every guard is re-decided now from the endpoint's own
+/// facts, so a stale answer from an earlier call cannot attach (PRD §5.1: stale authority may
+/// not attach a bridge), and the attachment is recorded in the authority journal. The bridge
+/// is not yet a member and nothing crosses.
+pub async fn begin(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
     store: BridgeStore,
@@ -345,7 +337,7 @@ pub async fn attach(
         locked,
         private_repository: false,
     };
-    let registration = Registration::attach(
+    Registration::attach(
         config,
         plan.bridge,
         checks,
@@ -359,8 +351,114 @@ pub async fn attach(
         },
         now,
     )
-    .await?;
-    Ok(registration)
+    .await
+}
+
+/// Invite the bridge endpoint and leave the invitation for it at the broker. The bridge
+/// answers with a signed offer of its own consent; nothing is admitted by this call.
+pub async fn invite(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    registration: &Registration,
+) -> Result<()> {
+    let config = registration.config();
+    let bridge = registration
+        .bridge()
+        .await?
+        .ok_or(Error(Outcome::NotFound))?;
+    let invitation = endpoint
+        .invite(config.space, bridge)
+        .await
+        .map_err(mapped)?;
+    let _: rtk_broker::wire::Accepted = client
+        .request(
+            &rtk_broker::wire::BridgeHandoffSubmit {
+                space: config.space,
+                registration: config.id,
+                invitation: Some(rtk_codec::to_vec(&invitation).map_err(malformed)?),
+                offer: None,
+                welcome: None,
+                recipient: Some(bridge),
+            },
+            WAIT,
+        )
+        .await
+        .map_err(mapped)?;
+    Ok(())
+}
+
+/// Admit every bridge that has answered an invitation of this endpoint in `space`, through the
+/// SDK's ordinary admission and sequenced membership commit (PRD §17.6, §4.3). The broker
+/// routes each Welcome to the bridge's device. Returns the registrations admitted.
+pub async fn admit_offers(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    store: &BridgeStore,
+    space: SpaceId,
+) -> Result<Vec<RegistrationId>> {
+    let handoffs: rtk_broker::wire::BridgeHandoffs = client
+        .request(&rtk_broker::wire::BridgeHandoffRead { space }, WAIT)
+        .await
+        .map_err(mapped)?;
+    let mut admitted = Vec::new();
+    for (registration, bytes) in handoffs.offers {
+        // Only an attachment this endpoint made, and that is still live, admits anyone.
+        let Ok(held) = Registration::open(store.clone(), registration).await else {
+            continue;
+        };
+        if held.config().space != space || held.admitted().await? {
+            continue;
+        }
+        held.admit(endpoint.now()).await?;
+        let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(&bytes).map_err(malformed)?;
+        let bridge = held.bridge().await?.ok_or(Error(Outcome::NotFound))?;
+        if offer.invitation.statement.invitee != bridge {
+            continue;
+        }
+        let welcome = admit(endpoint, client, offer).await?;
+        let _: rtk_broker::wire::Accepted = client
+            .request(
+                &rtk_broker::wire::BridgeHandoffSubmit {
+                    space,
+                    registration,
+                    invitation: None,
+                    offer: None,
+                    welcome: Some(rtk_codec::to_vec(&welcome).map_err(malformed)?),
+                    recipient: None,
+                },
+                WAIT,
+            )
+            .await
+            .map_err(mapped)?;
+        held.mark_admitted().await?;
+        admitted.push(registration);
+    }
+    Ok(admitted)
+}
+
+/// Seal the attachment's announcement into the space, once the bridge is a member that can
+/// read it. The bridge adopts the attachment from this message and nothing else.
+pub async fn publish(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    registration: &Registration,
+) -> Result<()> {
+    let config = registration.config();
+    let bridge = registration
+        .bridge()
+        .await?
+        .ok_or(Error(Outcome::NotFound))?;
+    let info = endpoint.space_info(config.space).await.map_err(mapped)?;
+    let outbox = endpoint
+        .send(rtk_sdk::Compose::new(
+            config.space,
+            info.main_thread,
+            rtk_proto::Payload::Control(registration.attachment(bridge)?),
+        ))
+        .await
+        .map_err(mapped)?;
+    client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
+    Ok(())
 }
 
 /// Detach: journal-first. Once this returns the authority journal records the removal; the
@@ -399,3 +497,5 @@ pub async fn admit(
         .map_err(mapped)?;
     endpoint.welcome(pending).await.map_err(mapped)
 }
+
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
