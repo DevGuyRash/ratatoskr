@@ -858,10 +858,10 @@
     "schema": "cli.json.role.replace-authority/3"
   },
   "run": {
-    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
-    "request": "06a9448b0df17680eb33e6d6d6e0d6cc05a9f4c9e206aefd511985b64ad391f1",
-    "response": "822688c1930d53d2a1018d50ec77797e70488d3b0bb8509b4936fd617355f063",
-    "schema": "cli.json.run/3"
+    "outcomes": "ab18dd2de3f6acb5130ef190836936196f62b9dd39a3decdc14d76ddf8f9f2b7",
+    "request": "524bb506121630a33598b13d5364e7f148bbb81b112812192383119ef947c47d",
+    "response": "655f40f20973a080aaa1fd388b91931abc3a92c4b759bad0873c4e8503f6e46b",
+    "schema": "cli.json.run/4"
   },
   "safety.apply": {
     "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",

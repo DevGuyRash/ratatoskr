@@ -18,6 +18,8 @@ struct ApiState {
     authorized: AtomicUsize,
     refused: AtomicUsize,
     redeemed: AtomicUsize,
+    /// The `max_tokens` of every chat completion asked for, in order.
+    completions: std::sync::Mutex<Vec<u64>>,
 }
 
 /// The one authorization code the token endpoint redeems, once (RFC 6749 §4.1.3).
@@ -35,6 +37,7 @@ impl CredentialApi {
             authorized: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
             redeemed: AtomicUsize::new(0),
+            completions: std::sync::Mutex::new(Vec::new()),
         });
         let router = Router::new()
             .route("/resource", get(resource))
@@ -45,6 +48,7 @@ impl CredentialApi {
             .route("/v1/orders", post(create_order))
             .route("/v1/orders/{order}", get(get_order))
             .route("/oauth/token", post(token))
+            .route("/v1/chat/completions", post(chat_completion))
             .with_state(state.clone());
         Self {
             server: HttpsServer::start(ca, router).await,
@@ -63,10 +67,47 @@ impl CredentialApi {
     pub fn refused(&self) -> usize {
         self.state.refused.load(Ordering::SeqCst)
     }
+    /// The output limit (`max_tokens`) of every chat completion the provider was asked for.
+    pub fn completions(&self) -> Vec<u64> {
+        self.state
+            .completions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
     /// How many authorization-code redemptions issued a credential.
     pub fn redeemed(&self) -> usize {
         self.state.redeemed.load(Ordering::SeqCst)
     }
+}
+
+/// Prompt tokens every chat completion reports.
+pub const PROMPT_TOKENS: u64 = 12;
+/// Completion tokens a chat completion reports, at most its `max_tokens`.
+pub const COMPLETION_TOKENS: u64 = 5;
+
+/// An OpenAI-style chat completion for the expected bearer key, non-streaming, with usage.
+async fn chat_completion(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Json {
+    acme(&state, &headers, || {
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let Some(limit) = request["max_tokens"].as_u64() else {
+            return (StatusCode::BAD_REQUEST, "{}".into());
+        };
+        state
+            .completions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(limit);
+        let body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "hello"}}],
+            "usage": {"prompt_tokens": PROMPT_TOKENS, "completion_tokens": COMPLETION_TOKENS.min(limit)}
+        });
+        (StatusCode::OK, body.to_string())
+    })
 }
 
 /// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,

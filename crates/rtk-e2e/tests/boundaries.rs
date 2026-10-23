@@ -1841,9 +1841,184 @@ async fn an_exchange_redeems_its_code_once_in_custody_after_activation_postgres(
     exchanged_credential(common::Backend::Postgres).await;
 }
 
-/// The adapters the typed-use tests mount: one build serves both.
+/// The adapters the typed-use tests mount: one build serves them all.
 #[cfg(target_os = "linux")]
-const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference"];
+const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference", "adapter-llm"];
+
+/// SEC-14.3-CREDENTIAL-PROXY (§14.3): `rtk run` admits a provider call only after reserving its
+/// defensible maximum against the run's ledger, binds that reservation into the custodian's
+/// use, caps the provider's output at it, and settles the ledger on the usage the provider
+/// reported to the custodian. Without a ledger nothing reaches the provider.
+#[cfg(target_os = "linux")]
+async fn provider_reservation(backend: common::Backend) {
+    use rtk_testkit::credential_api::{COMPLETION_TOKENS, PROMPT_TOKENS};
+    // The custodian's conversation type, by its RCE field and variant names.
+    #[derive(serde::Serialize)]
+    struct Conversation {
+        messages: Vec<Message>,
+    }
+    #[derive(serde::Serialize)]
+    struct Message {
+        role: Role,
+        text: String,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Role {
+        User,
+    }
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let origin = fixture.api.origin();
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["acknowledgments"] = serde_json::json!([
+                "acknowledged: reveal-equivalent",
+                "acknowledged: same-host-custody"
+            ]);
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["bound_uses"] = serde_json::json!([{
+                "adapter": "openai",
+                "operation": "generate",
+                "parameters": {
+                    "model": {"kind": "enumeration", "values": ["gpt-test"]},
+                    "max_tokens": {"kind": "integer", "min": 1, "max": 4096}
+                },
+                "charged": false,
+                "twin": null,
+                "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
+                "rate": {"uses": 10, "per": 60_000}
+            }]);
+        })
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let ledger = rtk_delivery::BudgetId([7; 16]);
+    for command in [
+        rtk_delivery::BudgetCommand::Create {
+            ledger,
+            mode: rtk_delivery::BudgetMode::Strict,
+            control: rtk_delivery::CredentialControl::Controlled,
+            ceiling: 10_000_000,
+            concurrency: 4,
+        },
+        rtk_delivery::BudgetCommand::Prices {
+            ledger,
+            prices: rtk_delivery::PriceTable {
+                version: rtk_types::Generation(1),
+                input_price: 1,
+                output_price: 10,
+            },
+        },
+    ] {
+        completed(
+            fixture
+                .daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        );
+    }
+    let conversation = rtk_codec::to_vec(&Conversation {
+        messages: vec![Message {
+            role: Role::User,
+            text: "say hello".into(),
+        }],
+    })
+    .unwrap();
+    let body = serde_json::json!({
+        "use": "bound:openai:generate",
+        "parameters": {"model": "gpt-test", "max_tokens": 64},
+        "content_base64": data_encoding::BASE64.encode(&conversation),
+    })
+    .to_string();
+    let mount = format!("LLM={handle}@openai");
+    let budget = serde_json::to_value(Rce::new(&ledger).unwrap()).unwrap();
+    let run = |budget: Option<&str>| {
+        let mut arguments = vec!["run".to_owned()];
+        if let Some(budget) = budget {
+            arguments.extend(["--budget".to_owned(), budget.to_owned()]);
+        }
+        arguments.extend(
+            [
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                "curl --fail --silent --show-error --data \"$1\" \"$LLM\"",
+                "tool",
+                &body,
+            ]
+            .map(str::to_owned),
+        );
+        let fixture = &fixture;
+        async move {
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            fixture.daemon.cli(&arguments, None).await.1
+        }
+    };
+    // Without a ledger the provider is never called.
+    let refused = run(None).await;
+    assert_eq!(
+        refused["reply"]["outcome"],
+        "budget-denied",
+        "a provider call without a ledger: {refused}; daemon diagnostics: {}",
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+    );
+    assert!(fixture.api.completions().is_empty());
+    let response = run(budget.as_str()).await;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("provider call: {response}"));
+    assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+    let projection: serde_json::Value = serde_json::from_str(result.output.trim()).unwrap();
+    assert_eq!(
+        projection,
+        serde_json::json!({"text": "hello", "input_tokens": PROMPT_TOKENS,
+                           "output_tokens": COMPLETION_TOKENS})
+    );
+    assert_eq!(
+        fixture.api.completions(),
+        vec![64],
+        "the provider's own output limit is the reserved one"
+    );
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::BudgetGet>(&BudgetGetRequest {
+                ledger: Rce::new(&ledger).unwrap(),
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    assert_eq!(
+        (view.reserved, view.settled, view.disputed),
+        (0, PROMPT_TOKENS + 10 * COMPLETION_TOKENS, 0),
+        "settled on the provider's usage, nothing left reserved"
+    );
+    secret::scan_endpoint(
+        &scanner,
+        fixture.daemon.process.as_ref().unwrap().child.id(),
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_call_reserves_its_maximum_and_settles_on_usage_sqlite() {
+    provider_reservation(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_call_reserves_its_maximum_and_settles_on_usage_postgres() {
+    provider_reservation(common::Backend::Postgres).await;
+}
 
 /// A4 (§7.11 bound uses): every operation of a mounted adapter that the policy allows is
 /// reachable through one mount. With acme-http's `get_order` (E1) and `create_order` (E3,

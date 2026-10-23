@@ -8273,7 +8273,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.run/3"
+    "schema": "cli.json.run/4"
   },
   "secret.get": {
     "operation": "secret.get",

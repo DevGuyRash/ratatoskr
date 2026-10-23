@@ -292,6 +292,10 @@ impl OperationSpec {
         if self.id == BudgetApply {
             result.push(F::TargetBurned);
         }
+        if self.id == Run {
+            // A provider adapter's call reserves its maximum against the run's ledger (§14.3).
+            result.extend([F::BudgetDenied, F::BudgetUnboundable]);
+        }
         if self.id == StateWrite {
             result.push(F::EpochStale);
         }
@@ -595,7 +599,7 @@ catalogue! {
     DaemonStart: "daemon.start", 3, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
     DaemonStop: "daemon.stop", 3, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
     DaemonStatus: "daemon.status", 3, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles and earned platform classes.";
-    Run: "run", 3, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
+    Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 4, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 3, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
     SpaceGet: "space.get", 3, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";

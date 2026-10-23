@@ -281,6 +281,10 @@ pub struct RunArgs {
     pub secrets: Vec<String>,
     #[arg(long, default_value = "X0")]
     pub enforcement: String,
+    /// The monetary ledger (its RCE encoding in base64) a provider adapter's calls reserve
+    /// against (§14.3).
+    #[arg(long)]
+    pub budget: Option<String>,
     #[arg(long = "args")]
     pub args: Option<String>,
     #[arg(last = true)]
@@ -609,10 +613,18 @@ fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
         .enforcement
         .parse::<EnforcementClass>()
         .map_err(|_| SurfaceError::Malformed)?;
+    // The ledger is spelled as the API spells it: its RCE encoding in base64.
+    let budget = args
+        .budget
+        .as_ref()
+        .map(|ledger| serde_json::from_value(Value::String(ledger.clone())))
+        .transpose()
+        .map_err(|_| SurfaceError::Malformed)?;
     let request = RunRequest {
         command: args.command.clone(),
         secrets: parse_secret_mounts(args)?,
         enforcement,
+        budget,
     };
     Ok(Invocation::new(
         OperationId::Run,
@@ -2285,6 +2297,7 @@ mod tests {
             parse_secret_mounts(&RunArgs {
                 secrets: vec!["NAME=secret:aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()],
                 enforcement: "X0".to_owned(),
+                budget: None,
                 args: None,
                 command: vec!["true".to_owned()],
             })

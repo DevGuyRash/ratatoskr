@@ -536,6 +536,10 @@ pub struct RunRequest {
     pub secrets: Vec<SecretMount>,
     #[schemars(with = "Via<EnforcementClass>")]
     pub enforcement: EnforcementClass,
+    /// The monetary ledger a provider adapter's calls reserve their defensible maximum
+    /// against before the call, and settle on with the provider's usage (§14.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Rce<rtk_delivery::BudgetId>>,
 }
 
 /// A handle mounted only toward its declared adapter/origin.

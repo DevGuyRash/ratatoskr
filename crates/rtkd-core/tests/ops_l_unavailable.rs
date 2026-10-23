@@ -55,6 +55,7 @@ async fn secret_run_still_requires_a_custodian_but_inventory_is_empty_without_ha
                 command: vec!["/usr/bin/true".into()],
                 secrets: vec![],
                 enforcement: rtk_types::EnforcementClass::X0,
+                budget: None,
             })
             .await,
         Outcome::Malformed,

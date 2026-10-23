@@ -13605,6 +13605,17 @@
         "additionalProperties": false,
         "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",
         "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The monetary ledger a provider adapter's calls reserve their defensible maximum\nagainst before the call, and settle on with the provider's usage (§14.3)."
+          },
           "command": {
             "items": {
               "type": "string"
@@ -38472,7 +38483,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.run/3"
+                          "const": "cli.json.run/4"
                         }
                       }
                     }
@@ -38497,9 +38508,11 @@
         },
         "summary": "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.run/3",
+        "x-rtk-json-capability": "cli.json.run/4",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "budget-denied",
+          "budget-unboundable",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
