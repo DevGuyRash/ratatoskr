@@ -13,7 +13,7 @@ use biscuit_auth::{
     Authorizer, AuthorizerBuilder, AuthorizerLimits, Biscuit, KeyPair, PrivateKey, PublicKey,
 };
 use rtk_crypto::Rng;
-use rtk_types::{EffectClass, Param, Timestamp, WakeLevel, defaults};
+use rtk_types::{EffectClass, Generation, Param, Timestamp, WakeLevel, defaults};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -140,6 +140,12 @@ impl CapabilityIssuer {
             params.insert("consent".into(), Term::Bytes(digest.to_vec()));
             source.push_str("broker_consent({consent});\n");
         }
+        if claims.authority_generation > first_generation() {
+            let generation = i64::try_from(claims.authority_generation.0)
+                .map_err(|_| PolicyError::InvalidToken)?;
+            params.insert("generation".into(), Term::Integer(generation));
+            source.push_str("authority_generation({generation});\n");
+        }
         let builder = biscuit_auth::Biscuit::builder()
             .code_with_params(source, params, HashMap::new())
             .map_err(|_| PolicyError::InvalidToken)?;
@@ -174,6 +180,15 @@ pub struct CapabilityClaims {
     /// Optional bearer class, which activates the link/gateway rights ceiling.
     #[serde(default)]
     pub bearer_class: Option<BearerClass>,
+    /// The authority generation the issuer minted under (§12.2). Replacement authority refuses
+    /// a token of an older generation for new work; generation 1 is the generation of a token
+    /// that names none.
+    #[serde(default = "first_generation")]
+    pub authority_generation: Generation,
+}
+
+fn first_generation() -> Generation {
+    Generation(1)
 }
 
 /// Bearer classes with a hard rights ceiling at the capability boundary.
@@ -203,6 +218,7 @@ impl CapabilityClaims {
             expires,
             constraints: BTreeSet::new(),
             bearer_class: None,
+            authority_generation: first_generation(),
         }
     }
 
@@ -353,6 +369,8 @@ pub struct TokenVerification {
     pub issued_at: Timestamp,
     /// Expiry time.
     pub expires: Timestamp,
+    /// The authority generation the token was minted under (§12.2).
+    pub authority_generation: Generation,
     scope_groups: Vec<BTreeSet<String>>,
 }
 
@@ -521,6 +539,7 @@ pub fn verify_capability(
         audience: claims.audience,
         issued_at: claims.issued_at,
         expires: claims.expires,
+        authority_generation: claims.authority_generation,
         scope_groups: parsed.scope_groups,
     };
     if !verification.scopes_operation(operation)
@@ -795,6 +814,14 @@ fn token_claims_with_holders(
         })
         .next()
         .transpose()?;
+    let authority_generation =
+        match query_authority_integers(authorizer, "authority_generation($x)")?.as_slice() {
+            [] => first_generation(),
+            [generation] if *generation > 1 => {
+                Generation(u64::try_from(*generation).map_err(|_| PolicyError::InvalidToken)?)
+            }
+            _ => return Err(PolicyError::InvalidToken),
+        };
     Ok(ParsedToken {
         claims: CapabilityClaims {
             issuer,
@@ -806,6 +833,7 @@ fn token_claims_with_holders(
             expires,
             constraints,
             bearer_class,
+            authority_generation,
         },
         scope_groups,
     })
@@ -951,6 +979,19 @@ fn query_authority_bytes(
     authorizer
         .query_with_limits(rule, limits())
         .map(|facts: Vec<(Vec<u8>,)>| facts.into_iter().map(|(value,)| value).collect())
+        .map_err(|_| PolicyError::InvalidToken)
+}
+
+fn query_authority_integers(
+    authorizer: &mut Authorizer,
+    predicate: &str,
+) -> Result<Vec<i64>, PolicyError> {
+    let rule: Rule = format!("x($x) <- {predicate} trusting authority")
+        .parse()
+        .map_err(|_| PolicyError::InvalidToken)?;
+    authorizer
+        .query_with_limits(rule, limits())
+        .map(|facts: Vec<(i64,)>| facts.into_iter().map(|(value,)| value).collect())
         .map_err(|_| PolicyError::InvalidToken)
 }
 
