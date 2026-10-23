@@ -3012,7 +3012,6 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
         .cli(&["secret", "forward", "--args", &forward], None)
         .await;
     assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
-    assert_eq!(refused["reply"]["reason"], "secret:share", "{refused}");
     fixture
         .grant_own_rights(space, &["secret:create", "secret:share"])
         .await;

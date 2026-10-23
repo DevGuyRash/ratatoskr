@@ -11,7 +11,9 @@ use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 impl Endpoint {
     /// Forward the `secret` message `source` unchanged into `thread` of `space`: its handle, every
     /// envelope (each sealed to a recipient's custodian key, which this endpoint cannot open) and
-    /// the creator-signed policy. A message with a burn class is not forwarded: its copy would
+    /// the creator-signed policy. Handing a secret onward needs `secret:share` where it is
+    /// (§7.11), under the same fresh authority, restore and andon gates its uses pass
+    /// (`policy-denied` otherwise). A message with a burn class is not forwarded: its copy would
     /// outlive the burn. The target space's secret constraints are its recipients' to enforce,
     /// at receipt and again at custody handoff, as for any `secret` message.
     pub async fn forward_sealed_secret(
@@ -29,9 +31,10 @@ impl Endpoint {
 }
 
 /// The secret payload of a `secret` message this endpoint holds the content of (one it sent, or
-/// one that passed its receive pipeline, its consent included), without a burn class.
+/// one that passed its receive pipeline, its consent included), without a burn class, where the
+/// caller may share it.
 fn carried(ctx: &Ctx<'_>, source: MessageRef) -> Result<SecretPayload> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::secret_gate::gate_state(ctx, source.space, "secret:share")?.require()?;
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, source)? {
         return Err(SdkError::Outcome(outcome));
     }

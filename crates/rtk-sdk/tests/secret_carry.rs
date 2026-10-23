@@ -1,12 +1,12 @@
-//! S1 carry (PRD §7.11 "Three ways to carry a secret" and its S1 sequence): a carrier forwards a
-//! `secret` message whose envelope is sealed to the final user's custodian key unchanged, into a
-//! space with that user. The carrier holds nothing that opens it; the final user's endpoint
-//! hands that same envelope to its custodian.
+//! S1 carry (PRD §7.11 "Three ways to carry a secret" and its S1 sequence): a carrier holding
+//! `secret:share` where the message is forwards a `secret` message whose envelope is sealed to
+//! the final user's custodian key unchanged, into a space with that user. The carrier holds
+//! nothing that opens it; the final user's endpoint hands that same envelope to its custodian.
 mod common;
 use common::{Member, Pki, WAIT, eventually, introduce};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Payload, PrincipalKind, SecretEnvelope, SecretPayload};
-use rtk_sdk::{BrokerClient, Compose, JoinDecision, SpaceKind};
+use rtk_sdk::{AuthorityRules, BrokerClient, Compose, JoinDecision, SpaceKind};
 use rtk_types::{DurationMs, HasOutcome, Outcome, SpaceId};
 
 /// A group space `owner` creates with `member` admitted.
@@ -119,6 +119,51 @@ where
         .await
         .unwrap()
         .main_thread;
+    // Handing a secret onward needs `secret:share` where it is (§7.11), on every surface: the
+    // carrier's role in the creator's space does not hold it, and nothing moves.
+    let share = |endpoint: &rtk_sdk::Endpoint| {
+        let endpoint = endpoint.clone();
+        async move {
+            endpoint
+                .secret_gate_state(handoff, "secret:share".into())
+                .await
+                .unwrap()
+                .authority_allowed
+        }
+    };
+    assert!(!share(&carrier.endpoint).await);
+    assert_eq!(
+        carrier
+            .endpoint
+            .forward_sealed_secret(source, delivery, thread)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    // The creator grants it.
+    let mut rights = creator
+        .endpoint
+        .authority_view(handoff, carrier.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("secret:share").unwrap());
+    let granted = creator
+        .endpoint
+        .publish_authority(
+            handoff,
+            carrier.principal,
+            AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    creators.wait_accepted(granted, WAIT).await.unwrap();
+    eventually(&carrier.endpoint, || share(&carrier.endpoint)).await;
     let forwarded = carrier
         .endpoint
         .forward_sealed_secret(source, delivery, thread)

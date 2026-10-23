@@ -1,4 +1,5 @@
 //! Value-free identity and authority facts for the daemon's §7.11 custodian driver.
+use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError};
 use rtk_broker::endpoint_feeds::FeedCursor;
 use rtk_crypto::VerifyingKey;
@@ -26,6 +27,30 @@ impl SecretGateState {
             Err(Outcome::PolicyDenied.into())
         }
     }
+}
+
+/// The gate facts for `right` in `space`, read in the caller's transaction: the endpoint's
+/// current authenticated rights, feed freshness, restore and andon gates.
+pub(crate) fn gate_state(ctx: &Ctx<'_>, space: SpaceId, right: &str) -> Result<SecretGateState> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let principal = ctx.principal()?;
+    let record = crate::space::load(ctx.tx, space)?;
+    let authority_allowed = record.policy.holds(principal, right);
+    let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
+    let marks = crate::facts::marks(ctx.tx)?;
+    let (_, revocation_as_of) = marks
+        .revocation
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    Ok(SecretGateState {
+        caller_is_agent: ctx.identity()?.credential.statement.kind
+            == rtk_proto::PrincipalKind::Agent,
+        revoked: marks.revoked.into_iter().collect(),
+        revocation_as_of,
+        authority_allowed,
+        andon_clear,
+        approvals_satisfied: approvals_satisfied(right),
+    })
 }
 
 /// Whether every core operation that `right` authorizes runs without a named approval.
@@ -124,28 +149,7 @@ impl Endpoint {
         space: SpaceId,
         right: String,
     ) -> Result<SecretGateState> {
-        self.run(move |ctx| {
-            crate::recovery_evidence::require_ready(ctx)?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let principal = ctx.principal()?;
-            let record = crate::space::load(ctx.tx, space)?;
-            let authority_allowed = record.policy.holds(principal, &right);
-            let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
-            let marks = crate::facts::marks(ctx.tx)?;
-            let (_, revocation_as_of) = marks
-                .revocation
-                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-            Ok(SecretGateState {
-                caller_is_agent: ctx.identity()?.credential.statement.kind
-                    == rtk_proto::PrincipalKind::Agent,
-                revoked: marks.revoked.into_iter().collect(),
-                revocation_as_of,
-                authority_allowed,
-                andon_clear,
-                approvals_satisfied: approvals_satisfied(&right),
-            })
-        })
-        .await
+        self.run(move |ctx| gate_state(ctx, space, &right)).await
     }
 
     /// Activation accepts only an active, separately enrolled device of this principal.
