@@ -17,8 +17,8 @@ use rtk_proto::Audience;
 use rtk_sdk::RequestSpec;
 use rtk_testkit::{TestCa, WebhookSink};
 use rtk_types::{
-    DurationMs, E3Stance, Generation, OpClass, Outcome, PrincipalId, RegistrationId, RequestId,
-    SpaceId, ThreadId, Timestamp, WakeLevel,
+    DurationMs, E3Stance, Generation, HasOutcome, OpClass, Outcome, PrincipalId, RegistrationId,
+    RequestId, SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use rtk_wasm::{
     Budgets, Capability, Declaration, EffectContext, ExtensionPackage, Grant, InstanceCheckpoint,
@@ -73,6 +73,16 @@ fn main() {
     run(
         "an_origin_no_grant_confers_is_never_resolved_or_sent_to",
         &mut |rt| rt.block_on(an_origin_no_grant_confers_is_never_resolved_or_sent_to()),
+    );
+    run(
+        "a_grant_for_one_origin_sends_nothing_to_another_the_operator_allows",
+        &mut |rt| {
+            rt.block_on(a_grant_for_one_origin_sends_nothing_to_another_the_operator_allows())
+        },
+    );
+    run(
+        "a_grant_whose_own_expiry_has_passed_is_never_given_to_the_process",
+        &mut |rt| rt.block_on(a_grant_whose_own_expiry_has_passed_is_never_given_to_the_process()),
     );
     println!("test result: {}", if failed == 0 { "ok" } else { "FAILED" });
     std::process::exit(i32::from(failed != 0));
@@ -529,6 +539,13 @@ impl Fixture {
 
 const WAIT: Duration = Duration::from_secs(60);
 
+fn refusal(result: Result<rtkd_core::extension::Invocation, rtkd_core::Error>) -> rtkd_core::Error {
+    match result {
+        Ok(_) => panic!("the invocation was expected to be refused"),
+        Err(error) => error,
+    }
+}
+
 async fn assert_nothing_arrived(sinks: &[&WebhookSink]) {
     // A send that is wrongly allowed is still on its way when the answer is produced.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -558,5 +575,74 @@ async fn an_origin_no_grant_confers_is_never_resolved_or_sent_to() {
         Some("answered refused:capability-absent")
     );
     assert_nothing_arrived(&[&sink]).await;
+    fixture.finish().await;
+}
+
+/// A grant is for the origin it names. Another origin that the module declares, the operator
+/// allows and a sink answers is still not reachable by it: with every other check passing, only
+/// the exact-origin match stands between the process and a delivery.
+async fn a_grant_for_one_origin_sends_nothing_to_another_the_operator_allows() {
+    let ca = TestCa::new();
+    let granted_sink = WebhookSink::start(&ca).await;
+    let other_sink = WebhookSink::start(&ca).await;
+    let fixture = Fixture::start(&[&granted_sink, &other_sink], &ca, &other_sink.url()).await;
+    let request = fixture.operation(10).await;
+    let granted = fixture
+        .grant(
+            11,
+            &origin_of(&granted_sink.url()),
+            request,
+            Fixture::deadline(),
+        )
+        .await;
+    assert!(fixture.invoke(request, vec![granted]).await.is_err());
+    assert_eq!(
+        fixture.log().last().map(String::as_str),
+        Some("answered refused:capability-absent")
+    );
+    assert_nothing_arrived(&[&granted_sink, &other_sink]).await;
+    fixture.finish().await;
+}
+
+/// A signed request's deadline does not bound the grant it carries. A grant whose own expiry has
+/// passed, inside a request that has not, is refused by the endpoint and never given to the
+/// process: the process would accept it and the origin it names would be reached.
+async fn a_grant_whose_own_expiry_has_passed_is_never_given_to_the_process() {
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    let origin = origin_of(&sink.url());
+    let fixture = Fixture::start(&[&sink], &ca, &sink.url()).await;
+
+    // Control: the same grant with an unexpired expiry is given to the process and the origin it
+    // names is reached, so the cases below are not refused for some other reason.
+    let request = fixture.operation(10).await;
+    let valid = fixture
+        .grant(11, &origin, request, Fixture::deadline())
+        .await;
+    let _ = fixture.invoke(request, vec![valid]).await;
+    assert!(fixture.log().iter().any(|line| line.starts_with("grant ")));
+    sink.wait_for(1, WAIT).await;
+    let told = fixture.log().len();
+
+    let request = fixture.operation(20).await;
+    let expired = fixture
+        .grant(21, &origin, request, Timestamp::from_millis(1))
+        .await;
+    let error = refusal(fixture.invoke(request, vec![expired]).await);
+    assert_eq!(error.outcome(), Outcome::PolicyDenied);
+    assert!(
+        error.to_string().ends_with("extension grant scope"),
+        "refused by the endpoint's own check: {error}"
+    );
+    assert_eq!(
+        fixture.log().len(),
+        told,
+        "the process was told nothing about the expired grant"
+    );
+    assert_eq!(
+        sink.deliveries().len(),
+        1,
+        "only the control request was delivered"
+    );
     fixture.finish().await;
 }
