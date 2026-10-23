@@ -115,6 +115,8 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 ## MLS and the cryptographic stack
 
+The lockfile keeps transitive `ctutils` at 0.4.4, which fixes RUSTSEC-2026-0385's non-constant-time mask generation and 32-bit `u128` comparisons. This patch retains the adopted cryptographic APIs and features.
+
 ### `openmls`
 
 - **Version · license:** 0.9.0 · `MIT`
@@ -336,7 +338,8 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `tokio`
 
-- **Version · license:** 1.53.2 · `MIT`
+- **Version · license:** 1.53.3 · `MIT`
+- **Security floor:** 1.53.3 fixes RUSTSEC-2026-0386's `AsyncFd` I/O-safety defect; descriptor-owning pipe APIs keep first-party code safe without changing runtime features.
 - **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
 - **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
 - **Attack surface:** privileged position — owns sockets, files, child processes and signals; unsafe/native — 1,035 `unsafe` sites (I/O drivers, schedulers, `mio`, `libc`); reachable code — the network and process I/O paths; publishers — 13 crates beneath it; maintenance — very active, security policy and fast releases; ownership — tokio-rs organization.
