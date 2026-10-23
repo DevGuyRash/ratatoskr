@@ -1444,6 +1444,29 @@ async fn an_extension_reaches_only_its_pinned_origins_through_the_journal_and_th
         e.invoke(request, grants).await
     }
 
+    // A grant names its operation: one made for `capped` does not authorize `pinned`.
+    {
+        let request = e
+            .submit_to("test.net.pinned", 5, serde_json::json!({}))
+            .await;
+        let elsewhere = e
+            .grant(e.grant_request_for(
+                "test.net.capped",
+                &installation,
+                7,
+                ExtensionCapability::Network {
+                    origin: pinned_origin.clone(),
+                },
+                Some(request),
+            ))
+            .await;
+        assert_eq!(
+            outcome_of(e.invoke(request, vec![elsewhere]).await),
+            Outcome::PolicyDenied
+        );
+        assert!(pinned.deliveries().is_empty());
+    }
+
     // The pinned origin is reached once, journaled first, and its answer comes back tagged.
     let reached = match run(&e, &installation, call("pinned", &pinned_origin)).await {
         Reply::Completed { result } => result,
@@ -1921,5 +1944,33 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
             .iter()
             .any(|d| d.kind == DestinationKind::PlaintextExtension),
         "the retired recipient is no longer declared"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_stops_authorizing_when_it_expires() {
+    let e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    e.authorize(&ALL_RIGHTS).await;
+    let installation = e.install().await;
+    let soon = rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_secs(6));
+    let mut grants = Vec::new();
+    for (tag, capability) in [
+        ExtensionCapability::Plaintext,
+        ExtensionCapability::Output,
+        ExtensionCapability::State,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut grant = e.grant_request(&installation, 10 + tag as u8, capability, None);
+        grant.expires_at = soon;
+        grants.push(e.grant(grant).await);
+    }
+    assert_eq!(counter(e.run_counter(30, grants.clone()).await), 1);
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    assert_eq!(
+        outcome_of(e.run_counter(40, grants).await),
+        Outcome::PolicyDenied,
+        "an expired grant authorizes nothing"
     );
 }

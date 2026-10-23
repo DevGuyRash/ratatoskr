@@ -245,8 +245,16 @@ impl Extensions {
         let Ok(instances) = endpoint.extension_instances().await else {
             return;
         };
+        // An instance this process already holds owns its record, including what it declared.
+        let owned: std::collections::BTreeSet<RegistrationId> = self
+            .instances
+            .lock()
+            .await
+            .values()
+            .map(|instance| instance.id)
+            .collect();
         let mut clean = true;
-        for (space, id) in instances {
+        for (space, id) in instances.into_iter().filter(|(_, id)| !owned.contains(id)) {
             let item = async {
                 let Record::V1 { declared, .. } = Self::record(endpoint, space, id).await?;
                 if declared.is_empty() {
@@ -368,6 +376,16 @@ impl Extensions {
                 .await?;
         }
         let added = destinations(space, &pinned.package, &declaration)?;
+        // Record what is about to be published before publishing it, so a failure between the
+        // two leaves a record that a later start retires and not a declaration nobody owns.
+        let mut record = Self::record(endpoint, space, instance.id).await?;
+        let Record::V1 {
+            declared,
+            module_hash,
+            ..
+        } = &mut record;
+        (*declared, *module_hash) = (merged(&previous, &added), Some(pinned.pin));
+        Self::save(endpoint, space, instance.id, &record).await?;
         declare(
             endpoint,
             client,
@@ -377,13 +395,8 @@ impl Extensions {
             pinned.package.manifest.state.is_some(),
         )
         .await?;
-        let mut record = Self::record(endpoint, space, instance.id).await?;
-        let Record::V1 {
-            declared,
-            module_hash,
-            ..
-        } = &mut record;
-        (*declared, *module_hash) = (added, Some(pinned.pin));
+        let Record::V1 { declared, .. } = &mut record;
+        *declared = added;
         Self::save(endpoint, space, instance.id, &record).await?;
         instance.unit(Command::Declare(declaration.clone())).await?;
         *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
@@ -865,7 +878,12 @@ impl Extensions {
         let Record::V1 { generation, .. } = &mut record;
         *generation = (*generation).max(rollback);
         Self::save(endpoint, space, instance.id, &record).await?;
-        // Declared before the new module can hold the capability that needs declaring.
+        // Declared before the new module can hold the capability that needs declaring, and
+        // recorded before it is declared.
+        let mut record = Self::record(endpoint, space, instance.id).await?;
+        let Record::V1 { declared, .. } = &mut record;
+        *declared = merged(&old_destinations, &new_destinations);
+        Self::save(endpoint, space, instance.id, &record).await?;
         declare(
             endpoint,
             client,
@@ -875,7 +893,6 @@ impl Extensions {
             candidate.package.manifest.state.is_some(),
         )
         .await?;
-        let mut record = Self::record(endpoint, space, instance.id).await?;
         let Record::V1 { declared, .. } = &mut record;
         *declared = new_destinations.clone();
         Self::save(endpoint, space, instance.id, &record).await?;
@@ -1121,6 +1138,17 @@ pub(super) fn fetch_service(
     destination(origin.to_owned(), DestinationKind::FetchService)
         .map(|destination| destination.id)
         .map_err(|error| error.outcome())
+}
+
+/// Every destination of either list once.
+fn merged(first: &[Destination], second: &[Destination]) -> Vec<Destination> {
+    let mut all = first.to_vec();
+    for item in second {
+        if !all.iter().any(|kept| kept.id == item.id) {
+            all.push(item.clone());
+        }
+    }
+    all
 }
 
 fn destination(name: String, kind: DestinationKind) -> Result<Destination> {
