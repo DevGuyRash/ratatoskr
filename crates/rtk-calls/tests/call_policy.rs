@@ -16,7 +16,7 @@ fn authority(device: DeviceId) -> Authority {
 
 /// A device that left and rejoined holds a newer stream reservation: its negotiation
 /// replaces the leg of the process that may never have been seen leaving, while a repeat
-/// of an answered offer is a conflict and the forwarder never exceeds its cap.
+/// of an answered offer is a conflict. The replacement does not count against the cap.
 #[test]
 fn rejoin_with_a_newer_stream_replaces_the_leg_and_a_repeat_conflicts() {
     let mut f = CallFixture::new();
@@ -25,34 +25,35 @@ fn rejoin_with_a_newer_stream_replaces_the_leg_and_a_repeat_conflicts() {
     let remote = "127.0.0.1:42100".parse().unwrap();
     let local = "127.0.0.1:42101".parse().unwrap();
     let mut sf = Forwarder::new(&f.call, remote, now).unwrap();
-    let offer = |f: &mut CallFixture| {
-        Endpoint::new(f.keys(0), 3, SpeakingMode::Hidden, local, remote, now)
+    let offer = |f: &mut CallFixture, index| {
+        Endpoint::new(f.keys(index), 3, SpeakingMode::Hidden, local, remote, now)
             .unwrap()
             .1
     };
-    let first = offer(&mut f);
+    let first = offer(&mut f, 0);
     sf.join(&f.call, device, &first, now).unwrap();
     assert!(matches!(
         sf.join(&f.call, device, &first, now),
         Err(Error::Conflict)
     ));
+    // The call is full: three devices hold the three legs the cap allows.
+    for index in [1, 2] {
+        let other = f.devices[index].certificate.device;
+        let offer = offer(&mut f, index);
+        sf.join(&f.call, other, &offer, now).unwrap();
+    }
+    assert_eq!(sf.participant_count(), 3);
     f.call.leave(device).unwrap();
     f.call
         .join(authority(device), SendProfile::HIDDEN_AUDIO)
         .unwrap();
-    let second = offer(&mut f);
+    let second = offer(&mut f, 0);
     sf.join(&f.call, device, &second, now).unwrap();
-    assert_eq!(sf.participant_count(), 1);
+    assert_eq!(sf.participant_count(), 3);
     assert!(matches!(
         sf.join(&f.call, device, &second, now),
         Err(Error::Conflict)
     ));
-    // Another device still gets its own leg; the replacement did not consume a slot.
-    let other = f.devices[1].certificate.device;
-    let (_, other_offer, _) =
-        Endpoint::new(f.keys(1), 3, SpeakingMode::Hidden, local, remote, now).unwrap();
-    sf.join(&f.call, other, &other_offer, now).unwrap();
-    assert_eq!(sf.participant_count(), 2);
 }
 
 #[test]
