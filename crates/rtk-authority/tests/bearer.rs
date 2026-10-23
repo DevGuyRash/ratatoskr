@@ -91,3 +91,36 @@ async fn a_device_code_bearer_proves_the_headless_requester() {
         .await
         .unwrap();
 }
+
+#[test]
+fn the_bearer_and_the_stream_it_replays_from_wipe_themselves_when_dropped() {
+    // Compile-time: a generator that kept the secret in memory that outlives it would not satisfy
+    // the bound, so substituting an ordinary seeded generator in `rng()` breaks this test.
+    fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+    let bearer = EnrollmentBearer::generate(&mut rtk_crypto::SeededRng::from_u64(3));
+    wipes_on_drop(&bearer);
+    wipes_on_drop(&bearer.rng());
+}
+
+#[test]
+fn the_replay_stream_is_the_same_however_it_is_drawn_and_differs_per_bearer() {
+    use rtk_crypto::rand_core::RngCore;
+    let mut seeds = rtk_crypto::SeededRng::from_u64(4);
+    let bearer = EnrollmentBearer::generate(&mut seeds);
+    let (mut whole, mut parts) = (bearer.rng(), bearer.rng());
+    let mut one = [0; 100];
+    whole.fill_bytes(&mut one);
+    // A ticket draws 16 bytes and then 32: chunking must not change what is drawn.
+    let mut chunked = [0; 100];
+    for chunk in chunked.chunks_mut(7) {
+        parts.fill_bytes(chunk);
+    }
+    assert_eq!(one, chunked);
+    let mut other = [0; 100];
+    EnrollmentBearer::generate(&mut seeds)
+        .rng()
+        .fill_bytes(&mut other);
+    assert_ne!(one, other);
+    // The first block is not the key itself.
+    assert_ne!(one[..32], bearer.as_bytes()[..]);
+}

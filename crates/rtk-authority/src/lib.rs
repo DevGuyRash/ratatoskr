@@ -12,7 +12,7 @@ pub use error::{Error, Result};
 mod authority;
 pub use authority::*;
 mod bearer;
-pub use bearer::EnrollmentBearer;
+pub use bearer::{BearerRng, EnrollmentBearer};
 mod device_code;
 pub use device_code::*;
 mod transparency;
