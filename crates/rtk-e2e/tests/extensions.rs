@@ -2321,20 +2321,28 @@ async fn a_swap_keeps_the_old_declaration_until_the_old_generation_is_done_and_r
         ))
         .await,
     ];
-    let swapped_at = std::sync::atomic::AtomicBool::new(false);
+    // The destination must stay declared for as long as the old generation's request runs.
+    // Once it has ended nothing can use the destination, and the swap may retire it at once, so
+    // only samples that were taken while the request was still running are judged.
+    let ended = std::sync::atomic::AtomicBool::new(false);
     let (invoked, swapped, samples) = tokio::join!(
-        e.invoke(request, grants),
+        async {
+            let invoked = e.invoke(request, grants).await;
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            invoked
+        },
         async {
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            let swapped = e.swap_namespace("test.sw", &second).await;
-            swapped_at.store(true, std::sync::atomic::Ordering::SeqCst);
-            swapped
+            e.swap_namespace("test.sw", &second).await
         },
         async {
             tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
             let mut samples = Vec::new();
-            while !swapped_at.load(std::sync::atomic::Ordering::SeqCst) {
-                samples.push(declared_names(&e.declared().await).contains("tracing"));
+            while !ended.load(std::sync::atomic::Ordering::SeqCst) {
+                let declared = declared_names(&e.declared().await).contains("tracing");
+                if !ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    samples.push(declared);
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
             samples
