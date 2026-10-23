@@ -108,6 +108,8 @@ pub(crate) mod kind {
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
     pub const APPROVAL_CONSUMED: &str = "approval-consumed";
     pub const APPROVAL_REVOKED: &str = "approval-revoked";
+    /// Attachments members asked the space to approve, by space and request.
+    pub const BRIDGE_ASK: &str = "bridge-ask";
     pub const RECONCILIATION: &str = "reconciliation";
     pub const CONTRADICTION: &str = "contradiction";
     pub const REGISTER_INDEX: &str = "register-index";

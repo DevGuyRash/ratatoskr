@@ -243,6 +243,8 @@ pub struct ControlRecord {
     pub sender: PrincipalId,
     pub device: rtk_types::DeviceId,
     pub body: Vec<u8>,
+    /// When the broker sequenced it.
+    pub delivered_at: Timestamp,
 }
 
 /// One bridge authorized to carry a space's content to a platform, as the author's consent
@@ -341,6 +343,7 @@ impl Endpoint {
                                 .map(|certificate| certificate.device)
                                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?,
                             body,
+                            delivered_at: held.annotation.statement.delivered_at,
                         });
                     }
                 }

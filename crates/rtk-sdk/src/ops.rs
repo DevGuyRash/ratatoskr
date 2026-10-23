@@ -812,6 +812,9 @@ pub(crate) fn apply_sequenced(
                 annotation.statement.delivered_at,
             )?;
         }
+        Payload::ApprovalRequest(ask) if !history_only => {
+            crate::bridge_approval::record_ask(ctx.tx, record.space, message, sender, ask)?;
+        }
         Payload::Approval(approval) if !history_only => {
             crate::approval::record(
                 ctx.tx,

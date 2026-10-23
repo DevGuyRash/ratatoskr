@@ -617,6 +617,10 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
                 plan.projection
             ))
         }
+        crate::bridge_approval::OP => Ok(rtk_codec::from_slice::<crate::BridgeAttachment>(
+            &value.args,
+        )?
+        .render(value.approval.space_id)),
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
                 .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;
