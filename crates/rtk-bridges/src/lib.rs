@@ -8,6 +8,7 @@
 
 pub mod attach;
 pub mod bridge;
+pub mod dialogue;
 pub mod digest;
 #[cfg(feature = "email")]
 pub mod email;
@@ -19,6 +20,7 @@ pub mod mirror;
 pub mod notice;
 pub mod outbound;
 pub mod platform;
+pub mod principal;
 pub mod registration;
 pub mod sender;
 pub mod store;

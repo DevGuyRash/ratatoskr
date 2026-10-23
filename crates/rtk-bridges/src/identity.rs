@@ -266,6 +266,12 @@ pub struct ConfirmedOperation {
     operation: Operation,
 }
 impl ConfirmedOperation {
+    pub(crate) fn new(principal: PrincipalId, operation: Operation) -> Self {
+        Self {
+            principal,
+            operation,
+        }
+    }
     pub fn principal(&self) -> PrincipalId {
         self.principal
     }
@@ -360,6 +366,7 @@ impl Identities {
     }
 }
 pub const BRIDGED_OFFER: &str = "A bridged pair space will be created; the bridge operator and the platform read everything here.";
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartOffer {
     BridgedOnly,
     NativeOrBridged { principal: PrincipalId },

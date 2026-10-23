@@ -92,19 +92,21 @@ impl BoundaryChecks for MirrorBoundary {
         ) {
             return Err(Outcome::PolicyDenied.into());
         }
-        let status: rtk_broker::wire::BridgeStatus = self
-            .client
-            .request(
-                &rtk_broker::wire::BridgeGet {
-                    space: config.space,
-                    registration: config.id,
-                },
-                crate::bridge::WAIT,
-            )
-            .await
-            .map_err(mapped)?;
-        if status.removed {
-            return Err(Outcome::PolicyDenied.into());
+        if !registration.is_pair().await? {
+            let status: rtk_broker::wire::BridgeStatus = self
+                .client
+                .request(
+                    &rtk_broker::wire::BridgeGet {
+                        space: config.space,
+                        registration: config.id,
+                    },
+                    crate::bridge::WAIT,
+                )
+                .await
+                .map_err(mapped)?;
+            if status.removed {
+                return Err(Outcome::PolicyDenied.into());
+            }
         }
         if kind == OutboundKind::BurnDeletion {
             return Ok(());
@@ -337,7 +339,11 @@ impl<T: PlatformTransport> Bridge<T> {
                 &config.placement,
                 rtk_labels::inventory::Placement::Service { .. }
             ),
-            direct_space: !matches!(info.kind, rtk_sdk::SpaceKind::Group),
+            // A direct or note-to-self space has no bridge; a bridged pair space is one.
+            direct_space: matches!(
+                info.kind,
+                rtk_sdk::SpaceKind::Direct { .. } | rtk_sdk::SpaceKind::Solo
+            ),
             secret,
             per_principal_burn: row.view_limited,
             consent: Ok(()),
@@ -405,7 +411,7 @@ impl<T: PlatformTransport> Bridge<T> {
         }
     }
 
-    async fn run(
+    pub(crate) async fn run(
         &self,
         registration: &Registration,
         delivery: &Delivery,
@@ -610,7 +616,7 @@ impl<T: PlatformTransport> Bridge<T> {
         Ok(())
     }
 
-    async fn principal(&self) -> Result<PrincipalId> {
+    pub(crate) async fn principal(&self) -> Result<PrincipalId> {
         Ok(self
             .endpoint
             .identity()
@@ -679,7 +685,7 @@ impl<T: PlatformTransport> Bridge<T> {
     }
 }
 
-fn fresh_request() -> RequestId {
+pub(crate) fn fresh_request() -> RequestId {
     let mut bytes = [0u8; 16];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
     RequestId::from_bytes(bytes)

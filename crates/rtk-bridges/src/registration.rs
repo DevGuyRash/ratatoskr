@@ -354,7 +354,19 @@ impl Registration {
         config.platform.require(config.credential)?;
         check_id(&config.namespace)?;
         check_id(&config.target)?;
+        store
+            .put(key("pair-registration", &config.id)?, true)
+            .await?;
         Self::persisted(config, store).await
+    }
+    /// Whether this registration is a bridged pair's: the pair's lock, not an authority
+    /// registration, says whether it still stands.
+    pub async fn is_pair(&self) -> Result<bool> {
+        Ok(self
+            .store
+            .get::<bool>(key("pair-registration", &self.config.id)?)
+            .await?
+            .unwrap_or(false))
     }
     async fn persisted(config: Config, store: BridgeStore) -> Result<Self> {
         let reg = Self {

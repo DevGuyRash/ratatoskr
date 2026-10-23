@@ -88,9 +88,14 @@ impl<T> Bridge<T> {
                 .await
                 .map_err(mapped)
         };
-        let (outbox, replay) = match inbound {
+        let (outbox, replay, typed) = match inbound {
             Inbound::Event(event) => {
-                let replay = known(event.event_id().to_owned()).await?.is_some();
+                let id = event.event_id().to_owned();
+                let typed = event
+                    .message()
+                    .ok()
+                    .and_then(|message| Some((id.clone(), message.operation?, message.account)));
+                let replay = known(id).await?.is_some();
                 let outbox = ingest
                     .accept_with_attachments(
                         &self.endpoint,
@@ -102,21 +107,69 @@ impl<T> Bridge<T> {
                         blobs,
                     )
                     .await?;
-                (outbox, replay)
+                (outbox, replay, typed)
             }
             #[cfg(all(unix, feature = "email"))]
             Inbound::Mail(mail) => {
                 let outbox = ingest
                     .accept_mail(&self.endpoint, mail, config.space, now, blobs)
                     .await?;
-                (outbox, false)
+                (outbox, false, None)
             }
         };
         self.client
             .wait_accepted(outbox, crate::bridge::WAIT)
             .await
             .map_err(mapped)?;
+        // A typed operation is prose in the space; it becomes a proposal only for a linked
+        // principal, who confirms it on an enrolled device (PRD §17.6).
+        if let Some((event_id, operation, account)) = typed {
+            self.propose_operation(registration, &event_id, operation, &account)
+                .await?;
+        }
         Ok(!replay)
+    }
+
+    async fn propose_operation(
+        &self,
+        registration: &Registration,
+        event_id: &str,
+        operation: crate::identity::Operation,
+        account: &crate::identity::Account,
+    ) -> Result<()> {
+        let config = registration.config();
+        let marker = crate::store::key("operation-proposed", &(config.id, event_id))?;
+        if self
+            .store
+            .get::<bool>(marker.clone())
+            .await?
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        // An account with no link has no principal to confirm for it: the operation lapses.
+        if let Some(link) = self.identities().linked(account).await? {
+            let proposal = self
+                .identities()
+                .propose_operation(
+                    Some(link.principal),
+                    operation,
+                    self.clock.now(),
+                    &mut rtk_crypto::OsRng,
+                )
+                .await?;
+            crate::dialogue::send(
+                &self.endpoint,
+                &self.client,
+                config.space,
+                &crate::dialogue::Dialogue::OperationProposal {
+                    registration: config.id,
+                    proposal,
+                },
+            )
+            .await?;
+        }
+        self.store.put(marker, true).await
     }
 
     /// Pull from `source` and seal what it yields. A fault in one event never stops the pass:

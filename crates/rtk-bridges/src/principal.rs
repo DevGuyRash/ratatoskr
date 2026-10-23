@@ -1,0 +1,375 @@
+//! The member's side of the bridge dialogue (PRD §17.6, §20.1): linking a platform account,
+//! confirming a typed operation a linked account proposed, and listing what is attached.
+//!
+//! Nothing here runs under the bridge's authority. A confirmation is checked against a device
+//! the endpoint's own authenticated chain lists for the principal; a proposal is accepted only
+//! from the bridge the attachment named, and only once.
+use crate::dialogue::{Dialogue, only_bridge, read, send};
+use crate::error::mapped;
+use crate::identity::{Account, ConfirmedOperation, EnrolledDevice, Operation, confirm};
+use crate::registration::{ATTACHMENT, Attachment};
+use crate::store::{BridgeStore, key};
+use crate::{Error, Result};
+use rtk_proto::{CeremonyConfirmation, Proposal, Signed};
+use rtk_sdk::{BrokerClient, Endpoint};
+use rtk_types::{
+    MessageRef, Outcome, PrincipalId, ProposalId, RegistrationId, Seq, SpaceId, Timestamp,
+};
+
+/// Ask `bridge` to link `account` to this endpoint's principal. The bridge answers by posting a
+/// one-time code to the platform account and a challenge back to this principal alone.
+pub async fn request_link(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+    account: Account,
+) -> Result<MessageRef> {
+    account.validate()?;
+    send(
+        endpoint,
+        client,
+        space,
+        &Dialogue::LinkRequest {
+            registration,
+            account,
+        },
+    )
+    .await
+}
+
+/// The bridge's challenge to a link request of this endpoint: the proposal to render and have
+/// an enrolled device confirm. `None` until the bridge has delivered the code.
+pub async fn challenge(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    bridge: PrincipalId,
+    request: MessageRef,
+) -> Result<Option<Proposal>> {
+    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
+        if let Some(Dialogue::LinkChallenge {
+            request: answered,
+            proposal,
+            ..
+        }) = dialogue
+            && answered == request
+            && only_bridge(record.sender, bridge).is_ok()
+        {
+            return Ok(Some(proposal));
+        }
+    }
+    Ok(None)
+}
+
+/// Send the code the human received on the platform, with the confirmation their enrolled
+/// device signed over the rendered proposal.
+#[allow(clippy::too_many_arguments)]
+pub async fn confirm_link(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+    proposal: ProposalId,
+    code: String,
+    confirmation: Signed<CeremonyConfirmation>,
+) -> Result<MessageRef> {
+    send(
+        endpoint,
+        client,
+        space,
+        &Dialogue::LinkConfirm {
+            registration,
+            proposal,
+            code,
+            confirmation,
+        },
+    )
+    .await
+}
+
+/// The bridge's verdict on one confirmation, named by the message `confirm_link` returned:
+/// `None` while it is pending, `Some(None)` once the account is linked, and `Some(Some(outcome))`
+/// when it was refused (a wrong or lapsed code, a device that is not enrolled, a shared shell).
+pub async fn link_result(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    bridge: PrincipalId,
+    confirmation: MessageRef,
+) -> Result<Option<Option<Outcome>>> {
+    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
+        if let Some(Dialogue::LinkResult {
+            confirmation: answered,
+            outcome,
+            ..
+        }) = dialogue
+            && answered == confirmation
+            && only_bridge(record.sender, bridge).is_ok()
+        {
+            return Ok(Some(outcome));
+        }
+    }
+    Ok(None)
+}
+
+/// Typed operations `bridge` proposed to this principal that no confirmation has used.
+pub async fn operation_proposals(
+    endpoint: &Endpoint,
+    store: &BridgeStore,
+    space: SpaceId,
+    bridge: PrincipalId,
+) -> Result<Vec<(Proposal, Operation)>> {
+    let me = endpoint
+        .identity()
+        .await
+        .map_err(mapped)?
+        .certificate
+        .statement
+        .principal;
+    let mut out = Vec::new();
+    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
+        let Some(Dialogue::OperationProposal { proposal, .. }) = dialogue else {
+            continue;
+        };
+        if only_bridge(record.sender, bridge).is_err()
+            || proposal.principal != me
+            || proposal.class != rtk_proto::CeremonyClass::BridgeProposedOperation
+            || store
+                .get::<bool>(key("operation-consumed", &proposal.id)?)
+                .await?
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Ok(operation) = serde_json::from_slice::<Operation>(&proposal.decision) {
+            out.push((proposal, operation));
+        }
+    }
+    Ok(out)
+}
+
+/// Confirm one proposed operation on an enrolled device of this principal. The proposal is
+/// used once; the operation then runs only through this endpoint's own request path, under
+/// this principal's current authority, never the bridge's.
+pub async fn confirm_operation(
+    endpoint: &Endpoint,
+    store: &BridgeStore,
+    space: SpaceId,
+    bridge: PrincipalId,
+    proposal: ProposalId,
+    confirmation: Option<&Signed<CeremonyConfirmation>>,
+    now: Timestamp,
+) -> Result<ConfirmedOperation> {
+    let (found, operation) = operation_proposals(endpoint, store, space, bridge)
+        .await?
+        .into_iter()
+        .find(|(held, _)| held.id == proposal)
+        .ok_or(Error(Outcome::NotFound))?;
+    let confirmation = confirmation.ok_or(Error(Outcome::CeremonyRequired))?;
+    let (key, valid_until) = endpoint
+        .principal_device(found.principal, confirmation.statement.device)
+        .await
+        .map_err(mapped)?;
+    confirm(
+        &found,
+        Some(confirmation),
+        &EnrolledDevice {
+            principal: found.principal,
+            device: confirmation.statement.device,
+            key,
+            valid_until,
+        },
+        now,
+    )?;
+    // Single use: a second confirmation of the same proposal finds it spent.
+    let spent = key_of(&found)?;
+    store
+        .transaction(move |tx| {
+            if crate::store::get::<bool>(tx, &spent)?.unwrap_or(false) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::store::put(tx, &spent, &true)
+        })
+        .await?;
+    Ok(ConfirmedOperation::new(found.principal, operation))
+}
+fn key_of(proposal: &Proposal) -> Result<Vec<u8>> {
+    key("operation-consumed", &proposal.id)
+}
+
+/// The attachments `endpoint` can see in `space`: the announcement and the state the authority
+/// journal holds for it, so a detached attachment is not listed as live.
+pub async fn attachments(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    space: SpaceId,
+) -> Result<Vec<(Attachment, bool)>> {
+    let mut out = Vec::new();
+    for record in endpoint
+        .control_records(space, ATTACHMENT.into(), Seq(0), 64)
+        .await
+        .map_err(mapped)?
+    {
+        let Ok(attachment) = rtk_codec::from_slice::<Attachment>(&record.body) else {
+            continue;
+        };
+        // Only the registrant the journal names announces an attachment.
+        let status: rtk_broker::wire::BridgeStatus = match client
+            .request(
+                &rtk_broker::wire::BridgeGet {
+                    space,
+                    registration: attachment.declaration.registration,
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(status) => status,
+            Err(rtk_sdk::SdkError::Outcome(Outcome::NotFound)) => continue,
+            Err(error) => return Err(mapped(error)),
+        };
+        if status.registrant != record.sender
+            || attachment.declaration.registrant != record.sender
+            || attachment.declaration.space != space
+        {
+            continue;
+        }
+        out.push((attachment, !status.removed));
+    }
+    Ok(out)
+}
+
+/// Invitations into a bridged pair that `bridge` made for this principal and this endpoint has
+/// not yet answered.
+pub async fn pair_invitations(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    bridge: PrincipalId,
+) -> Result<Vec<(RegistrationId, SpaceId, Signed<rtk_sdk::Invitation>)>> {
+    let me = endpoint
+        .identity()
+        .await
+        .map_err(mapped)?
+        .certificate
+        .statement
+        .principal;
+    let records = read(endpoint, space, Seq(0), 256).await?;
+    let answered: std::collections::BTreeSet<_> = records
+        .iter()
+        .filter_map(|(record, dialogue)| match dialogue {
+            Some(Dialogue::PairOffer { registration, .. }) if record.sender == me => {
+                Some(*registration)
+            }
+            _ => None,
+        })
+        .collect();
+    Ok(records
+        .into_iter()
+        .filter_map(|(record, dialogue)| match dialogue? {
+            Dialogue::PairInvitation {
+                registration,
+                space: pair,
+                invitation,
+            } if only_bridge(record.sender, bridge).is_ok()
+                && invitation.statement.invitee == me
+                && invitation.statement.space == pair
+                && !answered.contains(&registration) =>
+            {
+                Some((registration, pair, invitation))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+/// What this endpoint's own contact consent made of a bridged pair invitation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairAnswer {
+    /// `allow`: the consent was signed and sent to the bridge.
+    Offered(MessageRef),
+    /// `ask`: held in the airlock until this principal decides in a ceremony; the offer is sent
+    /// with [`send_pair_offer`] once it has.
+    Held,
+}
+
+/// Evaluate a bridged pair invitation under this principal's own consent (`via-bridge` contact
+/// is its own subject, `ask` for humans and `deny` for agents by default, PRD §12.9) and, on
+/// `allow`, send the signed consent to the bridge.
+pub async fn answer_pair(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+    invitation: Signed<rtk_sdk::Invitation>,
+) -> Result<PairAnswer> {
+    let pair = invitation.statement.space;
+    match endpoint
+        .consider_invitation(invitation)
+        .await
+        .map_err(mapped)?
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => Ok(PairAnswer::Offered(
+            send_pair_offer(endpoint, client, space, registration, pair, *offer).await?,
+        )),
+        rtk_sdk::JoinDecision::Held { .. } => Ok(PairAnswer::Held),
+        rtk_sdk::JoinDecision::Declined => Err(Outcome::DeclinedByRecipientPolicy.into()),
+    }
+}
+
+/// Send the signed consent the airlock produced once this principal decided.
+pub async fn send_pair_offer(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+    pair: SpaceId,
+    offer: rtk_sdk::JoinOffer,
+) -> Result<MessageRef> {
+    send(
+        endpoint,
+        client,
+        space,
+        &Dialogue::PairOffer {
+            registration,
+            space: pair,
+            offer,
+        },
+    )
+    .await
+}
+
+/// Join every bridged pair `bridge` has admitted this principal to and this endpoint has not
+/// yet joined. Returns the pair spaces joined.
+pub async fn accept_pair_welcomes(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    bridge: PrincipalId,
+) -> Result<Vec<SpaceId>> {
+    let me = endpoint
+        .identity()
+        .await
+        .map_err(mapped)?
+        .certificate
+        .statement
+        .principal;
+    let mut joined = Vec::new();
+    for (record, dialogue) in read(endpoint, space, Seq(0), 256).await? {
+        let Some(Dialogue::PairWelcome {
+            space: pair,
+            welcome,
+            ..
+        }) = dialogue
+        else {
+            continue;
+        };
+        if only_bridge(record.sender, bridge).is_err()
+            || welcome.invitation.statement.invitee != me
+            || welcome.invitation.statement.space != pair
+            || endpoint.space_info(pair).await.is_ok()
+        {
+            continue;
+        }
+        endpoint.accept_welcome(welcome).await.map_err(mapped)?;
+        joined.push(pair);
+    }
+    Ok(joined)
+}

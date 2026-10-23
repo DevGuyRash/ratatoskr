@@ -114,7 +114,7 @@ impl<T> Bridge<T> {
             .await?
             .unwrap_or_default())
     }
-    async fn remember(&self, id: RegistrationId) -> Result<()> {
+    pub(crate) async fn remember(&self, id: RegistrationId) -> Result<()> {
         self.store
             .transaction(move |tx| {
                 let k = key("bridge-attachments", &())?;
@@ -247,16 +247,17 @@ impl<T> Bridge<T> {
             Err(error) => return refuse(error.0),
         };
         self.remember(id).await?;
-        self.make_ready(&registration, &declaration).await?;
+        self.make_ready(&registration, declaration.destination.clone())
+            .await?;
         Ok(Some(Adoption::Adopted(id)))
     }
 
     /// Bind the ingest signer and declare this bridge as a plaintext recipient. Nothing is
     /// mirrored until the declaration is sequenced (PRD §4.3 pre-send rule, §7.5).
-    async fn make_ready(
+    pub(crate) async fn make_ready(
         &self,
         registration: &Registration,
-        declaration: &Declaration,
+        destination: rtk_labels::inventory::Destination,
     ) -> Result<()> {
         let config = registration.config();
         let info = self
@@ -283,7 +284,7 @@ impl<T> Bridge<T> {
             .map_err(mapped)?;
         let outbox = self
             .endpoint
-            .publish_bridge_destination(config.space, declaration.destination.clone(), false)
+            .publish_bridge_destination(config.space, destination, false)
             .await
             .map_err(mapped)?;
         self.client
@@ -323,6 +324,25 @@ impl<T> Bridge<T> {
     /// naming this bridge.
     pub async fn sync(&self, registration: &Registration) -> Result<()> {
         let config = registration.config();
+        if registration.is_pair().await? {
+            // A bridged pair has no administrator to detach it: it ends when the bridge is no
+            // longer a live party of the locked space.
+            let live = self
+                .endpoint
+                .space_info(config.space)
+                .await
+                .is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active);
+            if !live {
+                registration
+                    .apply_authority(&AuthorityEvent::RegistrationRemoved {
+                        space: config.space,
+                        registration: config.id,
+                        kind: RegistrationKind::Bridge,
+                    })
+                    .await?;
+            }
+            return Ok(());
+        }
         let status = self.status(config.space, config.id).await?;
         if !status.removed {
             return Ok(());

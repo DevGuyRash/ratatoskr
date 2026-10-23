@@ -11,12 +11,18 @@ use rtk_bridges::{
     registration::{Local, Registration},
     store::BridgeStore,
 };
+use rtk_bridges::{
+    identity::{Account, render},
+    principal,
+};
 use rtk_env::Clock as _;
 use rtk_proto::{
     BridgeMode, BridgeTarget, ConsentAction, ConsentDecision, ConsentRule, ConsentScope,
     ConsentSubject, DerivativePolicy, DerivativeValue, PrincipalKind,
 };
+use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Proposal, Signed};
 use rtk_sdk::{BridgeCandidate, BrokerClient};
+use rtk_types::Outcome;
 use rtk_types::{
     DurationMs, KeyCustody, MessageRef, RegistrationId, SecretHandleId, SpaceId, Timestamp,
 };
@@ -142,6 +148,10 @@ pub struct Scenario {
 impl Scenario {
     /// Alice (owner) attaches the bridge; Bob has opted in; Carol has not.
     pub async fn new() -> Self {
+        Self::with_clock(Arc::new(rtk_env::SystemClock)).await
+    }
+    /// As [`Self::new`], with the clock the bridge itself reads.
+    pub async fn with_clock(clock: Arc<dyn rtk_env::Clock>) -> Self {
         let world = deployment::Deployment::start().await;
         let pki = &world.pki;
         let alice = {
@@ -238,7 +248,7 @@ impl Scenario {
             },
             FakeTransport::new(&transport_ca, &fake, pki, member.endpoint.clone()),
             workers(),
-            Arc::new(rtk_env::SystemClock),
+            clock,
             Arc::new(rtk_crypto::SigningKey::generate(
                 &mut rtk_crypto::SeededRng::from_u64(77),
                 rtk_crypto::KeyClass::Device,
@@ -356,6 +366,9 @@ impl Scenario {
     }
     /// The bridge reads the declaration from the space and takes the attachment.
     pub async fn adopted(&self) -> Registration {
+        if let Ok(held) = self.bridge.registration(self.id).await {
+            return held;
+        }
         let verdicts = std::sync::Mutex::new(Vec::new());
         let member = &self.member;
         sdk::eventually(&member.endpoint, || async {
@@ -546,6 +559,14 @@ impl Scenario {
         .await
         .unwrap()
     }
+    /// As [`Self::bridged_messages`], once alice holds at least `count`.
+    pub async fn bridged_messages_count(&self, count: usize) -> Vec<serde_json::Value> {
+        until(&self.alice.endpoint, || async {
+            let held = self.bridged_messages().await;
+            (held.len() >= count).then_some(held)
+        })
+        .await
+    }
     /// What alice holds of the platform-originated messages, as the JSON the bridge sealed.
     pub async fn bridged_messages(&self) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
@@ -562,4 +583,176 @@ impl Scenario {
         }
         out
     }
+}
+
+/// Wait until `step` yields a value, retrying as the endpoint's state changes.
+pub async fn until<T, F, Fut>(endpoint: &rtk_sdk::Endpoint, mut step: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let slot = std::sync::Mutex::new(None);
+    sdk::eventually(endpoint, || {
+        let attempt = step();
+        let slot = &slot;
+        async move {
+            let value = attempt.await;
+            let found = value.is_some();
+            if found {
+                *slot.lock().unwrap() = value;
+            }
+            found
+        }
+    })
+    .await;
+    slot.into_inner().unwrap().unwrap()
+}
+
+/// The system clock plus an offset the test can move forward: time passes as it does for the
+/// other endpoints, and a test can add more.
+#[derive(Clone, Default)]
+pub struct OffsetClock(Arc<std::sync::atomic::AtomicU64>);
+impl OffsetClock {
+    pub fn advance(&self, by: DurationMs) {
+        self.0
+            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl rtk_env::Clock for OffsetClock {
+    fn now(&self) -> Timestamp {
+        rtk_env::SystemClock
+            .now()
+            .saturating_add(DurationMs::from_millis(
+                self.0.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+    }
+}
+
+impl Scenario {
+    /// A Slack slash command from `user` in the mirrored channel, signed as the platform signs it.
+    pub async fn slack_command(
+        &self,
+        user: &str,
+        command: &str,
+        text: &str,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
+        let body: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("command", command)
+            .append_pair("text", text)
+            .append_pair("team_id", "team")
+            .append_pair("user_id", user)
+            .append_pair("channel_id", "channel")
+            .finish();
+        let now = self.world.pki.now();
+        rtk_bridges::ingest::Verifier::Slack {
+            signing_secret: SecretHandleId::from_bytes([21; 16]),
+        }
+        .verify(
+            "slack/team",
+            &slack_headers(body.as_bytes(), now),
+            zeroize::Zeroizing::new(body.clone().into_bytes()),
+            now,
+            &ProviderMac,
+            &self.world.pki.pool,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+pub fn account() -> Account {
+    Account {
+        platform: Platform::Slack,
+        workspace: "team".into(),
+        user: "U-bob".into(),
+    }
+}
+/// What Bob's enrolled device signs after the proposal is rendered to him.
+pub fn confirmation(
+    s: &Scenario,
+    proposal: &Proposal,
+    channel: CeremonyChannel,
+) -> Signed<CeremonyConfirmation> {
+    let key = rtk_crypto::KeyStore::signing_key(&*s.bob.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(proposal, &render(proposal).unwrap()).unwrap(),
+            channel,
+            device: s.bob.device,
+            confirmed_at: s.bob.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap()
+}
+/// The code the bridge posted to Bob's platform account.
+pub fn code_sent_to_bob(s: &Scenario) -> String {
+    let seen = s.fake.seen.lock().unwrap();
+    let text = seen
+        .iter()
+        .filter_map(|seen| serde_json::from_slice::<serde_json::Value>(&seen.body).ok())
+        .find(|body| body["channel"] == "U-bob")
+        .expect("the code goes to the platform account")["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    text.split_whitespace()
+        .skip_while(|word| *word != "is")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches('.')
+        .to_owned()
+}
+pub async fn challenged(s: &Scenario) -> (MessageRef, Proposal) {
+    let bridge = s.member.principal;
+    s.adopted().await;
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    let request = principal::request_link(&s.bob.endpoint, &s.b, s.space, s.id, account())
+        .await
+        .unwrap();
+    // The bridge reads the member's request only once it holds it.
+    until(&s.member.endpoint, || async {
+        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+        (report.handled > 0).then_some(())
+    })
+    .await;
+    let proposal = until(&s.bob.endpoint, || async {
+        principal::challenge(&s.bob.endpoint, s.space, bridge, request)
+            .await
+            .unwrap()
+    })
+    .await;
+    (request, proposal)
+}
+pub async fn verdict(s: &Scenario, confirmation: MessageRef) -> Option<Outcome> {
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    until(&s.bob.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        principal::link_result(&s.bob.endpoint, s.space, s.member.principal, confirmation)
+            .await
+            .unwrap()
+    })
+    .await
+}
+
+/// Bob links his platform account, as the ceremony requires.
+pub async fn link_bob(s: &Scenario) {
+    let (_, proposal) = challenged(s).await;
+    let confirm = principal::confirm_link(
+        &s.bob.endpoint,
+        &s.b,
+        s.space,
+        s.id,
+        proposal.id,
+        code_sent_to_bob(s),
+        confirmation(s, &proposal, CeremonyChannel::SeparateDevice),
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict(s, confirm).await, None);
 }
