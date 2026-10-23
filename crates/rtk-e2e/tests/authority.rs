@@ -850,6 +850,74 @@ async fn opaque_serves_backup_retrieval_and_scoped_web_sessions_and_nothing_else
         panic!("an access after restart")
     };
     assert_eq!(encrypted_backup, backup);
+
+    // A principal's revocation ends what its passphrases opened: a live web session and a login
+    // that has not finished are both refused afterwards.
+    let (gateway, gateway_passphrase, _) = &passphrases[0];
+    let (client, request) = login(*gateway, gateway_passphrase, &mut org.rng);
+    let (
+        AuthorityResponse::OpaqueMessage {
+            login: Some(id),
+            response,
+            ..
+        },
+        _,
+    ) = daemon.call(request).await.unwrap()
+    else {
+        panic!("a gateway login")
+    };
+    let (finalization, _, _) = client.finish(gateway_passphrase, &response).unwrap();
+    let (_, credential) = daemon
+        .call_with(opaque(OpaqueOperation::Finish(id)), Some(&finalization))
+        .await
+        .unwrap();
+    let credential = credential.expect("a web-session credential");
+    let (client, request) = login(purpose, &passphrase, &mut org.rng);
+    let (
+        AuthorityResponse::OpaqueMessage {
+            login: Some(pending),
+            response,
+            ..
+        },
+        _,
+    ) = daemon.call(request).await.unwrap()
+    else {
+        panic!("a backup login")
+    };
+    let (backup_finalization, _, _) = client.finish(&passphrase, &response).unwrap();
+    let revocation = org.command(rtk_authority::Revoke {
+        id: rtk_proto::RevocationId::from_bytes([24; 16]),
+        target: rtk_proto::RevocationTarget::Principal(human.principal),
+        compromised_since: None,
+    });
+    daemon
+        .call(AuthorityRequest::Revoke(revocation))
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon
+            .call_with(
+                opaque(OpaqueOperation::WebSession(*gateway)),
+                Some(&credential)
+            )
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(
+        daemon
+            .call_with(
+                opaque(OpaqueOperation::Finish(pending)),
+                Some(&backup_finalization)
+            )
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
     daemon.stop().await;
 }
 
@@ -1170,5 +1238,92 @@ async fn an_external_openpgp_revocation_ends_the_binding_whether_polled_or_submi
     };
     assert_eq!(bindings.len(), 2);
     assert!(bindings.iter().all(|(_, revoked, _)| *revoked));
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_issues_a_single_use_ticket_for_its_agent_with_its_own_device() {
+    use rtk_authority::ParentTicketRequest;
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (parent, _) = org.enroll_human(&daemon, 2).await;
+    let controllers = org.controllers();
+    let plan = org.agent_plan(6, controllers);
+    let request = |signer: &rtk_crypto::SigningKey, nonce: u8| {
+        AuthorityRequest::IssueParentTicket(
+            Signed::sign(
+                ParentTicketRequest {
+                    parent: parent.principal,
+                    device: parent.device,
+                    nonce: [nonce; 16],
+                    expiry: SystemClock.now().saturating_add(DurationMs::from_mins(5)),
+                    request: IssueTicket {
+                        admitting_device: Some(parent.device),
+                        plan: plan.clone(),
+                        mode: EnrollmentMode::AgentTicket,
+                        lifetime: DurationMs::from_hours(1),
+                    },
+                },
+                signer,
+            )
+            .unwrap(),
+        )
+    };
+    // Only the parent's own device can speak for the parent.
+    let stranger = rtk_crypto::SigningKey::generate(&mut org.rng, rtk_crypto::KeyClass::Device);
+    assert_eq!(
+        daemon
+            .call(request(&stranger, 1))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let (ticket, bearer) = issued(daemon.call(request(&parent.device_key, 1)).await.unwrap());
+    // A ticket request names its nonce once.
+    assert!(daemon.call(request(&parent.device_key, 1)).await.is_err());
+
+    let device = DeviceId::from_bytes([6; 16]);
+    let key = rtk_crypto::SigningKey::generate(&mut org.rng, rtk_crypto::KeyClass::Device);
+    let certificate = Signed::sign(
+        DeviceCertificate {
+            device,
+            principal: plan.principal,
+            device_key: key.verifying_key(),
+            client_class: plan.client_class,
+            key_custody: plan.key_custody.clone(),
+            admitted_by: Admitter::Device(parent.device),
+            issued_at: SystemClock.now(),
+        },
+        &parent.device_key,
+    )
+    .unwrap();
+    let proof = EnrollmentProof::sign(&ticket, &bearer.token().unwrap(), device, &key).unwrap();
+    let redeem = AuthorityRequest::Enroll {
+        ticket: ticket.id,
+        proof,
+        certificate: Some(certificate),
+    };
+    let agent = enrolled(
+        daemon
+            .call_with(again(&redeem), Some(bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        agent.certificate.statement.admitted_by,
+        Admitter::Device(parent.device)
+    );
+    assert_eq!(
+        org.kt_devices(&daemon, plan.principal).await,
+        vec![agent.certificate.statement]
+    );
+    assert!(
+        daemon
+            .call_with(redeem, Some(bearer.as_bytes()))
+            .await
+            .is_err()
+    );
     daemon.stop().await;
 }
