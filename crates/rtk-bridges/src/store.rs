@@ -180,3 +180,29 @@ pub(crate) fn put(
     tx.execute("INSERT INTO endpoint_kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",rusqlite::params![key,bytes]).map_err(|_|Error(Outcome::Failed))?;
     Ok(())
 }
+/// Up to `limit` records whose keys start with `prefix` and sort after `after`, in key order. A
+/// key is its prefix and a fixed-width suffix of at most 32 bytes, so every one sorts below the
+/// prefix followed by 32 bytes of `0xFF`.
+pub(crate) fn scan_after<T: DeserializeOwned + Serialize>(
+    tx: &rusqlite::Transaction<'_>,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, T)>> {
+    let upper = [prefix, &[0xFF; 32]].concat();
+    let mut statement = tx
+        .prepare("SELECT key, value FROM endpoint_kv WHERE key>?1 AND key<?2 ORDER BY key LIMIT ?3")
+        .map_err(|_| Error(Outcome::Failed))?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![after.unwrap_or(prefix), upper, limit as i64],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .map_err(|_| Error(Outcome::Failed))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, bytes) = row.map_err(|_| Error(Outcome::Failed))?;
+        out.push((key, rtk_codec::from_slice(&bytes).map_err(malformed)?));
+    }
+    Ok(out)
+}

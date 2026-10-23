@@ -14,7 +14,7 @@ use crate::outbound::{
     BoundaryChecks, Content, Delivery, File, MessageOrigin, MirrorInput, PlatformTransport,
 };
 use crate::registration::{Mode, Registration};
-use crate::store::{get, key, put};
+use crate::store::{key, scan_after};
 use crate::{Error, Result};
 use rtk_delivery::{BridgeAuthorization, OutboundKind};
 use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
@@ -50,10 +50,21 @@ struct Flight {
     request: RequestId,
     deletion: bool,
 }
+/// A mirrored post whose message may still burn: one record each, so the watch is as long as
+/// the posts and is read a page at a time.
 #[derive(Clone, Serialize, Deserialize)]
 struct Posted {
     message: MessageRef,
-    deleted: bool,
+}
+
+/// Watched posts one pass looks at. A pass is bounded; the cursor carries the rest to the next.
+const WATCH_PAGE: usize = 128;
+
+fn watch_prefix(id: RegistrationId) -> Vec<u8> {
+    [b"rtk-bridges:mirror-watch:".as_slice(), id.as_bytes()].concat()
+}
+fn watch_key(id: RegistrationId, message: MessageRef) -> Vec<u8> {
+    [watch_prefix(id), message.seq.0.to_be_bytes().to_vec()].concat()
 }
 
 /// Mirror gates re-evaluated at every attempt, including retries (PRD §17.6 G3–G4): the
@@ -462,7 +473,7 @@ impl<T: PlatformTransport> Bridge<T> {
             Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
                 self.set_flight(id, None).await?;
                 if deletion {
-                    self.mark_deleted(id, message).await?;
+                    self.retire(id, message).await?;
                     let at = registration
                         .store
                         .post_for(id, message)
@@ -580,7 +591,7 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<()> {
         let id = registration.config().id;
         let now = self.clock.now();
-        for posted in self.posted(id).await?.into_iter().filter(|p| !p.deleted) {
+        for posted in self.watched(id).await? {
             let burned = matches!(
                 self.endpoint.message_facts(posted.message).await,
                 Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
@@ -592,7 +603,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 Ok(delivery) => delivery.carried_in(self.carrier),
                 // Posted as a placeholder or never recorded by the platform: nothing to delete.
                 Err(Error(Outcome::NotFound)) => {
-                    self.mark_deleted(id, posted.message).await?;
+                    self.retire(id, posted.message).await?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -656,40 +667,53 @@ impl<T: PlatformTransport> Bridge<T> {
     async fn set_flight(&self, id: RegistrationId, flight: Option<Flight>) -> Result<()> {
         self.store.put(key("mirror-flight", &id)?, flight).await
     }
-    async fn posted(&self, id: RegistrationId) -> Result<Vec<Posted>> {
-        Ok(self
+    /// The next page of the burn watch: the posts after the cursor, wrapping to the start when
+    /// the end is reached, so every live post is looked at in turn however many there are.
+    async fn watched(&self, id: RegistrationId) -> Result<Vec<Posted>> {
+        let cursor_key = key("mirror-watch-cursor", &id)?;
+        let from = self
             .store
-            .get(key("mirror-posted", &id)?)
+            .get::<Option<Vec<u8>>>(cursor_key.clone())
             .await?
-            .unwrap_or_default())
+            .flatten();
+        let prefix = watch_prefix(id);
+        let started_at_start = from.is_none();
+        let (page, next) = self
+            .store
+            .transaction(move |tx| {
+                let mut page = scan_after::<Posted>(tx, &prefix, from.as_deref(), WATCH_PAGE)?;
+                let mut next = page.last().map(|(key, _)| key.clone());
+                if page.len() < WATCH_PAGE {
+                    // The end: the rest of this pass starts again from the first post.
+                    next = None;
+                    if !started_at_start {
+                        let rest = WATCH_PAGE - page.len();
+                        let wrapped = scan_after::<Posted>(tx, &prefix, None, rest)?;
+                        if wrapped.len() == rest {
+                            next = wrapped.last().map(|(key, _)| key.clone());
+                        }
+                        page.extend(wrapped);
+                    }
+                }
+                Ok((page, next))
+            })
+            .await?;
+        self.store.put(cursor_key, next).await?;
+        Ok(page.into_iter().map(|(_, posted)| posted).collect())
     }
     async fn remember_posted(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
         self.store
-            .transaction(move |tx| {
-                let k = key("mirror-posted", &id)?;
-                let mut all: Vec<Posted> = get(tx, &k)?.unwrap_or_default();
-                if !all.iter().any(|posted| posted.message == message) {
-                    all.push(Posted {
-                        message,
-                        deleted: false,
-                    });
-                }
-                // A thread's history is bounded; the oldest posts leave the burn watch first.
-                let excess = all.len().saturating_sub(4096);
-                all.drain(..excess);
-                put(tx, &k, &all)
-            })
+            .put(watch_key(id, message), Posted { message })
             .await
     }
-    async fn mark_deleted(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
+    /// The deletion obligation of this post is met: it leaves the burn watch.
+    async fn retire(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
+        let key = watch_key(id, message);
         self.store
             .transaction(move |tx| {
-                let k = key("mirror-posted", &id)?;
-                let mut all: Vec<Posted> = get(tx, &k)?.unwrap_or_default();
-                for posted in all.iter_mut().filter(|posted| posted.message == message) {
-                    posted.deleted = true;
-                }
-                put(tx, &k, &all)
+                tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                    .map_err(|_| Error(Outcome::Failed))?;
+                Ok(())
             })
             .await
     }

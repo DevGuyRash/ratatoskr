@@ -246,6 +246,53 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_is_still_watched_after_more_posts_than_a_pass_looks_at() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.opts_in(&s.alice, &s.a).await;
+    let first = s.says(&s.alice, &s.a, "the oldest post").await;
+    for n in 0..128 {
+        s.says(&s.alice, &s.a, &format!("later post {n}")).await;
+    }
+    let mut posted = 0;
+    while posted < 129 {
+        let report = s.bridge.mirror_pass(&registration).await.unwrap();
+        assert_eq!(report.deferred, None);
+        posted += report.posted;
+    }
+    // The oldest message burns long after the watch has grown past what one pass reads.
+    let request = s.alice.endpoint.request_burn(first).await.unwrap();
+    s.a.burn(request).await.unwrap();
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member.endpoint.message_facts(first).await.is_err()
+    })
+    .await;
+    let mut deleted = Vec::new();
+    for _ in 0..4 {
+        deleted.extend(s.bridge.mirror_pass(&registration).await.unwrap().deletions);
+        if !deleted.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        deleted
+            .iter()
+            .map(|(message, _)| *message)
+            .collect::<Vec<_>>(),
+        [first],
+        "the oldest still-live post is asked to be deleted"
+    );
+    let seen = s.fake.seen.lock().unwrap();
+    let delete = seen
+        .iter()
+        .find(|seen| seen.path == "/api/chat.delete")
+        .expect("the platform is asked to delete");
+    let body: serde_json::Value = serde_json::from_slice(&delete.body).unwrap();
+    assert_eq!(body["ts"], "post-1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn detaching_is_an_authority_event_that_stops_queued_posts() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;

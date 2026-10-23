@@ -581,16 +581,8 @@ impl Base {
             ..Default::default()
         };
         let id = who.endpoint.send(compose).await.unwrap();
-        let seq = client.wait_accepted(id, sdk::WAIT).await.unwrap();
-        let reference = who
-            .endpoint
-            .history(self.space)
-            .await
-            .unwrap()
-            .iter()
-            .find(|row| row.message.seq == seq)
-            .map(|row| row.message)
-            .unwrap();
+        client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        let reference = who.endpoint.sent_ref(id).await.unwrap();
         sdk::eventually(&self.member.endpoint, || async {
             self.member.endpoint.message_facts(reference).await.is_ok()
         })
