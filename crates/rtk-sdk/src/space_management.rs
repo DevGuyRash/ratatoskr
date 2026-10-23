@@ -834,7 +834,7 @@ pub(crate) fn apply(
     policy_shape(&change.policy, &change.group)?;
     space::verify_policy(ctx, space, &change.policy, &change.statement)?;
     if change.group == record.group {
-        record.policy = change.policy;
+        record.policy = keep_governance(&record.policy, change.policy);
         record.policy_statement = change.statement;
         space::store(ctx.tx, &record)
     } else {
@@ -844,6 +844,17 @@ pub(crate) fn apply(
             &change,
         )
     }
+}
+/// A policy change replaces the policy bundle, never the named roles, sequenced grants or
+/// replacement authority: those change only by their own sequenced, signed controls (§12.2).
+fn keep_governance(
+    current: &space::SpacePolicy,
+    mut next: space::SpacePolicy,
+) -> space::SpacePolicy {
+    next.roles = current.roles.clone();
+    next.grants = current.grants.clone();
+    next.replacement = current.replacement.clone();
+    next
 }
 pub(crate) fn check_commit(
     tx: &crate::store::Tx<'_>,
@@ -884,7 +895,7 @@ pub(crate) fn commit_applied(
         if change.base != record.policy.generation {
             return Err(Outcome::PolicyInputStale.into());
         }
-        record.policy = change.policy;
+        record.policy = keep_governance(&record.policy, change.policy);
         record.group = change.group;
         record.policy_statement = change.statement;
         ctx.tx.delete(PENDING, &key)?;

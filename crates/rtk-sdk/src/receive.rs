@@ -350,15 +350,22 @@ fn validate_steps(
     // token, ancestry and hop limit, and the budget; for a result, its lineage and the claim's
     // fence.
     if let Some(right) = space::post_right(&header.kind)
-        && !record.policy.holds(sender.principal, right)
+        && !record.policy.holds_at(sender.principal, right, ctx.now)
     {
         return Err(Rejection::Step(4, Outcome::PolicyDenied));
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
-        && name == crate::authority::CONTROL
     {
-        crate::authority::check_update(ctx, record, body).map_err(at_step(4))?;
+        if name == crate::authority::CONTROL {
+            crate::authority::check_update(ctx, record, body).map_err(at_step(4))?;
+        } else if name == crate::governance::ROLE_EDIT_CONTROL {
+            crate::governance::verify_role_edit(ctx, record, sender.principal, body)
+                .map_err(at_step(4))?;
+        } else if name == crate::governance::GRANT_CONTROL {
+            crate::governance::verify_grant_issuance(ctx, record, sender.principal, body)
+                .map_err(at_step(4))?;
+        }
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
@@ -667,6 +674,7 @@ pub(crate) fn authority(
         attribution.as_ref().map_or(sender.device_key, |a| a.holder),
         boundary,
         attribution.is_some(),
+        request_id,
     )
     .and_then(|(rights, inherited)| {
         let _ = rights;
@@ -701,6 +709,7 @@ pub(crate) fn operation_authority(
         holder,
         boundary,
         intersect_member,
+        None,
     )
     .map(|(rights, _)| rights)
 }
@@ -715,6 +724,7 @@ pub(crate) fn operation_authority_constraints(
     holder: rtk_crypto::VerifyingKey,
     boundary: Boundary,
     intersect_member: bool,
+    request: Option<rtk_types::RequestId>,
 ) -> Result<(
     std::collections::BTreeSet<rtk_policy::Right>,
     rtk_policy::InheritedConstraints,
@@ -780,7 +790,14 @@ pub(crate) fn operation_authority_constraints(
             .map(|error| error.outcome())
             .unwrap_or(Outcome::PolicyDenied)
     })?;
-    let role_rights = record.policy.rights_of(sender.principal);
+    crate::governance::require_live_capability(
+        ctx,
+        record,
+        verification.authority_generation,
+        &token.revocation_ids(record.policy.capability_root)?,
+        request,
+    )?;
+    let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let defaults = crate::authority::AuthorityRules::default();
     let rules = record
         .policy
@@ -798,7 +815,7 @@ pub(crate) fn operation_authority_constraints(
         return Err(Outcome::PolicyDenied.into());
     }
     let mut restrictions = rules.restrictions.clone();
-    restrictions.authority_generation = record.policy.generation;
+    restrictions.authority_generation = record.policy.authority_generation();
     let andon = crate::andon::in_force(ctx.tx, record.space, sender.principal)?;
     restrictions.pause_dispatch |= andon.pause_dispatch;
     restrictions.stop_execution |= andon.stop_execution;
@@ -811,12 +828,14 @@ pub(crate) fn operation_authority_constraints(
     ) {
         restrictions.pause_dispatch = false;
     }
+    let mut grants = rules.grants.clone();
+    grants.extend(record.policy.live_grants(sender.principal, ctx.now));
     let mut input = rtk_policy::AuthorityInput {
         registry,
         principal: sender.principal,
         operation,
         role_rights: &role_rights,
-        grants: &rules.grants,
+        grants: &grants,
         token: Some(&verification),
         inherited: &rules.inherited,
         restrictions: &restrictions,
@@ -1739,7 +1758,7 @@ fn foreign_delivery(
         message,
     )?];
     let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::ROLE_EDIT_CONTROL || name == crate::governance::GRANT_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender, Boundary::Dispatch) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),

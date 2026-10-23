@@ -38,6 +38,12 @@
     },
     "offset": 0
   },
+  "authority.get": {
+    "operation": "call:start",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": null
+  },
   "blob.read": {
     "length": 1,
     "offset": 0,
@@ -659,7 +665,9 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights"
   },
   "role.edit": {
     "expires": null,
@@ -667,7 +675,9 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights"
   },
   "role.get": {
     "role": "",
@@ -684,7 +694,9 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights"
   },
   "run": {
     "command": [],

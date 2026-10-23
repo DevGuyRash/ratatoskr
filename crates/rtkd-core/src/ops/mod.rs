@@ -394,6 +394,7 @@ pub async fn dispatch_with_caller(
         }
         RoleList
         | RoleGet
+        | AuthorityGet
         | RoleCreate
         | RoleEdit
         | RoleReplaceAuthority

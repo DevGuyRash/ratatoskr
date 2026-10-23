@@ -675,6 +675,10 @@ pub struct RoleRequest {
 }
 
 /// Role changes are sequenced against a generation; right strings are validated by rtk-policy.
+/// The write names the role's complete next state: its rights, the members that hold it, and
+/// the mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority
+/// write may name in-flight requests to stop at their next safe point; every other in-flight
+/// request continues under its original limits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoleWriteRequest {
@@ -685,12 +689,19 @@ pub struct RoleWriteRequest {
     pub if_generation: Generation,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub holders: Vec<PrincipalId>,
     pub parents: Vec<String>,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires: Option<Timestamp>,
+    pub reason: String,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<RequestId>>")]
+    pub stop: Vec<RequestId>,
 }
 
-/// Effective role document and version.
+/// Effective role document and version, with who holds it, the audited edit record and the
+/// authority generation of that version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RoleView {
     #[schemars(with = "Via<SpaceId>")]
@@ -701,6 +712,86 @@ pub struct RoleView {
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
     pub parents: Vec<String>,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub holders: Vec<PrincipalId>,
+    #[schemars(
+        description = "Canonical RCE artifact: RoleEditRecord, the editor, diff and reason of this version. Absent for a version written before audited edits."
+    )]
+    pub edit: Option<Rce<rtk_policy::RoleEditRecord>>,
+    #[schemars(with = "Via<Generation>")]
+    pub authority_generation: Generation,
+}
+
+/// Read a member's effective authority in a space now, optionally with the decision for one
+/// registry operation, in the space or in one thread of it (§12.1, §12.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[serde(default)]
+    pub operation: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+}
+
+/// A member's effective authority now (§12.1): its rights through member rights and held roles,
+/// the role versions and authority generation governing it (§12.2), the scoped grants that count
+/// (§12.3), and for a named operation the evaluator's decision. Never a capability token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthorityView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Generation>")]
+    pub policy_generation: Generation,
+    #[schemars(with = "Via<Generation>")]
+    pub authority_generation: Generation,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
+    pub roles: Vec<HeldRoleView>,
+    pub grants: Vec<ScopedGrantView>,
+    pub decision: Option<AuthorityDecisionView>,
+}
+
+/// A named role a member holds and the version in force.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HeldRoleView {
+    pub role: String,
+    #[schemars(with = "Via<Generation>")]
+    pub version: Generation,
+}
+
+/// One scoped grant that counts for a member now; its credential is never shown here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScopedGrantView {
+    #[schemars(with = "Via<rtk_policy::Right>")]
+    pub right: rtk_policy::Right,
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    pub operation: Option<String>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub issued_at: Timestamp,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[schemars(with = "Via<Generation>")]
+    pub authority_generation: Generation,
+}
+
+/// The effective-authority decision for one operation at a dispatch boundary now: allowed, or
+/// the typed denial.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthorityDecisionView {
+    pub operation: String,
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    pub allowed: bool,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
 }
 
 /// Issue a scoped grant; returned tokens use the credential channel and never JSON.

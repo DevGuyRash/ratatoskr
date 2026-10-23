@@ -40,8 +40,8 @@ use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
     Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, Erasure,
-    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, SdkError,
-    SessionStep, SpaceKind, SpaceState, StartupState,
+    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, RoleWrite,
+    SdkError, SessionStep, SpaceKind, SpaceState, StartupState,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
@@ -2212,31 +2212,67 @@ async fn a_control_that_meets_unreadable_state_is_not_void() {
     } = pair(137).await;
     let worker = || "worker".to_owned();
 
-    // Bob holds version 1 of a role.
+    // Bob holds version 1 of a role, recorded by a role control from before audited edits.
+    #[derive(serde::Serialize)]
+    struct PreAuditRole {
+        space: SpaceId,
+        editor: PrincipalId,
+        issuer: rtk_types::DeviceId,
+        issued_at: rtk_types::Timestamp,
+        role: String,
+        version: Generation,
+        rights: BTreeSet<Right>,
+        parents: Vec<String>,
+        expires: Option<rtk_types::Timestamp>,
+        mutation: RoleMutation,
+    }
+    impl rtk_proto::Statement for PreAuditRole {
+        fn statement_class(&self) -> rtk_crypto::StatementClass {
+            rtk_crypto::StatementClass::new(
+                "ratatoskr.sdk.role-update",
+                rtk_crypto::KeyClass::Device,
+            )
+        }
+    }
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let control = rtk_proto::Signed::sign(
+        PreAuditRole {
+            space,
+            editor: alice.principal,
+            issuer: alice.device,
+            issued_at: alice.endpoint.now(),
+            role: worker(),
+            version: Generation(1),
+            rights: BTreeSet::from([Right::new("send").unwrap()]),
+            parents: Vec::new(),
+            expires: None,
+            mutation: RoleMutation::Create,
+        },
+        &rtk_crypto::KeyStore::signing_key(alice.keystore.as_ref(), rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let created = alice
         .endpoint
-        .write_role(
+        .send(rtk_sdk::Compose::new(
             space,
-            worker(),
-            Generation(0),
-            BTreeSet::from([Right::new("send").unwrap()]),
-            Vec::new(),
-            None,
-            RoleMutation::Create,
-        )
+            alice.endpoint.space_info(space).await.unwrap().main_thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.role".into(),
+                body: rtk_codec::to_vec(&control).unwrap(),
+            }),
+        ))
         .await
         .unwrap();
     a.wait_accepted(created, WAIT).await.unwrap();
     let first = items_after(&broker, space, cursor).await.remove(0);
     bob.endpoint.process_delivery(first).await.unwrap();
-    assert_eq!(
-        bob.endpoint
-            .role_record(space, worker())
-            .await
-            .unwrap()
-            .version,
-        Generation(1)
+    let held = bob.endpoint.role_record(space, worker()).await.unwrap();
+    assert_eq!(held.version, Generation(1));
+    assert!(
+        held.holders.is_empty() && held.edit.is_none(),
+        "a pre-audit role confers nothing"
     );
 
     // Its record stops reading when the edit that replaces it reaches him.
@@ -2245,11 +2281,16 @@ async fn a_control_that_meets_unreadable_state_is_not_void() {
         .endpoint
         .write_role(
             space,
-            worker(),
-            Generation(1),
-            BTreeSet::from([Right::new("send").unwrap(), Right::new("claim").unwrap()]),
-            Vec::new(),
-            None,
+            RoleWrite {
+                role: worker(),
+                expected: Generation(1),
+                rights: BTreeSet::from([Right::new("send").unwrap(), Right::new("claim").unwrap()]),
+                holders: BTreeSet::new(),
+                parents: Vec::new(),
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Edit,
         )
         .await

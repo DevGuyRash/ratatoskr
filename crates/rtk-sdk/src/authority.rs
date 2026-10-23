@@ -98,13 +98,32 @@ pub struct AuthoritySnapshot {
     pub rules: AuthorityRules,
 }
 
-/// The caller-visible authority projection for one member of a space. This is intentionally
-/// metadata only: capability tokens and private controller material never leave the endpoint.
+/// The caller-visible authority projection for one member of a space (§12.1, §12.2, §21.1).
+/// This is intentionally metadata only: capability tokens and private controller material never
+/// leave the endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorityView {
+    /// The space policy generation.
     pub generation: Generation,
+    /// The rights the member holds now, through its member rights and the roles it holds.
     pub rights: BTreeSet<Right>,
+    /// The scoped grants that count for it now: its sequenced authority's and live grants.
     pub grants: Vec<ScopedGrant>,
+    /// The named roles it holds, each with the version in force.
+    pub roles: Vec<(String, Generation)>,
+    /// The space's authority generation (§12.2).
+    pub authority_generation: Generation,
+    /// For an operation the caller named, the effective-authority decision at a dispatch
+    /// boundary now: `None` when it is allowed, else the typed denial.
+    pub decision: Option<(String, Option<Outcome>)>,
+}
+
+/// An action a member may take in a space without a capability token: a registry operation, in
+/// the space or in one thread of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorityAction {
+    pub operation: String,
+    pub thread: Option<rtk_types::ThreadId>,
 }
 impl Statement for AuthoritySnapshot {
     fn statement_class(&self) -> StatementClass {
@@ -183,39 +202,120 @@ fn validate_rules(
         // only for newly conferred rights; expired local evidence must not veto restrictions.
         let previous = record.policy.rights_of(principal);
         granted.retain(|right| !previous.iter().any(|old| old.covers(right)));
-        if !granted.iter().any(|right| {
-            record
-                .policy
-                .policy
-                .floor
-                .rights
-                .iter()
-                .any(|floor| right.covers(floor) || floor.covers(right))
-        }) {
-            return Ok(());
-        }
-        let facts = crate::facts::load(ctx.tx, principal)?
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-        for device in facts
-            .device_set_with_trust(ctx.now, &ctx.inner.trust)?
-            .active_devices()
-        {
-            if crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?.is_none() {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            crate::posture::floor(
-                ctx.tx,
-                ctx.now,
-                &ctx.inner.trust,
-                &record.policy.policy,
-                principal,
-                device,
-                &granted,
-            )?;
-        }
+        require_floor(ctx, record, principal, &granted)?;
     }
     Ok(())
 }
+
+/// The template floor (§25 F1) for rights newly conferred on `principal` in a space: when any of
+/// them is a floor right, every active device of the principal must have a current posture that
+/// meets the floor. An unknown posture is a stale input, never a pass.
+pub(crate) fn require_floor(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    granted: &BTreeSet<Right>,
+) -> Result<()> {
+    if !granted.iter().any(|right| {
+        record
+            .policy
+            .policy
+            .floor
+            .rights
+            .iter()
+            .any(|floor| right.covers(floor) || floor.covers(right))
+    }) {
+        return Ok(());
+    }
+    let facts = crate::facts::load(ctx.tx, principal)?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    for device in facts
+        .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+        .active_devices()
+    {
+        if crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?.is_none() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            &record.policy.policy,
+            principal,
+            device,
+            granted,
+        )?;
+    }
+    Ok(())
+}
+impl AuthorityAction {
+    fn request(&self, space: SpaceId) -> rtk_policy::OperationRequest {
+        rtk_policy::OperationRequest {
+            space: Some(space),
+            thread: self.thread,
+            ..rtk_policy::OperationRequest::new(self.operation.clone(), Vec::new())
+        }
+    }
+}
+
+/// The scoped grants that count for `principal` now: those of its sequenced authority snapshot
+/// and the live sequenced grants (§12.3).
+fn grants_of(ctx: &Ctx<'_>, record: &SpaceRecord, principal: PrincipalId) -> Vec<ScopedGrant> {
+    let mut grants = record
+        .policy
+        .authority
+        .get(&principal)
+        .map(|snapshot| snapshot.statement.rules.grants.clone())
+        .unwrap_or_default();
+    grants.extend(record.policy.live_grants(principal, ctx.now));
+    grants
+}
+
+/// Effective authority (§12.1) for an action of `principal` in a space that no capability token
+/// carries: its rights now through member rights and held roles, the scoped grants that count,
+/// its sequenced restrictions with the andon state in force, its revocation, its current
+/// declaration and the space's minimum classes, at `boundary`, now.
+pub(crate) fn decide(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    operation: &rtk_policy::OperationRequest,
+    boundary: rtk_policy::Boundary,
+) -> Result<rtk_policy::AuthorizationDecision> {
+    let defaults = AuthorityRules::default();
+    let rules = record
+        .policy
+        .authority
+        .get(&principal)
+        .map_or(&defaults, |snapshot| &snapshot.statement.rules);
+    let role_rights = record.policy.rights_at(principal, ctx.now);
+    let grants = grants_of(ctx, record, principal);
+    let mut restrictions = rules.restrictions.clone();
+    restrictions.authority_generation = record.policy.authority_generation();
+    let andon = crate::andon::in_force(ctx.tx, record.space, principal)?;
+    restrictions.pause_dispatch |= andon.pause_dispatch;
+    restrictions.stop_execution |= andon.stop_execution;
+    let declared = rules.member.clone();
+    Ok(rtk_policy::effective_authority(
+        &rtk_policy::AuthorityInput {
+            registry: &ctx.inner.registry,
+            principal,
+            operation,
+            role_rights: &role_rights,
+            grants: &grants,
+            token: None,
+            inherited: &rules.inherited,
+            restrictions: &restrictions,
+            member: declared.as_ref(),
+            space_minimums: Some(&rules.minimums),
+            consent: None,
+            revoked: rules.revoked,
+            boundary,
+            now: ctx.now,
+        },
+    ))
+}
+
 pub(crate) fn check_update(ctx: &Ctx<'_>, record: &SpaceRecord, bytes: &[u8]) -> Result<()> {
     let signed: Signed<AuthoritySnapshot> = rtk_codec::from_slice(bytes)?;
     verify(ctx, record.space, record.policy.creator, &signed)?;
@@ -243,10 +343,13 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, record: &mut SpaceRecord, body: &[u8]) ->
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     record.policy.generation = signed.statement.generation;
+    let at = signed.statement.at;
     record
         .policy
         .authority
         .insert(signed.statement.principal, signed);
+    // A narrowed issuer's grants stop here, as a role tightening's do (§12.2).
+    crate::governance::prune_grants(ctx, &mut record.policy, at)?;
     crate::space::store(ctx.tx, record)
 }
 impl Endpoint {
@@ -257,19 +360,58 @@ impl Endpoint {
         space: SpaceId,
         principal: PrincipalId,
     ) -> Result<AuthorityView> {
+        self.authority(space, principal, None).await
+    }
+
+    /// The effective authority of a member of a space now (§12.1), and for `operation`, the
+    /// decision of the same evaluator every boundary runs: its rights through member rights and
+    /// held roles, the scoped grants that count, the mandatory restrictions and andon state in
+    /// force, its revocation, and the space's minimum classes. Readable by members.
+    pub async fn authority(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        action: Option<AuthorityAction>,
+    ) -> Result<AuthorityView> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            let rights = record.policy.rights_of(principal);
-            let grants = record
-                .policy
-                .authority
-                .get(&principal)
-                .map(|snapshot| snapshot.statement.rules.grants.clone())
-                .unwrap_or_default();
+            if !record.policy.rights.contains_key(&ctx.principal()?) {
+                return Err(Outcome::NotVisible.into());
+            }
+            if !record.policy.rights.contains_key(&principal) {
+                return Err(Outcome::NotFound.into());
+            }
+            let decision = match action {
+                Some(action) => {
+                    let decision = decide(
+                        ctx,
+                        &record,
+                        principal,
+                        &action.request(space),
+                        rtk_policy::Boundary::Dispatch,
+                    )?;
+                    Some((
+                        action.operation,
+                        (!decision.allowed)
+                            .then(|| decision.outcome.unwrap_or(Outcome::PolicyDenied)),
+                    ))
+                }
+                None => None,
+            };
             Ok(AuthorityView {
                 generation: record.policy.generation,
-                rights,
-                grants,
+                rights: record.policy.rights_at(principal, ctx.now),
+                grants: grants_of(ctx, &record, principal),
+                roles: record
+                    .policy
+                    .roles
+                    .values()
+                    .map(|signed| &signed.statement)
+                    .filter(|edit| edit.holders.contains(&principal))
+                    .map(|edit| (edit.role.clone(), edit.version))
+                    .collect(),
+                authority_generation: record.policy.authority_generation(),
+                decision,
             })
         })
         .await

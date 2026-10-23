@@ -585,6 +585,24 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::governance::ROLE_EDIT_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_role_edit(
+                    ctx,
+                    record,
+                    sender,
+                    (annotation.statement.seq, annotation.statement.delivered_at),
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::governance::GRANT_CONTROL if !history_only => {
+                if let Err(error) =
+                    crate::governance::apply_grant_issuance(ctx, record, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
                 if let Err(error) =
                     crate::governance::apply_grant_revocation(ctx, record, sender, bytes)

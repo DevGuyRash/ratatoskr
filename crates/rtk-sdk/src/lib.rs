@@ -184,7 +184,9 @@ pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
-pub use authority::{AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant};
+pub use authority::{
+    AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
+};
 pub use backup::{
     BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
 };
@@ -219,7 +221,10 @@ pub use facts::{
 };
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
-pub use governance::{ControllerWrite, RoleMutation, RoleRecord};
+pub use governance::{
+    ControllerWrite, GrantIssuance, GrantRecord, Replacement, RoleEdit, RoleMutation, RoleRecord,
+    RoleWrite,
+};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };

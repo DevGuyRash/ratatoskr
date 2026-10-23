@@ -125,11 +125,20 @@ pub struct SpacePolicy {
     pub authority: BTreeMap<PrincipalId, Signed<crate::authority::AuthoritySnapshot>>,
 
     pub recovery: Option<crate::RecoveryMembership>,
+    /// Named roles (§12.2): each role's current signed version, sequenced in the space.
+    pub roles: BTreeMap<String, Signed<crate::governance::RoleEdit>>,
+    /// Sequenced scoped grants (§12.3) that could still count when they were last applied.
+    pub grants: Vec<Signed<crate::governance::GrantIssuance>>,
+    /// The replacement authority in force (§12.2), once an emergency loosening issued one.
+    pub replacement: Option<crate::governance::Replacement>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
+// Roles, grants and replacement authority joined the bundle after this version: a policy
+// without them encodes exactly as before (they are omitted while empty), and a policy encoded
+// before them decodes with none, so signatures over either keep verifying.
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "SpacePolicy")]
+#[serde(remote = "SpacePolicy", deny_unknown_fields)]
 struct SpacePolicyFieldsV2 {
     labels: rtk_labels::labels::SpaceLabelPolicy,
 
@@ -171,11 +180,38 @@ struct SpacePolicyFieldsV2 {
 
     authority: BTreeMap<PrincipalId, Signed<crate::authority::AuthoritySnapshot>>,
     recovery: Option<crate::RecoveryMembership>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    roles: BTreeMap<String, Signed<crate::governance::RoleEdit>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grants: Vec<Signed<crate::governance::GrantIssuance>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<crate::governance::Replacement>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
-#[derive(Deserialize)]
-struct SpacePolicyOwned(#[serde(with = "SpacePolicyFieldsV2")] SpacePolicy);
+/// The payload decodes as a map, so the fields that are omitted while empty may be absent.
+struct SpacePolicyOwned(SpacePolicy);
+impl<'de> Deserialize<'de> for SpacePolicyOwned {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = SpacePolicyOwned;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("versioned SpacePolicy fields")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                SpacePolicyFieldsV2::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(SpacePolicyOwned)
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
 impl Serialize for SpacePolicy {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -229,25 +265,53 @@ impl SpacePolicy {
         })
     }
 
+    /// The rights `principal` holds with no time given (§12.1, §12.2): its member rights (the
+    /// template's, or its sequenced authority snapshot's) and those of the named roles it holds
+    /// that never expire. A revoked member holds none.
     pub(crate) fn rights_of(&self, principal: PrincipalId) -> BTreeSet<Right> {
-        if let Some(snapshot) = self.authority.get(&principal) {
-            if snapshot.statement.rules.revoked {
-                return BTreeSet::new();
-            }
-            if let Some(rights) = &snapshot.statement.rules.rights {
-                return rights.clone();
-            }
+        self.member_rights(principal, None)
+    }
+
+    /// The rights `principal` holds at `now`: as [`rights_of`](Self::rights_of), with the named
+    /// roles that expire counted while they are live.
+    pub(crate) fn rights_at(&self, principal: PrincipalId, now: Timestamp) -> BTreeSet<Right> {
+        self.member_rights(principal, Some(now))
+    }
+
+    fn member_rights(&self, principal: PrincipalId, now: Option<Timestamp>) -> BTreeSet<Right> {
+        let mut rights = match self.authority.get(&principal) {
+            Some(snapshot) if snapshot.statement.rules.revoked => return BTreeSet::new(),
+            Some(snapshot) => snapshot.statement.rules.rights.clone(),
+            None => None,
         }
-        self.rights.get(&principal).cloned().unwrap_or_default()
+        .or_else(|| self.rights.get(&principal).cloned())
+        .unwrap_or_default();
+        // Only members hold roles: a principal that left keeps nothing a role named it for.
+        if self.rights.contains_key(&principal) {
+            rights.extend(self.role_rights(principal, now));
+        }
+        rights
     }
 
     pub(crate) fn holds(&self, principal: PrincipalId, right: &str) -> bool {
+        crate::governance::covers(&self.rights_of(principal), right)
+    }
+
+    /// Whether `principal` may exercise `right` anywhere in this space at `now`: through its
+    /// rights at `now`, or a live sequenced grant scoped to the whole space (§12.3).
+    pub(crate) fn holds_at(&self, principal: PrincipalId, right: &str, now: Timestamp) -> bool {
+        if crate::governance::covers(&self.rights_at(principal, now), right) {
+            return true;
+        }
         let Ok(required) = Right::new(right) else {
             return false;
         };
-        self.rights_of(principal)
-            .iter()
-            .any(|r| r.covers(&required))
+        self.live_grants(principal, now).iter().any(|grant| {
+            matches!(grant.target, rtk_policy::GrantTarget::Space(_))
+                && grant.right.covers(&required)
+                && grant.issued_at <= now
+                && now <= grant.expiry
+        })
     }
 }
 
@@ -524,8 +588,12 @@ impl Statement for PolicyStatement {
 pub(crate) fn policy_digest(policy: &SpacePolicy) -> Result<[u8; 32]> {
     let mut unsigned = policy.clone();
     unsigned.rights.clear();
-    // Mutable authority is authenticated by its own issuer-signed revision.
+    // Mutable authority is authenticated by its own issuer-signed revision, as roles and grants
+    // are by their editors' and issuers'.
     unsigned.authority.clear();
+    unsigned.roles.clear();
+    unsigned.grants.clear();
+    unsigned.replacement = None;
     unsigned.generation = Generation(1);
     Ok(rtk_proto::tagged_digest(
         "ratatoskr.sdk.space-policy",
@@ -1524,6 +1592,7 @@ impl Endpoint {
             // The scope names the space in its typed form (`space:<SpaceId>`), as rtk-policy
             // matches it against the operation's space.
             claims.scopes.insert(format!("space:{space}"));
+            claims.authority_generation = record.policy.authority_generation();
             let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
             Ok(rtk_proto::CapabilityRef(token.to_bytes()))
         })
@@ -1871,6 +1940,9 @@ pub(crate) fn plan_space(
         auditor,
         authority: BTreeMap::new(),
         recovery: None,
+        roles: BTreeMap::new(),
+        grants: Vec::new(),
+        replacement: None,
     };
     for principal in principals {
         let granted = expected_rights(&policy, principal);
@@ -2256,8 +2328,9 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
             statement.invitee,
         )?;
     }
-    if !statement.policy.holds(statement.inviter, "invite")
-        && !(statement.join_intent.is_some() && statement.policy.holds(statement.inviter, "admit"))
+    let policy = crate::governance::carried(ctx, statement.policy.clone())?;
+    if !policy.holds(statement.inviter, "invite")
+        && !(statement.join_intent.is_some() && policy.holds(statement.inviter, "admit"))
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
@@ -3182,7 +3255,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     let previous = find(ctx.tx, space)?;
     let record = SpaceRecord {
         space,
-        policy: statement.policy.clone(),
+        policy: crate::governance::carried(ctx, statement.policy.clone())?,
         group: statement.group.clone(),
         state: SpaceState::Active,
         main_thread: statement.main_thread,

@@ -12505,7 +12505,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.role.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -12544,7 +12544,7 @@
   },
   {
     "name": "role_get",
-    "description": "Read a role and version.",
+    "description": "Read a role, its version and holders.",
     "inputSchema": {
       "$defs": {
         "RoleRequest": {
@@ -12569,7 +12569,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.role.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read one role document.",
@@ -12593,7 +12593,7 @@
   },
   {
     "name": "role_create",
-    "description": "Create a sequenced role document.",
+    "description": "Create a sequenced role document naming its rights, holders and reason.",
     "inputSchema": {
       "$defs": {
         "Generation": {
@@ -12601,6 +12601,14 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Right": {
           "maxLength": 128,
@@ -12610,7 +12618,7 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
             "expires": {
               "anyOf": [
@@ -12622,6 +12630,12 @@
                 }
               ]
             },
+            "holders": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "if_generation": {
               "$ref": "#/$defs/Generation"
             },
@@ -12630,6 +12644,9 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "reason": {
+              "type": "string"
             },
             "rights": {
               "items": {
@@ -12642,6 +12659,13 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "stop": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RequestId"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -12649,7 +12673,9 @@
             "role",
             "if_generation",
             "rights",
-            "parents"
+            "holders",
+            "parents",
+            "reason"
           ],
           "type": "object"
         },
@@ -12664,10 +12690,10 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.create/3:request",
+      "$id": "urn:ratatoskr:cli.json.role.create/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
         "expires": {
           "anyOf": [
@@ -12679,6 +12705,12 @@
             }
           ]
         },
+        "holders": {
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
+        },
         "if_generation": {
           "$ref": "#/$defs/Generation"
         },
@@ -12687,6 +12719,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "reason": {
+          "type": "string"
         },
         "rights": {
           "items": {
@@ -12699,6 +12734,13 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "stop": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RequestId"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -12706,7 +12748,9 @@
         "role",
         "if_generation",
         "rights",
-        "parents"
+        "holders",
+        "parents",
+        "reason"
       ],
       "type": "object"
     },
@@ -12716,7 +12760,7 @@
   },
   {
     "name": "role_edit",
-    "description": "Replace a role at the expected generation.",
+    "description": "Replace a role at the expected generation; a tightening reaches outstanding grants at their next boundary.",
     "inputSchema": {
       "$defs": {
         "Generation": {
@@ -12724,6 +12768,14 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Right": {
           "maxLength": 128,
@@ -12733,7 +12785,7 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
             "expires": {
               "anyOf": [
@@ -12745,6 +12797,12 @@
                 }
               ]
             },
+            "holders": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "if_generation": {
               "$ref": "#/$defs/Generation"
             },
@@ -12753,6 +12811,9 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "reason": {
+              "type": "string"
             },
             "rights": {
               "items": {
@@ -12765,6 +12826,13 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "stop": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RequestId"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -12772,7 +12840,9 @@
             "role",
             "if_generation",
             "rights",
-            "parents"
+            "holders",
+            "parents",
+            "reason"
           ],
           "type": "object"
         },
@@ -12787,10 +12857,10 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.edit/3:request",
+      "$id": "urn:ratatoskr:cli.json.role.edit/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
         "expires": {
           "anyOf": [
@@ -12802,6 +12872,12 @@
             }
           ]
         },
+        "holders": {
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
+        },
         "if_generation": {
           "$ref": "#/$defs/Generation"
         },
@@ -12810,6 +12886,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "reason": {
+          "type": "string"
         },
         "rights": {
           "items": {
@@ -12822,6 +12901,13 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "stop": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RequestId"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -12829,7 +12915,9 @@
         "role",
         "if_generation",
         "rights",
-        "parents"
+        "holders",
+        "parents",
+        "reason"
       ],
       "type": "object"
     },
@@ -12839,7 +12927,7 @@
   },
   {
     "name": "role_replace_authority",
-    "description": "Replace effective authority under governance checks.",
+    "description": "Issue replacement authority under a new authority generation; in-flight requests continue unless named to stop.",
     "inputSchema": {
       "$defs": {
         "Generation": {
@@ -12847,6 +12935,14 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Right": {
           "maxLength": 128,
@@ -12856,7 +12952,7 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
             "expires": {
               "anyOf": [
@@ -12868,6 +12964,12 @@
                 }
               ]
             },
+            "holders": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "if_generation": {
               "$ref": "#/$defs/Generation"
             },
@@ -12876,6 +12978,9 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "reason": {
+              "type": "string"
             },
             "rights": {
               "items": {
@@ -12888,6 +12993,13 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "stop": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RequestId"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -12895,7 +13007,9 @@
             "role",
             "if_generation",
             "rights",
-            "parents"
+            "holders",
+            "parents",
+            "reason"
           ],
           "type": "object"
         },
@@ -12910,10 +13024,10 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.replace-authority/3:request",
+      "$id": "urn:ratatoskr:cli.json.role.replace-authority/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
         "expires": {
           "anyOf": [
@@ -12925,6 +13039,12 @@
             }
           ]
         },
+        "holders": {
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
+        },
         "if_generation": {
           "$ref": "#/$defs/Generation"
         },
@@ -12933,6 +13053,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "reason": {
+          "type": "string"
         },
         "rights": {
           "items": {
@@ -12945,6 +13068,13 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "stop": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RequestId"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -12952,7 +13082,9 @@
         "role",
         "if_generation",
         "rights",
-        "parents"
+        "holders",
+        "parents",
+        "reason"
       ],
       "type": "object"
     },
@@ -13233,6 +13365,73 @@
       },
       "required": [
         "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "authority_get",
+    "description": "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.",
+    "inputSchema": {
+      "$defs": {
+        "AuthorityRequest": {
+          "additionalProperties": false,
+          "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation (§12.1).",
+          "properties": {
+            "operation": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "principal"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.authority.get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation (§12.1).",
+      "properties": {
+        "operation": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "principal"
       ],
       "type": "object"
     },

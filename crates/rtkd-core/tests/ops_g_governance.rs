@@ -25,8 +25,11 @@ fn role(space: rtk_types::SpaceId, generation: u64, right: &str) -> RoleWriteReq
         role: "worker".into(),
         if_generation: Generation(generation),
         rights: vec![rtk_policy::Right::new(right).unwrap()],
+        holders: vec![],
         parents: vec![],
         expires: None,
+        reason: format!("{right} for workers"),
+        stop: vec![],
     }
 }
 
@@ -209,10 +212,12 @@ async fn grant_issue_list_and_revoke_refuse_unauthorized_members() {
         Outcome::PolicyDenied,
     );
     let granted = api::completed(a.call::<ops::GrantIssue>(&grant).await);
-    assert_eq!(
-        api::completed(a.call::<ops::GrantList>(&page(f.space)).await).items,
-        vec![granted.clone()]
-    );
+    // The grant counts, and is listed, from its sequenced position on.
+    until(async || {
+        api::completed(a.call::<ops::GrantList>(&page(f.space)).await).items
+            == vec![granted.clone()]
+    })
+    .await;
     let revoke = GrantRevokeRequest {
         space: f.space,
         capability_ref: granted.capability_ref.clone(),
@@ -1456,5 +1461,140 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
             )
     );
     a.close().await;
+    f.close().await;
+}
+
+/// `call:start` and `call:join` reach another member's effective authority through the local
+/// API alone (PRD §6.14, §12.1–§12.3): a named role confers its rights on its holders, a scoped
+/// grant counts only in its thread and until it is revoked, and an edit that removes the holder
+/// is a tightening that applies at the next check. The role keeps its audited edit record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn call_rights_are_conferred_scoped_and_revoked_through_the_api() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let alice = f.members[0].principal();
+    let bob = f.members[1].principal();
+    let thread = f.members[0]
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let ask = |operation: &str, thread: Option<rtk_types::ThreadId>| AuthorityRequest {
+        space: f.space,
+        principal: bob,
+        operation: Some(operation.into()),
+        thread,
+    };
+    let decision = async |api: &api::Api, request: &AuthorityRequest| {
+        api::completed(api.call::<ops::AuthorityGet>(request).await)
+            .decision
+            .unwrap()
+    };
+    let start = decision(&b, &ask("call:start", None)).await;
+    assert!(!start.allowed);
+    assert_eq!(start.outcome, Some(Outcome::PolicyDenied));
+
+    let caller = |generation: u64, holders: Vec<rtk_types::PrincipalId>| RoleWriteRequest {
+        space: f.space,
+        role: "caller".into(),
+        if_generation: Generation(generation),
+        rights: vec![rtk_policy::Right::new("call:start").unwrap()],
+        holders,
+        parents: vec![],
+        expires: None,
+        reason: "bob runs the stand-up calls".into(),
+        stop: vec![],
+    };
+    reported(
+        b.call::<ops::RoleCreate>(&caller(0, vec![bob])).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::RoleCreate>(&caller(0, vec![bob])).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || decision(&b, &ask("call:start", None)).await.allowed).await;
+    until(async || decision(&a, &ask("call:start", None)).await.allowed).await;
+    let view = api::completed(b.call::<ops::AuthorityGet>(&ask("call:start", None)).await);
+    assert!(
+        view.rights
+            .contains(&rtk_policy::Right::new("call:start").unwrap())
+    );
+    assert_eq!(
+        view.roles,
+        vec![HeldRoleView {
+            role: "caller".into(),
+            version: Generation(1)
+        }]
+    );
+
+    // Alice holds `call:join` through her own role, and grants it to Bob for one thread.
+    reported(
+        a.call::<ops::RoleCreate>(&RoleWriteRequest {
+            role: "host".into(),
+            rights: vec![rtk_policy::Right::new("call:join").unwrap()],
+            holders: vec![alice],
+            reason: "alice hosts".into(),
+            ..caller(0, vec![])
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let grant = GrantRequest {
+        space: f.space,
+        principal: bob,
+        rights: vec![rtk_policy::Right::new("call:join").unwrap()],
+        expiry: f.members[0]
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(30)),
+        delegable: false,
+        thread: Some(thread),
+        request: None,
+    };
+    let granted = loop {
+        match a.call::<ops::GrantIssue>(&grant).await.reply {
+            Reply::Completed { result } => break result,
+            // Her role takes effect at its sequenced position.
+            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    };
+    until(async || decision(&b, &ask("call:join", Some(thread))).await.allowed).await;
+    assert!(!decision(&b, &ask("call:join", None)).await.allowed);
+    let listed = api::completed(b.call::<ops::GrantList>(&page(f.space)).await).items;
+    assert_eq!(listed, vec![granted.clone()]);
+    reported(
+        a.call::<ops::GrantRevoke>(&GrantRevokeRequest {
+            space: f.space,
+            capability_ref: granted.capability_ref,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || !decision(&b, &ask("call:join", Some(thread))).await.allowed).await;
+
+    // Removing Bob from the role is a tightening.
+    reported(
+        a.call::<ops::RoleEdit>(&caller(1, vec![])).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || !decision(&b, &ask("call:start", None)).await.allowed).await;
+    let role = api::completed(
+        b.call::<ops::RoleGet>(&RoleRequest {
+            space: f.space,
+            role: "caller".into(),
+        })
+        .await,
+    );
+    assert_eq!(role.version, Generation(2));
+    let edit = role.edit.unwrap().decode().unwrap();
+    assert_eq!(edit.editor, alice);
+    assert_eq!(edit.removed_holders, [bob].into());
+    assert_eq!(edit.reason, "bob runs the stand-up calls");
+    assert_eq!(edit.kind(), rtk_policy::RoleEditKind::Tightening);
+    a.close().await;
+    b.close().await;
     f.close().await;
 }

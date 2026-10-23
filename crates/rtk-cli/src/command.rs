@@ -99,6 +99,10 @@ pub enum Command {
         #[command(subcommand)]
         command: GrantCommand,
     },
+    Authority {
+        #[command(subcommand)]
+        command: AuthorityCommand,
+    },
     Consent {
         #[command(subcommand)]
         command: ConsentCommand,
@@ -343,6 +347,7 @@ simple_group!(SpaceCommand { Create => "create", List => "list", Get => "get", U
 simple_group!(TemplateCommand { List => "list", Get => "get", Apply => "apply" });
 simple_group!(RoleCommand { List => "list", Get => "get", Create => "create", Edit => "edit", ReplaceAuthority => "replace-authority" });
 simple_group!(GrantCommand { Issue => "issue", Revoke => "revoke", List => "list" });
+simple_group!(AuthorityCommand { Get => "get" });
 simple_group!(ConsentCommand { List => "list", Narrow => "narrow", Loosen => "loosen", Replace => "replace", BridgeOptIn => "bridge-opt-in", Withdraw => "withdraw", Answer => "answer", DerivativeRelax => "derivative-relax" });
 simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert", Object => "object" });
 simple_group!(StateCommand { Read => "read", Write => "write", History => "history", Watch => "watch" });
@@ -1068,6 +1073,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             GrantCommand::List(a) => generic(OperationId::GrantList, &a),
         }
         .map(Some),
+        Command::Authority { command } => match command {
+            AuthorityCommand::Get(a) => generic(OperationId::AuthorityGet, &a),
+        }
+        .map(Some),
         Command::Consent { command } => match command {
             ConsentCommand::List(a) => generic(OperationId::ConsentList, &a),
             ConsentCommand::Narrow(a) => generic(OperationId::ConsentNarrow, &a),
@@ -1270,6 +1279,9 @@ fn operation_hint(command: &Command) -> OperationId {
             GrantCommand::Issue(_) => OperationId::GrantIssue,
             GrantCommand::Revoke(_) => OperationId::GrantRevoke,
             GrantCommand::List(_) => OperationId::GrantList,
+        },
+        Command::Authority { command } => match command {
+            AuthorityCommand::Get(_) => OperationId::AuthorityGet,
         },
         Command::Consent { command } => match command {
             ConsentCommand::List(_) => OperationId::ConsentList,
