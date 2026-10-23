@@ -312,7 +312,8 @@ pub struct Declaration {
     pub destinations: BTreeSet<String>,
 }
 impl Declaration {
-    pub(crate) fn for_module(
+    /// The inventory entry for `manifest` at `generation`; the assembler commits exactly this.
+    pub fn for_module(
         instance: RegistrationId,
         generation: Generation,
         manifest: &Manifest,

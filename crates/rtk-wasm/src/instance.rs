@@ -240,6 +240,21 @@ impl ExtensionInstance {
         budgets: Budgets,
         services: HostServices,
     ) -> Result<Self> {
+        Self::install_at_generation(id, module, placement, budgets, services, Generation(1))
+    }
+    /// Install under a generation the native owner has already made durable, so that grants
+    /// and handles of an earlier incarnation of this instance can never match (PRD §16.4–16.5).
+    pub fn install_at_generation(
+        id: RegistrationId,
+        module: CompiledExtension,
+        placement: Placement,
+        budgets: Budgets,
+        services: HostServices,
+        generation: Generation,
+    ) -> Result<Self> {
+        if generation == Generation::default() {
+            return Err(Error::StaleHandle);
+        }
         placement.check(module.manifest())?;
         budgets.validate()?;
         Ok(Self {
@@ -250,7 +265,7 @@ impl ExtensionInstance {
                 services,
                 control: Mutex::new(Control {
                     module,
-                    generation: Generation(1),
+                    generation,
                     grants: BTreeMap::new(),
                     declaration: None,
                     quiescing: false,

@@ -448,12 +448,6 @@ impl HostContext {
         if destination.protocol() != rtk_net::Protocol::Https {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        let network = self
-            .inner
-            .services
-            .network
-            .clone()
-            .ok_or(Error::Refused(Outcome::CapabilityAbsent))?;
         let gateway = self
             .inner
             .services
@@ -480,6 +474,15 @@ impl HostContext {
         if context.class == rtk_types::EffectClass::E1 {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
+        if let Some(execute) = gateway.execute(&context, EffectRequest::Network(request)) {
+            return self.routed_effect(&context, cap, response_limit, execute);
+        }
+        let network = self
+            .inner
+            .services
+            .network
+            .clone()
+            .ok_or(Error::Refused(Outcome::CapabilityAbsent))?;
         let attempt = self.begin_effect(&gateway, &context, EffectRequest::Network(request))?;
         self.capability(&cap)?;
         let charged_origin = destination.origin().as_str().to_owned();
@@ -609,6 +612,54 @@ impl HostContext {
         }
         self.capability(&cap)?;
         self.resource(cap, Resource::Buffer(output))
+    }
+    /// The effect ran in the gateway's process. Keep its attempt for the swap report while its
+    /// outcome is unknown, and hand the guest only the bounded response of a completed effect.
+    fn routed_effect(
+        &mut self,
+        context: &EffectContext,
+        capability: Capability,
+        response_limit: u64,
+        execute: HostFuture<'_, GatewayExecution>,
+    ) -> Result<i64> {
+        let reservation = EffectReservation::new(self.inner.clone())?;
+        self.meter
+            .charge(MeterAxis::HostAllocation, EFFECT_REPORT_BYTES)?;
+        let execution = self.wait(execute)?;
+        if execution.attempt.request_id != context.scope.request
+            || execution.attempt.effect_class != context.class
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        if execution.status == OutcomeStatus::Unknown {
+            reservation.retain(EffectReport {
+                generation: context.generation,
+                attempt: execution.attempt,
+                status: execution.status,
+                outcome: execution
+                    .outcome
+                    .clone()
+                    .or(Some(Outcome::OutcomeUnknown { reason: None })),
+            })?;
+            self.meter.retain_allocation(EFFECT_REPORT_BYTES)?;
+        } else {
+            self.meter
+                .refund(MeterAxis::HostAllocation, EFFECT_REPORT_BYTES);
+        }
+        if execution.status != OutcomeStatus::Done {
+            return Err(Error::Refused(execution.outcome.unwrap_or_else(|| {
+                if execution.status == OutcomeStatus::Unknown {
+                    Outcome::OutcomeUnknown { reason: None }
+                } else {
+                    Outcome::Failed
+                }
+            })));
+        }
+        if execution.output.len() as u64 > response_limit {
+            return Err(Error::budget(MeterAxis::Output));
+        }
+        self.capability(&capability)?;
+        self.resource(capability, Resource::Buffer(execution.output))
     }
     fn finish_effect(
         &mut self,

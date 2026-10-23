@@ -18,7 +18,7 @@ pub struct InvocationScope {
     pub request: RequestId,
     pub operation: ExtensionKind,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EffectContext {
     pub instance: RegistrationId,
     pub generation: Generation,
@@ -61,6 +61,17 @@ pub struct JournaledAttempt {
     pub record: AttemptRecord,
     pub ext_key: ExtKey,
 }
+/// What a gateway that executes the whole external effect reports back: the journaled attempt
+/// (kept for the swap report while its outcome is unknown) and the bounded, scrubbed response.
+/// It carries no idempotency key, credential or journal acknowledgment of its own.
+#[derive(Serialize, Deserialize)]
+pub struct GatewayExecution {
+    pub attempt: AttemptRecord,
+    pub status: OutcomeStatus,
+    pub outcome: Option<rtk_types::Outcome>,
+    #[serde(with = "crate::ipc::erased_bytes")]
+    pub output: Zeroizing<Vec<u8>>,
+}
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// The assembly seam to `rtk_sdk::EffectRunner` and the custodian gate. Implementers
@@ -76,6 +87,18 @@ pub enum EffectRequest<'a> {
     Secret(&'a SecretRequest),
 }
 pub trait HostGateway: Send + Sync {
+    /// A gateway in another process that owns the original request's authority runs the whole
+    /// external effect: authorization, acknowledged journal admission, the one external call and
+    /// the durable outcome. `Some` replaces the local network and split `begin`/`finish` path,
+    /// so the sandboxed extension process needs no network and no journal key. A provider that
+    /// returns `None` keeps the split path.
+    fn execute<'a>(
+        &'a self,
+        _context: &'a EffectContext,
+        _request: EffectRequest<'a>,
+    ) -> Option<HostFuture<'a, GatewayExecution>> {
+        None
+    }
     /// Pure, bounded interpretation under the registered external operation's
     /// contract. An HTTP acknowledgment alone must not establish effect completion.
     fn http_outcome(

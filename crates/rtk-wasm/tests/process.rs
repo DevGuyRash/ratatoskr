@@ -287,6 +287,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
                 package,
                 pin,
                 budgets: Budgets::default(),
+                generation: Generation(1),
             },
         )
         .await
