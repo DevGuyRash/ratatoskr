@@ -22,6 +22,10 @@ The sealed AWS value is newline-separated access-key ID, secret-access key, and 
 
 The `npm`, `pypi`, `oci` and `crates-io` adapters grant `install` metadata and `publish` separately. Install returns the named package/version and validated integrity information; publication returns only a fixed verdict. PyPI uses a sealed Basic-auth login; npm and OCI use bearer tokens; crates.io uses its raw authorization token. OCI publication takes typed descriptors without external URLs. Crates.io publication takes author-supplied `CratePublication` metadata and archive bytes; the custodian does not invent a license or dependency list. All four use the network policy, pins and no-redirect rule.
 
+## CI runners
+
+`github-actions` (feature `adapter-ci`, §25 E1 queue 7) holds a GitHub token and uses the REST API at the pinned origin with `x-github-api-version: 2022-11-28`. `dispatch` starts the creator-pinned workflow of the pinned repository on a ref git allows and returns only `dispatched`; `get_run` returns one run's id, status, conclusion (`none` while it runs), number, triggering event and head commit, and a run that names another id is the fixed error; `cancel_run` returns only `cancel-requested`. URLs and every other field of a run resource are not projected.
+
 ## Native SSH and PostgreSQL
 
 `ssh` is a proxying MRA-1 client, never an SSH-agent socket. The creator fixes the account and repository; host identity is SHA-256 over its SSH public-key wire encoding. Git upload/receive-pack are separate operations; the separately granted `host_exec` operation is labeled host authority and has a closed command set. Port, agent and X11 forwarding have no admitted operation. The private key is an Ed25519 seed or unencrypted OpenSSH Ed25519 key; signatures run on ComputePool. The transport bridge and channel buffers are bounded and owned by the operation.
