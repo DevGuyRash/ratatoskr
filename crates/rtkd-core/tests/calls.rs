@@ -570,7 +570,28 @@ async fn an_epoch_change_reaches_every_live_media_process() {
     on_current_keys(&request, &b, &[&a, &b]).await;
     assert!(hears(&a, &b, &request, t.a.device).await);
     assert!(hears(&b, &a, &request, t.b.device).await);
+    // The device admitted during the call holds it too: with the right it joins from its own
+    // daemon, on the new epoch's keys, and hears and is heard by both.
+    t.rights(c.member.principal, false, true).await;
+    let newcomer = Socket::start(&c.member, c.client.clone(), &t.pki).await;
+    common::eventually(&c.member.endpoint, || async {
+        c.member
+            .endpoint
+            .authority_view(t.space, c.member.principal)
+            .await
+            .is_ok_and(|view| {
+                view.rights
+                    .contains(&rtk_policy::Right::new("call:join").unwrap())
+            })
+    })
+    .await;
+    completed(newcomer.call::<api_ops::CallJoin>(&request).await);
+    on_current_keys(&request, &newcomer, &[]).await;
+    assert!(hears(&a, &newcomer, &request, t.a.device).await);
+    assert!(hears(&newcomer, &a, &request, c.member.device).await);
+    assert!(hears(&b, &newcomer, &request, t.b.device).await);
     completed(a.call::<api_ops::CallEnd>(&request).await);
+    newcomer.close().await;
     c.close().await;
     a.close().await;
     b.close().await;

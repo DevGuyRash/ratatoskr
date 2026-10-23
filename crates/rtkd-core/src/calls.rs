@@ -26,7 +26,11 @@ use rtk_sdk::{
 };
 use rtk_types::{DeviceId, HasOutcome, MessageRef, Outcome, SpaceId};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
@@ -36,6 +40,15 @@ use tokio::{
 const SEQUENCING_DEADLINE: Duration = Duration::from_secs(10);
 /// A crashed child is noticed without waiting for the next endpoint change.
 const WATCHDOG: Duration = Duration::from_secs(2);
+/// A control this daemon sends on its own (an answer, a withdrawal, an end) is sent again after
+/// this long if the call still shows that it did not take effect: one that straddles a
+/// membership change is void at every member, and nothing tells its sender.
+const RESEND: Duration = Duration::from_secs(5);
+
+/// Whether a control last sent at `sent` (never, if `None`) is due to be sent now.
+fn due(sent: Option<Instant>) -> bool {
+    sent.is_none_or(|at| at.elapsed() >= RESEND)
+}
 
 fn domain(e: impl HasOutcome) -> Error {
     Error::refused(e.outcome(), "call component")
@@ -162,14 +175,30 @@ struct LiveCall {
     /// Only the daemon that started the call runs its forwarder.
     forwarder: Option<Component>,
     media: Option<Media>,
-    /// Devices whose offer the forwarder has answered, with the stream answered.
-    negotiated: BTreeMap<DeviceId, StreamInstance>,
-    /// Answers computed but not yet sequenced.
-    unsent: BTreeMap<DeviceId, (StreamInstance, Sdp)>,
-    /// The participation / call this daemon already asked to withdraw.
-    withdrawn: Option<StreamInstance>,
-    ended: bool,
+    /// Devices whose offer the forwarder has answered.
+    negotiated: BTreeMap<DeviceId, Negotiated>,
+    /// The participation this daemon asked to withdraw, and when.
+    withdrawn: Option<(StreamInstance, Instant)>,
+    /// When this daemon last asked to end a call it can no longer serve.
+    ended: Option<Instant>,
     held: Option<Outcome>,
+}
+/// The forwarder's answer to one participant's offer, and when it was last sequenced.
+struct Negotiated {
+    stream: StreamInstance,
+    answer: Sdp,
+    sent: Option<Instant>,
+}
+/// The participants whose answer the call does not show yet and that is due to be sent.
+fn unanswered(
+    negotiated: &BTreeMap<DeviceId, Negotiated>,
+    answers: &BTreeMap<DeviceId, Sdp>,
+) -> Vec<DeviceId> {
+    negotiated
+        .iter()
+        .filter(|(device, n)| answers.get(device) != Some(&n.answer) && due(n.sent))
+        .map(|(device, _)| *device)
+        .collect()
 }
 impl LiveCall {
     fn new(call: CallId) -> Self {
@@ -178,9 +207,8 @@ impl LiveCall {
             forwarder: None,
             media: None,
             negotiated: BTreeMap::new(),
-            unsent: BTreeMap::new(),
             withdrawn: None,
-            ended: false,
+            ended: None,
             held: None,
         }
     }
@@ -738,11 +766,13 @@ impl Worker {
                 }
                 live.held = held;
             }
-            // Only a call this daemon serves, or has withdrawn from, is worth remembering.
+            // Only a call this daemon serves, has withdrawn from or is still trying to
+            // settle is worth remembering: what is not remembered gets no further pass.
             if live.media.is_some()
                 || live.forwarder.is_some()
                 || live.withdrawn.is_some()
-                || live.ended
+                || live.ended.is_some()
+                || live.held.is_some()
             {
                 self.calls.insert(space, live);
             }
@@ -790,12 +820,14 @@ impl Worker {
             hold(&mut held, error);
         }
         // Participation without media, or a call whose forwarder lived in a daemon that is
-        // gone, cannot be served: withdraw it once.
+        // gone, cannot be served: withdraw it, again if the call still shows it later.
         if let Some(stream) = mine
             && live.media.is_none()
-            && live.withdrawn != Some(stream)
+            && due(live
+                .withdrawn
+                .filter(|(s, _)| *s == stream)
+                .map(|(_, at)| at))
         {
-            live.withdrawn = Some(stream);
             let leave = CallCommand::Leave {
                 announcement: state.announcement,
             };
@@ -803,10 +835,12 @@ impl Worker {
                 .control(state.call.space(), state.thread, leave)
                 .await
                 .map(|_| ());
+            if sent.is_ok() {
+                live.withdrawn = Some((stream, Instant::now()));
+            }
             keep(&mut held, sent);
         }
-        if state.call.owner() == own && live.forwarder.is_none() && !live.ended {
-            live.ended = true;
+        if state.call.owner() == own && live.forwarder.is_none() && due(live.ended) {
             let end = CallCommand::End {
                 announcement: state.announcement,
             };
@@ -814,6 +848,9 @@ impl Worker {
                 .control(state.call.space(), state.thread, end)
                 .await
                 .map(|_| ());
+            if sent.is_ok() {
+                live.ended = Some(Instant::now());
+            }
             keep(&mut held, sent);
             return held.map_or(Ok(()), Err);
         }
@@ -840,15 +877,13 @@ impl Worker {
             .map_err(domain)?;
         let participants = state.call.participants();
         live.negotiated
-            .retain(|d, s| participants.get(d) == Some(s));
-        live.unsent
-            .retain(|d, (s, _)| participants.get(d) == Some(s));
+            .retain(|d, n| participants.get(d) == Some(&n.stream));
         let mut refused = None;
         for (device, offer) in &state.offers {
             let Some(stream) = participants.get(device).copied() else {
                 continue;
             };
-            if live.negotiated.get(device) == Some(&stream) {
+            if live.negotiated.contains_key(device) {
                 continue;
             }
             let answered = forwarder
@@ -864,20 +899,29 @@ impl Worker {
                 Err(error) => Err(domain(error)),
             };
             match answer {
-                Ok(sdp) => {
-                    live.negotiated.insert(*device, stream);
-                    live.unsent.insert(*device, (stream, sdp));
+                Ok(answer) => {
+                    live.negotiated.insert(
+                        *device,
+                        Negotiated {
+                            stream,
+                            answer,
+                            sent: None,
+                        },
+                    );
                 }
                 Err(error) => hold(&mut refused, error),
             }
         }
         let client = self.runtime.sequencer().await?;
-        for (device, (stream, sdp)) in live.unsent.clone() {
+        for device in unanswered(&live.negotiated, &state.answers) {
+            let Some(negotiated) = live.negotiated.get_mut(&device) else {
+                continue;
+            };
             let command = CallCommand::Answer {
                 announcement: state.announcement,
                 device,
-                stream,
-                sdp,
+                stream: negotiated.stream,
+                sdp: negotiated.answer.clone(),
             };
             self.runtime
                 .endpoint()
@@ -885,7 +929,7 @@ impl Worker {
                 .await
                 .map_err(domain)?;
             client.flush();
-            live.unsent.remove(&device);
+            negotiated.sent = Some(Instant::now());
         }
         refused.map_or(Ok(()), Err)
     }
@@ -971,5 +1015,37 @@ fn view(state: &CallSession) -> dto::CallView {
         active: state.call.is_active(),
         hidden_speaking: state.call.mode() == SpeakingMode::Hidden,
         assurance: rtk_calls::ASSURANCE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_the_call_does_not_show_goes_out_again_only_when_it_is_due() {
+        let (a, b, c) = (
+            DeviceId::from_bytes([1; 16]),
+            DeviceId::from_bytes([2; 16]),
+            DeviceId::from_bytes([3; 16]),
+        );
+        let stream = StreamInstance::next(0).unwrap();
+        let ours = Sdp::new("answer".into()).unwrap();
+        let long_ago = Instant::now().checked_sub(RESEND * 2).unwrap();
+        let negotiated = |sent| Negotiated {
+            stream,
+            answer: ours.clone(),
+            sent,
+        };
+        let held = BTreeMap::from([
+            (a, negotiated(None)),
+            (b, negotiated(Some(Instant::now()))),
+            (c, negotiated(Some(long_ago))),
+        ]);
+        // Never sent, sent just now, sent long ago: the call shows none of them.
+        assert_eq!(unanswered(&held, &BTreeMap::new()), vec![a, c]);
+        // An answer the call shows is settled; a different one in its place is not.
+        let shown = BTreeMap::from([(a, ours.clone()), (c, Sdp::new("other".into()).unwrap())]);
+        assert_eq!(unanswered(&held, &shown), vec![c]);
     }
 }
