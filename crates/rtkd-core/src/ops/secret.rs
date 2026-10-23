@@ -197,10 +197,11 @@ async fn prepare_put(
         .and_then(|state| state.require())
         .map_err(|error| crate::endpoint::assembly(error, "secret creation authority"))?;
     // `import` streams the value from the CLI; `generate` has the custodian create it at
-    // activation (§7.11 "create"). No other path is prepared here.
-    let generate = match (input.metadata.origin, input.generate) {
-        (IngestOrigin::Import, None) => None,
-        (IngestOrigin::Generate, Some(spec)) if input.metadata.value_len == 0 => {
+    // activation; `exchange` streams the authorization code the custodian redeems at
+    // activation (§7.11 "create").
+    let created = match (input.metadata.origin, input.generate, &input.exchange) {
+        (IngestOrigin::Import, None, None) => None,
+        (IngestOrigin::Generate, Some(spec), None) if input.metadata.value_len == 0 => {
             let spec = creation::generate_spec(spec);
             if !spec.creates(input.metadata.kind) {
                 return Err(Error::refused(
@@ -208,8 +209,11 @@ async fn prepare_put(
                     "the generated value is not of the secret's kind",
                 ));
             }
-            Some(spec)
+            Some(creation::Creation::Generate(spec))
         }
+        (IngestOrigin::Exchange, None, Some(exchange)) if input.metadata.value_len > 0 => Some(
+            creation::Creation::Exchange(creation::exchange_target(exchange)?),
+        ),
         _ => {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
@@ -247,7 +251,8 @@ async fn prepare_put(
                 Slot {
                     handle,
                     generation: Generation(current.policy.generation.0.saturating_add(1)),
-                    lineage: match generate {
+                    // Generated and issuer-minted values are independent (R-IND′).
+                    lineage: match created {
                         None => current.policy.lineage,
                         Some(_) => LineageId::from_bytes(random()),
                     },
@@ -366,7 +371,7 @@ async fn prepare_put(
         space: input.metadata.space,
         display_name: input.metadata.display_name,
         kind: input.metadata.kind,
-        origin: IngestOrigin::Import,
+        origin: input.metadata.origin,
         declared_entropy_bits: input.metadata.declared_entropy_bits,
         policy: bundle,
         recipients: vec![CustodianRecipient {
@@ -382,12 +387,13 @@ async fn prepare_put(
         source: ValueSource::Stdin,
         unconfined_same_user_agent: context.classes.enforcement == rtk_types::EnforcementClass::X0,
     };
-    // An import's proposal decides the bare policy; a generated value's, the creation too.
-    let decision = match generate {
+    // An import's proposal decides the bare policy; any other path's, the creation too.
+    let decision = match &created {
         None => rtk_codec::to_vec(&policy).map_err(domain)?,
-        Some(spec) => rtk_codec::to_vec(&creation::CreationDecision {
-            creation: creation::Creation::Generate(spec),
+        Some(creation) => rtk_codec::to_vec(&creation::CreationDecision {
+            creation: creation.clone(),
             display_name: request.display_name.clone(),
+            declared_entropy_bits: request.declared_entropy_bits,
             policy: policy.clone(),
         })
         .map_err(domain)?,
@@ -430,7 +436,7 @@ async fn prepare_put(
         Some(_) => crate::secret_state::save_rotation(&context.state_dir, &record)?,
     }
     drop(_write);
-    if generate.is_some() {
+    if matches!(created, Some(creation::Creation::Generate(_))) {
         // Nothing is uploaded: the custodian generates the value once the creator's
         // confirming device activates the proposal and grants its pass-through uses.
         return crate::api::reported(

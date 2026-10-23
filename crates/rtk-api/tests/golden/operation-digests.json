@@ -703,7 +703,7 @@
   },
   "preflight": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "b14b06e3d40e44646965b60702191ee14d966a6df5616825eb852c56e18a08d2",
+    "request": "d1c16c082e826636cf41041ac8c1d47bd1a513694042052fe24df104a2bdc30c",
     "response": "b839e8db31c91c21b282bcb73de059df17099258639fe9cfb9bef3e565dab215",
     "schema": "cli.json.preflight/13"
   },
@@ -895,7 +895,7 @@
   },
   "secret.put": {
     "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
-    "request": "673e2f8243351f39a6eae86ea492d683e2a94c2d5f079fed1724bf906a9b53f7",
+    "request": "e0c32f58009556ce65cd59adcfe9c5da4ff69fda09bea9fb7f271279171cc500",
     "response": "c5bbe256ef17a6076eb5833b3d656424d7b25fbbc31020421fca3518ed40d6f0",
     "schema": "cli.json.secret.put/8"
   },

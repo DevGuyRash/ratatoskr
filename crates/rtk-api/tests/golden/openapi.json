@@ -13946,6 +13946,30 @@
           }
         ]
       },
+      "SecretExchangeInput": {
+        "additionalProperties": false,
+        "description": "The OAuth 2.0 authorization-code redemption an `exchange` performs (RFC 6749 §4.1.3).",
+        "properties": {
+          "client_id": {
+            "description": "The OAuth client identifier.",
+            "type": "string"
+          },
+          "redirect_uri": {
+            "description": "The redirect URI the code was issued for.",
+            "type": "string"
+          },
+          "token_url": {
+            "description": "The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_url",
+          "client_id",
+          "redirect_uri"
+        ],
+        "type": "object"
+      },
       "SecretGenerateInput": {
         "description": "What `generate` creates inside the custodian (§7.11 \"generate\").",
         "oneOf": [
@@ -14381,6 +14405,17 @@
         "additionalProperties": false,
         "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
         "properties": {
+          "exchange": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretExchangeInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `origin: exchange`, the issuer the custodian redeems an authorization code at\n(§7.11 \"exchange\", §10.6). The code itself, followed by a line feed and the PKCE code\nverifier when the authorization used one, is the value the CLI streams to the custodian:\nit never passes through the endpoint."
+          },
           "generate": {
             "anyOf": [
               {
@@ -14394,6 +14429,17 @@
           },
           "metadata": {
             "$ref": "#/components/schemas/SecretMetadataInput"
+          },
+          "rotates": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretHandleId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
           }
         },
         "required": [

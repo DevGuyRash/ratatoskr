@@ -14,9 +14,10 @@ use rtk_custodian::{
 use rtk_env::{Clock, SystemClock};
 use rtk_ipc::{ClientToken, TokenRegistry};
 use rtk_secrets::custody::Conformance;
-use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId};
+use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -27,6 +28,93 @@ use zeroize::Zeroizing;
 
 const MAX_CREATORS: usize = 32;
 const CREATOR_LEASE: Duration = Duration::from_secs(3600);
+/// The longest authorization code, with its PKCE verifier, an exchange stages.
+pub(crate) const MAX_CODE_BYTES: usize = 4096;
+/// How many exchanges may wait for their activation at once.
+const MAX_STAGED_CODES: usize = 32;
+/// How long an uploaded authorization code waits for its activation: an activation proposal's
+/// own lifetime. Issuers expire codes sooner.
+const CODE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// The OAuth 2.0 authorization-code redemption an `exchange` creation performs (§7.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeTarget {
+    /// The issuer's token endpoint.
+    pub token_url: String,
+    /// The OAuth client identifier.
+    pub client_id: String,
+    /// The redirect URI the code was issued for.
+    pub redirect_uri: String,
+}
+
+/// Authorization codes uploaded for `exchange` creations (§7.11 "exchange", §10.6), held in the
+/// custodian child until the activation that journals the exchange redeems them. Each is taken
+/// once, the set is bounded in size and age, and nothing of it is persisted.
+#[derive(Clone, Default)]
+pub(crate) struct StagedCodes(Arc<tokio::sync::Mutex<BTreeMap<SecretHandleId, StagedCode>>>);
+struct StagedCode {
+    code: Zeroizing<String>,
+    verifier: Option<Zeroizing<String>>,
+    staged: tokio::time::Instant,
+}
+impl StagedCodes {
+    /// Hold the uploaded `code [LF code_verifier]` for the exchange `request` creates.
+    pub(crate) async fn stage(
+        &self,
+        request: &rtk_proto::IngestRequest,
+        value: Zeroizing<Vec<u8>>,
+    ) -> rtk_custodian::protocol::IngestAnswer {
+        use rtk_custodian::protocol::IngestAnswer;
+        let Ok(bundle) = rtk_custodian::PolicyBundle::decode(&request.policy) else {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        };
+        let Ok(text) = std::str::from_utf8(&value) else {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        };
+        let (code, verifier) = match text.split_once('\n') {
+            Some((code, verifier)) => (code, Some(verifier)),
+            None => (text, None),
+        };
+        // RFC 6749 §4.1.2: a code is visible ASCII; RFC 7636 §4.1: a verifier is 43 to 128
+        // unreserved characters.
+        if code.is_empty()
+            || !code.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+            || verifier.is_some_and(|verifier| {
+                !(43..=128).contains(&verifier.len())
+                    || !verifier.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+                    })
+            })
+        {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        }
+        let mut codes = self.0.lock().await;
+        codes.retain(|_, staged| staged.staged.elapsed() < CODE_LIFETIME);
+        let handle = bundle.policy.handle;
+        if codes.len() >= MAX_STAGED_CODES && !codes.contains_key(&handle) {
+            return IngestAnswer::Refused(Outcome::Overloaded);
+        }
+        codes.insert(
+            handle,
+            StagedCode {
+                code: Zeroizing::new(code.to_owned()),
+                verifier: verifier.map(|verifier| Zeroizing::new(verifier.to_owned())),
+                staged: tokio::time::Instant::now(),
+            },
+        );
+        IngestAnswer::PendingActivation {
+            exposure: vec![
+                "the authorization code reached only the custodian; once activated, the issuer and the custodian alone see the value".to_owned(),
+            ],
+        }
+    }
+    /// The code staged for `handle`, once. A retry under an already bound key needs none.
+    async fn take(&self, handle: SecretHandleId) -> Option<StagedCode> {
+        let mut codes = self.0.lock().await;
+        codes.retain(|_, staged| staged.staged.elapsed() < CODE_LIFETIME);
+        codes.remove(&handle)
+    }
+}
 
 /// Operator-selected destinations and private CA for a custodian deployment. Values and
 /// passwords are forbidden here. The endpoint may use these public pins when signing policy.
@@ -77,6 +165,13 @@ enum Command {
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
         spec: rtk_custodian::protocol::GenerateSpec,
+    },
+    Exchange {
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        target: ExchangeTarget,
+        attempt: rtk_types::AttemptId,
+        ext_key: rtk_proto::ExtKey,
     },
     #[cfg(target_os = "linux")]
     IsolatedCell {
@@ -152,6 +247,34 @@ impl CustodianPeer {
             Answer::Ingest(answer) => Ok(*answer),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian activation")),
             _ => Err(Error::malformed("custodian activation reply")),
+        }
+    }
+    /// `exchange` (§7.11, §10.6 E3): under the journaled attempt and its external key, the
+    /// custodian redeems the authorization code the creator uploaded to it and seals the
+    /// credential the issuer returns. Neither the code nor the credential crosses here.
+    pub async fn exchange(
+        &self,
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        target: ExchangeTarget,
+        attempt: rtk_types::AttemptId,
+        ext_key: rtk_proto::ExtKey,
+    ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        match decode(
+            &self
+                .0
+                .call(encode(&Command::Exchange {
+                    creator,
+                    request,
+                    target,
+                    attempt,
+                    ext_key,
+                })?)
+                .await?,
+        )? {
+            Answer::Ingest(answer) => Ok(*answer),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian exchange")),
+            _ => Err(Error::malformed("custodian exchange reply")),
         }
     }
     /// `generate` (§7.11): the custodian creates the value under the creator's signed policy
@@ -506,6 +629,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     tokio::select! { result = &mut serve => return result.map_err(domain), result = ready => result? }
     context.ready()?;
     let mut creators = JoinSet::new();
+    let codes = StagedCodes::default();
     let result = {
         let work = async {
             loop {
@@ -539,6 +663,45 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                         spec,
                     }) => {
                         Answer::Ingest(Box::new(custodian.generate(&creator, request, spec).await))
+                    }
+                    Ok(Command::Exchange {
+                        creator,
+                        request,
+                        target,
+                        attempt,
+                        ext_key,
+                    }) => {
+                        let staged = match rtk_custodian::PolicyBundle::decode(&request.policy) {
+                            Ok(bundle) => codes.take(bundle.policy.handle).await,
+                            Err(_) => None,
+                        };
+                        let (code, code_verifier) = staged.map_or_else(
+                            || (String::new(), None),
+                            |staged| {
+                                (
+                                    staged.code.as_str().to_owned(),
+                                    staged.verifier.map(|verifier| verifier.as_str().to_owned()),
+                                )
+                            },
+                        );
+                        Answer::Ingest(Box::new(
+                            custodian
+                                .exchange(
+                                    &creator,
+                                    request,
+                                    rtk_custodian::protocol::ExchangeSpec {
+                                        token_url: target.token_url,
+                                        client_id: target.client_id,
+                                        code,
+                                        redirect_uri: target.redirect_uri,
+                                        code_verifier,
+                                        twin: None,
+                                        attempt_id: attempt,
+                                        ext_key,
+                                    },
+                                )
+                                .await,
+                        ))
                     }
                     #[cfg(target_os = "linux")]
                     Ok(Command::IsolatedCell {
@@ -619,6 +782,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                                         tokens,
                                         principal,
                                         custodian.clone(),
+                                        codes.clone(),
                                         cancel.clone(),
                                     )
                                     .await?;

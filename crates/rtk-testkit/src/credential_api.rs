@@ -17,7 +17,13 @@ struct ApiState {
     expected: Zeroizing<Vec<u8>>,
     authorized: AtomicUsize,
     refused: AtomicUsize,
+    redeemed: AtomicUsize,
 }
+
+/// The one authorization code the token endpoint redeems, once (RFC 6749 §4.1.3).
+pub const AUTHORIZATION_CODE: &str = "e2e-authorization-code";
+/// The client the code was issued to.
+pub const OAUTH_CLIENT: &str = "ratatoskr-e2e";
 pub struct CredentialApi {
     server: HttpsServer,
     state: Arc<ApiState>,
@@ -28,6 +34,7 @@ impl CredentialApi {
             expected: Zeroizing::new(expected.to_vec()),
             authorized: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
+            redeemed: AtomicUsize::new(0),
         });
         let router = Router::new()
             .route("/resource", get(resource))
@@ -37,6 +44,7 @@ impl CredentialApi {
             .route("/examplebucket/{key}", get(s3_object))
             .route("/v1/orders", post(create_order))
             .route("/v1/orders/{order}", get(get_order))
+            .route("/oauth/token", post(token))
             .with_state(state.clone());
         Self {
             server: HttpsServer::start(ca, router).await,
@@ -55,6 +63,45 @@ impl CredentialApi {
     pub fn refused(&self) -> usize {
         self.state.refused.load(Ordering::SeqCst)
     }
+    /// How many authorization-code redemptions issued a credential.
+    pub fn redeemed(&self) -> usize {
+        self.state.redeemed.load(Ordering::SeqCst)
+    }
+}
+
+/// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,
+/// for the expected value as a bearer access token; every other request is `invalid_grant`.
+async fn token(State(state): State<Arc<ApiState>>, body: String) -> Json {
+    let json = [(CONTENT_TYPE, "application/json")];
+    let fields: std::collections::BTreeMap<&str, &str> = body
+        .split('&')
+        .filter_map(|field| field.split_once('='))
+        .collect();
+    let valid = fields.get("grant_type") == Some(&"authorization_code")
+        && fields.get("code") == Some(&AUTHORIZATION_CODE)
+        && fields.get("client_id") == Some(&OAUTH_CLIENT);
+    let (Ok(value), true) = (std::str::from_utf8(&state.expected), valid) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json,
+            "{\"error\":\"invalid_grant\"}".into(),
+        );
+    };
+    if state
+        .redeemed
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            json,
+            "{\"error\":\"invalid_grant\"}".into(),
+        );
+    }
+    let body = serde_json::json!({
+        "access_token": value, "token_type": "Bearer", "expires_in": 3600
+    });
+    (StatusCode::OK, json, body.to_string())
 }
 async fn resource(
     State(state): State<Arc<ApiState>>,

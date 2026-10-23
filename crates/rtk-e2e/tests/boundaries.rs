@@ -1640,6 +1640,7 @@ async fn generated_key(backend: common::Backend) {
         .call::<ops::SecretPut>(&SecretPutRequest {
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: Some(SecretGenerateInput::Token { bytes: 32 }),
+            exchange: None,
             rotates: None,
         })
         .await;
@@ -1724,6 +1725,7 @@ async fn rotated_key(backend: common::Backend) {
         .call::<ops::SecretPut>(&SecretPutRequest {
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: Some(SecretGenerateInput::Ed25519SigningKey {}),
+            exchange: None,
             rotates: Some(handle),
         })
         .await;
@@ -1786,6 +1788,57 @@ async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_postgres() {
     rotated_key(common::Backend::Postgres).await;
+}
+
+/// §7.11 "exchange", §10.6: the authorization code goes from the CLI straight to the custodian,
+/// and nothing is redeemed until the creator's confirming device activates the secret. Then the
+/// endpoint journals the E3 creation and the custodian redeems the code once; the credential the
+/// issuer returns is used at its pinned destination and never reaches the endpoint. Confirming
+/// again redeems nothing.
+#[cfg(target_os = "linux")]
+async fn exchanged_credential(backend: common::Backend) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let (handle, proposal) = fixture
+        .exchange(rtk_testkit::credential_api::AUTHORIZATION_CODE.as_bytes())
+        .await;
+    assert_eq!(
+        fixture.api.redeemed(),
+        0,
+        "nothing is redeemed before the activation"
+    );
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    assert_eq!(fixture.api.redeemed(), 1, "the code is redeemed once");
+    let again = fixture.daemon.call::<ops::Confirm>(&confirmation).await;
+    assert!(
+        matches!(again.reply, Reply::Reported { .. }),
+        "a second confirmation: {:?}",
+        again.reply
+    );
+    assert_eq!(fixture.api.redeemed(), 1, "and never again");
+    let response = use_once(&fixture, handle).await;
+    assert!(
+        ran(&response),
+        "a use of the exchanged credential: {response}"
+    );
+    assert_eq!(fixture.api.authorized(), 1);
+    secret::scan_endpoint(
+        &scanner,
+        fixture.daemon.process.as_ref().unwrap().child.id(),
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exchange_redeems_its_code_once_in_custody_after_activation_sqlite() {
+    exchanged_credential(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exchange_redeems_its_code_once_in_custody_after_activation_postgres() {
+    exchanged_credential(common::Backend::Postgres).await;
 }
 
 /// The adapters the typed-use tests mount: one build serves both.

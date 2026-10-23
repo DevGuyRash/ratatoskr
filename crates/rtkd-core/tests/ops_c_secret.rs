@@ -755,6 +755,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
                 &SecretPutRequest {
                     metadata,
                     generate: None,
+                    exchange: None,
                     rotates: None,
                 },
                 DEADLINE,
@@ -891,6 +892,7 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
             &SecretPutRequest {
                 metadata,
                 generate: None,
+                exchange: None,
                 rotates: None,
             },
             DEADLINE,
@@ -1021,6 +1023,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
             &SecretPutRequest {
                 metadata,
                 generate: None,
+                exchange: None,
                 rotates: None,
             },
             DEADLINE,
@@ -1088,6 +1091,7 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
             &SecretPutRequest {
                 metadata: import_metadata(&up),
                 generate: None,
+                exchange: None,
                 rotates: None,
             },
             DEADLINE,
@@ -1151,6 +1155,7 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
             &SecretPutRequest {
                 metadata: input,
                 generate: None,
+                exchange: None,
                 rotates: None,
             },
             DEADLINE,
@@ -1171,6 +1176,7 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
             &SecretPutRequest {
                 metadata: input,
                 generate: None,
+                exchange: None,
                 rotates: None,
             },
             DEADLINE,

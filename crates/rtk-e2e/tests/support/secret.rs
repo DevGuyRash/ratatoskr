@@ -481,6 +481,31 @@ impl Fixture {
         );
         self.proposal(&response).await
     }
+    /// Have the custodian redeem `code` (`code [LF verifier]`) at the fixture API's token
+    /// endpoint (§7.11 "exchange"): the CLI streams the code straight to the custodian, which
+    /// holds it until the activation.
+    pub async fn exchange(&self, code: &[u8]) -> (SecretHandleId, rtk_proto::Proposal) {
+        // The issuer documents its tokens as 64 hexadecimal characters: 256 bits.
+        let metadata = self.metadata(code.len(), |metadata| {
+            metadata["origin"] = "exchange".into();
+        });
+        let request = serde_json::json!({
+            "metadata": metadata,
+            "exchange": {
+                "token_url": format!("{}/oauth/token", self.api.origin()),
+                "client_id": rtk_testkit::credential_api::OAUTH_CLIENT,
+                "redirect_uri": "https://localhost/callback"
+            }
+        });
+        let (status, response) = self
+            .daemon
+            .cli(
+                &["secret", "put", "--metadata", &request.to_string()],
+                Some(code),
+            )
+            .await;
+        self.pending(status, response).await
+    }
     /// The proposal a put named.
     async fn proposal(
         &self,

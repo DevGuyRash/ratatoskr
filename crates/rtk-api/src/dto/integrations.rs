@@ -103,6 +103,12 @@ pub struct SecretPutRequest {
     /// leaves it (§7.11 "generate"). No value is uploaded, so `value_len` is 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generate: Option<SecretGenerateInput>,
+    /// With `origin: exchange`, the issuer the custodian redeems an authorization code at
+    /// (§7.11 "exchange", §10.6). The code itself, followed by a line feed and the PKCE code
+    /// verifier when the authorization used one, is the value the CLI streams to the custodian:
+    /// it never passes through the endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<SecretExchangeInput>,
     /// Rotate this handle (§7.11 "rotate"): the new value takes the same handle ID under the
     /// next policy generation, and custodians use the newest generation they hold. Use counts
     /// start afresh; an imported value keeps the lineage and its spent bits, a generated one
@@ -110,6 +116,18 @@ pub struct SecretPutRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub rotates: Option<SecretHandleId>,
+}
+
+/// The OAuth 2.0 authorization-code redemption an `exchange` performs (RFC 6749 §4.1.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretExchangeInput {
+    /// The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.
+    pub token_url: String,
+    /// The OAuth client identifier.
+    pub client_id: String,
+    /// The redirect URI the code was issued for.
+    pub redirect_uri: String,
 }
 
 /// What `generate` creates inside the custodian (§7.11 "generate").

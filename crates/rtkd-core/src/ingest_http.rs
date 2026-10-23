@@ -1,5 +1,6 @@
 //! Direct creator-to-custodian HTTP ingestion (§17.5). This listener exists only in the
 //! custodian child. The endpoint and its HTTP server never proxy or buffer this request body.
+use crate::custody::StagedCodes;
 use crate::{Error, Result};
 use axum::{
     Router,
@@ -44,6 +45,7 @@ struct Shared {
     tokens: TokenRegistry,
     principal: PrincipalId,
     plans: Mutex<BTreeMap<RequestId, HttpImport>>,
+    codes: StagedCodes,
     stop: CancellationToken,
 }
 pub(crate) struct HttpIngest {
@@ -57,6 +59,7 @@ impl HttpIngest {
         tokens: TokenRegistry,
         principal: PrincipalId,
         custodian: Custodian,
+        codes: StagedCodes,
         stop: CancellationToken,
     ) -> Result<Self> {
         Ok(Self {
@@ -66,6 +69,7 @@ impl HttpIngest {
                 tokens,
                 principal,
                 plans: Mutex::new(BTreeMap::new()),
+                codes,
                 stop,
             }),
         })
@@ -143,10 +147,13 @@ async fn prepare(State(shared): State<Arc<Shared>>, request: Request) -> Respons
     if import.creator.principal != shared.principal {
         return refused(Outcome::PolicyDenied);
     }
-    if import.request.origin != rtk_proto::IngestOrigin::Import
-        || import.request.value_len == 0
-        || import.request.value_len > rtk_custodian::serve::MAX_VALUE_BYTES
-    {
+    // An import uploads its value; an exchange, its authorization code (§7.11 "exchange").
+    let limit = match import.request.origin {
+        rtk_proto::IngestOrigin::Import => rtk_custodian::serve::MAX_VALUE_BYTES,
+        rtk_proto::IngestOrigin::Exchange => crate::custody::MAX_CODE_BYTES as u64,
+        _ => return refused(Outcome::Malformed),
+    };
+    if import.request.value_len == 0 || import.request.value_len > limit {
         return refused(Outcome::Malformed);
     }
     let mut plans = shared.plans.lock().await;
@@ -183,6 +190,10 @@ async fn upload(
         Ok(value) => value,
         Err(error) => return refused(error.outcome()),
     };
+    if import.request.origin == rtk_proto::IngestOrigin::Exchange {
+        // The code waits in custody for the activation that journals and performs the exchange.
+        return answer(shared.codes.stage(&import.request, value).await);
+    }
     // Only this custodian task has value bytes. put applies the existing signed policy,
     // registration, custody floor and independent activation rules without a second evaluator.
     answer(
