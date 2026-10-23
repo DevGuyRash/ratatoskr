@@ -78,6 +78,13 @@ where
             }
         }
     }
+    // A handle is created without an attempt to journal (§13.5): only under `link.l0`.
+    let l0: rtk_types::CapabilityId = "link.l0"
+        .parse()
+        .map_err(|_| BrokerError::Failed("link capability"))?;
+    if router.route(&l0, endpoint::CREATE_HANDLE).is_none() {
+        router.register(l0, endpoint::CREATE_HANDLE, handler.clone())?;
+    }
     Ok(handler)
 }
 
@@ -273,6 +280,49 @@ where
                 // The row is durable; the index makes it servable. A retry after a crash
                 // between the two finds the row (identical creation is idempotent) and
                 // completes the index here.
+                self.index(&shared, declaration.link, space).await?;
+                rtk_codec::to_vec(&declaration.link)?
+            }
+            endpoint::CREATE_HANDLE => {
+                if level != LinkLevel::L0 {
+                    return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+                }
+                let signed: Signed<rtk_links::wire::CreateHandle> =
+                    crate::wire::decode(&request.frame.body)?;
+                let declaration = signed.statement.record.declaration().clone();
+                if declaration.level != level
+                    || declaration.creator != caller.principal
+                    || declaration.device != caller.device
+                {
+                    return Err(BrokerError::not_found());
+                }
+                let space = declaration.space;
+                let rights = self.rights(&shared, caller, space).await?;
+                if !crate::policy::holds(&rights, "read") {
+                    return Err(BrokerError::not_found());
+                }
+                if !shared.limiter.allow_identity(
+                    "links.create",
+                    caller,
+                    shared.rates.link_creations,
+                    &shared.rates,
+                    shared.now(),
+                ) {
+                    return Err(BrokerError::refused(Outcome::Overloaded));
+                }
+                // A handle exists only while its space is Unlisted or Listed (§13.9).
+                if !handle_visible(&shared, space).await? {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                let store = self.store(&shared, space, &restore)?;
+                store
+                    .create_handle(
+                        signed,
+                        caller.certificate.statement.clone(),
+                        &signer.compute,
+                    )
+                    .await
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
                 self.index(&shared, declaration.link, space).await?;
                 rtk_codec::to_vec(&declaration.link)?
             }
@@ -520,6 +570,23 @@ where
     Ok(signed.verify(&request.caller.key)?.clone())
 }
 
+/// Whether the space's visibility lets an L0 handle exist (§13.9): Unlisted or Listed.
+async fn handle_visible<P, J>(shared: &Shared<P, J>, space: SpaceId) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.settle(Scope::Space(space)).await?;
+    let policy: crate::policy::SpacePolicy = crate::wire::decode(
+        &shared
+            .journals
+            .authority_state(Scope::Space(space), crate::journal::policy_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?,
+    )?;
+    Ok(policy.visibility != rtk_types::Discoverability::Private)
+}
+
 /// Current action-time facts for `d` (§13.8) from the broker's own authority state. Facts only
 /// an endpoint knows reach the broker as the creator's signed invalidation.
 pub(super) async fn facts<P, J>(
@@ -558,14 +625,7 @@ where
     // An L0 handle exists only while the space is Unlisted or Listed (§13.9): stepping back
     // to Private invalidates it for the future.
     let visible = if d.level == LinkLevel::L0 {
-        let policy: crate::policy::SpacePolicy = crate::wire::decode(
-            &shared
-                .journals
-                .authority_state(Scope::Space(d.space), crate::journal::policy_key())
-                .await?
-                .ok_or_else(BrokerError::not_found)?,
-        )?;
-        policy.visibility != rtk_types::Discoverability::Private
+        handle_visible(shared, d.space).await?
     } else {
         true
     };
