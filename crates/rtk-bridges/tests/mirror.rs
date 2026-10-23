@@ -318,14 +318,10 @@ async fn an_approval_request_crosses_only_as_a_locator() {
         .await
         .unwrap()
         .main_thread;
-    let outbox = s
-        .bob
-        .endpoint
-        .request_approval(rtk_sdk::ApprovalRequest {
-            space: s.space,
-            thread,
-            request: rtk_types::RequestId::from_bytes([77; 16]),
-            request_generation: rtk_types::Generation(1),
+    let mut compose = rtk_sdk::Compose::new(
+        s.space,
+        thread,
+        rtk_proto::Payload::ApprovalRequest(rtk_proto::ApprovalRequestPayload {
             op: "deploy-the-secret-thing".into(),
             args: b"confidential-argument".to_vec(),
             scope: rtk_proto::ApprovalScope::Standing {
@@ -333,9 +329,17 @@ async fn an_approval_request_crosses_only_as_a_locator() {
                 reach_bound: 1,
                 expiry: s.world.pki.now().saturating_add(DurationMs::from_hours(1)),
             },
-        })
-        .await
-        .unwrap();
+            request_id: rtk_types::RequestId::from_bytes([77; 16]),
+            request_generation: rtk_types::Generation(1),
+        }),
+    );
+    // Bob's own policy lets this message cross to Slack, so only the kind decides what does.
+    compose.derivative_policy = DerivativePolicy {
+        cross_post: DerivativeValue::Allow,
+        bridge_platforms: BTreeSet::from(["slack".to_owned()]),
+        ..Default::default()
+    };
+    let outbox = s.bob.endpoint.send(compose).await.unwrap();
     let seq = s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
     sdk::eventually(&s.member.endpoint, || async {
         s.member
@@ -351,7 +355,7 @@ async fn an_approval_request_crosses_only_as_a_locator() {
     assert_eq!(
         (report.posted, report.withheld),
         (0, 1),
-        "an approval request is a placeholder, never content: {report:?}"
+        "an approval request is a locator, never its content: {report:?}"
     );
     let posted = String::from_utf8_lossy(&s.fake.bodies()[0]).into_owned();
     assert!(
@@ -368,6 +372,52 @@ async fn an_approval_request_crosses_only_as_a_locator() {
             "{secret} must not reach the platform"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_without_the_attach_right_is_refused() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    // Alice administers a second space, where nobody granted her `bridge:attach`.
+    let other = s
+        .alice
+        .endpoint
+        .create_space(
+            s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    s.world.publish(&s.alice, &s.a, other).await;
+    let plan = AttachPlan {
+        registration: RegistrationId::from_bytes([34; 16]),
+        space: other,
+        bridge: s.member.principal,
+        platform: Platform::Slack,
+        mode: BridgeMode::Mirror,
+        operator: OPERATOR.into(),
+        infrastructure: "Acme Cloud".into(),
+        stance: Platform::Slack.outbound_kind().default_stance(),
+        expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
+    };
+    let refused = attach::check(&s.alice.endpoint, &plan).await;
+    assert!(
+        matches!(
+            refused,
+            Err(rtk_bridges::Error(rtk_types::Outcome::PolicyDenied))
+        ),
+        "{refused:?}"
+    );
+    // Where she holds it, the same plan is attachable.
+    attach::check(
+        &s.alice.endpoint,
+        &AttachPlan {
+            space: s.space,
+            ..plan
+        },
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -534,6 +584,58 @@ async fn a_crash_after_the_ledger_entry_resumes_the_same_post_without_a_duplicat
         .filter(|row| row.kind == rtk_types::Kind::Request)
         .count();
     assert_eq!(requests, 1, "the interrupted request itself was resumed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opt_in_withdrawn_after_the_ledger_entry_stops_the_resumed_post() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "changed my mind").await;
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let interrupted = s.bridge.mirror_pass(&registration).await.unwrap();
+    rtk_env::failpoints::remove("executor.pb2");
+    assert!(interrupted.deferred.is_some(), "{interrupted:?}");
+    assert_eq!(s.fake.count(), 0);
+    // Bob publishes a projection that no longer names this attachment, and the bridge holds it.
+    let outbox = s
+        .bob
+        .endpoint
+        .publish_derivative_consent_for_bridges(
+            s.space,
+            rtk_proto::DerivativeValue::Allow,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+    let (who, id) = (s.bob.principal, s.id);
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member
+            .endpoint
+            .consent_projections(s.space, [who].into())
+            .await
+            .is_ok_and(|projections| {
+                projections
+                    .fresh(
+                        who,
+                        s.space,
+                        s.world.pki.now(),
+                        rtk_types::defaults::CONSENT_FRESHNESS,
+                    )
+                    .is_some_and(|p| !p.bridge_attachments.contains(&id))
+            })
+    })
+    .await;
+    // Consent is decided again at every attempt, so the resumed post does not leave.
+    let resumed = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(resumed.posted, 0, "{resumed:?}");
+    assert_eq!(
+        s.fake.count(),
+        0,
+        "a withdrawn opt-in is honored at the send"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
