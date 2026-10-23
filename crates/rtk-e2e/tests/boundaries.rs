@@ -2026,20 +2026,6 @@ async fn a_provider_call_reserves_its_maximum_and_settles_on_usage_postgres() {
 /// `RTK_ALLOW_SKIP_KVM=1` to skip where T-CELL cannot be constructed.
 #[cfg(target_os = "linux")]
 async fn veiled_run(backend: common::Backend) {
-    if std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .is_err()
-        || !Path::new("/usr/bin/qemu-system-x86_64").is_file()
-    {
-        assert!(
-            std::env::var_os("RTK_ALLOW_SKIP_KVM").is_some(),
-            "this host cannot construct T-CELL"
-        );
-        eprintln!("T-CELL unavailable on this host; skipped");
-        return;
-    }
     // The cell init ships beside `rtkd`.
     tokio::task::spawn_blocking(|| {
         rtk_testkit::bin_path_with_features("rtk-custodian", "rtk-cell-init", &["cell-hypervisor"])
@@ -2075,26 +2061,55 @@ async fn veiled_run(backend: common::Backend) {
     }
     // Each program answers from the value: 2 when it starts with its first character, else 3.
     let first = char::from(canary.value()[0]);
-    let (handle, proposal) = fixture
-        .import_with(&canary, |metadata| {
-            metadata["policy"]["acknowledgments"] = serde_json::json!([]);
-            metadata["policy"]["contained_uses"] = serde_json::json!([]);
-            metadata["policy"]["veiled_uses"] = serde_json::json!([
-                {
-                    "form": {"kind": "env", "name": "API_TOKEN"},
-                    "executable_digest": digest,
-                    "arguments": ["-c", format!(r#"case "$API_TOKEN" in {first}*) echo 2;; *) echo 3;; esac"#)],
-                    "alphabet_bits": 2
-                },
-                {
-                    "form": {"kind": "stdin"},
-                    "executable_digest": digest,
-                    "arguments": ["-c", format!(r#"read -r v; case "$v" in {first}*) echo 3;; *) echo 2;; esac"#)],
-                    "alphabet_bits": 2
-                }
-            ]);
-        })
-        .await;
+    let veiled = |metadata: &mut serde_json::Value| {
+        metadata["policy"]["acknowledgments"] = serde_json::json!([]);
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["veiled_uses"] = serde_json::json!([
+            {
+                "form": {"kind": "env", "name": "API_TOKEN"},
+                "executable_digest": digest,
+                "arguments": ["-c", format!(r#"case "$API_TOKEN" in {first}*) echo 2;; *) echo 3;; esac"#)],
+                "alphabet_bits": 2
+            },
+            {
+                "form": {"kind": "stdin"},
+                "executable_digest": digest,
+                "arguments": ["-c", format!(r#"read -r v; case "$v" in {first}*) echo 3;; *) echo 2;; esac"#)],
+                "alphabet_bits": 2
+            }
+        ]);
+    };
+    // Whether this host's custodian constructs T-CELL, as the daemon predicts it.
+    let preview = completed(
+        fixture
+            .daemon
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Secret(SecretPutRequest {
+                    metadata: serde_json::from_value(
+                        fixture.metadata(canary.value().len(), veiled),
+                    )
+                    .unwrap(),
+                    generate: None,
+                    exchange: None,
+                    rotates: None,
+                }),
+                cached_only: true,
+            })
+            .await,
+    );
+    if preview.secrets.iter().any(|secret| {
+        secret.use_class == Some(rtk_types::UseClass::Veiled)
+            && secret.outcome == Some(rtk_types::Outcome::CapabilityAbsent)
+    }) {
+        assert!(
+            std::env::var_os("RTK_ALLOW_SKIP_KVM").is_some(),
+            "this host cannot construct T-CELL (KVM, QEMU and a readable kernel image)"
+        );
+        eprintln!("T-CELL unavailable on this host; skipped");
+        fixture.stop().await;
+        return;
+    }
+    let (handle, proposal) = fixture.import_with(&canary, veiled).await;
     completed(
         fixture
             .daemon
