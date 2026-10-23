@@ -1635,6 +1635,59 @@ async fn identity_facts_reach_kt_and_authority_events_reach_the_feed_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compromise_arriving_after_the_operator_revoked_the_binding_is_still_recorded() {
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, _) = org.enroll_human(&daemon, 2).await;
+    let (key, id, request) = org.openpgp_binding(
+        &human,
+        true,
+        "https://keys.example.org/key".into(),
+        DurationMs::from_hours(1),
+    );
+    daemon.call(request).await.unwrap();
+
+    // The binding is first ended by a statement that gives no compromise time.
+    let revocation = org.command(rtk_authority::Revoke {
+        id: rtk_proto::RevocationId::from_bytes([42; 16]),
+        target: rtk_proto::RevocationTarget::ExternalBinding {
+            principal: human.principal,
+            key: id.clone(),
+        },
+        compromised_since: None,
+    });
+    daemon
+        .call(AuthorityRequest::Revoke(revocation))
+        .await
+        .unwrap();
+    assert_eq!(
+        org.binding_state(&daemon, human.principal, id.clone())
+            .await,
+        (true, false)
+    );
+
+    // Anyone's genuine compromise evidence then supplies the time KT lacks.
+    let submit = |document: &str| AuthorityRequest::SubmitExternalRevocation {
+        principal: human.principal,
+        key: id.clone(),
+        document: document.as_bytes().to_vec(),
+    };
+    daemon.call(submit(&key.primary_revocation)).await.unwrap();
+    assert_eq!(
+        org.binding_state(&daemon, human.principal, id.clone())
+            .await,
+        (true, true)
+    );
+
+    // The same compromise in another form adds nothing, and journals nothing.
+    let before = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
+    daemon.call(submit(&key.revoked_certificate)).await.unwrap();
+    let after = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
+    assert_eq!(after, before);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_valid_openpgp_revocation_ends_the_binding_in_every_form_polled_or_submitted() {
     let mut org = Org::new();
     let source = support::StatusSource::start().await;
