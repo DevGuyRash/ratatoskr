@@ -293,6 +293,47 @@ async fn moderation_and_explicit_speaking_policy_are_authorized_and_labelled() {
 }
 
 #[tokio::test]
+async fn the_speaking_policy_needs_space_admin_even_with_no_call_running() {
+    let t = Team::new().await;
+    let policy = t.a.endpoint.call_speaking_policy(t.space).await.unwrap();
+    assert_eq!(policy.mode, SpeakingMode::Hidden);
+    let visible = CallCommand::SpeakingMode {
+        generation: policy.generation,
+        mode: SpeakingMode::Visible,
+    };
+    t.raw(&t.b, &t.bc, visible.clone(), Outcome::PolicyDenied)
+        .await;
+    assert_eq!(
+        t.b.endpoint
+            .call_speaking_policy(t.space)
+            .await
+            .unwrap()
+            .mode,
+        SpeakingMode::Hidden
+    );
+    t.command(&t.a, &t.ac, visible).await;
+    let changed = t.b.endpoint.call_speaking_policy(t.space).await.unwrap();
+    assert_eq!(changed.mode, SpeakingMode::Visible);
+    assert_eq!(changed.generation.0, policy.generation.0 + 1);
+    // The choice is the space's: a later call may now start visible.
+    t.command(
+        &t.a,
+        &t.ac,
+        CallCommand::Start {
+            id: CallId([8; 16]),
+            forwarder: "127.0.0.1:41001".parse().unwrap(),
+            bandwidth: Bandwidth {
+                downlink_bps: 160_000,
+                stream_bps: 80_000,
+            },
+            mode: SpeakingMode::Visible,
+        },
+    )
+    .await;
+    t.close().await;
+}
+
+#[tokio::test]
 async fn epoch_rotation_removes_future_media_keys_through_the_public_endpoint() {
     let t = Team::new().await;
     let message = t.start().await;
