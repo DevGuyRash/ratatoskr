@@ -24,31 +24,42 @@ pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) 
         let AuthorityEvent::LinkEnded { space, link, end } = event else {
             return Err(StoreError::Refused(Outcome::PolicyDenied));
         };
-        let state = match end {
-            LinkEnd::Revoked => State::Revoked,
-            LinkEnd::Expired => State::Expired,
-            LinkEnd::ServingRevoked => State::ServingRevoked,
-        };
         if entry.scope() != Scope::Space(space) {
             return Err(StoreError::Refused(Outcome::Malformed));
         }
-        // Keep a tombstone even when restoring a backup older than link creation.
-        tx.put(ended_key(link), vec![1]).await?;
-        tx.delete(box_key(link)).await?;
-        if let Some(bytes) = tx
-            .get_sequenced(StateTable::Registers, row_key(link))
-            .await?
-        {
-            let mut row: LinkRecord = decode(&bytes)?;
-            if row.state == State::Live {
-                row.end(state);
-            }
-            tx.put(gate_key(link), encode(&row.serving_gate())?).await?;
-            tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
-                .await?;
-        }
-        Ok(())
+        apply_link_end(tx, link, end).await
     })
+}
+
+/// The link domain's part of applying a `LinkEnded` authority event: a tombstone that outlives
+/// even a restore from a backup older than the link's creation, the row's ending state, and the
+/// ciphertext's deletion. An assembler whose own authority applier handles every other category
+/// calls this from its `LinkEnded` arm so that revocation and replay agree.
+pub async fn apply_link_end<T: ApplyTxn>(
+    tx: &mut T,
+    link: LinkId,
+    end: LinkEnd,
+) -> StoreResult<()> {
+    let state = match end {
+        LinkEnd::Revoked => State::Revoked,
+        LinkEnd::Expired => State::Expired,
+        LinkEnd::ServingRevoked => State::ServingRevoked,
+    };
+    tx.put(ended_key(link), vec![1]).await?;
+    tx.delete(box_key(link)).await?;
+    if let Some(bytes) = tx
+        .get_sequenced(StateTable::Registers, row_key(link))
+        .await?
+    {
+        let mut row: LinkRecord = decode(&bytes)?;
+        if row.state == State::Live {
+            row.end(state);
+        }
+        tx.put(gate_key(link), encode(&row.serving_gate())?).await?;
+        tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Request-owned deposit reservations shared by one broker sequencer's store handles.
@@ -171,6 +182,14 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if let Some(ciphertext) = ciphertext {
             tx.put(box_key(id), ciphertext).await?;
         }
+        index_link(
+            &mut tx,
+            row.declaration.space,
+            id,
+            row.declaration.expiry,
+            self.clock.now(),
+        )
+        .await?;
         tx.put_sequenced(StateTable::Registers, ledger_key, encode(&id)?)
             .await?;
         tx.put_sequenced(StateTable::Registers, row_key(id), encode(&row)?)
@@ -184,6 +203,44 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+    /// The space's links in ID order after `after`, at most `limit` (the space index is
+    /// bounded; see [`MAX_SPACE_LINKS`]). Each is read under the fence, so an entry whose row
+    /// is gone is skipped rather than reported.
+    pub async fn list(&self, after: Option<LinkId>, limit: usize) -> Result<Vec<LinkRecord>> {
+        let mut tx = self.current().await?;
+        let index: SpaceIndex = tx
+            .get_sequenced(StateTable::Registers, index_key(self.space))
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let ids: Vec<LinkId> = index
+            .0
+            .keys()
+            .filter(|id| after.is_none_or(|after| **id > after))
+            .take(limit.min(256))
+            .copied()
+            .collect();
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(bytes) = tx.get_sequenced(StateTable::Registers, row_key(id)).await? else {
+                continue;
+            };
+            let mut row: LinkRecord = decode(&bytes)?;
+            if let Some(bytes) = tx
+                .get_sequenced(StateTable::Receipts, fetch_key(id))
+                .await?
+            {
+                let observations: FetchObservations = decode(&bytes)?;
+                row.fetches = observations.count;
+                for (ip, count) in observations.ips {
+                    *row.ips.entry(ip).or_default() += count;
+                }
+            }
+            rows.push(row);
+        }
+        Ok(rows)
     }
     pub async fn declaration_outbox(&self, id: LinkId) -> Result<Option<Vec<u8>>> {
         let mut tx = self.current().await?;
@@ -409,7 +466,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         Ok(permit)
     }
     /// Permission is the broker's current authenticated creator/right-holder/admin decision.
-    pub async fn revoke(&self, id: LinkId, allowed: bool, expired: bool) -> Result<()> {
+    pub async fn revoke(
+        &self,
+        id: LinkId,
+        allowed: bool,
+        expired: bool,
+    ) -> Result<rtk_store::AppendOutcome> {
         if !allowed {
             return Err(Error::denied());
         }
@@ -429,7 +491,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             },
         };
         let clock = self.clock;
-        rtk_store::commit_authority_event(
+        Ok(rtk_store::commit_authority_event(
             self.primary,
             self.authority,
             self.lease,
@@ -450,8 +512,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             },
             &self.apply,
         )
-        .await?;
-        Ok(())
+        .await?)
     }
     /// Receive a signed invalidation from the creator endpoint. Certificate provenance comes
     /// from the broker's admitted device history; current loss of authority may itself be the cause.
@@ -1132,6 +1193,46 @@ fn encode<T: serde::Serialize>(value: &T) -> StoreResult<Vec<u8>> {
 }
 fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> StoreResult<T> {
     rtk_codec::from_slice(bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))
+}
+
+/// The most links one space's index keeps. Entries expired for longer than the ledger detail
+/// retention (C1) are dropped to make room; a space with this many unexpired links refuses
+/// another.
+pub const MAX_SPACE_LINKS: usize = 4096;
+/// The per-space link index: every link of a space with its serving expiry, in ID order.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SpaceIndex(std::collections::BTreeMap<LinkId, Timestamp>);
+fn index_key(space: SpaceId) -> DedupKey {
+    DedupKey(rtk_crypto::sha256(
+        &[b"ratatoskr.link.space-index/1".as_slice(), space.as_bytes()].concat(),
+    ))
+}
+async fn index_link<T: ApplyTxn>(
+    tx: &mut T,
+    space: SpaceId,
+    id: LinkId,
+    expiry: Timestamp,
+    now: Timestamp,
+) -> Result<()> {
+    let mut index: SpaceIndex = tx
+        .get_sequenced(StateTable::Registers, index_key(space))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    if index.0.len() >= MAX_SPACE_LINKS {
+        let horizon = now
+            .checked_sub(rtk_types::defaults::LEDGER_DETAIL_RETENTION)
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        index.0.retain(|_, expiry| *expiry > horizon);
+        if index.0.len() >= MAX_SPACE_LINKS {
+            return Err(Error::new(Outcome::Overloaded, "space link limit"));
+        }
+    }
+    index.0.insert(id, expiry);
+    tx.put_sequenced(StateTable::Registers, index_key(space), encode(&index)?)
+        .await?;
+    Ok(())
 }
 
 fn box_key(id: LinkId) -> DedupKey {

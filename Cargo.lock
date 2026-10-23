@@ -6522,6 +6522,7 @@ dependencies = [
  "rtk-types",
  "rustls",
  "serde",
+ "serde_bytes",
  "serde_json",
  "subtle",
  "tempfile",
