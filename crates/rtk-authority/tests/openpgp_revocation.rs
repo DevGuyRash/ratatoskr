@@ -21,6 +21,8 @@ struct World {
     f: Fixture,
     a: Service,
     principal: PrincipalId,
+    /// Armor headers added to every registered certificate: valid, and as large as asked.
+    padding: usize,
 }
 impl World {
     async fn new() -> Self {
@@ -36,6 +38,7 @@ impl World {
             principal: human.credential.statement.principal_id,
             f,
             a,
+            padding: 0,
         }
     }
     /// A new OpenPGP key bound to the principal, polled from `url`; `with_certificate` is
@@ -46,6 +49,14 @@ impl World {
         url: &str,
         with_certificate: bool,
     ) -> (openpgp::Fixture, ControllerKeyId) {
+        self.attempt(subkey, url, with_certificate).await.unwrap()
+    }
+    async fn attempt(
+        &mut self,
+        subkey: bool,
+        url: &str,
+        with_certificate: bool,
+    ) -> Result<(openpgp::Fixture, ControllerKeyId)> {
         let now = self.f.clock.now();
         let window = (now, now.saturating_add(DurationMs::from_days(30)));
         let controllers = self.f.controllers[&self.principal].clone();
@@ -83,7 +94,7 @@ impl World {
             }],
         );
         let command = self.f.command(registration);
-        let evidence = ExternalBindingEvidence {
+        let mut evidence = ExternalBindingEvidence {
             controller_signature: BindingSignature::Ed25519(controller_signature),
             external_signature: BindingSignature::OpenPgp {
                 signer: fingerprint.clone(),
@@ -92,8 +103,18 @@ impl World {
             authorization: BindingAuthorization::Controllers(authorization),
             openpgp_certificate: Some(key.certificate.clone()),
         };
+        if self.padding > 0 {
+            // Comment headers are part of the armor and change nothing the certificate says.
+            let comments = "Comment: padding padding padding padding padding padding\n"
+                .repeat(self.padding / 56);
+            let armored = evidence.openpgp_certificate.take().unwrap();
+            let (first, rest) = armored.split_once('\n').unwrap();
+            evidence.openpgp_certificate = Some(format!("{first}\n{comments}{rest}"));
+        }
         if with_certificate {
-            self.a.register_monitor(command, evidence).await.unwrap();
+            let id = key.material.id().unwrap();
+            self.a.register_monitor(command, evidence).await?;
+            return Ok((key, id));
         } else {
             // The path of a caller that holds a verified binding but not its certificate.
             let certificate = evidence.openpgp_certificate.clone().unwrap();
@@ -142,11 +163,10 @@ impl World {
                     binding,
                     BindingAuthorization::Controllers(authorization),
                 )
-                .await
-                .unwrap();
+                .await?;
         }
         let id = key.material.id().unwrap();
-        (key, id)
+        Ok((key, id))
     }
     /// Whether KT shows the binding revoked, and with a compromise time.
     async fn state(&self, id: ControllerKeyId) -> (bool, bool) {
@@ -282,6 +302,20 @@ async fn a_standalone_signature_needs_the_certificate_the_binding_was_registered
     assert_eq!(w.state(id).await, (false, false));
     w.submit(id, &key.revoked_certificate).await.unwrap();
     assert_eq!(w.state(id).await, (true, false));
+}
+
+#[tokio::test]
+async fn a_certificate_past_the_bound_is_refused_before_anything_is_verified() {
+    let mut w = World::new().await;
+    // Padded to just under the bound it is a valid certificate and registers.
+    w.padding = 200 * 1024;
+    let (key, id) = w.bind(true, SOURCE, true).await;
+    w.submit(id, &key.primary_revocation).await.unwrap();
+    // Past the bound the same valid certificate is refused, whatever it says.
+    w.padding = 260 * 1024;
+    let error = w.attempt(true, SOURCE, true).await.err().unwrap();
+    assert_eq!(error.outcome(), Outcome::Malformed);
+    assert_eq!(w.a.monitor_page(0, 128).await.unwrap().due.len(), 1);
 }
 
 /// A TLS status source on loopback and the network that reaches it. The document it serves is
