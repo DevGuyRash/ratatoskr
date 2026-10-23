@@ -97,6 +97,26 @@ struct BrokerSession {
     child: Option<std::process::Child>,
     port: Option<u16>,
     remote: Option<String>,
+    /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
+    /// run for as long as the session does.
+    _links: rtk_sdk::links::LinkDriver,
+}
+impl BrokerSession {
+    fn new(
+        endpoint: &Endpoint,
+        client: Arc<rtk_sdk::BrokerClient>,
+        child: Option<std::process::Child>,
+        port: Option<u16>,
+        remote: Option<String>,
+    ) -> Self {
+        Self {
+            _links: rtk_sdk::links::LinkDriver::start(endpoint.clone(), client.clone()),
+            client,
+            child,
+            port,
+            remote,
+        }
+    }
 }
 impl Drop for BrokerSession {
     fn drop(&mut self) {
@@ -328,6 +348,7 @@ impl EndpointRuntime {
                     .map_err(|_| Error::malformed("principal id"))?,
             ),
         };
+        let session = client.map(|client| BrokerSession::new(&endpoint, client, None, None, None));
         Ok(Self {
             principal,
             device: endpoint.device(),
@@ -335,12 +356,7 @@ impl EndpointRuntime {
             release,
             state_dir,
             root,
-            broker: Arc::new(Mutex::new(client.map(|client| BrokerSession {
-                client,
-                child: None,
-                port: None,
-                remote: None,
-            }))),
+            broker: Arc::new(Mutex::new(session)),
             keystore: None,
             monitor: Default::default(),
             identity_authority: Default::default(),
@@ -463,6 +479,43 @@ impl EndpointRuntime {
         Ok((origin, provision.ca, provision.addresses))
     }
 
+    /// A network that reaches a link's origin (§13.4): the attached broker's own origin over its
+    /// pinned certificate, any other `https` origin over the public roots. It reaches that origin
+    /// and no other.
+    pub(crate) async fn link_network(&self, origin: &str) -> Result<rtk_net::Network> {
+        let destination = rtk_net::Destination::parse(origin).map_err(domain)?;
+        if destination.protocol() != rtk_net::Protocol::Https {
+            return Err(Error::malformed("link origin"));
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        policy.allowed_origins.insert(destination.origin().clone());
+        policy
+            .allowed_ports
+            .insert((rtk_net::Protocol::Https, destination.port()));
+        let roots = match self.broker_http_parameters().await {
+            Ok((broker, certificate, addresses))
+                if rtk_net::Destination::parse(&broker)
+                    .is_ok_and(|broker| broker.origin() == destination.origin()) =>
+            {
+                policy
+                    .internal_destinations
+                    .push(rtk_net::InternalDestination {
+                        origin: destination.origin().clone(),
+                        addresses: addresses.into_iter().collect(),
+                    });
+                rtk_net::tls::TrustRoots::Private(vec![certificate.into()])
+            }
+            _ => rtk_net::tls::TrustRoots::Public,
+        };
+        let tls = rtk_net::tls::ClientTls::new(roots, None, None, Arc::new(rtk_env::SystemClock))
+            .map_err(domain)?;
+        Ok(rtk_net::Network::new(
+            policy,
+            Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
+            tls,
+        ))
+    }
+
     /// The live authenticated sequencer for domain dispatch and the EffectRunner. Callers
     /// still use the SDK's authorization and journal protocol for every operation.
     pub async fn sequencer(&self) -> Result<Arc<rtk_sdk::BrokerClient>> {
@@ -573,15 +626,16 @@ impl EndpointRuntime {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()?;
-        let mut session = BrokerSession {
-            child: Some(child),
-            port: Some(port),
-            remote: None,
-            client: Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
+        let mut session = BrokerSession::new(
+            &self.endpoint,
+            Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
                 self.endpoint.clone(),
                 connector,
             )),
-        };
+            Some(child),
+            Some(port),
+            None,
+        );
         session
             .client
             .connected(std::time::Duration::from_secs(15))
@@ -664,12 +718,13 @@ impl EndpointRuntime {
                 .map_err(|error| assembly(error, "remote broker display publication"))?;
         }
         client.flush();
-        *slot = Some(BrokerSession {
+        *slot = Some(BrokerSession::new(
+            &self.endpoint,
             client,
-            child: None,
-            port: None,
-            remote: Some(endpoint.to_owned()),
-        });
+            None,
+            None,
+            Some(endpoint.to_owned()),
+        ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
             tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");

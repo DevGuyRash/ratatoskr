@@ -214,11 +214,12 @@ pub async fn dispatch(
         (OperationId::Paste, Request::Paste(input)) => {
             paste(operation, input, &endpoint, &context).await
         }
-        (OperationId::LinkOpen | OperationId::LinkRedeem | OperationId::LinkPost, _) => {
-            unavailable(
-                operation,
-                "broker link service is not connected to the local API",
-            )
+        (OperationId::LinkOpen, Request::LinkOpen(input))
+        | (OperationId::LinkRedeem, Request::LinkRedeem(input)) => {
+            open(operation, input, &endpoint, &context).await
+        }
+        (OperationId::LinkPost, Request::LinkPost(input)) => {
+            post(operation, input, &endpoint, &context).await
         }
         _ => unavailable(operation, "link operation mismatch"),
     }
@@ -290,20 +291,38 @@ async fn create(
     endpoint: &Arc<EndpointRuntime>,
     context: &Arc<DispatchContext>,
 ) -> Result<Value> {
-    if input.gateway.is_some()
-        || input.shortener.is_some()
-        || input.approval.is_some()
-        || input.verb != rtk_policy::LinkVerb::View
-        || !matches!(
-            input.level,
-            rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2
-        )
-    {
+    if input.gateway.is_some() || input.shortener.is_some() || input.approval.is_some() {
         return Err(Error::refused(
             Outcome::CapabilityAbsent,
             "this link form is not available yet",
         ));
     }
+    // Levels L0 to L2 are the broker's own; L3 is served through a named gateway.
+    if !matches!(
+        input.level,
+        rtk_types::LinkLevel::L0 | rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2
+    ) {
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "this link level is not available yet",
+        ));
+    }
+    let drop = match input.verb {
+        rtk_policy::LinkVerb::View if input.uses.is_none() => None,
+        rtk_policy::LinkVerb::Post => Some(rtk_sdk::links::DropSpec {
+            uses: input
+                .uses
+                .ok_or_else(|| Error::malformed("a drop box needs its quota"))?,
+            secret_receiver: None,
+        }),
+        rtk_policy::LinkVerb::View => return Err(Error::malformed("a quota is for a drop box")),
+        rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll => {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "this link form is not available yet",
+            ));
+        }
+    };
     let pass = match input.passphrase_transfer {
         Some(transfer) => Some(super::transfer::read_completed(context, transfer, 4096).await?),
         None => None,
@@ -319,6 +338,7 @@ async fn create(
             expiry: input.expiry,
             rights: input.rights.into_iter().collect(),
             paste: false,
+            drop,
         },
         pass,
         endpoint,
@@ -501,10 +521,217 @@ async fn paste(
             expiry: input.expiry,
             rights: Default::default(),
             paste: true,
+            drop: None,
         },
         pass,
         endpoint,
         context,
     )
     .await
+}
+
+/// The URL with its key fragment that opens `link`: the caller's private handoff, or, for a link
+/// this endpoint created, the creator's own factor.
+async fn holder_url(
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+    link: rtk_types::LinkId,
+    transfer: Option<rtk_api::dto::TransferId>,
+) -> Result<zeroize::Zeroizing<String>> {
+    let bytes = match transfer {
+        Some(id) => super::transfer::read_completed(context, id, 4096).await?,
+        None => endpoint
+            .endpoint()
+            .link_credential(link)
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "link credential"))?,
+    };
+    // Either the creator's private export or a URL as it was shared.
+    let url = if bytes.starts_with(b"rtk-link-credential/1") {
+        rtk_sdk::links::LinkCredential::parse(&bytes)
+            .and_then(|credential| credential.share_url())
+            .map_err(domain)?
+    } else {
+        zeroize::Zeroizing::new(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| Error::malformed("link URL"))?
+                .trim()
+                .to_owned(),
+        )
+    };
+    let parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
+    let public =
+        rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url()).map_err(domain)?;
+    if public.id() != link {
+        return Err(Error::refused(Outcome::TargetMismatch, "link URL"));
+    }
+    Ok(url)
+}
+
+async fn passphrase_of(
+    context: &DispatchContext,
+    transfer: Option<rtk_api::dto::TransferId>,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    match transfer {
+        Some(id) => Ok(Some(
+            super::transfer::read_completed(context, id, 4096).await?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The network that reaches the origin a holder's URL names.
+async fn network_for(endpoint: &EndpointRuntime, url: &str) -> Result<rtk_net::Network> {
+    let parsed = rtk_links::urls::OpenUrl::parse(url).map_err(domain)?;
+    endpoint
+        .link_network(parsed.destination().origin().as_str())
+        .await
+}
+
+/// `link.open` and `link.redeem` (§13.4): fetch the box with only the public URL, decrypt it
+/// here and show its messages. `GET` never consumes; only redeeming does.
+async fn open(
+    operation: OperationId,
+    input: rtk_api::dto::LinkOpenRequest,
+    endpoint: &Arc<EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<Value> {
+    if input.capability_ref.is_some() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a capability reference is not a link decryption factor",
+        ));
+    }
+    let url = holder_url(endpoint, context, input.link, input.credential_transfer).await?;
+    let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
+    let network = network_for(endpoint, &url).await?;
+    let opened = endpoint
+        .endpoint()
+        .open_link(
+            &url,
+            passphrase,
+            operation == OperationId::LinkRedeem,
+            &network,
+        )
+        .await
+        .map_err(domain)?;
+    if !rtk_links::snapshot::Snapshot::is_snapshot(opened.content()) {
+        return Err(Error::refused(
+            Outcome::TargetMismatch,
+            "the link holds pasted bytes or a drop box, not messages",
+        ));
+    }
+    let snapshot = rtk_links::snapshot::Snapshot::decode(opened.content()).map_err(domain)?;
+    let items = snapshot
+        .messages
+        .into_iter()
+        .map(snapshot_view)
+        .collect::<Result<Vec<_>>>()?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Page {
+            items,
+            next_cursor: None,
+        },
+    )
+}
+
+fn snapshot_view(
+    message: rtk_links::snapshot::SnapshotMessage,
+) -> Result<rtk_api::dto::MessageView> {
+    let kind = message.payload.kind();
+    let text = match message.payload {
+        rtk_proto::Payload::Text(payload) => Some(payload.text),
+        rtk_proto::Payload::External(payload) => String::from_utf8(payload.content).ok(),
+        // A secret is never a snapshot's content (§13.5).
+        rtk_proto::Payload::Secret(_) => {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "a snapshot holds no secret",
+            ));
+        }
+        _ => None,
+    };
+    Ok(rtk_api::dto::MessageView {
+        message: message.message,
+        author: message.author,
+        thread: message.thread,
+        kind,
+        text,
+        secret: None,
+        reply_to: message.reply_to,
+        refs: message
+            .refs
+            .iter()
+            .map(|locator| {
+                rtk_api::dto::Rce::new(locator).map_err(|_| Error::malformed("message locator"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        attachments: message
+            .attachments
+            .into_iter()
+            .enumerate()
+            .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                name: attachment.name,
+                media_type: attachment.media_type,
+                size: attachment.size,
+            })
+            .collect(),
+        at: message.at,
+    })
+}
+
+/// `link.post` (§13.5): deposit the caller's age ciphertext, sealed to the box's receiver,
+/// into a drop box. The first post opens the box (its provenance verified against the creator)
+/// and keeps what posting needs; the bearer factor never leaves this endpoint's store. For a
+/// secret drop box the ciphertext is the custodian's sealed deposit and this device signs the
+/// depositor authorization over exactly it.
+async fn post(
+    operation: OperationId,
+    input: rtk_api::dto::LinkPostRequest,
+    endpoint: &Arc<EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<Value> {
+    let known = endpoint
+        .endpoint()
+        .known_drop_box(input.link)
+        .await
+        .map_err(domain)?;
+    let origin = match known {
+        Some(known) => known.origin,
+        None => {
+            let url = holder_url(endpoint, context, input.link, input.credential_transfer).await?;
+            let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
+            let network = network_for(endpoint, &url).await?;
+            endpoint
+                .endpoint()
+                .open_drop_box(&url, passphrase, &network)
+                .await
+                .map_err(domain)?
+                .origin
+        }
+    };
+    let network = endpoint.link_network(&origin).await?;
+    let annotation = endpoint
+        .endpoint()
+        .post_deposit(
+            input.link,
+            input.ciphertext,
+            input.idempotency_key,
+            &network,
+        )
+        .await
+        .map_err(domain)?;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: annotation.statement.generation,
+            seq: annotation.statement.seq,
+        },
+    )
 }

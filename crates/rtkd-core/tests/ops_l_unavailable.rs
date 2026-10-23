@@ -6,7 +6,9 @@ use rtk_api::{dto::*, ops};
 use rtk_types::{LinkId, Outcome};
 use support::{Daemon, outcome, page};
 
-/// Missing assembly is not a PRD build gate and must not advertise an absent capability.
+/// Missing assembly is not a PRD build gate and must not advertise an absent capability. Opening
+/// needs no attached broker (the box is fetched from the URL's own origin), so a link this
+/// endpoint holds no factor for is simply not found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn link_service_absence_is_target_unavailable_over_the_real_api() {
     let mut daemon = Daemon::start().await;
@@ -28,7 +30,7 @@ async fn link_service_absence_is_target_unavailable_over_the_real_api() {
                 capability_ref: None,
             })
             .await,
-        Outcome::TargetUnavailable,
+        Outcome::NotFound,
     );
     outcome(
         daemon
@@ -39,7 +41,7 @@ async fn link_service_absence_is_target_unavailable_over_the_real_api() {
                 capability_ref: None,
             })
             .await,
-        Outcome::TargetUnavailable,
+        Outcome::NotFound,
     );
     outcome(
         daemon.call::<ops::LinkRevoke>(&LinkRequest { link }).await,

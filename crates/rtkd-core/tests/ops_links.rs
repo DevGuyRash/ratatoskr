@@ -123,6 +123,7 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         .saturating_add(rtk_types::DurationMs::from_hours(2));
     let request = LinkCreateRequest {
         passphrase_transfer: None,
+        uses: None,
         shortener: None,
         space,
         level: LinkLevel::L1,
@@ -186,6 +187,19 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         rtk_proto::Payload::Text(t) if t.text == text
     ));
 
+    // The daemon opens the creator's own link the same way a holder would: fetch with only the
+    // public URL, decrypt here, and show the messages that were fixed at creation.
+    let opened = completed(
+        api.call::<ops::LinkOpen>(&LinkOpenRequest {
+            credential_transfer: None,
+            passphrase_transfer: None,
+            link: created.link,
+            capability_ref: None,
+        })
+        .await,
+    );
+    assert_eq!(opened.items.len(), 1);
+    assert_eq!(opened.items[0].text.as_deref(), Some(text));
     let view = completed(
         api.call::<ops::LinkGet>(&LinkRequest { link: created.link })
             .await,
@@ -326,6 +340,151 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
         .await
         .unwrap(),
         b"second paste"
+    );
+    api.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_local_api() {
+    let (state, runtime, server, space, _info) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let expiry = runtime
+        .endpoint()
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_hours(2));
+    let created = completed(
+        api.call::<ops::LinkCreate>(&LinkCreateRequest {
+            passphrase_transfer: None,
+            uses: Some(2),
+            shortener: None,
+            space,
+            level: LinkLevel::L1,
+            verb: rtk_policy::LinkVerb::Post,
+            mode: rtk_policy::RetrievalMode::Repeatable,
+            messages: vec![],
+            expiry,
+            rights: vec![],
+            gateway: None,
+            approval: None,
+        })
+        .await,
+    );
+    assert_eq!(created.level, LinkLevel::L1);
+    let credential = take(
+        &api,
+        created.credential_transfer.unwrap(),
+        created.credential_size.unwrap(),
+    )
+    .await;
+    let url = rtk_sdk::links::LinkCredential::parse(&credential)
+        .unwrap()
+        .share_url()
+        .unwrap()
+        .to_string();
+
+    // A stranger with `age` and `curl`: fetch the box with only the URL, open the descriptor
+    // against the creator's certificate, seal to the receiver key and post with the bearer.
+    let mut open = OpenUrl::parse(&url).unwrap();
+    let network = holder(state.path(), open.fragment.origin().as_str());
+    let boxed = rtk_links::client::fetch_box(&network, &mut open, false)
+        .await
+        .unwrap();
+    let certificate = runtime.endpoint().identity().await.unwrap().certificate;
+    let descriptor = rtk_links::dropbox::open_box(
+        &boxed,
+        &open.fragment,
+        None,
+        &certificate.statement,
+        created.link,
+    )
+    .unwrap();
+    let bearer = descriptor.credential.expose_for_redemption();
+    let post_url = format!(
+        "{}/l/{}",
+        open.fragment.origin().as_str(),
+        data_encoding::BASE32_NOPAD.encode(created.link.as_bytes())
+    );
+    let mut request = rtk_net::HttpRequest::new(
+        http::Method::POST,
+        Destination::parse(&post_url).unwrap(),
+        zeroize::Zeroizing::new(
+            descriptor
+                .seal_external(b"from a stranger")
+                .unwrap()
+                .ciphertext,
+        ),
+    );
+    request.headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_str(&format!("Bearer {}", bearer.as_str())).unwrap(),
+    );
+    // The daemon's own driver screens the deposit while the request waits.
+    let answer = network
+        .send(
+            request,
+            rtk_net::Limits {
+                absolute: rtk_types::DurationMs::from_secs(65),
+                ..Default::default()
+            },
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.status, 200);
+    let history = runtime.endpoint().history(space).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|entry| entry.kind == rtk_types::Kind::External)
+            .count(),
+        1
+    );
+
+    // A native poster reaches the same box through `link.post`, by URL handoff alone.
+    let handoff = TransferId([91; 16]);
+    stage(&api, handoff, url.as_bytes()).await;
+    let committed = completed(
+        api.call::<ops::LinkPost>(&LinkPostRequest {
+            credential_transfer: Some(handoff),
+            passphrase_transfer: None,
+            link: created.link,
+            ciphertext: descriptor
+                .seal_external(b"from a native poster")
+                .unwrap()
+                .ciphertext,
+            idempotency_key: rtk_types::RequestId::from_bytes([92; 16]),
+        })
+        .await,
+    );
+    assert!(committed.seq.0 > 0);
+    let view = completed(
+        api.call::<ops::LinkGet>(&LinkRequest { link: created.link })
+            .await,
+    );
+    assert_eq!(view.link, created.link);
+    // The quota was two deposits: a third finds the box spent.
+    let third = rtk_net::HttpRequest::new(
+        http::Method::POST,
+        Destination::parse(&post_url).unwrap(),
+        zeroize::Zeroizing::new(descriptor.seal_external(b"third").unwrap().ciphertext),
+    );
+    let mut third = third;
+    third.headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_str(&format!("Bearer {}", bearer.as_str())).unwrap(),
+    );
+    assert_eq!(
+        network
+            .send(
+                third,
+                rtk_net::Limits::default(),
+                rtk_net::SendProgress::default()
+            )
+            .await
+            .unwrap()
+            .status,
+        404
     );
     api.close().await;
     server.shutdown().await;
