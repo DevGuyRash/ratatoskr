@@ -63,7 +63,9 @@ pub struct Fixture {
     pub future_compromise: String,
     /// A genuine primary-key revocation that gives no reason, so states no compromise.
     pub plain_revocation: String,
-    /// The primary key's compromise revocation signed at each requested time, in order.
+    /// The primary key's compromise revocation signed at each requested time, in order. (The
+    /// daemon tests include this file and ask for none.)
+    #[allow(dead_code)]
     pub dated_compromises: Vec<(u32, String)>,
 }
 

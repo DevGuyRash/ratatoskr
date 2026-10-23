@@ -1652,7 +1652,7 @@ async fn a_compromise_arriving_after_the_operator_revoked_the_binding_is_still_r
         id: rtk_proto::RevocationId::from_bytes([42; 16]),
         target: rtk_proto::RevocationTarget::ExternalBinding {
             principal: human.principal,
-            key: id.clone(),
+            key: id,
         },
         compromised_since: None,
     });
@@ -1661,27 +1661,28 @@ async fn a_compromise_arriving_after_the_operator_revoked_the_binding_is_still_r
         .await
         .unwrap();
     assert_eq!(
-        org.binding_state(&daemon, human.principal, id.clone())
-            .await,
+        org.binding_state(&daemon, human.principal, id).await,
         (true, false)
     );
 
     // Anyone's genuine compromise evidence then supplies the time KT lacks.
     let submit = |document: &str| AuthorityRequest::SubmitExternalRevocation {
         principal: human.principal,
-        key: id.clone(),
+        key: id,
         document: document.as_bytes().to_vec(),
     };
     daemon.call(submit(&key.primary_revocation)).await.unwrap();
     assert_eq!(
-        org.binding_state(&daemon, human.principal, id.clone())
-            .await,
+        org.binding_state(&daemon, human.principal, id).await,
         (true, true)
     );
 
-    // The same compromise in another form adds nothing, and journals nothing.
+    // The same compromise in another form, and a genuine revocation that states none, add
+    // nothing and journal nothing.
     let before = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
-    daemon.call(submit(&key.revoked_certificate)).await.unwrap();
+    for document in [&key.revoked_certificate, &key.plain_revocation] {
+        daemon.call(submit(document)).await.unwrap();
+    }
     let after = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
     assert_eq!(after, before);
     daemon.stop().await;
