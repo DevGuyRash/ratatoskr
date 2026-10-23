@@ -217,6 +217,21 @@ impl CreationPlan {
             BTreeSet::new(),
         )?)
     }
+    /// An L0 handle discloses no content and grants nothing (§13.5), and its operation is the
+    /// broker's own E1 transaction, so it has no attempt to journal and no disclosure intent. It
+    /// is named by a ledger ID derived from the link, which the broker's one-ledger-one-link rule
+    /// then holds unique.
+    pub fn activate_handle(self) -> Result<LedgeredLink> {
+        let d = &self.declaration;
+        if d.level != LinkLevel::L0
+            || d.verb != LinkVerb::View
+            || d.admission_key.is_none()
+            || d.ledger != handle_ledger(d.link)
+        {
+            return Err(Error::denied());
+        }
+        Ok(LedgeredLink(self.declaration))
+    }
     /// A label ledger entry can reach Possible only after its signed intent was durably
     /// acknowledged. This guard precedes storage of the live row and sealed declaration.
     pub fn activate(
@@ -247,6 +262,10 @@ impl CreationPlan {
         }
         Ok(LedgeredLink(self.declaration))
     }
+}
+/// The ledger ID an L0 handle carries: no disclosure was ledgered, so the link names its own.
+pub fn handle_ledger(link: LinkId) -> rtk_proto::LedgerId {
+    rtk_proto::LedgerId::from_bytes(*link.as_bytes())
 }
 pub struct LedgeredLink(pub(crate) Declaration);
 impl LedgeredLink {

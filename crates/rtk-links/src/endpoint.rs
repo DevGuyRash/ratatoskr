@@ -17,6 +17,9 @@ use std::collections::BTreeMap;
 
 /// Create a link: `Signed<wire::CreateRequest>`; the reply is the `LinkId`.
 pub const CREATE: &str = "link.create";
+/// Create an L0 handle, which has no attempt to journal: `Signed<wire::CreateHandle>`; the
+/// reply is the `LinkId`. Offered under `link.l0` only.
+pub const CREATE_HANDLE: &str = "link.create-handle";
 /// Read one link's metadata: `Signed<LinkQuery>`; the reply is a [`LinkInfo`].
 pub const GET: &str = "link.get";
 /// List a space's links: `Signed<LinkListQuery>`; the reply is a `Vec<LinkInfo>`.

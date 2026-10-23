@@ -139,6 +139,20 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .await??;
         self.create(row, sealed).await
     }
+    /// Create an L0 handle from the creating device's signed request (see
+    /// [`crate::wire::CreateHandle`]); the broker's own journaled commit is its only ledger.
+    pub async fn create_handle(
+        &self,
+        request: Signed<crate::wire::CreateHandle>,
+        certificate: rtk_proto::DeviceCertificate,
+        compute: &ComputePool,
+    ) -> Result<()> {
+        let now = self.clock.now();
+        let (row, sealed) = compute
+            .submit(move || crate::wire::CreateHandle::verify(request, &certificate, now))?
+            .await??;
+        self.create(row, sealed).await
+    }
     /// The endpoint provides an MLS-sealed declaration. It is committed with the row as a
     /// durable outbox item; the broker sequences/fans it out using its normal message path.
     pub async fn create(&self, row: NewLink, sealed_declaration: Vec<u8>) -> Result<()> {
