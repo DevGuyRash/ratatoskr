@@ -21,6 +21,8 @@ adapter-aws = ["adapter-http", "dep:time", "dep:url", "dep:bytes"]
 adapter-llm = ["adapter-http"]
 adapter-git = ["adapter-http", "dep:tempfile"]
 adapter-registry = ["adapter-http"]
+# CI runners, GitHub Actions first (§25 E1 queue 7).
+adapter-ci = ["adapter-http"]
 adapter-ssh = ["dep:russh"]
 adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
 adapter-platform = ["dep:url"]
@@ -122,6 +124,10 @@ required-features = ["adapter-reference"]
 [[test]]
 name = "crypto"
 required-features = ["adapter-crypto", "adapter-decrypt"]
+
+[[test]]
+name = "ci"
+required-features = ["adapter-ci"]
 
 [[test]]
 name = "postgres"

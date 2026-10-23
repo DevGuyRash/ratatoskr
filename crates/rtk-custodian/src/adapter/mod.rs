@@ -9,6 +9,8 @@
 //! agent-chosen bytes exists anywhere (Appendix F).
 #[cfg(feature = "adapter-aws")]
 pub mod aws;
+#[cfg(feature = "adapter-ci")]
+pub(crate) mod ci;
 #[cfg(feature = "adapter-cloud")]
 pub mod cloud;
 #[cfg(feature = "adapter-git")]
