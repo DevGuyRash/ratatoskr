@@ -34,6 +34,9 @@ struct AttestationBody<'a> {
 /// compromise time, which an authority refuses when its clock is earlier.
 pub const REVOKED_AT: u64 = 1_700_001_000;
 
+/// A creation time (seconds) far past every clock the tests run at.
+pub const FUTURE_COMPROMISE: u32 = 2_000_000_000;
+
 pub struct Fixture {
     /// The bound key: the primary, or the signing subkey when `subkey` was requested.
     pub material: KeyMaterial,
@@ -55,6 +58,9 @@ pub struct Fixture {
     pub not_a_revocation: String,
     /// A real revocation of some other key.
     pub other_keys_revocation: String,
+    /// The key's own compromise revocation, created at `FUTURE_COMPROMISE`: valid as a
+    /// signature, impossible as a fact until the clock gets there.
+    pub future_compromise: String,
 }
 
 fn armored(signature: Signature) -> String {
@@ -99,11 +105,12 @@ fn revocation_config(
     primary: &PublicKey,
     typ: SignatureType,
     compromised: bool,
+    created: u32,
 ) -> SignatureConfig {
     let mut config = SignatureConfig::from_key(&mut *rng, secret, typ).unwrap();
     config.hashed_subpackets = vec![
         Subpacket::regular(SubpacketData::SignatureCreationTime(PgpTime::from_secs(
-            REVOKED_AT as u32,
+            created,
         )))
         .unwrap(),
         Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
@@ -125,6 +132,7 @@ fn key_revocation(
     secret: &SecretKey,
     primary: &PublicKey,
     compromised: bool,
+    created: u32,
 ) -> Signature {
     revocation_config(
         rng,
@@ -132,6 +140,7 @@ fn key_revocation(
         primary,
         SignatureType::KeyRevocation,
         compromised,
+        created,
     )
     .sign_key(secret, &Password::empty(), primary)
     .unwrap()
@@ -242,7 +251,7 @@ impl Fixture {
         };
 
         // Every published form of the primary key's revocation.
-        let revocation = key_revocation(rng, &secret, &primary, compromised);
+        let revocation = key_revocation(rng, &secret, &primary, compromised, REVOKED_AT as u32);
         let mut revoked = SignedPublicKey::new(primary.clone(), details(), subkeys);
         revoked
             .details
@@ -261,6 +270,7 @@ impl Fixture {
                     &primary,
                     SignatureType::SubkeyRevocation,
                     compromised,
+                    REVOKED_AT as u32,
                 )
                 .sign_subkey_binding(&secret, &primary, &Password::empty(), subkey)
                 .unwrap(),
@@ -276,10 +286,20 @@ impl Fixture {
             &primary,
             SignatureType::KeyRevocation,
             compromised,
+            REVOKED_AT as u32,
         )
         .sign_key(&other_secret, &Password::empty(), &primary)
         .unwrap();
-        let other = key_revocation(rng, &other_secret, &other_primary, compromised);
+        let other = key_revocation(
+            rng,
+            &other_secret,
+            &other_primary,
+            compromised,
+            REVOKED_AT as u32,
+        );
+        // A genuine compromise revocation that claims a compromise long after the fixtures'
+        // clocks: a time the authority has not reached, which it cannot record.
+        let future = key_revocation(rng, &secret, &primary, true, FUTURE_COMPROMISE);
         (
             Self {
                 material,
@@ -295,6 +315,7 @@ impl Fixture {
                 forged_revocation: armored(forged),
                 not_a_revocation: armored(direct),
                 other_keys_revocation: armored(other),
+                future_compromise: armored(future),
             },
             controller_signature,
         )

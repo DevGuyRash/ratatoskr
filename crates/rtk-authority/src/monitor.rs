@@ -644,11 +644,22 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.commit_kt(tx).await?;
         Ok(watermark)
     }
+    /// The binding is current: published, not revoked, and inside its validity window. This is
+    /// what authorizes a key to act, so the monitor serves only bindings that pass it.
     async fn require_external_binding(
         &self,
         principal: PrincipalId,
         id: ControllerKeyId,
     ) -> Result<()> {
+        let (binding, position) = self.external_binding(principal, id).await?;
+        rtk_kt::verify_role_binding(&binding, position, self.clock.now()).map_err(|_| denied())
+    }
+    /// The binding KT publishes for the key, and the KT position it was read at.
+    async fn external_binding(
+        &self,
+        principal: PrincipalId,
+        id: ControllerKeyId,
+    ) -> Result<(rtk_kt::ExternalKeyRoleBinding, u64)> {
         let record: PrincipalRecord = self
             .db
             .read(key("principal", &principal)?)
@@ -665,10 +676,29 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint == id.0 => Some(b),
                 _ => None,
             })
-            .ok_or_else(missing)?;
+            .ok_or_else(missing)?
+            .clone();
         let position = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
-        rtk_kt::verify_role_binding(binding, position, self.clock.now()).map_err(|_| denied())?;
-        Ok(())
+        Ok((binding, position))
+    }
+    /// The binding a revocation is submitted against. Everything that makes a binding current is
+    /// asked except that its window is still open: expiry ends what the key may do from then on,
+    /// not the compromise of what it signed while the binding was live, and KT can mark that
+    /// range suspect only if it learns the time (PRD §4.11). A binding that is already revoked
+    /// takes no further evidence, which bounds the entries repeated submissions could add.
+    #[cfg(feature = "openpgp")]
+    async fn require_revocable_external_binding(
+        &self,
+        principal: PrincipalId,
+        id: ControllerKeyId,
+    ) -> Result<()> {
+        let (binding, position) = self.external_binding(principal, id).await?;
+        // Judged at the last instant of the window when the window has closed.
+        let now = self.clock.now();
+        let last_live = binding.expires_at.map_or(now, |expiry| {
+            now.min(Timestamp::from_millis(expiry.as_millis().saturating_sub(1)))
+        });
+        rtk_kt::verify_role_binding(&binding, position, last_live).map_err(|_| denied())
     }
     #[cfg(feature = "openpgp")]
     async fn record_external_revocation(
@@ -727,7 +757,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         document: Vec<u8>,
     ) -> Result<()> {
         let mut tx = self.begin_kt().await?;
-        self.require_external_binding(principal, id).await?;
+        self.require_revocable_external_binding(principal, id)
+            .await?;
         let watch: Watch = self
             .db
             .read(key("monitor", &(principal, id))?)

@@ -23,10 +23,29 @@ struct World {
     principal: PrincipalId,
     /// Armor headers added to every registered certificate: valid, and as large as asked.
     padding: usize,
+    /// Whether the fixtures' revocations state a compromise (which needs a clock that has
+    /// reached the time they state).
+    compromised: bool,
+    /// When the world began: every binding made before the clock moves is valid from here.
+    start: Timestamp,
 }
+/// How long every binding in these worlds is valid for.
+const LIFETIME: DurationMs = DurationMs::from_days(30);
 impl World {
     async fn new() -> Self {
-        let mut f = Fixture::new();
+        Self::build(Fixture::new(), false).await
+    }
+    /// A world whose clock reads a little after the time the fixtures' revocations give as the
+    /// time of compromise, so that the compromise they state has already happened.
+    async fn compromised() -> Self {
+        let start = Timestamp::from_millis((openpgp::REVOKED_AT + 1_000) * 1_000);
+        Self::build(Fixture::at(start), true).await
+    }
+    /// When a binding made at the start of the world expires.
+    fn expiry(&self) -> Timestamp {
+        self.start.saturating_add(LIFETIME)
+    }
+    async fn build(mut f: Fixture, compromised: bool) -> Self {
         let a = f
             .open(
                 Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
@@ -36,9 +55,11 @@ impl World {
         let (human, _) = f.enroll(&a, 2, PrincipalKind::Human).await;
         Self {
             principal: human.credential.statement.principal_id,
+            start: f.clock.now(),
             f,
             a,
             padding: 0,
+            compromised,
         }
     }
     /// A new OpenPGP key bound to the principal, polled from `url`; `with_certificate` is
@@ -58,7 +79,7 @@ impl World {
         with_certificate: bool,
     ) -> Result<(openpgp::Fixture, ControllerKeyId)> {
         let now = self.f.clock.now();
-        let window = (now, now.saturating_add(DurationMs::from_days(30)));
+        let window = (now, now.saturating_add(LIFETIME));
         let controllers = self.f.controllers[&self.principal].clone();
         let (key, controller_signature) = openpgp::Fixture::generate(
             &mut self.f.rng,
@@ -66,7 +87,7 @@ impl World {
             window,
             &controllers[0],
             subkey,
-            false,
+            self.compromised,
         );
         let KeyMaterial::OpenPgp { fingerprint, .. } = &key.material else {
             unreachable!("an OpenPGP key")
@@ -191,6 +212,25 @@ impl World {
             })
             .expect("the binding is published")
     }
+    /// The external-binding revocations the authority has published on its feed, with the time of
+    /// compromise each states.
+    async fn revocations(&self) -> Vec<(ControllerKeyId, Option<Timestamp>)> {
+        self.a
+            .authority_feed(self.f.feed_request(1, 128))
+            .await
+            .unwrap()
+            .events
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                AuthorityEvent::Revocation {
+                    target: RevocationTarget::ExternalBinding { key, .. },
+                    compromised_since,
+                    ..
+                } => Some((key, compromised_since)),
+                _ => None,
+            })
+            .collect()
+    }
     async fn submit(&self, id: ControllerKeyId, document: &str) -> Result<()> {
         self.a
             .submit_external_revocation(self.principal, id, document.as_bytes().to_vec())
@@ -284,6 +324,164 @@ async fn evidence_that_is_not_a_valid_revocation_of_the_bound_key_revokes_nothin
             "nothing was journaled"
         );
     }
+}
+
+/// The compromise time the fixtures' revocations state.
+fn compromise() -> Timestamp {
+    Timestamp::from_millis(openpgp::REVOKED_AT * 1_000)
+}
+
+#[tokio::test]
+async fn a_compromise_reaches_kt_and_the_feed_before_at_and_after_the_binding_expires() {
+    let mut w = World::compromised().await;
+    let (before, before_id) = w.bind(false, SOURCE, true).await;
+    let (at, at_id) = w.bind(true, SOURCE, true).await;
+    let (after, after_id) = w.bind(true, SOURCE, true).await;
+    let expiry = w.expiry();
+    // A key's binding ends at its expiry, but what the key signed while it was live is still
+    // owed the compromise time: KT marks the statements sequenced after it suspect (PRD §4.11).
+    let cases = [
+        (
+            "one millisecond before expiry",
+            Timestamp::from_millis(expiry.as_millis() - 1),
+            before_id,
+            before.primary_revocation,
+        ),
+        (
+            "exactly at expiry",
+            expiry,
+            at_id,
+            at.primary_revocation_gnupg,
+        ),
+        (
+            "a day after expiry",
+            expiry.saturating_add(DurationMs::from_days(1)),
+            after_id,
+            after.stripped_revoked_certificate,
+        ),
+    ];
+    for (when, now, id, document) in cases {
+        w.f.clock.set(now);
+        assert_eq!(w.state(id).await, (false, false), "{when}");
+        w.submit(id, &document)
+            .await
+            .unwrap_or_else(|error| panic!("{when}: {error}"));
+        assert_eq!(w.state(id).await, (true, true), "{when}");
+    }
+    assert_eq!(
+        w.revocations().await,
+        vec![
+            (before_id, Some(compromise())),
+            (at_id, Some(compromise())),
+            (after_id, Some(compromise())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn evidence_that_is_not_genuine_is_refused_live_at_expiry_and_after_it() {
+    let mut w = World::compromised().await;
+    let (key, id) = w.bind(true, SOURCE, true).await;
+    let (other, _) = w.bind(true, SOURCE, true).await;
+    let expiry = w.expiry();
+    for (when, now) in [
+        ("live", w.start),
+        ("exactly at expiry", expiry),
+        (
+            "after expiry",
+            expiry.saturating_add(DurationMs::from_days(1)),
+        ),
+    ] {
+        w.f.clock.set(now);
+        let before = w.a.journal_head().await.unwrap();
+        for (form, document, outcome) in [
+            (
+                "signed by an unrelated key",
+                key.forged_revocation.clone(),
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "not a revocation signature",
+                key.not_a_revocation.clone(),
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "another key's genuine revocation",
+                key.other_keys_revocation.clone(),
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "another binding's revocation",
+                other.primary_revocation.clone(),
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "the live certificate",
+                key.certificate.clone(),
+                Outcome::PolicyDenied,
+            ),
+            (
+                "garbage",
+                "-----BEGIN PGP SIGNATURE-----\n\nAAAA\n-----END PGP SIGNATURE-----".into(),
+                Outcome::Malformed,
+            ),
+            // Genuine, but it states a compromise that has not happened yet.
+            (
+                "a compromise time still ahead",
+                key.future_compromise.clone(),
+                Outcome::PolicyDenied,
+            ),
+        ] {
+            let error = w.submit(id, &document).await.unwrap_err();
+            assert_eq!(error.outcome(), outcome, "{form}, {when}");
+        }
+        assert_eq!(w.state(id).await, (false, false), "{when}");
+        assert_eq!(
+            w.a.journal_head().await.unwrap(),
+            before,
+            "nothing was journaled, {when}"
+        );
+        assert!(w.revocations().await.is_empty(), "{when}");
+    }
+}
+
+#[tokio::test]
+async fn an_expired_binding_still_authorizes_nothing_and_takes_evidence_only_once() {
+    let mut w = World::compromised().await;
+    let (network, url, document) = source().await;
+    let (key, id) = w.bind(true, &url, true).await;
+    *document.lock().unwrap() = key.certificate.clone();
+    w.f.clock.set(w.expiry());
+    // Expired, the binding is no longer served and no longer polled: its statements are not
+    // accepted whatever the source says.
+    assert_eq!(
+        w.a.external_status(w.principal, id)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        w.a.poll_external_key(w.principal, id, &network)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    // Evidence is still taken, once: after the binding is revoked a second document adds
+    // nothing, and anyone could otherwise make the authority journal it again and again.
+    w.submit(id, &key.primary_revocation).await.unwrap();
+    let head = w.a.journal_head().await.unwrap();
+    assert_eq!(
+        w.submit(id, &key.revoked_certificate)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(w.a.journal_head().await.unwrap(), head);
+    assert_eq!(w.revocations().await, vec![(id, Some(compromise()))]);
+    assert_eq!(w.state(id).await, (true, true));
 }
 
 #[tokio::test]
