@@ -9,7 +9,9 @@ use rtk_custodian::protocol::{ExchangeSpec, IngestAnswer, TwinExchange, UseAnswe
 use rtk_custodian::{Custodian, LedgerEvent};
 use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
-use rtk_types::{AttemptId, EffectClass, Generation, MraClass, Outcome, SecretKind, UseClass};
+use rtk_types::{
+    AttemptId, DurationMs, EffectClass, Generation, MraClass, Outcome, SecretKind, UseClass,
+};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -2275,15 +2277,12 @@ async fn af5_reports_from_the_first_listing_what_the_gate_did_not_create() {
     // A key minted at the issuer outside the gate, after the credential became usable.
     world.acme.lock().unwrap().listed.push("key-2".into());
     world.custodian.monitor_authority().await.unwrap();
-    assert_eq!(
-        world.fake.listings(),
-        1,
-        "not listed again before its cadence"
+    assert_eq!(world.fake.listings(), 1, "not listed again at once");
+    // Listed again a minute before its cadence runs out: a pass that starts late and takes
+    // its longest still lists it within the cadence.
+    world.env.clock.advance(
+        rtk_types::defaults::ORP_MONITOR_CADENCE.saturating_sub(DurationMs::from_mins(1)),
     );
-    world
-        .env
-        .clock
-        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
     world.custodian.monitor_authority().await.unwrap();
     assert_eq!(world.fake.listings(), 2);
     assert_eq!(detections(&world.custodian, policy.handle).await, vec![1]);
