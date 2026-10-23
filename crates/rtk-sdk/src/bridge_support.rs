@@ -232,3 +232,302 @@ impl Endpoint {
         .await
     }
 }
+
+/// A sealed control message of a space, as its recipient sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlRecord {
+    pub message: MessageRef,
+    pub sender: PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub body: Vec<u8>,
+}
+
+/// One bridge authorized to carry a space's content to a platform, as the author's consent
+/// must name it (PRD §12.9): the attachment itself, or the platform with the bridge's
+/// declared operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeCandidate {
+    pub registration: rtk_types::RegistrationId,
+    pub platform: String,
+    pub operator: String,
+}
+
+impl Endpoint {
+    /// Domain control messages named `name` in one space after `after`, in sequence order.
+    /// Only messages this endpoint validated or sent are returned.
+    pub async fn control_records(
+        &self,
+        space: SpaceId,
+        name: String,
+        after: rtk_types::Seq,
+        limit: usize,
+    ) -> Result<Vec<ControlRecord>> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "read") {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for (_, held) in ctx.tx.scan::<crate::receive::MessageRecord>(
+                crate::store::kind::MESSAGE,
+                space.as_bytes(),
+            )? {
+                if out.len() >= limit {
+                    break;
+                }
+                if held.header.statement.kind != Kind::Control
+                    || held.annotation.statement.seq <= after
+                    || !matches!(
+                        held.status,
+                        crate::receive::MessageStatus::Validated
+                            | crate::receive::MessageStatus::Own
+                    )
+                {
+                    continue;
+                }
+                let Some(body) =
+                    crate::receive::message_body(ctx.tx, space, held.annotation.statement.seq)?
+                else {
+                    continue;
+                };
+                if let Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: observed,
+                    body,
+                }) = SealedBody::from_plaintext(&body)?.payload
+                    && observed == name
+                {
+                    out.push(ControlRecord {
+                        message: held.reference(),
+                        sender: held.sender,
+                        device: held
+                            .sender_certificate
+                            .as_ref()
+                            .map(|certificate| certificate.device)
+                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?,
+                        body,
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Bind a bridge's own ingest signer to one attachment, so the data-only handoff of
+    /// verified platform events can be sealed into the space (PRD §17.6 I1–I3). A bridge is a
+    /// plain member with `send`; it holds no administrative right here, and a route cannot be
+    /// changed once bound.
+    pub async fn register_bridge_route(&self, route: crate::IngestRoute) -> Result<()> {
+        self.run(move |ctx| {
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::recovery_evidence::require_ready(ctx)?;
+            let record = crate::space::load(ctx.tx, route.space)?;
+            crate::space::require_sendable(&record)?;
+            if record.policy.kind != crate::SpaceKind::Group
+                || !record.policy.holds(ctx.principal()?, "send")
+                || route.source.is_empty()
+                || route.source.len() > 256
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if route.host_operated {
+                crate::space::host_export_gate(ctx, &record)?;
+            }
+            match ctx
+                .tx
+                .get::<crate::IngestRoute>("ingest-route", route.registration.as_bytes())?
+            {
+                Some(existing) if existing == route => Ok(()),
+                Some(_) => Err(Outcome::CasConflict.into()),
+                None => ctx
+                    .tx
+                    .put("ingest-route", route.registration.as_bytes(), &route),
+            }
+        })
+        .await
+    }
+
+    /// Declare or withdraw this member's bridge destination in the plaintext inventory
+    /// (PRD §7.5, §17.6). The bridge is the declared plaintext recipient: its own device signs.
+    pub async fn publish_bridge_destination(
+        &self,
+        space: SpaceId,
+        destination: rtk_labels::inventory::Destination,
+        removed: bool,
+    ) -> Result<crate::OutboxId> {
+        if !matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::Bridge { .. }
+        ) {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let old = crate::gateway_inventory::records(ctx, space)?
+                .into_iter()
+                .find(|inventory| {
+                    inventory.statement.declaration.statement.device == ctx.inner.device
+                });
+            let previous = old.as_ref().map(|inventory| &inventory.statement);
+            let mut destinations = previous
+                .map(|inventory| inventory.declaration.statement.destinations.clone())
+                .unwrap_or_default();
+            destinations.retain(|current| current.id != destination.id);
+            if !removed {
+                destinations.push(destination);
+            }
+            let declaration = rtk_proto::Signed::sign(
+                rtk_labels::inventory::EgressDeclaration {
+                    space,
+                    member: ctx.principal()?,
+                    device: ctx.inner.device,
+                    policy_generation: record.policy.generation,
+                    issued_at: ctx.now,
+                    refresh_interval: rtk_types::DurationMs::from_days(1),
+                    destinations,
+                    persists_plaintext_to_disk: true,
+                    user_backup: previous
+                        .is_some_and(|inventory| inventory.declaration.statement.user_backup),
+                    backup_includes_custodian_keys: previous.is_some_and(|inventory| {
+                        inventory
+                            .declaration
+                            .statement
+                            .backup_includes_custodian_keys
+                    }),
+                    unmediated_paths: previous
+                        .map(|inventory| inventory.declaration.statement.unmediated_paths.clone())
+                        .unwrap_or_default(),
+                    unknown_paths: previous
+                        .map(|inventory| inventory.declaration.statement.unknown_paths.clone())
+                        .unwrap_or_default(),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::egress::check_publication(ctx, space, &declaration)?;
+            let inventory = rtk_proto::Signed::sign(
+                crate::GatewayInventory {
+                    org_attestation: None,
+                    declaration,
+                    host_parties: previous
+                        .map(|inventory| inventory.host_parties.clone())
+                        .unwrap_or_default(),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: crate::gateway_inventory::CONTROL.into(),
+                        body: rtk_codec::to_vec(&inventory)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// Publish this author's derivative decision together with the bridge attachments its
+    /// own consent manifest names (PRD §12.9, §17.6). A candidate is included only when a
+    /// live, unexpired `via-bridge` derivative rule of this author names that attachment, or
+    /// names its platform together with its declared operator; silence withholds. The
+    /// decision itself follows `publish_derivative_consent`'s narrowing rule.
+    pub async fn publish_derivative_consent_for_bridges(
+        &self,
+        space: SpaceId,
+        value: rtk_proto::DerivativeValue,
+        candidates: Vec<BridgeCandidate>,
+    ) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let manifest = ctx.tx.get::<rtk_proto::ConsentManifest>(
+                crate::store::kind::SINGLETON,
+                b"consent-manifest",
+            )?;
+            let named: BTreeSet<rtk_types::RegistrationId> = candidates
+                .iter()
+                .filter(|candidate| {
+                    manifest.as_ref().is_some_and(|manifest| {
+                        manifest
+                            .rules
+                            .iter()
+                            .any(|rule| names_bridge(rule, space, ctx.now, candidate))
+                    })
+                })
+                .map(|candidate| candidate.registration)
+                .collect();
+            let key = rtk_codec::to_vec(&(space, me))?;
+            let old: Option<rtk_policy::ConsentProjection> =
+                ctx.tx.get("derivative-consent", &key)?;
+            let rank = |value| match value {
+                rtk_proto::DerivativeValue::Deny => 0,
+                rtk_proto::DerivativeValue::WithinSpace => 1,
+                rtk_proto::DerivativeValue::Allow => 2,
+            };
+            if old
+                .as_ref()
+                .is_some_and(|old| rank(value) > rank(old.value))
+            {
+                return Err(SdkError::Outcome(Outcome::CeremonyRequired));
+            }
+            if !named.is_empty() && value != rtk_proto::DerivativeValue::Allow {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let projection = rtk_policy::ConsentProjection {
+                principal: me,
+                space,
+                cg: old
+                    .map_or(0, |p| p.cg)
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                value,
+                bridge_attachments: named,
+                published_at: ctx.now,
+            };
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: crate::derivation::CONSENT_CONTROL.into(),
+                        body: rtk_codec::to_vec(&projection)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+}
+
+/// Whether a live manifest rule is this author's opt-in for the candidate bridge (PRD §12.9):
+/// an `allow` of derivatives to `via-bridge` contact, in this space or everywhere, naming the
+/// attachment or its platform together with the bridge's declared operator. A general
+/// derivative `allow` names no bridge and never counts.
+fn names_bridge(
+    rule: &rtk_proto::ConsentRule,
+    space: SpaceId,
+    now: Timestamp,
+    candidate: &BridgeCandidate,
+) -> bool {
+    use rtk_proto::{BridgeTarget, ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
+    *rule.subject() == ConsentSubject::ViaBridge
+        && rule.action() == ConsentAction::Derivatives
+        && rule.decision() == ConsentDecision::Allow
+        && rule.expiry().is_some_and(|expiry| now < expiry)
+        && match rule.scope() {
+            ConsentScope::Global => true,
+            ConsentScope::Space(scoped) => scoped == space,
+            ConsentScope::Thread(..) => false,
+        }
+        && match rule.bridge() {
+            Some(BridgeTarget::Attachment(id)) => *id == candidate.registration,
+            Some(BridgeTarget::Platform { platform, operator }) => {
+                *platform == candidate.platform && *operator == candidate.operator
+            }
+            None => false,
+        }
+}

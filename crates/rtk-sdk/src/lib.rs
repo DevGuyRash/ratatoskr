@@ -89,7 +89,7 @@ mod bridge_support;
 mod budget;
 mod bundle;
 mod burn;
-pub use bridge_support::{BridgeMessage, MessageFacts};
+pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
 mod ceremony;
 mod chain;
