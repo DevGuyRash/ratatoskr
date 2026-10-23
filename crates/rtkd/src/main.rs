@@ -625,22 +625,19 @@ async fn run(
     // authority calls are refused, with the typed reason where it is known, and the supervisor
     // restarts a failed role with backoff.
     let mut plan = SupervisorPlan::user(std::env::current_exe()?);
-    let authority = if state_dir.join("authority/configuration.rce").try_exists()? {
-        match rtkd_core::roles::authority_provisioning(&state_dir) {
-            Ok(_) => {
-                plan.children.push(rtkd_core::supervisor::ChildSpec {
-                    role: ProcessRole::Authority,
-                    required: false,
-                });
-                Ok(true)
-            }
-            Err(error) => {
-                tracing::error!(outcome = %error.outcome(), "the identity authority is not started");
-                Err(error.outcome())
-            }
+    let authority = match rtkd_core::roles::authority_provisioning(&state_dir) {
+        Ok(Some(_)) => {
+            plan.children.push(rtkd_core::supervisor::ChildSpec {
+                role: ProcessRole::Authority,
+                required: false,
+            });
+            Ok(true)
         }
-    } else {
-        Ok(false)
+        Ok(None) => Ok(false),
+        Err(error) => {
+            tracing::error!(outcome = %error.outcome(), "the identity authority is not started");
+            Err(error.outcome())
+        }
     };
     let supervisor = Supervisor::start_in(
         plan,

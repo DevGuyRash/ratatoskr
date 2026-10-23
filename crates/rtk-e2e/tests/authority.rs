@@ -1302,6 +1302,67 @@ async fn an_authority_without_its_provisioned_keys_refuses_authority_calls_and_c
     daemon.stop().await;
 }
 
+/// Makes a directory unreadable for as long as it lives, and restores it when dropped, so a
+/// failing assertion cannot leave a state directory that its owner cannot clean up.
+struct Unreadable(std::path::PathBuf);
+impl Unreadable {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self::set(&path, 0o000);
+        Self(path)
+    }
+    fn set(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    /// Whether the mode really denies this user (a privileged user ignores it).
+    fn denies(&self) -> bool {
+        std::fs::read_dir(&self.0).is_err()
+    }
+    fn restore(&self) {
+        Self::set(&self.0, 0o700);
+    }
+}
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authority_directory_the_daemon_cannot_inspect_refuses_authority_calls_and_leaves_the_endpoint_serving()
+ {
+    let mut org = Org::new();
+    let plan = org.human_plan(9);
+    let command = org.invitation(&plan);
+    let directory = Unreadable::new(org.directory());
+    if !directory.denies() {
+        return;
+    }
+    // The configuration cannot even be looked up, which is not the same as there being none.
+    let daemon = Daemon::start(org.state.path()).await;
+    endpoint_still_serves(&daemon).await;
+    for request in [
+        AuthorityRequest::Status,
+        AuthorityRequest::IssueTicket(command),
+    ] {
+        assert_eq!(
+            daemon.call(request).await.err().unwrap().outcome(),
+            Outcome::TargetUnavailable
+        );
+    }
+    daemon.stop().await;
+
+    // Nothing was created while it could not be inspected, and the authority serves again as
+    // soon as it can be.
+    directory.restore();
+    for created in ["primary.db", "journal.db"] {
+        assert!(!org.directory().join(created).exists(), "{created}");
+    }
+    let daemon = Daemon::start(org.state.path()).await;
+    wait_for(|| async { daemon.call(AuthorityRequest::Status).await.ok() }).await;
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_journal_the_authority_cannot_open_refuses_its_writes_and_leaves_the_endpoint_serving() {
     let mut org = Org::new();

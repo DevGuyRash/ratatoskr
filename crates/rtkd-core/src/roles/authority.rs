@@ -154,30 +154,44 @@ pub async fn authority_public_keys(state: &Path, namespace: &str) -> Result<Auth
         .map_err(domain)?
 }
 
-fn read_configuration(directory: &Path) -> Result<AuthorityRoleConfiguration> {
+/// The provisioned configuration, or `None` where this installation has no identity authority.
+///
+/// A directory or file that cannot be inspected is not an absent authority: it is an authority
+/// that is provisioned and unavailable, which the caller must report and not skip.
+fn read_configuration(directory: &Path) -> Result<Option<AuthorityRoleConfiguration>> {
+    let unavailable = |_| Error::refused(Outcome::TargetUnavailable, "authority provisioning");
     let path = directory.join("configuration.rce");
-    let metadata = std::fs::symlink_metadata(&path)?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unavailable(error)),
+    };
     if !metadata.is_file() || metadata.len() > 1024 * 1024 {
         return Err(Error::malformed("authority role configuration file"));
     }
     rtk_codec::from_slice_with_limits(
-        &std::fs::read(path)?,
+        &std::fs::read(path).map_err(unavailable)?,
         rtk_codec::Limits {
             max_size: 1024 * 1024,
             max_depth: 48,
             max_seq_len: 65_536,
         },
     )
+    .map(Some)
     .map_err(domain)
 }
 
 /// What must hold before the authority may run at all: its configuration decodes and the pinned
-/// org root signed it, and its encrypted keys exist. Nothing is created or opened. The daemon
-/// checks this before supervising the role, so a configuration that authorizes nothing is
-/// reported by its own typed refusal; the role checks it again, because it alone creates stores.
-pub fn authority_provisioning(state: &Path) -> Result<AuthorityRoleConfiguration> {
+/// org root signed it, and its encrypted keys exist. `None` is an installation without an
+/// authority. Nothing is created or opened. The daemon checks this before supervising the role,
+/// so a configuration that authorizes nothing, or that cannot be inspected, is reported by its own
+/// typed refusal and never stops the endpoint; the role checks it again, because it alone
+/// creates stores.
+pub fn authority_provisioning(state: &Path) -> Result<Option<AuthorityRoleConfiguration>> {
     let directory = state.join("authority");
-    let configuration = read_configuration(&directory)?;
+    let Some(configuration) = read_configuration(&directory)? else {
+        return Ok(None);
+    };
     configuration
         .organization
         .verify(&configuration.root)
@@ -188,7 +202,7 @@ pub fn authority_provisioning(state: &Path) -> Result<AuthorityRoleConfiguration
             "authority keys unprovisioned",
         ));
     }
-    Ok(configuration)
+    Ok(Some(configuration))
 }
 
 /// Move the org scope's fence to the next generation, held by this incarnation alone.
@@ -241,7 +255,8 @@ pub async fn authority(context: RoleContext) -> Result<()> {
     let directory = state.join("authority");
     let pool = crate::custody::pool()?;
     // Nothing is created for a configuration the pinned root did not sign.
-    let configuration = authority_provisioning(&state)?;
+    let configuration = authority_provisioning(&state)?
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "authority unprovisioned"))?;
     let provisioned = provisioned(&directory, &configuration, &pool).await?;
     match configuration.postgres.clone() {
         None => {
