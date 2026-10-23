@@ -6,12 +6,15 @@
 //! with authorization from rtk-delivery and author consent from rtk-policy.
 #![forbid(unsafe_code)]
 
+pub mod attach;
+pub mod bridge;
 pub mod digest;
 #[cfg(feature = "email")]
 pub mod email;
 mod error;
 pub mod identity;
 pub mod ingest;
+pub mod mirror;
 pub mod notice;
 pub mod outbound;
 pub mod platform;

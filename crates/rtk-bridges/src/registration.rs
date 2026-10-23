@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
+/// The control name a registration's sequenced declaration carries.
+pub const DECLARATION: &str = "rtk-bridges.registration";
 pub const MIRROR_APPROVAL: &str = "this platform keeps what it receives.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cadence {
@@ -56,6 +58,14 @@ impl Mode {
         }
     }
 }
+/// The bridge operator's local provisioning for one platform channel: the credential handle in
+/// the bridge's custody, the provider workspace and the conversation it mirrors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Local {
+    pub credential: SecretHandleId,
+    pub namespace: String,
+    pub target: String,
+}
 /// Credential handles and local recipient IDs only; no token or password fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -88,6 +98,10 @@ pub struct Declaration {
     pub destination: Destination,
     pub expires: Timestamp,
     pub approval_text: String,
+    /// The bridge endpoint a mirror or relay-sealed attachment admits to the space; absent
+    /// for notify, which has no member bridge (PRD §17.6).
+    #[serde(default)]
+    pub bridge: Option<PrincipalId>,
 }
 impl Config {
     pub fn approval_text(&self) -> String {
@@ -140,6 +154,49 @@ impl Registration {
         now: Timestamp,
     ) -> Result<Self> {
         config.platform.require(config.credential)?;
+        Self::declare(config, None, checks, milestones, store, journal, now).await
+    }
+    /// The attaching principal's half of a mirror or relay-sealed attachment (PRD §17.6): the
+    /// same checks and journal-first declaration as [`Self::create`], naming the bridge
+    /// endpoint that will join the space. The platform credential belongs to the bridge
+    /// process's custody, so the attacher's record holds none.
+    pub async fn attach(
+        config: Config,
+        bridge: PrincipalId,
+        checks: RegistrationChecks,
+        milestones: &Milestones,
+        store: BridgeStore,
+        journal: &impl RegistrationJournal,
+        now: Timestamp,
+    ) -> Result<Self> {
+        if matches!(config.mode, Mode::Notify { .. })
+            || !config.platform.compiled()
+            || matches!(config.platform, Platform::Voice)
+            || config.credential.is_some()
+            || bridge == config.registrant
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Self::declare(
+            config,
+            Some(bridge),
+            checks,
+            milestones,
+            store,
+            journal,
+            now,
+        )
+        .await
+    }
+    async fn declare(
+        config: Config,
+        bridge: Option<PrincipalId>,
+        checks: RegistrationChecks,
+        milestones: &Milestones,
+        store: BridgeStore,
+        journal: &impl RegistrationJournal,
+        now: Timestamp,
+    ) -> Result<Self> {
         checks.authority.map_err(Error)?;
         checks.space_policy.map_err(Error)?;
         check_id(&config.namespace)?;
@@ -192,11 +249,94 @@ impl Registration {
         // operation. A failure never makes the local registration usable.
         journal
             .declare(&ControlPayload::Domain {
-                name: "rtk-bridges.registration".into(),
-                body: rtk_codec::to_vec(&reg.declaration()?).map_err(malformed)?,
+                name: DECLARATION.into(),
+                body: rtk_codec::to_vec(&reg.declaration_for(bridge)?).map_err(malformed)?,
             })
             .await
             .map_err(mapped)?;
+        reg.store
+            .put(
+                reg.key()?,
+                Stored {
+                    config: reg.config.clone(),
+                    removed: false,
+                },
+            )
+            .await?;
+        Ok(reg)
+    }
+    /// The bridge endpoint's record of an attachment, built from a declaration whose sender,
+    /// rights, approval and authority-journal state the caller has already verified. The
+    /// platform credential, workspace and target are the bridge operator's local provisioning
+    /// and never travel in the sequenced declaration.
+    pub async fn adopt(
+        declaration: &Declaration,
+        platform: Platform,
+        local: Local,
+        milestones: &Milestones,
+        store: BridgeStore,
+        now: Timestamp,
+    ) -> Result<Self> {
+        let DestinationKind::Bridge {
+            platform: declared,
+            mode,
+        } = &declaration.destination.kind
+        else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let mode = match mode {
+            BridgeMode::Mirror => Mode::Mirror,
+            BridgeMode::RelaySealed => Mode::RelaySealed,
+            BridgeMode::Notify => return Err(Outcome::PolicyDenied.into()),
+        };
+        if declared != platform.name()
+            || declaration.expires <= now
+            || matches!(platform, Platform::Voice)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let config = Config {
+            id: declaration.registration,
+            generation: declaration.generation,
+            space: declaration.space,
+            registrant: declaration.registrant,
+            device: declaration.device,
+            platform,
+            mode,
+            credential: Some(local.credential),
+            destination_name: declaration.destination.name.clone(),
+            namespace: local.namespace,
+            target: local.target,
+            placement: declaration.destination.placement.clone(),
+            expires: declaration.expires,
+        };
+        platform.require(config.credential)?;
+        check_id(&config.namespace)?;
+        check_id(&config.target)?;
+        if declaration.approval_text != config.approval_text()
+            || declaration.destination != Self::destination_of(&config)?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !milestones.has(platform, Stage::IngestMirror) {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        if matches!(config.mode, Mode::RelaySealed)
+            && (platform != Platform::Email || !cfg!(feature = "openpgp"))
+        {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        let reg = Self {
+            lock: store.gate(config.id, false)?,
+            ingest: store.ingest_gate(config.id)?,
+            config,
+            store,
+        };
+        match reg.store.get::<Stored>(reg.key()?).await? {
+            Some(stored) if stored.config == reg.config => return Ok(reg),
+            Some(_) => return Err(Outcome::CasConflict.into()),
+            None => {}
+        }
         reg.store
             .put(
                 reg.key()?,
@@ -229,7 +369,14 @@ impl Registration {
     pub fn config(&self) -> &Config {
         &self.config
     }
+    /// Whether the registration may act now: not removed, not revoked, not expired.
+    pub async fn is_live(&self, now: Timestamp) -> bool {
+        self.admit(now).await.is_ok()
+    }
     pub fn declaration(&self) -> Result<Declaration> {
+        self.declaration_for(None)
+    }
+    fn declaration_for(&self, bridge: Option<PrincipalId>) -> Result<Declaration> {
         Ok(Declaration {
             registration: self.config.id,
             generation: self.config.generation,
@@ -239,10 +386,14 @@ impl Registration {
             destination: self.destination()?,
             expires: self.config.expires,
             approval_text: self.config.approval_text(),
+            bridge,
         })
     }
     pub fn destination(&self) -> Result<Destination> {
-        let kind = match self.config.mode {
+        Self::destination_of(&self.config)
+    }
+    fn destination_of(config: &Config) -> Result<Destination> {
+        let kind = match config.mode {
             Mode::Notify { opt_ins, .. } => {
                 let mut events = [
                     "new-message",
@@ -261,24 +412,24 @@ impl Registration {
                     events.insert("reply".into());
                 }
                 DestinationKind::Notify {
-                    platform: self.config.platform.name().into(),
+                    platform: config.platform.name().into(),
                     event_types: events,
                 }
             }
             _ => DestinationKind::Bridge {
-                platform: self.config.platform.name().into(),
-                mode: self.config.mode.wire(),
+                platform: config.platform.name().into(),
+                mode: config.mode.wire(),
             },
         };
         let mut d = Destination {
             id: DestinationId([0; 16]),
-            name: if self.config.destination_name.is_empty() {
-                self.config.namespace.clone()
+            name: if config.destination_name.is_empty() {
+                config.namespace.clone()
             } else {
-                self.config.destination_name.clone()
+                config.destination_name.clone()
             },
             kind,
-            placement: self.config.placement.clone(),
+            placement: config.placement.clone(),
         };
         d.id = d.expected_id().map_err(mapped)?;
         Ok(d)

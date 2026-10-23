@@ -260,6 +260,66 @@ impl Delivery {
         self.carrier = (carrier != self.message.space).then_some(carrier);
         self
     }
+    /// Author, accept and claim this delivery's request in `carrier`, a space this endpoint
+    /// created, under this endpoint's own authority (PRD §10.6). The operation's right is
+    /// added to the carrier's broker owner role first, so no other member's space carries a
+    /// request this executor could not authorize. The request is addressed to `executor`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        client: &BrokerClient,
+        carrier: SpaceId,
+        executor: PrincipalId,
+        platform: Platform,
+        request: RequestId,
+        now: Timestamp,
+    ) -> Result<()> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let op = self.operation(platform);
+        let right = rtk_policy::Right::new(&op).map_err(mapped)?;
+        endpoint
+            .authorize_outbound_ops(client, carrier, vec![right.clone()])
+            .await
+            .map_err(mapped)?;
+        let info = endpoint.space_info(carrier).await.map_err(mapped)?;
+        let capability = endpoint
+            .grant_capability(
+                carrier,
+                endpoint.device_key(),
+                [right].into(),
+                DurationMs::from_mins(30),
+            )
+            .await
+            .map_err(mapped)?;
+        let (outbox, request) = endpoint
+            .request_with_id(
+                rtk_sdk::RequestSpec {
+                    space: carrier,
+                    thread: info.main_thread,
+                    op,
+                    args: self.arguments()?,
+                    capability,
+                    deadline: now.saturating_add(DurationMs::from_hours(1)),
+                    parent: None,
+                    audience: rtk_proto::Audience::Principals([executor].into()),
+                    wake: rtk_types::WakeLevel::None,
+                    wake_targets: Default::default(),
+                },
+                request,
+            )
+            .await
+            .map_err(mapped)?;
+        client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
+        EffectRunner::new(endpoint.clone())
+            .claim(client, carrier, request, rtk_types::Generation(1))
+            .await
+            .map_err(mapped)
+    }
+    /// Whether the author's own content is in this delivery, rather than a placeholder.
+    pub fn carries_content(&self) -> bool {
+        self.content_allowed
+    }
     /// Where the request, claim and attempt journal for this delivery live.
     pub fn request_space(&self) -> SpaceId {
         self.carrier.unwrap_or(self.message.space)
@@ -747,10 +807,13 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
                 _ => DisclosurePath::Bridge(format!("{:?}", self.registration.config.mode.wire())),
             },
             recipient_class: RecipientClass::NamedPlatform,
-            host_operated: matches!(
-                self.registration.config.placement,
-                rtk_labels::inventory::Placement::Service { .. }
-            ),
+            // A bridge that names no operator counts as host-operated (PRD §17.6); one that
+            // names its operator and infrastructure is a declared third party.
+            host_operated: self
+                .registration
+                .config
+                .placement
+                .host_operated(&Default::default()),
             expiry: None,
         })
     }

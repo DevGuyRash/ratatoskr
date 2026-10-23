@@ -209,7 +209,7 @@ pub fn render(proposal: &Proposal) -> Result<String> {
         _ => Err(Outcome::PolicyDenied.into()),
     }
 }
-fn confirm(
+pub(crate) fn confirm(
     proposal: &Proposal,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device: &EnrolledDevice,

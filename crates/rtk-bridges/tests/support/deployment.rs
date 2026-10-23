@@ -92,6 +92,11 @@ impl Deployment {
     /// Enroll a member and publish its identity in the broker's key-transparency log.
     pub async fn member(&self, seed: u64, kind: PrincipalKind, custody: KeyCustody) -> sdk::Member {
         let member = enrollment::enroll_custody(&self.pki, seed, kind, custody).await;
+        self.register(&member).await;
+        member
+    }
+    /// Publish an enrolled member's identity in the key-transparency log.
+    pub async fn register(&self, member: &sdk::Member) {
         let identity = member.endpoint.identity().await.unwrap();
         self.broker
             .kt_append(
@@ -107,7 +112,6 @@ impl Deployment {
                 self.pki.now(),
             )
             .unwrap();
-        member
     }
     pub fn connector(&self) -> WssConnector {
         WssConnector::new(

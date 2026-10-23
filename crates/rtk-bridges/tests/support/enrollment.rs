@@ -30,6 +30,18 @@ pub async fn enroll_custody(
     kind: PrincipalKind,
     custody: KeyCustody,
 ) -> Member {
+    enroll_with(pki, seed, kind, custody, Vec::new()).await
+}
+/// As [`enroll_custody`], with `extra` rules in the principal's first consent manifest. Adding
+/// an allow later is a loosening that needs a controller statement, so a per-author bridge
+/// opt-in is part of the manifest the author starts from.
+pub async fn enroll_with(
+    pki: &Pki,
+    seed: u64,
+    kind: PrincipalKind,
+    custody: KeyCustody,
+    extra: Vec<ConsentRule>,
+) -> Member {
     let dir = tempfile::tempdir().unwrap();
     let keystore = Arc::new(MemoryKeyStore::new());
     let db = dir.path().join("endpoint.db");
@@ -107,7 +119,7 @@ pub async fn enroll_custody(
     };
     endpoint.record_principal(facts.clone()).await.unwrap();
     pki.install_posture(&endpoint).await;
-    configure_default_consent(pki, &endpoint, principal).await;
+    configure_default_consent(pki, &endpoint, principal, extra).await;
     endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
     let device = endpoint.device();
     Member {
@@ -121,7 +133,12 @@ pub async fn enroll_custody(
         seed,
     }
 }
-async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
+async fn configure_default_consent(
+    pki: &Pki,
+    endpoint: &Endpoint,
+    principal: PrincipalId,
+    extra: Vec<ConsentRule>,
+) {
     let now = pki.now();
     let rule = |action| {
         ConsentRule::new(
@@ -143,7 +160,7 @@ async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: Pr
                 principal,
                 version: 1,
                 base_version: None,
-                rules: vec![
+                rules: [
                     rule(ConsentAction::Contact),
                     rule(ConsentAction::Admission),
                     rule(ConsentAction::Dispatch),
@@ -153,7 +170,10 @@ async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: Pr
                     rule(ConsentAction::ReplyNotification),
                     rule(ConsentAction::SpacePosture),
                     rule(ConsentAction::Derivatives),
-                ],
+                ]
+                .into_iter()
+                .chain(extra)
+                .collect(),
                 issued_at: now,
             }),
             Some(rtk_policy::AgentConsentPolicy {

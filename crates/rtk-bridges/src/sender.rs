@@ -12,11 +12,10 @@ use crate::outbound::{BoundaryChecks, Delivery, PlatformTransport};
 use crate::registration::{Mode, Registration};
 use crate::{Error, Result};
 use rtk_delivery::{NotifyAuthorization, OutboundKind};
-use rtk_proto::{Audience, AuthorityEvent, RegistrationKind};
-use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint, RequestSpec};
+use rtk_proto::{AuthorityEvent, RegistrationKind};
+use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint};
 use rtk_types::{
     DurationMs, Generation, Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
-    WakeLevel,
 };
 use rtk_webhooks::workers::Workers;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -24,8 +23,6 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 const WAIT: Duration = Duration::from_secs(30);
 /// Most activity rows one pass will absorb; the cursor resumes where it stopped.
 const SCAN_LIMIT: usize = 256;
-const CAPABILITY_LIFETIME: DurationMs = DurationMs::from_mins(30);
-const REQUEST_LIFETIME: DurationMs = DurationMs::from_hours(1);
 /// Backoff after a definite refusal: doubles from this to [`MAX_BACKOFF`].
 const MIN_BACKOFF: DurationMs = DurationMs::from_secs(30);
 const MAX_BACKOFF: DurationMs = DurationMs::from_hours(1);
@@ -408,52 +405,18 @@ impl<T: PlatformTransport> Sender<T> {
             now,
         )?
         .carried_in(self.carrier);
-        let op = delivery.operation(config.platform);
-        let carrier = self.carrier;
-        let right = rtk_policy::Right::new(&op).map_err(mapped)?;
-        self.endpoint
-            .authorize_outbound_ops(&self.client, carrier, vec![right.clone()])
-            .await
-            .map_err(mapped)?;
-        let info = self.endpoint.space_info(carrier).await.map_err(mapped)?;
-        let capability = self
-            .endpoint
-            .grant_capability(
-                carrier,
-                self.endpoint.device_key(),
-                [right].into(),
-                CAPABILITY_LIFETIME,
-            )
-            .await
-            .map_err(mapped)?;
-        let (outbox, request) = self
-            .endpoint
-            .request_with_id(
-                RequestSpec {
-                    space: carrier,
-                    thread: info.main_thread,
-                    op,
-                    args: delivery.arguments()?,
-                    capability,
-                    deadline: now.saturating_add(REQUEST_LIFETIME),
-                    parent: None,
-                    audience: Audience::Principals([config.registrant].into()),
-                    wake: WakeLevel::None,
-                    wake_targets: BTreeSet::new(),
-                },
+        delivery
+            .submit(
+                &self.endpoint,
+                &self.client,
+                self.carrier,
+                config.registrant,
+                config.platform,
                 request,
+                now,
             )
-            .await
-            .map_err(mapped)?;
-        self.client
-            .wait_accepted(outbox, WAIT)
-            .await
-            .map_err(mapped)?;
+            .await?;
         let runner = EffectRunner::new(self.endpoint.clone());
-        runner
-            .claim(&self.client, carrier, request, Generation(1))
-            .await
-            .map_err(mapped)?;
         self.run(registration, &runner, &delivery, request).await
     }
 
