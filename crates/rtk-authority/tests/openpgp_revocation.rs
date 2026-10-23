@@ -699,6 +699,25 @@ async fn evidence_for_a_revoked_binding_is_judged_as_strictly_as_for_a_live_one(
 }
 
 #[tokio::test]
+async fn evidence_is_not_taken_before_the_binding_is_valid() {
+    let mut w = World::compromised().await;
+    let (key, id) = w.bind(true, SOURCE, true).await;
+    // The authority's clock reads earlier than the window the binding was made for.
+    w.f.clock
+        .set(Timestamp::from_millis(w.start.as_millis() - 1));
+    let before = w.a.journal_head().await.unwrap();
+    assert_eq!(
+        w.submit(id, &key.primary_revocation)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(w.a.journal_head().await.unwrap(), before);
+    assert_eq!(w.state(id).await, (false, false));
+}
+
+#[tokio::test]
 async fn a_binding_revoked_by_the_controllers_and_then_expired_still_takes_a_compromise() {
     let mut w = World::compromised().await;
     let (key, id) = w.revoked_first().await;
