@@ -1754,7 +1754,7 @@ async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unk
     // A swap issued while a call is mid-effect waits for it instead of cutting it off: the
     // effect completes and is closed by its sequenced result.
     n.sink
-        .set_reply(SinkReply::Delay(std::time::Duration::from_secs(2)));
+        .set_reply(SinkReply::Delay(std::time::Duration::from_secs(4)));
     let (request, grants) = n.call(10).await;
     let (late, late_grants) = n.call(60).await;
     let (invoked, swapped, refused) = tokio::join!(
@@ -1767,7 +1767,7 @@ async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unk
             n.sink.wait_for(1, std::time::Duration::from_secs(20)).await;
             // The swap is waiting for the call in flight: nothing new may start under the
             // generation it is about to revoke.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             n.e.invoke(late, late_grants).await
         }
     );

@@ -860,6 +860,14 @@ impl Extensions {
                 return Err(Error::denied("extension capability expansion"));
             }
         }
+        // Validated. From here no new request may start under the generation being replaced
+        // (§16.5 step 2); the guard lets them start again however this ends.
+        instance
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiescing = true;
+        let _resume = Resume(&instance);
         let grants: Vec<(GrantAuthority, Grant)> = granted
             .into_iter()
             .map(|granted| (granted.authority, granted.grant))
@@ -903,14 +911,8 @@ impl Extensions {
             .invocation
             .wall_clock
             .min(rtk_types::DurationMs::from_secs(10));
-        // Stop new requests, then let those running finish: they may be waiting on this process
-        // for an effect, which the child cannot be told of while it is busy swapping.
-        instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .quiescing = true;
-        let _resume = Resume(&instance);
+        // Let the requests that are running finish: they may be waiting on this process for an
+        // effect, which the child cannot be told of while it is busy swapping.
         let drain_until =
             tokio::time::Instant::now() + std::time::Duration::from_millis(quiesce.as_millis());
         while !instance
