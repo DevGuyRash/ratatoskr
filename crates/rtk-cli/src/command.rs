@@ -113,7 +113,8 @@ pub enum Command {
     },
     /// Native opening path; the URL fragment is parsed locally and never sent to the daemon.
     Open(OpenArgs),
-    Paste(JsonArgs),
+    /// Share stdin as a one-off link (§13.10); prints the URL with its key in the fragment.
+    Paste(PasteArgs),
     Locate(JsonArgs),
     State {
         #[command(subcommand)]
@@ -175,6 +176,32 @@ pub enum Command {
 
 #[derive(Args, Debug)]
 pub struct JsonArgs {
+    /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct PasteArgs {
+    /// Burn after reading: the box is deleted after its first redemption.
+    #[arg(long)]
+    pub once: bool,
+    /// Add a generated passphrase (an L2 link). It is printed once, apart from the URL.
+    #[arg(long)]
+    pub passphrase: bool,
+    /// How long the paste lives, such as 30m, 12h or 1d.
+    #[arg(long, default_value = "1d")]
+    pub expire: String,
+    /// The name recorded for the pasted content.
+    #[arg(long, default_value = "paste")]
+    pub name: String,
+}
+
+#[derive(Args, Debug)]
+pub struct LinkCreateArgs {
+    /// Add a generated passphrase (an L2 link). It is printed once, apart from the URL.
+    #[arg(long)]
+    pub passphrase: bool,
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -364,7 +391,7 @@ pub enum DaemonCommand {
 
 #[derive(Subcommand)]
 pub enum LinkCommand {
-    Create(JsonArgs),
+    Create(LinkCreateArgs),
     Get(JsonArgs),
     List(JsonArgs),
     Open(OpenArgs),
@@ -674,6 +701,104 @@ fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
     ))
 }
 
+/// The most pasted content: a snapshot box has to fit one broker frame (§13.10).
+const PASTE_LIMIT: usize = 700 * 1024;
+
+/// `rtk link create [--passphrase] --args …`: a passphrase is generated here, handed to the
+/// daemon as a private transfer, and printed once after the link exists.
+fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceError> {
+    let mut object: serde_json::Map<String, Value> =
+        serde_json::from_slice(&json_arguments(args.args.as_deref())?)
+            .map_err(|_| SurfaceError::Malformed)?;
+    let mut uploads = Vec::new();
+    let mut passphrase = None;
+    if args.passphrase {
+        if object.contains_key("passphrase_transfer") {
+            return Err(SurfaceError::Malformed);
+        }
+        let generated = crate::link::generate_passphrase()?;
+        let id = crate::link::transfer_id();
+        uploads.push(crate::link::Upload {
+            id,
+            bytes: Zeroizing::new(generated.expose_secret().as_bytes().to_vec()),
+        });
+        object.insert(
+            "passphrase_transfer".into(),
+            serde_json::to_value(id).map_err(|_| SurfaceError::Malformed)?,
+        );
+        passphrase = Some(generated);
+    }
+    let mut invocation = Invocation::new(
+        OperationId::LinkCreate,
+        serde_json::to_vec(&object).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.link_handoff = Some(crate::LinkHandoff {
+        uploads,
+        passphrase,
+    });
+    Ok(invocation)
+}
+
+/// `rtk paste [--once] [--passphrase] [--expire 1d] < file` (§13.10).
+fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
+    use std::io::Read;
+    let lifetime = crate::link::parse_expiry(&args.expire).ok_or(SurfaceError::Malformed)?;
+    let mut content = Zeroizing::new(Vec::new());
+    io::stdin()
+        .lock()
+        .take(PASTE_LIMIT as u64 + 1)
+        .read_to_end(&mut content)
+        .map_err(|_| SurfaceError::Malformed)?;
+    if content.is_empty() {
+        return Err(SurfaceError::Malformed);
+    }
+    if content.len() > PASTE_LIMIT {
+        return Err(SurfaceError::BoundViolated(rtk_types::Param::BundleMaxSize));
+    }
+    let media_type = if std::str::from_utf8(&content).is_ok() {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    };
+    let body_id = crate::link::transfer_id();
+    let mut uploads = vec![crate::link::Upload {
+        id: body_id,
+        bytes: content,
+    }];
+    let mut passphrase = None;
+    let mut passphrase_transfer = None;
+    if args.passphrase {
+        let generated = crate::link::generate_passphrase()?;
+        let id = crate::link::transfer_id();
+        uploads.push(crate::link::Upload {
+            id,
+            bytes: Zeroizing::new(generated.expose_secret().as_bytes().to_vec()),
+        });
+        passphrase_transfer = Some(id);
+        passphrase = Some(generated);
+    }
+    let request = PasteRequest {
+        passphrase_transfer,
+        content: AttachmentInput {
+            name: args.name.clone(),
+            media_type: media_type.to_owned(),
+            source: AttachmentSource::Staged { upload: body_id },
+        },
+        once: args.once,
+        expiry: rtk_env::SystemClock.now().saturating_add(lifetime),
+        passphrase_proposal: None,
+    };
+    let mut invocation = Invocation::new(
+        OperationId::Paste,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.link_handoff = Some(crate::LinkHandoff {
+        uploads,
+        passphrase,
+    });
+    Ok(invocation)
+}
+
 fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation, SurfaceError> {
     let parsed = match rtk_links::urls::OpenUrl::parse(&args.url) {
         Ok(parsed) => parsed,
@@ -971,12 +1096,60 @@ fn emit_native_open(
         emit_line(render(&value, true));
     } else {
         let mut stdout = io::stdout().lock();
-        let _ = stdout.write_all(&opened.content);
-        if !opened.content.ends_with(b"\n") {
+        let rendered = rtk_links::snapshot::Snapshot::is_snapshot(&opened.content)
+            .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
+            .flatten()
+            .map(|snapshot| render_snapshot(&snapshot));
+        let content = rendered.as_deref().unwrap_or(&opened.content);
+        let _ = stdout.write_all(content);
+        if !content.ends_with(b"\n") {
             let _ = stdout.write_all(b"\n");
         }
     }
     0
+}
+
+/// A snapshot for a person: each message's author, time and text, and its attachments by name.
+/// Control characters in message content are replaced so a snapshot cannot drive the terminal.
+fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
+    fn plain(text: &str) -> String {
+        text.chars()
+            .map(|ch| {
+                if ch.is_control() && ch != '\n' && ch != '\t' {
+                    '\u{fffd}'
+                } else {
+                    ch
+                }
+            })
+            .collect()
+    }
+    let mut out = String::new();
+    for message in &snapshot.messages {
+        out.push_str(&format!("{} at {:?}\n", message.author, message.at));
+        match &message.payload {
+            rtk_proto::Payload::Text(text) => {
+                out.push_str(&plain(&text.text));
+                out.push('\n');
+            }
+            _ => out.push_str("[not a text message]\n"),
+        }
+        for attachment in &message.attachments {
+            out.push_str(&format!(
+                "[attachment {} ({}, {} bytes)]\n",
+                plain(&attachment.name),
+                plain(&attachment.media_type),
+                attachment.size
+            ));
+        }
+        out.push('\n');
+    }
+    if !snapshot.skipped.is_empty() {
+        out.push_str(&format!(
+            "{} message(s) not included: their authors do not allow a snapshot\n",
+            snapshot.skipped.len()
+        ));
+    }
+    out.into_bytes()
 }
 
 fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
@@ -1088,7 +1261,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         .map(Some),
         Command::Link { command } => match command {
-            LinkCommand::Create(a) => generic(OperationId::LinkCreate, &a),
+            LinkCommand::Create(a) => link_create_invocation(&a),
             LinkCommand::Get(a) => generic(OperationId::LinkGet, &a),
             LinkCommand::List(a) => generic(OperationId::LinkList, &a),
             LinkCommand::Open(a) => open_invocation(
@@ -1122,7 +1295,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             }
         }
         .map(Some),
-        Command::Paste(args) => generic(OperationId::Paste, &args).map(Some),
+        Command::Paste(args) => paste_invocation(&args).map(Some),
         Command::Locate(args) => generic(OperationId::Locate, &args).map(Some),
         Command::State { command } => match command {
             StateCommand::Read(a) => generic(OperationId::StateRead, &a),
@@ -2102,6 +2275,27 @@ where
         }
         return exit_code;
     }
+    let call_timeout = Duration::from_secs(cli.timeout_seconds.max(1));
+    // A passphrase or pasted content reaches the daemon as a private transfer, never as a
+    // command-line or JSON value, and is removed again once the call has been answered.
+    let mut staged = Vec::new();
+    if let Some(handoff) = invocation.link_handoff.as_ref() {
+        for upload in &handoff.uploads {
+            if let Err(error) = crate::link::upload(&client, upload, call_timeout).await {
+                for id in staged {
+                    crate::link::discard(&client, id, call_timeout).await;
+                }
+                crate::link::discard(&client, upload.id, call_timeout).await;
+                let value = reported(operation, error, Some("private handoff"));
+                emit_line(render(&value, cli.json));
+                if let Some(lease) = lease {
+                    lease.shutdown().await;
+                }
+                return response_exit_code(&value);
+            }
+            staged.push(upload.id);
+        }
+    }
     let mut fetch_arguments =
         serde_json::from_slice::<Value>(&invocation.arguments).unwrap_or(Value::Null);
     if operation == OperationId::DirectorySearch
@@ -2149,6 +2343,9 @@ where
         }
         break result.map(|body| vec![body]);
     };
+    for id in staged {
+        crate::link::discard(&client, id, call_timeout).await;
+    }
     let bodies = match bodies {
         Ok(bodies) => bodies,
         Err(error) => {
@@ -2210,6 +2407,39 @@ where
                 }
             }
         }
+        let mut shown = false;
+        if matches!(operation, OperationId::Paste | OperationId::LinkCreate)
+            && value["reply"]["status"] == "completed"
+        {
+            match crate::link::deliver(&client, &mut value, call_timeout).await {
+                Ok(Some(url)) => {
+                    let passphrase = invocation
+                        .link_handoff
+                        .as_mut()
+                        .and_then(|handoff| handoff.passphrase.take());
+                    if cli.json {
+                        if let Some(passphrase) = &passphrase {
+                            value["reply"]["result"]["passphrase"] =
+                                Value::String(passphrase.expose_secret().to_owned());
+                        }
+                    } else if operation == OperationId::Paste {
+                        emit_line(url.as_str());
+                        if let Some(passphrase) = &passphrase {
+                            eprintln!(
+                                "passphrase: {} (hand it over separately from the URL)",
+                                passphrase.expose_secret()
+                            );
+                        }
+                        shown = true;
+                    } else if let Some(passphrase) = &passphrase {
+                        value["reply"]["result"]["passphrase"] =
+                            Value::String(passphrase.expose_secret().to_owned());
+                    }
+                }
+                Ok(None) => {}
+                Err(outcome) => value = reported(operation, outcome, Some("link handoff")),
+            }
+        }
         if value["reply"]["status"] == "completed"
             && let Some(pending) = invocation.ticket.take()
             && let Err(outcome) = crate::ticket::finish(pending, &mut value)
@@ -2228,7 +2458,9 @@ where
             // The device is enrolled; only the workspace's reference to it could not be kept.
             value = reported(operation, outcome, Some("workspace identity"));
         }
-        emit_line(render(&value, cli.json));
+        if !shown {
+            emit_line(render(&value, cli.json));
+        }
         let code = response_exit_code(&value);
         if code != 0 {
             exit_code = code;
