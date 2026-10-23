@@ -178,6 +178,7 @@ impl World {
                 &authorization,
                 Some((&cert, fingerprint)),
                 now,
+                None,
                 now,
                 defaults::KT_MAX_STALENESS,
                 None,

@@ -76,6 +76,7 @@ async fn bind<P: JournalApplier, J: JournalStore>(
         &authorization,
         &external.verifying_key(),
         now,
+        None,
         now,
         rtk_types::defaults::KT_MAX_STALENESS,
         None,
