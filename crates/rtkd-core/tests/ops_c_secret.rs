@@ -81,8 +81,10 @@ struct Daemon {
 
 impl Daemon {
     async fn start(state: &Path) -> Self {
+        Self::start_binary(state, &daemon_binary().await).await
+    }
+    async fn start_binary(state: &Path, binary: &Path) -> Self {
         use std::io::Write;
-        let binary = daemon_binary().await;
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *seed);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
@@ -724,7 +726,13 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
 #[tokio::test]
 async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
     let state = tempfile::tempdir().unwrap();
-    let daemon = Daemon::start(state.path()).await;
+    // The daemon alone in its directory, without the `rtk-cell-init` it ships with: its
+    // custodian constructs no T-CELL on any host.
+    let binary = daemon_binary().await;
+    let alone = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
+    let rtkd = alone.path().join("rtkd");
+    std::fs::hard_link(&binary, &rtkd).unwrap();
+    let daemon = Daemon::start_binary(state.path(), &rtkd).await;
     let up = up(&daemon).await;
     let mut bound = import_metadata(&up);
     bound.policy.bound_uses.push(BoundUseInput {
@@ -741,14 +749,45 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         form: VeiledForm::Stdin {},
         executable_digest: [7; 32],
         arguments: Vec::new(),
+        alphabet_bits: 2,
     });
-    for (metadata, absent) in [
+    // Veiled uses exist only where the host constructs T-CELL (§7.11): the preflight predicts
+    // the refusal the import then makes.
+    let preview = daemon
+        .client
+        .call::<ops::Preflight>(
+            &PreflightRequest {
+                action: PreflightAction::Secret(SecretPutRequest {
+                    metadata: veiled.clone(),
+                    generate: None,
+                    exchange: None,
+                    rotates: None,
+                }),
+                cached_only: true,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Reply::Completed { result: preview } = preview.reply else {
+        panic!("veiled preflight: {:?}", preview.reply)
+    };
+    assert_eq!(
+        preview
+            .secrets
+            .iter()
+            .find(|secret| secret.use_class == Some(UseClass::Veiled))
+            .and_then(|secret| secret.outcome.clone()),
+        Some(Outcome::CapabilityAbsent)
+    );
+    let cases = [
         (bound, "secret.adapter.acme-http is not built"),
         (
             veiled,
-            "veiled uses need the T-CELL hardware cell, which is not built",
+            "veiled uses need the T-CELL hardware cell, which this host does not construct",
         ),
-    ] {
+    ];
+    for (metadata, absent) in cases {
         let response = daemon
             .client
             .call::<ops::SecretPut>(

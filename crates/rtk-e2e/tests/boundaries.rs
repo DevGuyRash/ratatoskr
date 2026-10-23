@@ -2020,6 +2020,141 @@ async fn a_provider_call_reserves_its_maximum_and_settles_on_usage_postgres() {
     provider_reservation(common::Backend::Postgres).await;
 }
 
+/// SEC-7.11-CELL (T-CELL, veiled uses): a secret whose policy allows only veiled uses is mounted
+/// as `<handle>@veiled`. The confined tool names a use; the custodian runs the operator-provisioned
+/// program the policy names by digest in a fresh KVM cell with the value in its environment or on
+/// its standard input, and the tool receives only the one charged symbol the program chose. The
+/// value never reaches the tool or the endpoint. Needs a KVM host with QEMU; set
+/// `RTK_ALLOW_SKIP_KVM=1` to skip where T-CELL cannot be constructed.
+#[cfg(target_os = "linux")]
+async fn veiled_run(backend: common::Backend) {
+    if std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_err()
+        || !Path::new("/usr/bin/qemu-system-x86_64").is_file()
+    {
+        assert!(
+            std::env::var_os("RTK_ALLOW_SKIP_KVM").is_some(),
+            "this host cannot construct T-CELL"
+        );
+        eprintln!("T-CELL unavailable on this host; skipped");
+        return;
+    }
+    // The cell init ships beside `rtkd`.
+    tokio::task::spawn_blocking(|| {
+        rtk_testkit::bin_path_with_features("rtk-custodian", "rtk-cell-init", &["cell-hypervisor"])
+    })
+    .await
+    .unwrap();
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    // The operator provisions the veiled program, `bash` with its libraries, by its digest.
+    let bash = std::fs::read("/usr/bin/bash").unwrap();
+    let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&bash));
+    let program = fixture
+        .daemon
+        .state
+        .path()
+        .join("custodian/veiled")
+        .join(&digest);
+    std::fs::create_dir_all(&program).unwrap();
+    std::fs::write(program.join("program"), &bash).unwrap();
+    let listing = Command::new("/usr/bin/ldd")
+        .arg("/usr/bin/bash")
+        .output()
+        .unwrap();
+    for library in String::from_utf8(listing.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter(|word| word.starts_with('/'))
+    {
+        let target = program.join(library.trim_start_matches('/'));
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(library, target).unwrap();
+    }
+    // Each program answers from the value: 2 when it starts with its first character, else 3.
+    let first = char::from(canary.value()[0]);
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["acknowledgments"] = serde_json::json!([]);
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["veiled_uses"] = serde_json::json!([
+                {
+                    "form": {"kind": "env", "name": "API_TOKEN"},
+                    "executable_digest": digest,
+                    "arguments": ["-c", format!(r#"case "$API_TOKEN" in {first}*) echo 2;; *) echo 3;; esac"#)],
+                    "alphabet_bits": 2
+                },
+                {
+                    "form": {"kind": "stdin"},
+                    "executable_digest": digest,
+                    "arguments": ["-c", format!(r#"read -r v; case "$v" in {first}*) echo 3;; *) echo 2;; esac"#)],
+                    "alphabet_bits": 2
+                }
+            ]);
+        })
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let mount = format!("V={handle}@veiled");
+    for (name, expected) in [("veiled-0", 2), ("veiled-1", 3)] {
+        let body = serde_json::json!({"use": name, "parameters": {}}).to_string();
+        let response = fixture
+            .daemon
+            .cli(
+                &[
+                    "run",
+                    "--secret",
+                    &mount,
+                    "--",
+                    "/usr/bin/sh",
+                    "-c",
+                    "curl --fail --silent --show-error --data \"$1\" \"$V\"",
+                    "tool",
+                    &body,
+                ],
+                None,
+            )
+            .await
+            .1;
+        let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+            .unwrap_or_else(|_| {
+                panic!(
+                    "veiled run: {response}; daemon diagnostics: {}",
+                    String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+                )
+            });
+        assert_eq!(result.exit, Some(0), "tool output: {}", result.output);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(result.output.trim()).unwrap(),
+            serde_json::json!({"symbol": expected}),
+            "{name}"
+        );
+    }
+    secret::scan_endpoint(
+        &scanner,
+        fixture.daemon.process.as_ref().unwrap().child.id(),
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_veiled_use_runs_its_program_in_a_fresh_kvm_cell_sqlite() {
+    veiled_run(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_veiled_use_runs_its_program_in_a_fresh_kvm_cell_postgres() {
+    veiled_run(common::Backend::Postgres).await;
+}
+
 /// A4 (§7.11 bound uses): every operation of a mounted adapter that the policy allows is
 /// reachable through one mount. With acme-http's `get_order` (E1) and `create_order` (E3,
 /// journaled) allowed, the confined tool uses both and receives each projection, while

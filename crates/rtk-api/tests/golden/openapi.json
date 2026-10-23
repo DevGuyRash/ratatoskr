@@ -15828,6 +15828,13 @@
       "VeiledUseInput": {
         "additionalProperties": false,
         "properties": {
+          "alphabet_bits": {
+            "description": "The declared alphabet of each release: 2^bits symbols, of which `sealed` and the error\nsymbol are two; every release is charged this many bits (§7.11 C1, CI-5).",
+            "format": "uint8",
+            "maximum": 16,
+            "minimum": 2,
+            "type": "integer"
+          },
           "arguments": {
             "description": "Exact permitted argument vector, including order.",
             "items": {
@@ -15846,7 +15853,8 @@
         "required": [
           "form",
           "executable_digest",
-          "arguments"
+          "arguments",
+          "alphabet_bits"
         ],
         "type": "object"
       },

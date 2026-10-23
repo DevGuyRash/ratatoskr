@@ -192,6 +192,8 @@ enum Command {
 pub struct CustodianInfo {
     pub identity: CustodianIdentity,
     pub conformance: rtk_proto::Signed<rtk_custodian::ConformanceStatement>,
+    /// Whether veiled uses can run in this custodian's T-CELL (§7.11).
+    pub t_cell: rtk_custodian::TCellStatus,
 }
 #[derive(Serialize, Deserialize)]
 enum Answer {
@@ -477,6 +479,20 @@ pub(crate) fn key_store(path: &Path) -> Result<Arc<FileKeyStore>> {
     Ok(Arc::new(store))
 }
 
+/// T-CELL where this host constructs it (§7.11): the cell init ships beside `rtkd`, and the
+/// operator provisions veiled programs under `custodian/veiled`, one directory per SHA-256.
+fn cells(directory: &Path) -> CellBackend {
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    if let Ok(executable) = std::env::current_exe() {
+        return CellBackend::hypervisor(
+            &executable.with_file_name("rtk-cell-init"),
+            &directory.join("veiled"),
+        );
+    }
+    let _ = directory;
+    CellBackend::Unavailable
+}
+
 /// The managed custodian body, invoked only after synchronous role bootstrap in `main`.
 pub async fn run(mut context: RoleContext) -> Result<()> {
     let state = context
@@ -585,7 +601,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         }),
         compute,
         conformance,
-        cells: CellBackend::Unavailable,
+        cells: cells(&directory),
         rng: Box::new(rand_core::OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
         reviewed_adapters: Default::default(),
@@ -595,6 +611,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     let info = CustodianInfo {
         identity: custodian.identity(),
         conformance: custodian.statement().map_err(domain)?,
+        t_cell: custodian.t_cell(),
     };
     let gate = context.runtime_directory.join("gate.sock");
     let unused_ingest = context.runtime_directory.join("reserved-ingest.sock");

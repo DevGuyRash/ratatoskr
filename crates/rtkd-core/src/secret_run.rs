@@ -93,6 +93,8 @@ mod implementation {
         time::Duration,
     };
     const WAIT: Duration = Duration::from_secs(30);
+    /// The mount destination of a secret's veiled uses (`--secret VAR=<handle>@veiled`).
+    const VEILED: &str = "veiled";
     /// Reservations one use makes before it gives up on a contended spend register.
     const RESERVE_ROUNDS: usize = 8;
 
@@ -993,9 +995,10 @@ mod implementation {
             );
         };
         let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
+        let pass_through = |clause: &&UseClause| clause.class == UseClass::Mediated(MraClass::Mra4);
         if clauses
             .iter()
-            .any(|clause| clause.class != UseClass::Mediated(MraClass::Mra4))
+            .any(|clause| !pass_through(&clause) && clause.class != UseClass::Veiled)
         {
             return Err(Error::refused(
                 Outcome::SecretUseDenied {
@@ -1004,7 +1007,7 @@ mod implementation {
                 "tool adapter grammar",
             ));
         }
-        if !clauses.iter().all(|clause| {
+        if !clauses.iter().filter(pass_through).all(|clause| {
             record
                 .grants
                 .iter()
@@ -1110,8 +1113,8 @@ mod implementation {
         let result = async {
             peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: crate::ops::secret::creation_origin(&record)?, relay_signers: Vec::new(), activation: None }, cell).await?;
             let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
-            // D4: each mounted clause's pass-through grant is recorded before any use.
-            for clause in &binding.clauses {
+            // D4: each mounted pass-through clause's grant is recorded before any use.
+            for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
                 match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
                     GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
@@ -1191,7 +1194,8 @@ mod implementation {
     /// whose grammar decides what reaches that origin; its fixed parameters are the creator's
     /// single enumerated values. Every other built adapter's uses are typed: the tool sends
     /// `secret.use{use, parameters}` to its session naming any operation of the adapter the
-    /// policy allows (no origin, no fixed parameters).
+    /// policy allows (no origin, no fixed parameters). `veiled` mounts the policy's veiled uses
+    /// the same way: the tool names one, and its program runs in a fresh T-CELL cell.
     fn mount_clauses(policy: &rtk_secrets::policy::UsePolicy, destination: &str) -> Result<Mount> {
         let unknown = || {
             Error::refused(
@@ -1199,6 +1203,18 @@ mod implementation {
                 "secret mount destination",
             )
         };
+        if destination == VEILED {
+            let clauses: Vec<_> = policy
+                .uses
+                .iter()
+                .filter(|clause| clause.form.is_veiled() && clause.class == UseClass::Veiled)
+                .cloned()
+                .collect();
+            if clauses.is_empty() {
+                return Err(unknown());
+            }
+            return Ok((clauses, None, BTreeMap::new()));
+        }
         if let Ok(origin) = rtk_net::Origin::parse(destination) {
             let clause = policy
                 .uses

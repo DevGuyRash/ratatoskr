@@ -306,6 +306,7 @@ async fn prepare_put(
             == rtk_proto::PrincipalKind::Agent,
         endpoint.endpoint().now(),
         &slot,
+        !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
     if let Some(provision) = crate::custody::network_provision(&context.state_dir)? {
         for clause in &mut policy.uses {
@@ -554,13 +555,14 @@ fn policy_from_input(
     agent: bool,
     now: rtk_types::Timestamp,
     slot: &Slot,
+    t_cell: bool,
 ) -> Result<UsePolicy> {
-    // Veiled execution needs the T-CELL hardware cell, which is not built (§7.11). Creating a
-    // secret that can never be used is refused.
-    if !input.policy.veiled_uses.is_empty() {
+    // Veiled execution needs the T-CELL hardware cell (§7.11). Creating a secret that can never
+    // be used is refused.
+    if !input.policy.veiled_uses.is_empty() && !t_cell {
         return Err(Error::refused(
             Outcome::CapabilityAbsent,
-            "veiled uses need the T-CELL hardware cell, which is not built",
+            "veiled uses need the T-CELL hardware cell, which this host does not construct",
         ));
     }
     let handle = slot.handle;
@@ -632,6 +634,9 @@ fn policy_from_input(
             rate: Some(rate),
             twin: None,
         });
+    }
+    for (index, veiled) in input.policy.veiled_uses.iter().enumerate() {
+        uses.push(veiled_clause(index, veiled)?);
     }
     for bound in &input.policy.bound_uses {
         let clause = bound_clause(bound)?;
@@ -747,6 +752,35 @@ fn policy_from_input(
     };
     policy.validate(now).map_err(domain)?;
     Ok(policy)
+}
+
+/// A veiled use (§7.11 "veiled uses"): the operator-provisioned executable the creator names by
+/// digest, with its exact arguments, runs in a fresh T-CELL cell with the value where the form
+/// puts it; each run releases one symbol of the declared alphabet, charged in full.
+fn veiled_clause(index: usize, input: &rtk_api::dto::VeiledUseInput) -> Result<UseClause> {
+    if !(2..=16).contains(&input.alphabet_bits) {
+        return Err(Error::malformed("veiled alphabet"));
+    }
+    let (form, position) = match &input.form {
+        rtk_api::dto::VeiledForm::Env { name } => (ContainedForm::Env, name.clone()),
+        rtk_api::dto::VeiledForm::File { path } => (ContainedForm::File, path.clone()),
+        rtk_api::dto::VeiledForm::Stdin {} => (ContainedForm::Stdin, String::new()),
+    };
+    Ok(UseClause {
+        name: format!("veiled-{index}"),
+        form: UseForm::VeiledAt { form, position },
+        destination: Destination::Executable {
+            digest: input.executable_digest,
+            arguments: input.arguments.clone(),
+        },
+        class: UseClass::Veiled,
+        parameters: BTreeMap::new(),
+        effect: EffectClass::E1,
+        charged: true,
+        response_alphabet: Charge::bits(u32::from(input.alphabet_bits)).map_err(domain)?,
+        rate: None,
+        twin: None,
+    })
 }
 
 /// A bound use of an adapter built into this binary (§7.11 "Bound uses"): its operation, effect

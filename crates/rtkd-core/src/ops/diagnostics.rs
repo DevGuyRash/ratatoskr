@@ -1703,10 +1703,17 @@ async fn preflight_other(
                 ));
             }
             if !metadata.policy.veiled_uses.is_empty() {
+                // Veiled uses run only where this host constructs T-CELL (§7.11).
+                let peer = context
+                    .custodian
+                    .as_ref()
+                    .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+                let t_cell = peer.describe().await?.t_cell;
                 channels.push((
                     SecretMode::Contained,
                     Some(rtk_types::UseClass::Veiled),
-                    None,
+                    matches!(t_cell, rtk_custodian::TCellStatus::Unavailable { .. })
+                        .then_some(Outcome::CapabilityAbsent),
                 ));
             }
             if channels.is_empty() {
@@ -1762,7 +1769,12 @@ async fn preflight_other(
                         use_class: *class,
                         reveal_equivalent: *class
                             == Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
-                        outcome: result.err().or_else(|| grammar.clone()),
+                        // An absent capability is refused before anything about who would
+                        // receive it, as the import refuses it.
+                        outcome: match grammar {
+                            Some(Outcome::CapabilityAbsent) => grammar.clone(),
+                            _ => result.err().or_else(|| grammar.clone()),
+                        },
                     });
                 }
             }

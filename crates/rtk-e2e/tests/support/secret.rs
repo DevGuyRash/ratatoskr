@@ -601,11 +601,16 @@ impl Fixture {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             };
-            assert!(
+            // A pass-through use is shown reveal-equivalent; a policy without one is not.
+            let (policy, _) =
+                rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+            assert_eq!(
                 rendered["rendered"]
                     .as_str()
                     .unwrap()
-                    .contains("reveal-equivalent")
+                    .contains("reveal-equivalent"),
+                policy.uses.iter().any(|clause| clause.class
+                    == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4))
             );
             // The test plays the human: it types back the code this device printed. A real
             // human compares the code shown on both sides (§20.1); the digest is checked below.

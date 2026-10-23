@@ -23,6 +23,8 @@ adapter-decrypt = ["rtk-custodian/adapter-decrypt"]
 adapter-git = ["rtk-custodian/adapter-git"]
 adapter-registry = ["rtk-custodian/adapter-registry"]
 adapter-ci = ["rtk-custodian/adapter-ci"]
+# T-CELL veiled cells on Linux KVM hosts (§7.11); `rtk-cell-init` ships beside `rtkd`.
+cell-hypervisor = ["rtk-custodian/cell-hypervisor"]
 adapter-ssh = ["rtk-custodian/adapter-ssh"]
 adapter-postgres = ["rtk-custodian/adapter-postgres"]
 adapter-llm = ["rtk-custodian/adapter-llm"]
