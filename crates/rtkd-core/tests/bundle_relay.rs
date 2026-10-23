@@ -8,7 +8,9 @@ mod api;
 mod governance;
 
 use rtk_api::{dto::*, ops};
-use rtk_types::Outcome;
+use rtk_broker::wire::RelayedSend;
+use rtk_proto::{BundleItem, SendAccepted, SendMessage, Signed, UnverifiedBundle};
+use rtk_types::{HasOutcome, Outcome};
 use std::time::Duration;
 
 async fn import(api: &api::Api, upload: u8, bundle: &[u8]) -> BundleResult {
@@ -106,4 +108,206 @@ async fn a_connected_importer_carries_offline_sends_to_the_sequencer_once() {
     courier.close().await;
     drop((alice, bob));
     fixture.close().await;
+}
+
+/// The outbound sends a bundle carries, as their sender signed them.
+fn outbound(bundle: &[u8], exporter: &rtk_crypto::VerifyingKey) -> Vec<Signed<SendMessage>> {
+    UnverifiedBundle::decode(bundle)
+        .unwrap()
+        .verify(exporter)
+        .unwrap()
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            BundleItem::SignedOutbound(send) => Some(send.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PRD §5.1 and §4.6: a bundle is transport, not authority. Whoever carries another member's
+/// offline sends to the sequencer can change none of what that member's device signed (its
+/// ciphertext, its header, or the monotonic state generation the sequencer keeps for it), cannot
+/// present them under another certificate, and replaying them, by either route, sequences
+/// nothing twice and moves no register.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_courier_can_change_nothing_in_a_relayed_send() {
+    let fixture = governance::Fixture::with_members(2).await;
+    let governance::Fixture {
+        dirs,
+        members,
+        space,
+        broker,
+        address,
+        devices,
+        ..
+    } = fixture;
+    let (alice, bob) = (members[0].clone(), members[1].clone());
+    let thread = bob.endpoint().space_info(space).await.unwrap().main_thread;
+    let a = alice.sequencer().await.unwrap();
+
+    // Bob loses the sequencer and writes two sends into a bundle addressed to it.
+    let b = bob.sequencer().await.unwrap();
+    b.stop().await.unwrap();
+    governance::until(async || {
+        !matches!(
+            *b.status().borrow(),
+            rtk_sdk::ClientStatus::Connected { .. }
+        )
+    })
+    .await;
+    drop(b);
+    let mut ids = Vec::new();
+    for text in ["first offline send", "second offline send"] {
+        ids.push(
+            bob.endpoint()
+                .send_text(space, thread, text.into())
+                .await
+                .unwrap(),
+        );
+    }
+    let bundles = bob
+        .endpoint()
+        .export_bundle(
+            space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap();
+    let sends = outbound(&bundles[0], &bob.endpoint().device_key());
+    assert_eq!(sends.len(), 2, "each offline send travels signed by Bob");
+    let (first, second) = (sends[0].clone(), sends[1].clone());
+    let bobs = bob.endpoint().identity().await.unwrap();
+    let alices = alice.endpoint().identity().await.unwrap();
+    let carry = |message: Signed<SendMessage>| RelayedSend {
+        message,
+        certificate: bobs.certificate.clone(),
+        credential: bobs.credential.clone(),
+    };
+    let relay = async |relayed: RelayedSend| {
+        a.request::<_, SendAccepted>(&relayed, Duration::from_secs(10))
+            .await
+    };
+
+    // The carrier raises the generation Bob's device signed: refused, nothing sequenced.
+    let mut raised = first.clone();
+    raised.statement.device_generation = 1_000_000_000;
+    assert_eq!(
+        relay(carry(raised)).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    // The carrier changes the ciphertext Bob's device signed.
+    let mut altered = first.clone();
+    let last = altered.statement.mls.len() - 1;
+    altered.statement.mls[last] ^= 1;
+    assert_eq!(
+        relay(carry(altered)).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    // The carrier presents Bob's send under its own certificate and credential.
+    assert_eq!(
+        relay(RelayedSend {
+            message: first.clone(),
+            certificate: alices.certificate.clone(),
+            credential: alices.credential.clone(),
+        })
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::SignatureInvalid
+    );
+    // Even a send Bob's own device signed is checked as its send would be: a header whose
+    // ciphertext is another message's (the MLS framing's AAD is not this header) is refused.
+    let spliced = Signed::sign(
+        SendMessage {
+            header: first.statement.header.clone(),
+            mls: second.statement.mls.clone(),
+            device_generation: first.statement.device_generation,
+        },
+        &devices[1],
+    )
+    .unwrap();
+    assert_eq!(
+        relay(carry(spliced)).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let found = alice
+        .endpoint()
+        .search_after(space, "offline send".into(), None, 10)
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    for message in &found {
+        texts.push(alice.endpoint().history_entry(*message).await.unwrap());
+    }
+    assert!(found.is_empty(), "no altered send was sequenced: {texts:?}");
+
+    // The send as Bob signed it is sequenced once; carried again, it is the same result.
+    let accepted = relay(carry(first.clone())).await.unwrap();
+    assert!(!accepted.deduplicated);
+    let again = relay(carry(first.clone())).await.unwrap();
+    assert!(again.deduplicated);
+    assert_eq!(
+        again.annotation.statement.seq,
+        accepted.annotation.statement.seq
+    );
+    let mut replayed = first.clone();
+    replayed.statement.device_generation += 1;
+    assert_eq!(
+        relay(carry(replayed)).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid,
+        "a replay cannot carry another generation"
+    );
+
+    // Bob comes back on a new session: his own outbox sends what the courier carried without
+    // sequencing it twice, and the register holds no generation his device did not reach, so he
+    // is not taken for a restored copy.
+    let connector = rtkd_core::endpoint::remote_connector(
+        &address,
+        std::fs::read(dirs[0].path().join("broker/tls.der")).unwrap(),
+        vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    )
+    .unwrap();
+    let b = rtk_sdk::BrokerClient::start_bootstrap(bob.endpoint().clone(), connector);
+    b.connected(governance::WAIT).await.unwrap();
+    assert_eq!(
+        b.wait_accepted(ids[0], governance::WAIT).await.unwrap(),
+        accepted.annotation.statement.seq,
+        "Bob's own retry is the relayed send"
+    );
+    b.wait_accepted(ids[1], governance::WAIT).await.unwrap();
+    let delivered = async |text: &'static str| {
+        tokio::time::timeout(governance::WAIT, async {
+            loop {
+                let found = alice
+                    .endpoint()
+                    .search_after(space, text.into(), None, 10)
+                    .await
+                    .unwrap();
+                if !found.is_empty() {
+                    break found.len();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("delivered")
+    };
+    assert_eq!(delivered("second offline send").await, 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        delivered("first offline send").await,
+        1,
+        "the relayed send and Bob's own retry are one message"
+    );
+    assert_eq!(
+        b.synchronize_endpoint().await.unwrap(),
+        rtk_sdk::StartupState::Normal
+    );
+    b.close().await;
+    drop((a, alice, bob, members, dirs));
+    broker.shutdown().await;
 }

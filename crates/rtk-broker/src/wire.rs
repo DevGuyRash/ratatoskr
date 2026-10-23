@@ -571,13 +571,14 @@ pub struct ChildSend {
 }
 
 /// A send another member wrote while offline and put in a bundle addressed to the sequencer
-/// (§5.1), submitted by whoever carries the bundle. It carries the sender's own signed header and
-/// ciphertext with the sender's certificate and credential; the carrier gains nothing by it, and
-/// the send is checked and deduplicated exactly as if its sender had sent it.
+/// (§5.1), submitted by whoever carries the bundle. It carries the sender's send signed whole by
+/// the sender's device (header, ciphertext and device generation), with the sender's certificate
+/// and credential; the carrier can change none of it and gains nothing by it, and the send is
+/// checked and deduplicated exactly as if its sender had sent it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayedSend {
-    /// The sender's send, as it wrote it.
-    pub message: rtk_proto::SendMessage,
+    /// The sender's send, as it wrote and signed it.
+    pub message: Signed<rtk_proto::SendMessage>,
     /// The sender device's certificate.
     pub certificate: Signed<rtk_proto::DeviceCertificate>,
     /// The sender principal's credential.

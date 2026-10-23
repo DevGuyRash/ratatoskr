@@ -1640,7 +1640,17 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::SEND_RELAYED) => {
             let relayed: wire::RelayedSend = frame.open()?;
             let sender = relayed_sender(shared, &relayed).await?;
-            let message = relayed.message;
+            // The sender's device signed the whole send, as its frame batch would on the network
+            // (§4.6, §5.1): the generation the register takes is the sender's, never the carrier's.
+            let (key, signed) = (sender.key, relayed.message.clone());
+            run_compute(shared, move || {
+                signed
+                    .verify(&key)
+                    .map(|_| ())
+                    .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))
+            })
+            .await?;
+            let message = relayed.message.statement;
             let envelope = prepare(shared, &sender, &message.header, &message.mls).await?;
             crate::endpoint_state::observe(shared, &sender, message.device_generation).await?;
             if !matches!(
@@ -2359,6 +2369,7 @@ where
                 .open::<wire::RelayedSend>()
                 .ok()?
                 .message
+                .statement
                 .header
                 .statement
                 .space

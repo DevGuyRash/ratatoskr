@@ -226,9 +226,20 @@ pub enum BundleItem {
     },
     /// A secret's envelopes, sealed to custodian keys.
     Secret(SecretPayload),
-    /// An outbound item addressed to the sequencer, such as a signed request; it carries no
-    /// authority by itself.
+    /// An outbound item addressed to the sequencer without its sender's own signature over it,
+    /// as earlier exports wrote it: it carries no authority by itself, and nothing relays it.
     Outbound(SendMessage),
+    /// An outbound send addressed to the sequencer, signed whole by the exporting device (header,
+    /// MLS message and device generation alike), so whoever carries the bundle can submit it and
+    /// change none of it. It carries no authority by itself: the sequencer checks it exactly as a
+    /// send from that device.
+    SignedOutbound(Signed<SendMessage>),
+}
+
+impl Statement for SendMessage {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        classes::BUNDLE_OUTBOUND
+    }
 }
 
 /// The signed head of a bundle.

@@ -143,7 +143,8 @@ fn export(
             items.push(BundleItem::Secret(secret));
         }
     }
-    // Sends written while offline travel as outbound items addressed to the sequencer.
+    // Sends written while offline travel as outbound items addressed to the sequencer, each
+    // signed whole by this device so that whoever carries the bundle can change none of it.
     let outbound = if include_outbox && crate::recovery_evidence::require_ready(ctx).is_ok() {
         outbox::prepare_queued(ctx, space)?;
         outbox::entries(ctx.tx, space)?
@@ -157,11 +158,14 @@ fn export(
             generation,
         } = entry.state
         {
-            items.push(BundleItem::Outbound(rtk_proto::SendMessage {
-                header,
-                mls,
-                device_generation: generation,
-            }));
+            items.push(BundleItem::SignedOutbound(rtk_proto::Signed::sign(
+                rtk_proto::SendMessage {
+                    header,
+                    mls,
+                    device_generation: generation,
+                },
+                ctx.inner.keys().signing(),
+            )?));
         }
     }
     let settings = ctx.operational()?;
@@ -280,7 +284,9 @@ fn apply_item(
             return Ok(None);
         }
         // These are carried for the sequencer and confer no authority at an endpoint.
-        BundleItem::Outbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
+        BundleItem::Outbound(_) | BundleItem::SignedOutbound(_) => {
+            return Ok(Some(Outcome::CapabilityAbsent));
+        }
     };
     let annotation = deliver.annotation.verify(&ctx.inner.trust.broker)?.clone();
     let message = annotation.message_ref();
@@ -533,11 +539,13 @@ impl Endpoint {
 impl crate::BrokerClient {
     /// Carry a bundle's outbound sends to the sequencer (§5.1): a member that was offline wrote
     /// them into its bundle, addressed to the sequencer, and whoever imports the bundle while
-    /// connected submits them. Only the exporter's own sends travel, each with the exporter's
-    /// certificate and credential as this endpoint holds them, and the sequencer checks and
-    /// deduplicates each exactly as if its sender had sent it; the carrier gains nothing by it.
-    /// Each outbound item's result is returned by its index: `None` when sequenced (or already
-    /// sequenced), otherwise the typed refusal. One item's refusal never stops the others.
+    /// connected submits them. Only the exporter's own sends travel, each signed whole by the
+    /// exporter's device and carried with its certificate and credential as this endpoint holds
+    /// them, and the sequencer checks and deduplicates each exactly as if its sender had sent it;
+    /// the carrier can change none of it and gains nothing by it. An outbound item without its
+    /// sender's signature is not carried (`signature-invalid`). Each outbound item's result is
+    /// returned by its index: `None` when sequenced (or already sequenced), otherwise the typed
+    /// refusal. One item's refusal never stops the others.
     pub async fn relay_bundle(&self, bytes: Vec<u8>) -> Result<Vec<ImportedItem>> {
         let outbound = self
             .endpoint
@@ -547,10 +555,15 @@ impl crate::BrokerClient {
                 let space = bundle.manifest().space;
                 let mut relayed = Vec::new();
                 for (index, item) in bundle.items().iter().enumerate() {
-                    let BundleItem::Outbound(message) = item else {
-                        continue;
+                    let message = match item {
+                        BundleItem::SignedOutbound(message) => message,
+                        BundleItem::Outbound(_) => {
+                            relayed.push((index, Err(Outcome::SignatureInvalid)));
+                            continue;
+                        }
+                        _ => continue,
                     };
-                    let header = &message.header.statement;
+                    let header = &message.statement.header.statement;
                     if header.sender_device != exporter || header.space != space {
                         relayed.push((index, Err(Outcome::HeaderMismatch)));
                         continue;
