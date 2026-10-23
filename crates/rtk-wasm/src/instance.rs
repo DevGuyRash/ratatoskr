@@ -32,25 +32,11 @@ impl IsolatedProcess {
     /// Confine this process to the streams it already holds: it can open no file and make no
     /// network connection, so every external effect it asks for is performed, journaled and
     /// pinned by its supervisor (PRD §16.2, §16.6). This is what the shipped `rtkd ext-host`
-    /// uses.
+    /// uses, and the only confinement there is.
     #[cfg(unix)]
     pub fn from_authenticated_supervisor(
         stream: &rtk_ipc::AuthenticatedUnixStream,
     ) -> Result<Self> {
-        Self::confine(stream, true)
-    }
-    /// The same confinement for a host process that performs its own network I/O through
-    /// [`HostServices::network`], journaling each effect with its [`HostGateway`]: it can still
-    /// open sockets, so its network policy, not this filter, is what limits where it connects.
-    /// Prefer [`Self::from_authenticated_supervisor`] and an executing gateway.
-    #[cfg(unix)]
-    pub fn from_authenticated_supervisor_with_network(
-        stream: &rtk_ipc::AuthenticatedUnixStream,
-    ) -> Result<Self> {
-        Self::confine(stream, false)
-    }
-    #[cfg(unix)]
-    fn confine(stream: &rtk_ipc::AuthenticatedUnixStream, no_network: bool) -> Result<Self> {
         let absent = || Error::Refused(Outcome::CapabilityAbsent);
         let pid = stream.peer_credentials().pid.ok_or_else(absent)?;
         if pid == std::process::id() {
@@ -77,9 +63,9 @@ impl IsolatedProcess {
                 }
             }
             use nix::libc;
-            // rtk-ipc framing uses read/write on the streams that already exist, never recvmsg
-            // or descriptor passing.
-            let network = [
+            // rtk-ipc framing uses read/write on the streams that already exist, never recvmsg,
+            // descriptor passing or a new socket.
+            let denied = [
                 libc::SYS_socket,
                 libc::SYS_socketpair,
                 libc::SYS_connect,
@@ -89,8 +75,6 @@ impl IsolatedProcess {
                 libc::SYS_accept4,
                 libc::SYS_sendmsg,
                 libc::SYS_sendmmsg,
-            ];
-            let denied = [
                 libc::SYS_open,
                 libc::SYS_openat,
                 libc::SYS_openat2,
@@ -132,16 +116,13 @@ impl IsolatedProcess {
             .map_err(|_| absent())?;
             let mut rules: std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>> = denied
                 .into_iter()
-                .chain(network.into_iter().filter(|_| no_network))
                 .flat_map(|call| [call, call | 0x4000_0000])
                 // x32 also has distinct compat entries (execve, ptrace, recvmsg).
                 .chain((512..=547).map(|call| call | 0x4000_0000))
                 .map(|call| (call, Vec::new()))
                 .collect();
-            if no_network {
-                for call in [libc::SYS_sendto, libc::SYS_sendto | 0x4000_0000] {
-                    rules.insert(call, vec![addressed.clone()]);
-                }
+            for call in [libc::SYS_sendto, libc::SYS_sendto | 0x4000_0000] {
+                rules.insert(call, vec![addressed.clone()]);
             }
             let filter = seccompiler::SeccompFilter::new(
                 rules,
@@ -155,10 +136,7 @@ impl IsolatedProcess {
             Ok(Self { _private: () })
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        {
-            let _ = no_network;
-            Err(absent())
-        }
+        Err(absent())
     }
 }
 #[derive(Clone, Copy, Debug)]

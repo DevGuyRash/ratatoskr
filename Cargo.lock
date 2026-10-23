@@ -6773,10 +6773,8 @@ dependencies = [
 name = "rtk-wasm"
 version = "0.1.0"
 dependencies = [
- "http",
  "nix 0.30.1",
  "proptest",
- "rcgen",
  "rtk-codec",
  "rtk-crypto",
  "rtk-env",
@@ -6784,7 +6782,6 @@ dependencies = [
  "rtk-net",
  "rtk-proto",
  "rtk-types",
- "rustls",
  "seccompiler",
  "serde",
  "serde_bytes",
@@ -6792,7 +6789,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
  "tokio-util",
  "wasmi",
  "wasmi_core",

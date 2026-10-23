@@ -435,15 +435,6 @@ impl HostGateway for SupervisorGateway {
             }
         }))
     }
-    fn http_outcome(
-        &self,
-        _: &EffectContext,
-        _: &NetworkRequest,
-        _: &rtk_net::HttpResponse,
-    ) -> rtk_proto::OutcomeStatus {
-        // No effect is performed in this process, so there is no response to interpret.
-        rtk_proto::OutcomeStatus::Unknown
-    }
     fn begin<'a>(
         &'a self,
         _: &'a EffectContext,

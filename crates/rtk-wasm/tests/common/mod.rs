@@ -137,28 +137,15 @@ pub static ISOLATED: std::sync::OnceLock<IsolatedProcess> = std::sync::OnceLock:
 /// can open no file and make no connection.
 #[cfg(target_os = "linux")]
 pub async fn isolate_test(name: &str) -> bool {
-    isolate(name, false).await
-}
-/// As [`isolate_test`], for a test of the host's own network I/O: the child may still open
-/// sockets.
-#[cfg(target_os = "linux")]
-pub async fn isolate_test_with_network(name: &str) -> bool {
-    isolate(name, true).await
-}
-#[cfg(target_os = "linux")]
-async fn isolate(name: &str, network: bool) -> bool {
     let tokens = rtk_ipc::TokenRegistry::new();
     let token = tokens
         .mint(&mut rtk_crypto::SeededRng::from_seed([93; 32]))
         .unwrap();
     if let Some(path) = std::env::var_os("RTK_ISOLATED_TEST_SOCKET") {
         let stream = rtk_ipc::connect_unix(path, &token).await.unwrap();
-        let proof = if std::env::var_os("RTK_ISOLATED_TEST_NETWORK").is_some() {
-            IsolatedProcess::from_authenticated_supervisor_with_network(&stream)
-        } else {
-            IsolatedProcess::from_authenticated_supervisor(&stream)
-        };
-        ISOLATED.set(proof.unwrap()).unwrap();
+        ISOLATED
+            .set(IsolatedProcess::from_authenticated_supervisor(&stream).unwrap())
+            .unwrap();
         // Keep this authenticated supervisor link alive for the child's test lifetime.
         static SUPERVISOR: std::sync::OnceLock<rtk_ipc::AuthenticatedUnixStream> =
             std::sync::OnceLock::new();
@@ -178,7 +165,6 @@ async fn isolate(name: &str, network: bool) -> bool {
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env("RTK_ISOLATED_TEST_SOCKET", &path)
             .env("RTK_TEST_RUNTIME", runtime)
-            .envs(network.then_some(("RTK_ISOLATED_TEST_NETWORK", "1")))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

@@ -27,7 +27,7 @@ pub struct EffectContext {
     pub stance: E3Stance,
 }
 /// Guest-supplied request. No arbitrary headers, methods, redirects, proxy settings
-/// or credentials. The gate commits an attempt before the first request byte.
+/// or credentials. The supervisor commits an attempt before the first request byte.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkRequest {
     pub destination: String,
@@ -78,6 +78,8 @@ pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>
 /// must authorize against the ORIGINAL request, durably journal before returning
 /// from `begin`, preserve cancelled/unknown attempts for reconciliation, and obey
 /// the response cap in `use_secret`. Dropped futures must cancel their local I/O.
+/// This process makes no network connection of its own: a network effect is performed by
+/// the gateway's `execute`, in the process that holds the request's authority.
 /// A durable write whose `begin` receipt is lost to cancellation is visible ONLY
 /// to the independent journal reconciler, not the local SwapReport. The reconciler
 /// must discover such records without relying on this host to name their IDs.
@@ -89,9 +91,9 @@ pub enum EffectRequest<'a> {
 pub trait HostGateway: Send + Sync {
     /// A gateway in another process that owns the original request's authority runs the whole
     /// external effect: authorization, acknowledged journal admission, the one external call and
-    /// the durable outcome. `Some` replaces the local network and split `begin`/`finish` path,
-    /// so the sandboxed extension process needs no network and no journal key. A provider that
-    /// returns `None` keeps the split path.
+    /// the durable outcome, so the sandboxed extension process needs no network and no journal
+    /// key. A gateway that returns `None` performs no network effect: the guest's call is
+    /// refused `capability-absent`. (`begin`/`finish` serve credential use.)
     fn execute<'a>(
         &'a self,
         _context: &'a EffectContext,
@@ -99,14 +101,6 @@ pub trait HostGateway: Send + Sync {
     ) -> Option<HostFuture<'a, GatewayExecution>> {
         None
     }
-    /// Pure, bounded interpretation under the registered external operation's
-    /// contract. An HTTP acknowledgment alone must not establish effect completion.
-    fn http_outcome(
-        &self,
-        context: &EffectContext,
-        request: &NetworkRequest,
-        response: &rtk_net::HttpResponse,
-    ) -> OutcomeStatus;
     fn begin<'a>(
         &'a self,
         context: &'a EffectContext,
@@ -130,7 +124,6 @@ pub trait HostGateway: Send + Sync {
 #[derive(Clone)]
 pub struct HostServices {
     pub clock: Arc<dyn Clock>,
-    pub network: Option<rtk_net::Network>,
     pub gateway: Option<Arc<dyn HostGateway>>,
     /// Needed only for async host calls. Invoke on a blocking worker, not an I/O task.
     pub async_runtime: Option<tokio::runtime::Handle>,
@@ -139,7 +132,6 @@ impl Default for HostServices {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
-            network: None,
             gateway: None,
             async_runtime: None,
         }

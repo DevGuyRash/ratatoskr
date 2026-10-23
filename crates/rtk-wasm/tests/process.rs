@@ -11,14 +11,6 @@ struct ProjectionGate {
     signal: std::sync::Mutex<std::os::unix::net::UnixStream>,
 }
 impl HostGateway for ProjectionGate {
-    fn http_outcome(
-        &self,
-        _: &EffectContext,
-        _: &NetworkRequest,
-        _: &rtk_net::HttpResponse,
-    ) -> rtk_proto::OutcomeStatus {
-        rtk_proto::OutcomeStatus::Unknown
-    }
     fn begin<'a>(
         &'a self,
         c: &'a EffectContext,

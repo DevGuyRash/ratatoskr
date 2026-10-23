@@ -459,7 +459,6 @@ impl HostContext {
         if response_limit == 0 {
             return Err(Error::Invalid(Invalid::Limits));
         }
-        let reserved_at = self.inner.services.clock.now();
         self.meter.external(
             destination.origin().as_str(),
             1,
@@ -474,95 +473,12 @@ impl HostContext {
         if context.class == rtk_types::EffectClass::E1 {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        if let Some(execute) = gateway.execute(&context, EffectRequest::Network(request)) {
-            return self.routed_effect(&context, cap, response_limit, execute);
-        }
-        let network = self
-            .inner
-            .services
-            .network
-            .clone()
+        // The effect is performed by the gateway, in the process that holds the request's
+        // authority; this process opens no connection (PRD §16.2, §16.6).
+        let execute = gateway
+            .execute(&context, EffectRequest::Network(request))
             .ok_or(Error::Refused(Outcome::CapabilityAbsent))?;
-        let attempt = self.begin_effect(&gateway, &context, EffectRequest::Network(request))?;
-        self.capability(&cap)?;
-        let charged_origin = destination.origin().as_str().to_owned();
-        let progress = rtk_net::SendProgress::default();
-        let mut outgoing = rtk_net::HttpRequest::new(
-            http::Method::POST,
-            destination,
-            Zeroizing::new(request.body.clone()),
-        );
-        if context.class == rtk_types::EffectClass::E2 {
-            let key = attempt
-                .ext_key
-                .0
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            outgoing.headers.insert(
-                "idempotency-key",
-                http::HeaderValue::from_str(&key).map_err(|_| Error::Host)?,
-            );
-        }
-        let left = self
-            .meter
-            .deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_millis()
-            .max(1) as u64;
-        let limits = rtk_net::Limits {
-            absolute: rtk_types::DurationMs::from_millis(
-                left.min(rtk_types::defaults::WEBHOOK_ATTEMPT_DEADLINE.as_millis()),
-            ),
-            connect_tls: rtk_types::DurationMs::from_millis(
-                left.min(rtk_types::defaults::WEBHOOK_CONNECT_DEADLINE.as_millis()),
-            ),
-            request_bytes: request.body.len().max(1),
-            response_bytes: response_limit as usize,
-            ..rtk_net::Limits::default()
-        };
-        let result = self.wait(async {
-            network
-                .send(outgoing, limits, progress.clone())
-                .await
-                .map_err(|e| Error::Refused(e.outcome()))
-        });
-        if let Ok(response) = &result {
-            self.meter.refund_external_bytes(
-                &charged_origin,
-                response_limit.saturating_sub(response.body.len() as u64),
-                reserved_at,
-            )?;
-        }
-        let (status, outcome) = match &result {
-            Ok(response) => {
-                let status = gateway.http_outcome(&context, request, response);
-                let outcome = match status {
-                    OutcomeStatus::Done => None,
-                    OutcomeStatus::FailedDefinite => Some(Outcome::Failed),
-                    OutcomeStatus::Unknown => Some(Outcome::OutcomeUnknown { reason: None }),
-                };
-                (status, outcome)
-            }
-            Err(e) if !progress.first_byte_written() => {
-                (OutcomeStatus::FailedDefinite, Some(e.outcome()))
-            }
-            Err(_) => (
-                OutcomeStatus::Unknown,
-                Some(Outcome::OutcomeUnknown { reason: None }),
-            ),
-        };
-        let recorded = self.finish_effect(&gateway, &attempt, status, outcome.clone());
-        if let Err(e) = result {
-            return Err(e);
-        }
-        recorded?;
-        let response = result.map_err(|_| Error::Host)?;
-        if status != OutcomeStatus::Done {
-            return Err(Error::Refused(outcome.unwrap_or(Outcome::Failed)));
-        }
-        self.capability(&cap)?;
-        self.resource(cap, Resource::Buffer(response.body))
+        self.routed_effect(&context, cap, response_limit, execute)
     }
     fn secret(&mut self, request: &SecretRequest) -> Result<i64> {
         let cap = Capability::SecretUse {
