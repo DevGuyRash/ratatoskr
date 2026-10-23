@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[cfg(feature = "openpgp")]
+pub mod openpgp;
 pub mod pg_tls;
 use rtk_authority::*;
 use rtk_crypto::rand_core::RngCore;
@@ -27,6 +29,11 @@ pub struct Fixture {
 }
 impl Fixture {
     pub fn new() -> Self {
+        Self::at(Timestamp::from_millis(1_000))
+    }
+    /// A fixture whose clock reads `start` when it is built, and whose org certificate runs for a
+    /// year from then.
+    pub fn at(start: Timestamp) -> Self {
         let mut rng = SeededRng::from_u64(19);
         let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
         let authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
@@ -37,7 +44,7 @@ impl Fixture {
         keys.put_agreement_key(STORAGE_KEY, &X25519Secret::generate(&mut rng))
             .unwrap();
         let org = OrgId::from_bytes([1; 16]);
-        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
+        let clock = Arc::new(ManualClock::new(start));
         let mut vrf_seed = zeroize::Zeroizing::new([0; 32]);
         let mut log_seed = zeroize::Zeroizing::new([0; 32]);
         rng.fill_bytes(vrf_seed.as_mut());

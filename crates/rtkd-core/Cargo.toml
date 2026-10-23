@@ -10,10 +10,12 @@ publish.workspace = true
 
 [features]
 default = []
+openpgp = ["rtk-authority/openpgp"]
+opaque = ["rtk-authority/opaque"]
 acme = ["rtk-broker/acme"]
 ohttp = ["rtk-sdk/ohttp", "rtk-broker/ohttp"]
 lan = ["dep:mdns-sd"]
-postgres = ["rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres"]
+postgres = ["rtk-broker/postgres", "rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres", "dep:rtk-store-pg"]
 notify = ["dep:rtk-bridges", "rtk-bridges/email"]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]
@@ -56,6 +58,7 @@ bytes.workspace = true
 data-encoding.workspace = true
 deadpool-postgres = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
+rtk-store-pg = { workspace = true, optional = true }
 futures = { workspace = true, features = ["std", "async-await"] }
 rtk-env.workspace = true
 rtk-ipc.workspace = true

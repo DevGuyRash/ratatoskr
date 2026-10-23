@@ -436,6 +436,39 @@ async fn local_agent_control(
     path: &str,
     payload: Vec<u8>,
 ) -> Result<Value> {
+    let (status, _, body) = local_post(
+        socket,
+        uid,
+        token,
+        path,
+        "application/json",
+        zeroize::Zeroizing::new(payload),
+        1024,
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(Error::denied("agent token administration"));
+    }
+    serde_json::from_slice(&body).map_err(|_| Error::malformed("agent token response"))
+}
+
+/// One POST over the UID-checked local socket. The request body is the caller's zeroizing buffer
+/// itself and the reply is read into one; the flag says whether the daemon answered with a binary
+/// frame rather than a JSON document.
+///
+/// What this wipes is what it holds the only handle to: its own buffers, and a reply frame hyper
+/// hands over exclusively (see `read_private`). hyper's connection buffers that it keeps, the
+/// request as hyper writes it (it may flatten a small one into its write buffer) and the
+/// kernel's socket buffers are out of reach, so a private frame is not wiped end to end.
+pub(crate) async fn local_post(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    path: &str,
+    content_type: &'static str,
+    payload: zeroize::Zeroizing<Vec<u8>>,
+    limit: usize,
+) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
     tokio::time::timeout(REQUEST_DEADLINE, async {
         let socket = tokio::net::UnixStream::connect(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
@@ -449,32 +482,76 @@ async fn local_agent_control(
             .uri(path)
             .header(header::HOST, "localhost")
             .header(header::AUTHORIZATION, token.as_str())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(payload))
-            .map_err(|_| Error::malformed("agent token request"))?;
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(Bytes::from_owner(payload)))
+            .map_err(|_| Error::malformed("local API request"))?;
         let exchange = async {
             let response = sender.send_request(request).await.map_err(|_| {
-                Error::refused(
-                    Outcome::OutcomeUnknown { reason: None },
-                    "agent token response",
-                )
+                Error::refused(Outcome::OutcomeUnknown { reason: None }, "local API reply")
             })?;
-            if !response.status().is_success() {
-                return Err(Error::denied("agent token administration"));
+            let status = response.status();
+            if !status.is_success() {
+                // A refusal by the transport carries nothing worth reading.
+                return Ok((status, false, zeroize::Zeroizing::new(Vec::new())));
             }
-            let bytes = zeroize::Zeroizing::new(
-                to_bytes(Body::new(response.into_body()), 1024)
-                    .await
-                    .map_err(|_| Error::malformed("agent token response"))?
-                    .to_vec(),
-            );
-            serde_json::from_slice(&bytes).map_err(|_| Error::malformed("agent token response"))
+            let binary = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|value| value == "application/octet-stream");
+            let expected = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse().ok());
+            let body = read_private(Body::new(response.into_body()), limit, expected)
+                .await
+                .ok_or_else(|| Error::malformed("local API reply bounds"))?;
+            Ok((status, binary, body))
         };
         tokio::pin!(exchange, driver);
         tokio::select! { biased; value = &mut exchange => value, _ = &mut driver => exchange.await }
     })
     .await
-    .map_err(|_| Error::refused(Outcome::TimedOut, "agent token deadline"))?
+    .map_err(|_| Error::refused(Outcome::TimedOut, "local API deadline"))?
+}
+
+/// Read a bounded body straight into one zeroizing allocation of the announced length (or of the
+/// limit when none is announced), so no earlier, smaller copy of a private frame is left behind
+/// by growth. `None` when it exceeds `limit` or the transport fails.
+///
+/// Each frame hyper delivers is a `Bytes`. After it is copied out, the frame is wiped when this
+/// code holds the only handle to it, which is the usual case for a small request that arrived
+/// with its headers (an enrollment bearer's frame). A frame that shares hyper's connection read
+/// buffer cannot be made mutable and is only dropped: it stays in that buffer until hyper reuses
+/// or frees it. Frames of a large body, which arrive in several reads, are of this kind.
+async fn read_private(
+    mut body: Body,
+    limit: usize,
+    announced: Option<usize>,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    use http_body_util::BodyExt;
+    if announced.is_some_and(|length| length > limit) {
+        return None;
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(announced.unwrap_or(limit)));
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.ok()?.into_data() {
+            if bytes.len() + data.len() > limit {
+                wipe(data);
+                return None;
+            }
+            bytes.extend_from_slice(&data);
+            wipe(data);
+        }
+    }
+    Some(bytes)
+}
+
+/// Zero a frame in place if nothing else can see its memory; otherwise leave it alone.
+fn wipe(frame: Bytes) {
+    use zeroize::Zeroize;
+    if let Ok(mut exclusive) = frame.try_into_mut() {
+        exclusive.as_mut().zeroize();
+    }
 }
 
 impl crate::ops::DispatchContext {
@@ -529,6 +606,20 @@ pub type SignedAuthorityFeeds = rtk_proto::Signed<rtk_sdk::AuthorityFeeds>;
 // loosening requires fresh inputs. A protective retention hold can execute without this feed.
 
 pub trait ApiExecutor: Send + Sync + 'static {
+    /// The identity authority service's private frame (`/v1/authority`). The transport has
+    /// authenticated the caller before the body is read; the frame may carry a bearer secret.
+    fn authority_call(
+        &self,
+        _caller: ApiCaller,
+        _frame: zeroize::Zeroizing<Vec<u8>>,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<Vec<u8>>>> + Send {
+        async {
+            Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "authority role is not configured",
+            ))
+        }
+    }
     fn apply_authority_feeds(
         &self,
         _caller: ApiCaller,
@@ -696,6 +787,7 @@ async fn connection<
         .route("/v1/agents", post(mint_agent::<E>))
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
         .route("/v1/authority-feeds", post(authority_feeds::<E>))
+        .route("/v1/authority", post(authority_call::<E>))
         .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>))
         .route("/v1/operations/{operation}", post(operation::<E>))
         .with_state(state);
@@ -1125,5 +1217,109 @@ async fn authority_feeds<E: ApiExecutor>(
     {
         Ok(()) => json_response(serde_json::json!({ "status": "completed" })),
         Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
+    }
+}
+
+/// The authority service takes binary frames that can carry enrollment bearers and OPAQUE
+/// messages, so it is served only to the UID-checked socket and never to browser code.
+async fn authority_call<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let (caller, _) = match authorize(&state, request.headers()) {
+        Ok(caller) => caller,
+        Err(status) => return status.into_response(),
+    };
+    if state.guard.is_some() || caller.frontend.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // The frame is read once into its own zeroizing allocation, whose size the sender announces.
+    let announced = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
+    let Some(announced) = announced else {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    };
+    let frame = match tokio::time::timeout(
+        REQUEST_DEADLINE,
+        read_private(
+            request.into_body(),
+            rtk_ipc::MAX_FRAME_SIZE,
+            Some(announced),
+        ),
+    )
+    .await
+    {
+        Ok(Some(bytes)) => bytes,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match state.shared.executor.authority_call(caller, frame).await {
+        Ok(reply) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Bytes::from_owner(reply),
+        )
+            .into_response(),
+        Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
+    }
+}
+
+#[cfg(test)]
+mod private_body_tests {
+    use super::*;
+    use futures::stream;
+
+    fn chunked(total: usize, chunk: usize) -> Body {
+        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
+            (0..total / chunk).map(|_| Ok(vec![7; chunk])).collect();
+        Body::from_stream(stream::iter(chunks))
+    }
+
+    #[tokio::test]
+    async fn a_private_body_is_read_into_one_allocation_of_its_announced_size() {
+        // Growing a buffer would leave each smaller, unwiped copy behind; the read never grows.
+        let bytes = read_private(chunked(100 * 1024, 1024), 1024 * 1024, Some(100 * 1024))
+            .await
+            .unwrap();
+        assert_eq!((bytes.len(), bytes.capacity()), (100 * 1024, 100 * 1024));
+    }
+
+    #[tokio::test]
+    async fn a_private_body_is_read_whole_whether_or_not_its_frames_can_be_wiped() {
+        // An exclusive frame is wiped after it is copied, never before; a frame another handle
+        // can see is copied and left as it is.
+        let seen = Bytes::from(vec![5; 64]);
+        let frames: Vec<std::result::Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(vec![7; 64])),
+            Ok(seen.clone()),
+            Ok(Bytes::from(vec![9; 64])),
+        ];
+        let body = Body::from_stream(stream::iter(frames));
+        let read = read_private(body, 1024, Some(192)).await.unwrap();
+        let expected: Vec<u8> = [[7; 64], [5; 64], [9; 64]].concat();
+        assert_eq!(*read, expected);
+        assert_eq!(seen[..], [5; 64], "memory another handle sees is untouched");
+    }
+
+    #[tokio::test]
+    async fn a_private_body_over_its_bound_or_its_announcement_is_refused() {
+        assert!(
+            read_private(chunked(4000, 1000), 3999, Some(1))
+                .await
+                .is_none()
+        );
+        assert!(
+            read_private(chunked(4000, 1000), 8000, Some(8001))
+                .await
+                .is_none()
+        );
+        assert!(
+            read_private(chunked(4000, 1000), 4000, None)
+                .await
+                .is_some()
+        );
     }
 }

@@ -338,3 +338,166 @@ async fn foreign_uid_is_closed_before_any_http_operation_runs() {
     cancel.cancel();
     task.await.unwrap().unwrap();
 }
+
+/// A stand-in for the supervised authority role: it records every frame it is handed.
+struct Authority {
+    changes: watch::Sender<u64>,
+    frames: Mutex<Vec<Vec<u8>>>,
+}
+impl ApiExecutor for Authority {
+    async fn execute(&self, _caller: ApiCaller, request: Request) -> Result<serde_json::Value> {
+        reported(request.operation(), Outcome::PolicyDenied, None, None)
+    }
+    async fn authority_call(
+        &self,
+        _caller: ApiCaller,
+        frame: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.frames.lock().unwrap().push(frame.to_vec());
+        Ok(zeroize::Zeroizing::new(b"reply".to_vec()))
+    }
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+}
+
+#[tokio::test]
+async fn authority_frames_need_the_uid_checked_socket_and_a_live_token() {
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port_probe.local_addr().unwrap();
+    drop(port_probe);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let (changes, _) = watch::channel(0);
+    let authority = Arc::new(Authority {
+        changes,
+        frames: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        tokens.clone(),
+        authority.clone(),
+        &LoopbackConfig {
+            enabled: true,
+            address,
+            allowed_origins: vec![format!("http://{address}")],
+        },
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let post = |host: String, origin: Option<String>, authorization: Option<String>| {
+        let mut request = format!(
+            "POST /v1/authority HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n"
+        );
+        if let Some(origin) = origin {
+            request.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        if let Some(authorization) = authorization {
+            request.push_str(&format!("Authorization: {authorization}\r\n"));
+        }
+        request.push_str("\r\n\x01\x02\x03");
+        request.into_bytes()
+    };
+    let bearer = token.authorization_header().as_str().to_owned();
+    // No token: refused before the role is asked anything.
+    let response = raw(
+        tokio::net::UnixStream::connect(&path).await.unwrap(),
+        &post("localhost".into(), None, None),
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 401"));
+    // Over loopback HTTP, with or without a frontend's Origin: never served.
+    for origin in [None, Some(format!("http://{address}"))] {
+        let response = raw(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+            &post(address.to_string(), origin, Some(bearer.clone())),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 403"));
+    }
+    assert!(authority.frames.lock().unwrap().is_empty());
+    // On the UID-checked socket the frame reaches the role byte for byte, and its reply returns
+    // as a binary body.
+    let response = raw(
+        tokio::net::UnixStream::connect(&path).await.unwrap(),
+        &post("localhost".into(), None, Some(bearer.clone())),
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert!(response.ends_with(b"reply"));
+    assert!(
+        String::from_utf8_lossy(&response).contains("application/octet-stream"),
+        "binary reply"
+    );
+    assert_eq!(*authority.frames.lock().unwrap(), vec![vec![1, 2, 3]]);
+    // A revoked token is refused with the frame unread.
+    tokens.revoke(token.id());
+    let response = raw(
+        tokio::net::UnixStream::connect(&path).await.unwrap(),
+        &post("localhost".into(), None, Some(bearer)),
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 401"));
+    assert_eq!(authority.frames.lock().unwrap().len(), 1);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_frontend_origin_is_refused_on_the_authority_route_even_over_the_unix_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let (changes, _) = watch::channel(0);
+    let authority = Arc::new(Authority {
+        changes,
+        frames: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        tokens,
+        authority.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let post = |origin: Option<&str>| {
+        let origin = origin.map_or_else(String::new, |origin| format!("Origin: {origin}\r\n"));
+        format!(
+            "POST /v1/authority HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\n{origin}Content-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\x01\x02\x03",
+            token.authorization_header().as_str()
+        )
+    };
+    // A browser page reaches the socket's account with a valid token, and is still refused: the
+    // authority's frames carry bearers and are not for frontend code.
+    for origin in ["https://frontend.example", "null"] {
+        let response = raw(
+            tokio::net::UnixStream::connect(&path).await.unwrap(),
+            post(Some(origin)).as_bytes(),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 403"), "{origin}");
+    }
+    assert!(authority.frames.lock().unwrap().is_empty());
+    // The same request without an Origin is the local program's, and is served.
+    let response = raw(
+        tokio::net::UnixStream::connect(&path).await.unwrap(),
+        post(None).as_bytes(),
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(authority.frames.lock().unwrap().len(), 1);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
