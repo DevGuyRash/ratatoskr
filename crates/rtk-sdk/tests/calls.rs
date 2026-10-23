@@ -96,6 +96,23 @@ async fn raw_start_needs_the_sequenced_right_and_reused_nonces_cannot_reuse_call
 }
 
 #[tokio::test]
+async fn every_snapshot_of_a_call_carries_what_the_build_can_claim_about_its_media() {
+    let t = Team::new().await;
+    let message = t.start().await;
+    for endpoint in [&t.a.endpoint, &t.b.endpoint] {
+        let state = endpoint.call_session(message).await.unwrap();
+        assert_eq!(state.assurance(), rtk_types::EvidenceStatus::Unreviewed);
+    }
+    for (_, state) in t.a.endpoint.call_sessions().await.unwrap() {
+        assert_eq!(
+            state.unwrap().assurance(),
+            rtk_types::EvidenceStatus::Unreviewed
+        );
+    }
+    t.close().await;
+}
+
+#[tokio::test]
 async fn a_start_must_name_a_concrete_unicast_forwarder() {
     let t = Team::new().await;
     let start = |forwarder: &str| CallCommand::Start {

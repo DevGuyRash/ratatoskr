@@ -1014,7 +1014,7 @@ fn view(state: &CallSession) -> dto::CallView {
         participants: state.call.participants().keys().copied().collect(),
         active: state.call.is_active(),
         hidden_speaking: state.call.mode() == SpeakingMode::Hidden,
-        assurance: rtk_calls::ASSURANCE,
+        assurance: state.assurance(),
     }
 }
 

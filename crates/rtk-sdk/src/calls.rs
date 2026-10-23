@@ -99,6 +99,12 @@ pub struct CallSession {
     pub recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
 }
 impl CallSession {
+    /// What this build can claim about the call's media (PRD §6.14, §22.3): its transport has
+    /// no §22.4 review record, so every call is `unreviewed`, which surfaces label "unproven in
+    /// this build". Nothing a call does upgrades it.
+    pub fn assurance(&self) -> rtk_types::EvidenceStatus {
+        rtk_calls::ASSURANCE
+    }
     /// Signaling and moderation belong to one participation; erase them with it.
     fn retire(&mut self, device: DeviceId) {
         self.offers.remove(&device);
