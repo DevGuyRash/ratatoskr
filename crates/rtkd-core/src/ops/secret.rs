@@ -317,9 +317,9 @@ async fn backup(
     )
 }
 
-/// `secret.restore` (§7.9, §7.11 "Backups"): the sealed backup goes to the custodian, which
-/// stages it only while it holds no secret; the CLI then streams the recovery key straight to
-/// the custodian through the returned handoff, never through the endpoint.
+/// `secret.restore` (§7.9, §7.11 "Backups"): the sealed backup goes to the custodian, and the
+/// CLI then streams the recovery key straight to the custodian through the returned handoff,
+/// never through the endpoint. Only a custodian that holds no secret is restored.
 async fn restore(
     input: rtk_api::dto::SecretRestoreRequest,
     context: Arc<DispatchContext>,

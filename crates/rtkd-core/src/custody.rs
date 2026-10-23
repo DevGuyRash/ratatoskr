@@ -121,13 +121,13 @@ const RESTORE_FILE: &str = "restore.rce";
 /// The custodian's SQLite store files.
 const STORE_FILES: [&str; 3] = ["custodian.db", "custodian.db-wal", "custodian.db-shm"];
 
-/// Custody backups staged for a restore (§7.9, §7.11 "Backups"), held in the custodian child
-/// until the CLI streams the recovery key for one. Opening one writes it, sealed under the
-/// restored identity's own keys, where the custodian adopts it on its next start, and then
-/// restarts the custodian.
+/// The custody backup staged for a restore (§7.9, §7.11 "Backups"), held in the custodian child
+/// until the CLI streams the recovery key for it; a newer one replaces it. Opening it writes it,
+/// sealed under the restored identity's own keys, where the custodian adopts it on its next
+/// start, and then restarts the custodian.
 #[derive(Clone)]
 pub(crate) struct Restores {
-    staged: Arc<tokio::sync::Mutex<BTreeMap<rtk_types::RequestId, rtk_proto::CustodyBackup>>>,
+    staged: Arc<tokio::sync::Mutex<Option<(rtk_types::RequestId, rtk_proto::CustodyBackup)>>>,
     directory: PathBuf,
     keys: Arc<FileKeyStore>,
     /// A PostgreSQL store is not replaced by a restore.
@@ -135,36 +135,25 @@ pub(crate) struct Restores {
     restart: tokio_util::sync::CancellationToken,
 }
 impl Restores {
-    /// Hold `backup` for a restore into `custodian`, which must hold no secret.
+    /// Hold `backup` for a restore, in place of any staged before.
     pub(crate) async fn stage(
         &self,
-        custodian: &Custodian,
         backup: rtk_proto::CustodyBackup,
     ) -> std::result::Result<rtk_types::RequestId, Outcome> {
         if !self.sqlite {
             return Err(Outcome::CapabilityAbsent);
-        }
-        if custodian
-            .holds_secrets()
-            .await
-            .map_err(|error| error.outcome)?
-        {
-            return Err(Outcome::PolicyDenied);
-        }
-        let mut staged = self.staged.lock().await;
-        if staged.len() >= 4 {
-            return Err(Outcome::Overloaded);
         }
         let mut id = [0; 16];
         rand_core::OsRng
             .try_fill_bytes(&mut id)
             .map_err(|_| Outcome::Failed)?;
         let id = rtk_types::RequestId::from_bytes(id);
-        staged.insert(id, backup);
+        *self.staged.lock().await = Some((id, backup));
         Ok(id)
     }
     /// Open the backup staged as `id` with the recovery seed, keep it for the next start, and
-    /// restart the custodian, which then adopts it.
+    /// restart the custodian, which then adopts it. Refused (`policy-denied`) while the
+    /// custodian holds a secret: a restore replaces its whole store.
     pub(crate) async fn open(
         &self,
         custodian: &Custodian,
@@ -172,7 +161,12 @@ impl Restores {
         seed: Zeroizing<Vec<u8>>,
     ) -> rtk_custodian::protocol::IngestAnswer {
         use rtk_custodian::protocol::IngestAnswer;
-        let Some(backup) = self.staged.lock().await.remove(&id) else {
+        let Some((_, backup)) = self
+            .staged
+            .lock()
+            .await
+            .take_if(|(staged, _)| *staged == id)
+        else {
             return IngestAnswer::Refused(Outcome::NotFound);
         };
         let Ok(seed) = <[u8; 32]>::try_from(seed.as_slice()) else {

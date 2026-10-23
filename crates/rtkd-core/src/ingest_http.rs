@@ -223,7 +223,7 @@ async fn stage_restore(State(shared): State<Arc<Shared>>, request: Request) -> R
     let Ok(backup) = serde_json::from_slice::<rtk_proto::CustodyBackup>(&bytes) else {
         return refused(Outcome::Malformed);
     };
-    match shared.restores.stage(&shared.custodian, backup).await {
+    match shared.restores.stage(backup).await {
         Ok(id) => json(HttpImportPlan { request: id }),
         Err(outcome) => refused(outcome),
     }
