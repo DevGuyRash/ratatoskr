@@ -4857,6 +4857,17 @@
           "mode": {
             "$ref": "#/components/schemas/RetrievalMode"
           },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+          },
           "rights": {
             "items": {
               "$ref": "#/components/schemas/Right"
@@ -4919,8 +4930,30 @@
             ],
             "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
           },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+          },
           "link": {
             "$ref": "#/components/schemas/LinkId"
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for an L2 box."
           }
         },
         "required": [
@@ -4985,6 +5018,27 @@
                 "type": "null"
               }
             ]
+          },
+          "credential_size": {
+            "description": "The exact size in bytes of that handoff, which a transfer read must be given.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The creator's private handoff of the shareable URL with its key fragment, available\nonly in the caller's own staging namespace and only in the reply to the creation."
           },
           "expiry": {
             "$ref": "#/components/schemas/Timestamp"
@@ -6277,6 +6331,17 @@
                 "type": "null"
               }
             ]
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff: with it the paste is an L2 link."
           }
         },
         "required": [
@@ -31251,7 +31316,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/2"
+                          "const": "cli.json.link.create/3"
                         }
                       }
                     }
@@ -31276,7 +31341,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/2",
+        "x-rtk-json-capability": "cli.json.link.create/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -31402,7 +31467,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.get/2"
+                          "const": "cli.json.link.get/3"
                         }
                       }
                     }
@@ -31427,7 +31492,7 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.get/2",
+        "x-rtk-json-capability": "cli.json.link.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -31546,7 +31611,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.list/2"
+                          "const": "cli.json.link.list/3"
                         }
                       }
                     }
@@ -31571,7 +31636,7 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.list/2",
+        "x-rtk-json-capability": "cli.json.link.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -31690,7 +31755,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.open/2"
+                          "const": "cli.json.link.open/3"
                         }
                       }
                     }
@@ -31715,7 +31780,7 @@
         },
         "summary": "Open a link using an existing scoped credential reference.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.open/2",
+        "x-rtk-json-capability": "cli.json.link.open/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -31995,7 +32060,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.redeem/2"
+                          "const": "cli.json.link.redeem/3"
                         }
                       }
                     }
@@ -32020,7 +32085,7 @@
         },
         "summary": "Explicitly redeem a once-mode link; GET never consumes it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.redeem/2",
+        "x-rtk-json-capability": "cli.json.link.redeem/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -34743,7 +34808,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/3"
+                          "const": "cli.json.paste/4"
                         }
                       }
                     }
@@ -34768,7 +34833,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/3",
+        "x-rtk-json-capability": "cli.json.paste/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
