@@ -60,18 +60,30 @@ pub async fn dispatch(
                 .resolve_locator_artifact(locator)
                 .await
                 .map_err(domain)?;
-            let message = match resolution {
-                rtk_sdk::LocatorResolution::Resolved(message)
-                | rtk_sdk::LocatorResolution::Superseded {
-                    latest: message, ..
-                } => message,
-                rtk_sdk::LocatorResolution::Thread { .. }
-                | rtk_sdk::LocatorResolution::Space(_) => {
-                    return crate::api::reported(
+            let (message, edited) = match resolution {
+                rtk_sdk::LocatorResolution::Resolved(message) => (message, None),
+                rtk_sdk::LocatorResolution::Superseded { original, latest } => {
+                    (latest, Some(original))
+                }
+                rtk_sdk::LocatorResolution::Thread { space, thread } => {
+                    return crate::api::completed(
                         operation,
-                        Outcome::TargetMismatch,
-                        None,
-                        Some("locator does not name a message"),
+                        rtk_api::dto::LocatorView::Thread {
+                            thread: thread_view(endpoint.endpoint(), space, thread).await?,
+                        },
+                    );
+                }
+                rtk_sdk::LocatorResolution::Space(space) => {
+                    let info = endpoint
+                        .endpoint()
+                        .space_info(space)
+                        .await
+                        .map_err(domain)?;
+                    return crate::api::completed(
+                        operation,
+                        rtk_api::dto::LocatorView::Space {
+                            space: super::space_view(&info),
+                        },
                     );
                 }
             };
@@ -100,26 +112,29 @@ pub async fn dispatch(
                 .collect::<Result<Vec<_>>>()?;
             crate::api::completed(
                 operation,
-                rtk_api::dto::MessageView {
-                    message: visible.message,
-                    author: visible.author,
-                    thread: visible.thread,
-                    kind: visible.kind,
-                    text,
-                    secret,
-                    reply_to: visible.reply_to,
-                    refs,
-                    attachments: visible
-                        .attachments
-                        .into_iter()
-                        .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
-                            index,
-                            name: attachment.name,
-                            media_type: attachment.media_type,
-                            size: attachment.size,
-                        })
-                        .collect(),
-                    at: visible.at,
+                rtk_api::dto::LocatorView::Message {
+                    message: Box::new(rtk_api::dto::MessageView {
+                        message: visible.message,
+                        author: visible.author,
+                        thread: visible.thread,
+                        kind: visible.kind,
+                        text,
+                        secret,
+                        reply_to: visible.reply_to,
+                        refs,
+                        attachments: visible
+                            .attachments
+                            .into_iter()
+                            .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
+                                index,
+                                name: attachment.name,
+                                media_type: attachment.media_type,
+                                size: attachment.size,
+                            })
+                            .collect(),
+                        at: visible.at,
+                    }),
+                    edited,
                 },
             )
         }
@@ -139,4 +154,28 @@ pub async fn dispatch(
         ),
         _ => unavailable(operation, "link operation mismatch"),
     }
+}
+
+/// A located thread as its members see it: the main thread is `main`; another thread's title is
+/// shown only while its announcement passes the retention gate, and otherwise it is not visible.
+async fn thread_view(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    thread: rtk_types::ThreadId,
+) -> Result<rtk_api::dto::ThreadView> {
+    let info = endpoint.space_info(space).await.map_err(domain)?;
+    let title = if thread == info.main_thread {
+        "main".to_owned()
+    } else {
+        endpoint
+            .thread_title(space, thread)
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| Error::refused(Outcome::NotVisible, "located thread"))?
+    };
+    Ok(rtk_api::dto::ThreadView {
+        space,
+        thread,
+        title,
+    })
 }

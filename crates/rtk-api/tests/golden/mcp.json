@@ -15578,7 +15578,7 @@
   },
   {
     "name": "locator_resolve",
-    "description": "Resolve a locator with uniform not-visible for private or unknown targets.",
+    "description": "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.",
     "inputSchema": {
       "$defs": {
         "LocatorResolveRequest": {
@@ -15603,7 +15603,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locator.resolve/2:request",
+      "$id": "urn:ratatoskr:cli.json.locator.resolve/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",

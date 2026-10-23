@@ -223,13 +223,17 @@ async fn locate_and_resolve_use_the_endpoint_locator_pipeline() {
         )
         .await
         .expect("locator resolve response");
-    assert!(matches!(
-        resolved.reply,
-        Reply::Reported {
-            outcome: rtk_types::Outcome::TargetMismatch,
-            ..
-        }
-    ));
+    // PRD §6.12: a space locator opens the space for a member.
+    let Reply::Completed {
+        result: LocatorView::Space { space: opened },
+    } = resolved.reply
+    else {
+        panic!(
+            "a member's space locator opens the space: {:?}",
+            resolved.reply
+        );
+    };
+    assert_eq!(opened.space, space);
 
     let proposal = client
         .call::<ops::ProposalGet>(

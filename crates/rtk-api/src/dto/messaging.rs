@@ -603,6 +603,25 @@ pub struct LocatorResolveRequest {
     pub locator: Rce<rtk_proto::Locator>,
 }
 
+/// Where a locator opens at the holder's endpoint (§6.12): a message in place (an edited one at
+/// its latest version, with `edited` naming the located original), a thread, or a space. Private,
+/// unknown and burned targets are typed refusals, never a result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum LocatorView {
+    Message {
+        message: Box<MessageView>,
+        #[schemars(with = "Option<Via<MessageRef>>")]
+        edited: Option<MessageRef>,
+    },
+    Thread {
+        thread: ThreadView,
+    },
+    Space {
+        space: SpaceView,
+    },
+}
+
 /// Export bundles as caller-owned staged bytes; callers write files or render QR parts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
