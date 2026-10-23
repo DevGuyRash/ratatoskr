@@ -2,8 +2,9 @@
 //!
 //! A frame is `0 ‖ RCE(value)` or `1 ‖ n:u32 ‖ n secret bytes ‖ RCE(value)`. The secret — an
 //! enrollment bearer, an OPAQUE upload or finalization, a web-session credential — never enters a
-//! typed value, so nothing that derives `Debug` or is logged can hold it, and every buffer that
-//! carries it zeroizes on drop.
+//! typed value, so nothing that derives `Debug` or is logged can hold it, and every buffer this
+//! code allocates to carry it zeroizes on drop. The buffers of the transports under it (hyper's
+//! on the local API, the kernel's on the sockets) are not this code's to wipe.
 use super::opaque::OpaqueOperation;
 use crate::{Error, Result};
 use rtk_authority::{

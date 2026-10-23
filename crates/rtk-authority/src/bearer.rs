@@ -16,13 +16,23 @@ use rtk_identity::{EnrollmentMode, EnrollmentTicket, EnrollmentToken, TicketIssu
 use rtk_types::{OrgId, Outcome, Timestamp};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-/// 32 secret bytes. No `Debug`, `Display` or `Serialize`; wiped when dropped.
+/// 32 secret bytes. No `Debug`, `Display` or `Serialize`; the bytes this type holds are wiped when
+/// it is dropped. (Copies a caller makes of [`Self::as_bytes`], and what the transports that
+/// carried the bearer buffered, are the caller's and the transport's; see [`BearerRng`].)
 #[derive(ZeroizeOnDrop)]
 pub struct EnrollmentBearer(Zeroizing<[u8; 32]>);
 
 /// The stream a ticket is issued from and replayed from: HKDF-SHA-256 blocks keyed by the
 /// bearer. Unlike a general-purpose generator it keeps nothing but the key and one block, and
-/// wipes both when dropped, so replaying an issuance leaves no copy of the secret behind.
+/// wipes both when dropped.
+///
+/// That is all this type can promise. Each block is derived inside the `hkdf`, `hmac` and `sha2`
+/// crates, and this workspace builds `hmac` and `sha2` without their `zeroize` features (`hkdf`
+/// has none), so the keyed hash states `hmac` builds from the key, and the stack a derivation
+/// ran on, hold key-derived bytes in memory that this code neither owns nor can reach. The
+/// bearer is a single-use credential redeemed against a stored digest and a proof of
+/// possession, and that residue is what every HKDF call in the workspace leaves; closing it
+/// belongs to the crypto owner (`docs/FOLLOWUPS.md`, rtk-authority).
 #[derive(ZeroizeOnDrop)]
 pub struct BearerRng {
     key: Zeroizing<[u8; 32]>,

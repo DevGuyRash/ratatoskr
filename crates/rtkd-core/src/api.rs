@@ -454,8 +454,12 @@ async fn local_agent_control(
 
 /// One POST over the UID-checked local socket. The request body is the caller's zeroizing buffer
 /// itself and the reply is read into one; the flag says whether the daemon answered with a binary
-/// frame rather than a JSON document. (The HTTP library's own read and write buffers lie outside
-/// this function, as they do for every local API call.)
+/// frame rather than a JSON document.
+///
+/// What this wipes is what it holds the only handle to: its own buffers, and a reply frame hyper
+/// hands over exclusively (see `read_private`). hyper's connection buffers that it keeps, the
+/// request as hyper writes it (it may flatten a small one into its write buffer) and the
+/// kernel's socket buffers are out of reach, so a private frame is not wiped end to end.
 pub(crate) async fn local_post(
     socket: &FsPath,
     uid: u32,
@@ -513,6 +517,12 @@ pub(crate) async fn local_post(
 /// Read a bounded body straight into one zeroizing allocation of the announced length (or of the
 /// limit when none is announced), so no earlier, smaller copy of a private frame is left behind
 /// by growth. `None` when it exceeds `limit` or the transport fails.
+///
+/// Each frame hyper delivers is a `Bytes`. After it is copied out, the frame is wiped when this
+/// code holds the only handle to it, which is the usual case for a small request that arrived
+/// with its headers (an enrollment bearer's frame). A frame that shares hyper's connection read
+/// buffer cannot be made mutable and is only dropped: it stays in that buffer until hyper reuses
+/// or frees it. Frames of a large body, which arrive in several reads, are of this kind.
 async fn read_private(
     mut body: Body,
     limit: usize,
@@ -526,12 +536,22 @@ async fn read_private(
     while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.ok()?.into_data() {
             if bytes.len() + data.len() > limit {
+                wipe(data);
                 return None;
             }
             bytes.extend_from_slice(&data);
+            wipe(data);
         }
     }
     Some(bytes)
+}
+
+/// Zero a frame in place if nothing else can see its memory; otherwise leave it alone.
+fn wipe(frame: Bytes) {
+    use zeroize::Zeroize;
+    if let Ok(mut exclusive) = frame.try_into_mut() {
+        exclusive.as_mut().zeroize();
+    }
 }
 
 impl crate::ops::DispatchContext {
@@ -1265,6 +1285,23 @@ mod private_body_tests {
             .await
             .unwrap();
         assert_eq!((bytes.len(), bytes.capacity()), (100 * 1024, 100 * 1024));
+    }
+
+    #[tokio::test]
+    async fn a_private_body_is_read_whole_whether_or_not_its_frames_can_be_wiped() {
+        // An exclusive frame is wiped after it is copied, never before; a frame another handle
+        // can see is copied and left as it is.
+        let seen = Bytes::from(vec![5; 64]);
+        let frames: Vec<std::result::Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(vec![7; 64])),
+            Ok(seen.clone()),
+            Ok(Bytes::from(vec![9; 64])),
+        ];
+        let body = Body::from_stream(stream::iter(frames));
+        let read = read_private(body, 1024, Some(192)).await.unwrap();
+        let expected: Vec<u8> = [[7; 64], [5; 64], [9; 64]].concat();
+        assert_eq!(*read, expected);
+        assert_eq!(seen[..], [5; 64], "memory another handle sees is untouched");
     }
 
     #[tokio::test]

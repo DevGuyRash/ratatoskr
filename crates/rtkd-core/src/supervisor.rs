@@ -381,7 +381,8 @@ mod unix {
             Ok(std::mem::take(&mut *reply))
         }
         /// [`Self::call`] for frames that carry secrets in either direction: the request and the
-        /// reply stay in zeroizing allocations from the caller to the role and back.
+        /// reply stay in zeroizing allocations from the caller to the role and back. The kernel's
+        /// socket buffers between the two processes are not this code's to wipe.
         pub async fn call_private(
             &self,
             payload: Zeroizing<Vec<u8>>,
