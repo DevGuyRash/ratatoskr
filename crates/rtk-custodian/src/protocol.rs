@@ -199,6 +199,12 @@ pub enum IngestAnswer {
         /// The lineage the policy must name.
         lineage: LineageId,
     },
+    /// A custody backup was opened with the recovery key (§7.9): the custodian adopts its
+    /// identity and holds its secrets again when it next starts.
+    Restored {
+        /// The custodian identity restored.
+        custodian: X25519Public,
+    },
     /// Refused with a typed outcome.
     Refused(Outcome),
 }

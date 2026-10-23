@@ -100,6 +100,14 @@ pub async fn dispatch(
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
         },
+        Request::SecretBackup(input) => match backup(input, context).await {
+            Ok(value) => Ok(value),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+        },
+        Request::SecretRestore(input) => match restore(input, context).await {
+            Ok(value) => Ok(value),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+        },
         Request::SecretForward(input) => match forward(input, context).await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
@@ -225,6 +233,135 @@ async fn forward(
         OperationId::SecretForward,
         rtk_api::dto::SecretForwardResult { message },
     )
+}
+
+/// `secret.backup` (§7.9 "Endpoint backups", §7.11 "Backups"): on the user's opt-in, the
+/// custodian seals its keys and the secrets it holds, never a partitioned slice, to the recovery
+/// key; only that ciphertext crosses the API. The backup then appears in this device's plaintext
+/// declaration, as "secret custody backup", in every space whose secrets it holds.
+async fn backup(
+    input: rtk_api::dto::SecretBackupRequest,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    // The opt-in is the declaration itself, word for word; the custodian checks it again.
+    if input.declaration != rtk_custodian::keys::BACKUP_DECLARATION {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a custody backup needs the opt-in declaration, word for word",
+        ));
+    }
+    let recovery: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(input.recovery_key.as_bytes())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| Error::malformed("recovery key"))?;
+    let (backup, included) = peer(&context)?
+        .backup(
+            rtk_crypto::X25519Public::from_bytes(recovery),
+            input.declaration,
+        )
+        .await?;
+    // The backup reaches the caller only after it is declared (§7.9): this device's plaintext
+    // declaration, in every space of a backed-up secret, now says its backups include
+    // custodian keys, and keeps every other destination and path it declared.
+    let spaces: std::collections::BTreeSet<_> = included.iter().map(|(_, space)| *space).collect();
+    for space in spaces {
+        let sdk = endpoint.endpoint();
+        let current = sdk
+            .space_inventories(space)
+            .await
+            .map_err(domain)?
+            .declarations
+            .into_iter()
+            .filter(|(_, declaration)| declaration.statement.device == endpoint.device())
+            .max_by_key(|(sequence, _)| *sequence)
+            .map(|(_, declaration)| declaration.statement);
+        let info = sdk.space_info(space).await.map_err(domain)?;
+        let mut declaration = current.unwrap_or_else(|| rtk_labels::inventory::EgressDeclaration {
+            space,
+            member: endpoint.principal(),
+            device: endpoint.device(),
+            policy_generation: info.policy_generation,
+            issued_at: sdk.now(),
+            refresh_interval: rtk_types::DurationMs::from_days(1),
+            destinations: Vec::new(),
+            persists_plaintext_to_disk: false,
+            user_backup: false,
+            backup_includes_custodian_keys: false,
+            unmediated_paths: Vec::new(),
+            unknown_paths: Vec::new(),
+        });
+        declaration.issued_at = sdk.now();
+        declaration.policy_generation = info.policy_generation;
+        declaration.user_backup = true;
+        declaration.backup_includes_custodian_keys = true;
+        let outbox = sdk
+            .publish_egress_declaration(declaration, None)
+            .await
+            .map_err(domain)?;
+        endpoint
+            .sequencer()
+            .await?
+            .wait_accepted(outbox, std::time::Duration::from_secs(30))
+            .await
+            .map_err(domain)?;
+    }
+    crate::api::completed(
+        OperationId::SecretBackup,
+        rtk_api::dto::SecretBackupView {
+            backup: rtk_api::dto::Rce::new(&backup)
+                .map_err(|_| Error::malformed("custody backup"))?,
+            secrets: included.into_iter().map(|(handle, _)| handle).collect(),
+        },
+    )
+}
+
+/// `secret.restore` (§7.9, §7.11 "Backups"): the sealed backup goes to the custodian, which
+/// stages it only while it holds no secret; the CLI then streams the recovery key straight to
+/// the custodian through the returned handoff, never through the endpoint.
+async fn restore(
+    input: rtk_api::dto::SecretRestoreRequest,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    let backup = input
+        .backup
+        .decode()
+        .map_err(|_| Error::malformed("custody backup"))?;
+    let connection = peer(&context)?.http_creator(endpoint.principal()).await?;
+    let plan = stage_restore(connection.socket(), connection.token(), &backup).await?;
+    let token_path = connection.socket().with_extension("token");
+    let mut token_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&token_path)?;
+    token_file.write_all(
+        connection
+            .token()
+            .authorization_header()
+            .as_str()
+            .as_bytes(),
+    )?;
+    token_file.sync_all()?;
+    crate::api::completed(
+        OperationId::SecretRestore,
+        rtk_api::dto::SecretIngestPlan {
+            custodian_socket: connection.socket().to_string_lossy().into_owned(),
+            request: plan.request,
+            proposal: None,
+        },
+    )
+}
+
+async fn stage_restore(
+    socket: &Path,
+    token: &rtk_ipc::ClientToken,
+    backup: &rtk_proto::CustodyBackup,
+) -> Result<crate::ingest_http::HttpImportPlan> {
+    let body = serde_json::to_vec(backup).map_err(|_| Error::malformed("custody backup"))?;
+    custodian_request(socket, token, "/v1/restores", body).await
 }
 
 async fn prepare_put(
@@ -566,6 +703,18 @@ async fn prepare_import(
     token: &rtk_ipc::ClientToken,
     import: &crate::ingest_http::HttpImport,
 ) -> Result<crate::ingest_http::HttpImportPlan> {
+    let body =
+        serde_json::to_vec(import).map_err(|_| Error::malformed("secret import metadata"))?;
+    custodian_request(socket, token, "/v1/imports", body).await
+}
+
+/// POST `body` to the custodian's creator listener and read the plan it answers.
+async fn custodian_request(
+    socket: &Path,
+    token: &rtk_ipc::ClientToken,
+    route: &str,
+    body: Vec<u8>,
+) -> Result<crate::ingest_http::HttpImportPlan> {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
@@ -584,11 +733,9 @@ async fn prepare_import(
     let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let _ = connection.await;
     }));
-    let body =
-        serde_json::to_vec(import).map_err(|_| Error::malformed("secret import metadata"))?;
     let request = Request::builder()
         .method("POST")
-        .uri("/v1/imports")
+        .uri(route)
         .header(http::header::HOST, "localhost")
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(

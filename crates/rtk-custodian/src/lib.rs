@@ -27,6 +27,10 @@
 //! - Adapters: the [`adapter::BoundAdapter`] trait with [`adapter::CredentialPlacement`],
 //!   schema-generated from `adapters/*.toml` (`build.rs`), feature-gated; the evidence registry
 //!   ([`Custodian::adapters`]) and the reflection-declaration harness ([`adapter::harness`]).
+//! - Custody backup (§7.9, §7.11 "Backups"): [`Custodian::backup_custody`] seals the keys and
+//!   the held secrets, but never a partitioned slice, to the user's recovery key on opt-in;
+//!   [`backup::RestoredCustody`] opens one and [`Custodian::open_restored`] adopts it in a
+//!   custodian that holds nothing yet.
 //! - Keys and evidence: [`keys::CustodianKeys`] (backup only on opt-in), the conformance
 //!   statement ([`conformance`]), and veiled-use availability ([`CellBackend`]).
 //! - AF5 (§7.11): accepting a credential lists the issuer authority its destinations' adapters
@@ -64,6 +68,7 @@
 mod accept;
 pub mod adapter;
 mod authority;
+pub mod backup;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 pub mod cell_guest;
 pub mod cells;

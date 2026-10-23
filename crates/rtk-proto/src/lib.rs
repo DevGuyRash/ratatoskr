@@ -118,8 +118,9 @@ pub use consent::{
     DerivativeValue, DeviceNarrowing, RoleBinding, SignedControllerStatement,
 };
 pub use custodian::{
-    CustodianRecipient, ExternalClass, IngestOrigin, IngestRequest, IngestResult, RelayRequest,
-    RelayResult, RelayTarget, ReserveRequest, ReserveResult, UseEffect, UseRequest, UseResult,
+    CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
+    RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, UseEffect, UseRequest,
+    UseResult,
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,

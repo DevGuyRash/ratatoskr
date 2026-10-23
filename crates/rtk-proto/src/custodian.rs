@@ -6,7 +6,7 @@
 //! value's metadata here and streams the value itself on the separate ingest socket straight to
 //! the custodian, so the endpoint process never receives it.
 
-use rtk_crypto::{StatementClass, VerifyingKey, X25519Public};
+use rtk_crypto::{HpkeEnvelope, StatementClass, VerifyingKey, X25519Public};
 use rtk_types::{
     AttemptId, DeviceId, Outcome, PrincipalId, RequestId, SecretHandleId, SecretKind, Seq, SpaceId,
 };
@@ -241,4 +241,23 @@ pub enum ReserveResult {
     Lost,
     /// The sequencer could not be reached (`secret-budget-unreachable`).
     Unreachable,
+}
+
+/// An opt-in custody backup (§7.9 "Endpoint backups", §7.11 "Backups"): a custodian's keys and
+/// the `secret` messages it holds, each part sealed (HPKE) to the user's recovery key, with the
+/// declaration the user opted in with. It is only ciphertext; whoever holds the recovery key can
+/// open every secret sealed to the custodian. No secret with a partitioned budget slice is in
+/// it, so a restore cannot re-spend uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyBackup {
+    /// The custodian whose keys these are.
+    pub custodian: X25519Public,
+    /// The recovery key both parts are sealed to.
+    pub recovery_key: X25519Public,
+    /// The declaration the user opted in with, word for word.
+    pub declaration: String,
+    /// The custodian's key seeds.
+    pub keys: HpkeEnvelope,
+    /// The held secrets.
+    pub secrets: HpkeEnvelope,
 }

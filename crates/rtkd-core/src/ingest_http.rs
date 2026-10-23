@@ -1,6 +1,6 @@
 //! Direct creator-to-custodian HTTP ingestion (§17.5). This listener exists only in the
 //! custodian child. The endpoint and its HTTP server never proxy or buffer this request body.
-use crate::custody::StagedCodes;
+use crate::custody::{Restores, StagedCodes};
 use crate::{Error, Result};
 use axum::{
     Router,
@@ -46,6 +46,7 @@ struct Shared {
     principal: PrincipalId,
     plans: Mutex<BTreeMap<RequestId, HttpImport>>,
     codes: StagedCodes,
+    restores: Restores,
     stop: CancellationToken,
 }
 pub(crate) struct HttpIngest {
@@ -60,6 +61,7 @@ impl HttpIngest {
         principal: PrincipalId,
         custodian: Custodian,
         codes: StagedCodes,
+        restores: Restores,
         stop: CancellationToken,
     ) -> Result<Self> {
         Ok(Self {
@@ -70,6 +72,7 @@ impl HttpIngest {
                 principal,
                 plans: Mutex::new(BTreeMap::new()),
                 codes,
+                restores,
                 stop,
             }),
         })
@@ -79,6 +82,8 @@ impl HttpIngest {
         let router = Router::new()
             .route("/v1/imports", post(prepare))
             .route("/v1/imports/{request}", put(upload))
+            .route("/v1/restores", post(stage_restore))
+            .route("/v1/restores/{request}", put(restore))
             .with_state(self.shared.clone());
         let expires = tokio::time::sleep(lease);
         tokio::pin!(expires);
@@ -202,6 +207,44 @@ async fn upload(
             .put(&import.creator, import.request, value)
             .await,
     )
+}
+/// Stage a custody backup for a restore (§7.9, §7.11 "Backups"): only ciphertext arrives here,
+/// and only into a custodian that holds no secret.
+async fn stage_restore(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    if !authorized(&shared, &request) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(bytes) =
+        axum::body::to_bytes(request.into_body(), rtk_custodian::protocol::MAX_CALL_BYTES).await
+    else {
+        return refused(Outcome::Malformed);
+    };
+    let Ok(backup) = serde_json::from_slice::<rtk_proto::CustodyBackup>(&bytes) else {
+        return refused(Outcome::Malformed);
+    };
+    match shared.restores.stage(&shared.custodian, backup).await {
+        Ok(id) => json(HttpImportPlan { request: id }),
+        Err(outcome) => refused(outcome),
+    }
+}
+/// Open a staged custody backup with the recovery seed the CLI streams here, never through the
+/// endpoint; the custodian then restarts and adopts it.
+async fn restore(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if !authorized(&shared, &request) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(id) = id.parse::<RequestId>() else {
+        return refused(Outcome::Malformed);
+    };
+    let seed = match value_body(request.into_body(), 32).await {
+        Ok(seed) => seed,
+        Err(error) => return refused(error.outcome()),
+    };
+    answer(shared.restores.open(&shared.custodian, id, seed).await)
 }
 async fn value_body(body: Body, expected: usize) -> Result<Zeroizing<Vec<u8>>> {
     let mut value = Zeroizing::new(Vec::with_capacity(expected));

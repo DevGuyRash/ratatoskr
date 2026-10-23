@@ -115,9 +115,34 @@ pub fn responses() -> BTreeMap<String, Value> {
         let spec = rtk_api::operation(name).unwrap();
         rows.insert(name.into(),json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
     }
+    for (name, result) in [
+        (
+            "secret.backup",
+            json!({"backup": Rce::new(&example_backup()).unwrap(), "secrets": []}),
+        ),
+        (
+            "secret.restore",
+            json!({"custodian_socket": "/run/ratatoskr/custodian-ingest.sock", "request": rtk_types::RequestId::from_bytes([0; 16]), "proposal": null}),
+        ),
+    ] {
+        let spec = rtk_api::operation(name).unwrap();
+        rows.insert(name.into(), json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
+    }
     let spec = rtk_api::operation("interrupt.reports").unwrap();
     rows.insert("interrupt.reports".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":[]}}));
     rows
+}
+
+/// A custody backup: only ciphertext sealed to a recovery key.
+fn example_backup() -> rtk_proto::CustodyBackup {
+    serde_json::from_value(json!({
+        "custodian": vec![1u8; 32],
+        "recovery_key": vec![2u8; 32],
+        "declaration": "opted in",
+        "keys": {"enc": vec![3u8; 32], "ciphertext": vec![4u8; 16]},
+        "secrets": {"enc": vec![5u8; 32], "ciphertext": vec![6u8; 16]},
+    }))
+    .unwrap()
 }
 
 pub fn requests() -> BTreeMap<String, Value> {
@@ -168,6 +193,14 @@ pub fn requests() -> BTreeMap<String, Value> {
         (
             "handling.get",
             json!({"space":example_message().space,"request":rtk_types::RequestId::from_bytes([0;16])}),
+        ),
+        (
+            "secret.backup",
+            json!({"recovery_key": "02".repeat(32), "declaration": "opted in"}),
+        ),
+        (
+            "secret.restore",
+            json!({"backup": Rce::new(&example_backup()).unwrap()}),
         ),
     ] {
         requests.insert(name.into(), value);

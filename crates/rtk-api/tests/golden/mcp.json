@@ -18291,6 +18291,101 @@
     }
   },
   {
+    "name": "secret_backup",
+    "description": "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.",
+    "inputSchema": {
+      "$defs": {
+        "SecretBackupRequest": {
+          "additionalProperties": false,
+          "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed to the user's recovery key. No secret with a partitioned budget slice is included.",
+          "properties": {
+            "declaration": {
+              "description": "The opt-in declaration, word for word.",
+              "type": "string"
+            },
+            "recovery_key": {
+              "description": "The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "recovery_key",
+            "declaration"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.secret.backup/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed to the user's recovery key. No secret with a partitioned budget slice is included.",
+      "properties": {
+        "declaration": {
+          "description": "The opt-in declaration, word for word.",
+          "type": "string"
+        },
+        "recovery_key": {
+          "description": "The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "recovery_key",
+        "declaration"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "secret_restore",
+    "description": "Restore a custody backup into a custodian that holds no secret; the recovery key goes straight to the custodian.",
+    "inputSchema": {
+      "$defs": {
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SecretRestoreRequest": {
+          "additionalProperties": false,
+          "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the recovery key goes from the CLI\nstraight to the custodian through the handoff this returns.",
+          "properties": {
+            "backup": {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
+            }
+          },
+          "required": [
+            "backup"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.secret.restore/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the recovery key goes from the CLI\nstraight to the custodian through the handoff this returns.",
+      "properties": {
+        "backup": {
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
+        }
+      },
+      "required": [
+        "backup"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "secret_reveal",
     "description": "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.",
     "inputSchema": {

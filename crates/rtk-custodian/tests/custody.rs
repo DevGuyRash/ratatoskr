@@ -1295,3 +1295,99 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
         "a revealed secret is S3: rotate it at its source"
     );
 }
+
+/// SEC-7.11-BACKUP (§7.9 "Endpoint backups", §7.11 "Backups"): a custody backup holds the keys
+/// and the held secrets, sealed to the recovery key, on opt-in only; a secret with a partitioned
+/// budget slice is never in it. A new custodian on another host that adopts it is the same
+/// custodian, holds the backed-up secret and uses it, gets no charged-channel budget for it
+/// (a restore never re-mints leakage), and never accepts the left-out partitioned secret again,
+/// so no restore re-spends its count. A custodian with state adopts no backup.
+#[tokio::test]
+async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slice() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let uncounted = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        None,
+        env.now(),
+    );
+    let sliced = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        Some(3),
+        env.now(),
+    );
+    let payload = import_payload(&custodian, &creator, &sliced, &bearer(), env.now()).await;
+    import(&custodian, &creator, &uncounted, &bearer(), env.now()).await;
+    custodian
+        .accept(payload.clone(), creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    let seed = [42u8; 32];
+    let recovery = rtk_custodian::backup::recovery_key(&seed).public_key();
+    assert_eq!(
+        custodian
+            .backup_custody(recovery, "back up my keys")
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CeremonyRequired
+    );
+    let (backup, included) = custodian
+        .backup_custody(recovery, BACKUP_DECLARATION)
+        .await
+        .unwrap();
+    assert_eq!(
+        included
+            .iter()
+            .map(|(handle, _)| *handle)
+            .collect::<Vec<_>>(),
+        vec![uncounted.handle],
+        "the partitioned secret is left out"
+    );
+    let elsewhere = Env::new();
+    let other = rtk_crypto::MemoryKeyStore::new();
+    // Another recovery key opens nothing.
+    assert!(
+        rtk_custodian::backup::RestoredCustody::open(&backup, &[7; 32], &other, &mut OsRng)
+            .is_err()
+    );
+    let restored = rtk_custodian::backup::RestoredCustody::open(
+        &backup,
+        &seed,
+        elsewhere.key_store.as_ref(),
+        &mut OsRng,
+    )
+    .unwrap();
+    // A custodian with state adopts no backup.
+    assert!(
+        Custodian::open_restored(env.config(), &restored)
+            .await
+            .is_err()
+    );
+    let adopted = Custodian::open_restored(elsewhere.config(), &restored)
+        .await
+        .unwrap();
+    assert_eq!(adopted.identity(), custodian.identity());
+    let explanation = adopted.explain(uncounted.handle).await.unwrap();
+    assert_eq!(
+        explanation.remaining_bits, 0.0,
+        "a restore re-mints no leakage budget"
+    );
+    assert!(adopted.explain(sliced.handle).await.is_err());
+    // The partitioned secret's message, delivered again, is never accepted here.
+    assert!(
+        adopted
+            .accept(payload, creator.facts(IngestOrigin::Import))
+            .await
+            .is_err()
+    );
+    assert!(adopted.explain(sliced.handle).await.is_err());
+}

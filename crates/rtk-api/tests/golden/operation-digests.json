@@ -875,6 +875,12 @@
     "response": "496242164dc97d232933911f244e97a878a4df4d7880a46b6608f459919b2c15",
     "schema": "cli.json.safety.get/1"
   },
+  "secret.backup": {
+    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
+    "request": "c37e7b85792797a3e5e52817453091879bfb420d54a8421f4a08908b1585300c",
+    "response": "f17fcae5e69254f5a1e4dea5ed7f357ce90031b3b062ea2f6d3b39922e1853c3",
+    "schema": "cli.json.secret.backup/1"
+  },
   "secret.forward": {
     "outcomes": "6b81ec8ed0a85a11d19061b5579a02ad3ac3d2ca10d5d180208975e904053111",
     "request": "ea4299c6ecddb2d358e515881de648f6d8d3cf71fe1b8b354d84f24d6f54f372",
@@ -916,6 +922,12 @@
     "request": "9a16ac903d3b00608386b47e78268fd1927ee65ad61b8ce1f0e6e536d648d915",
     "response": "6c13fe515ff08d6c4a2abaf9d9e235450e6aed907a007dd62515f5e21420e024",
     "schema": "cli.json.secret.reserve/2"
+  },
+  "secret.restore": {
+    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
+    "request": "e6e5ce58fe3f950db009de1fb078f2176a61664165dd868a325b95d7f6baba0c",
+    "response": "a5040f6251ed8387fbe38dcbc42aa9369c0e618713ac0e0d3841883ec7b063c3",
+    "schema": "cli.json.secret.restore/1"
   },
   "secret.reveal": {
     "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",

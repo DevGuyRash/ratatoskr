@@ -224,6 +224,37 @@ pub struct SecretForwardResult {
     pub message: MessageRef,
 }
 
+/// Back up this daemon's custodian keys and the secrets it holds (§7.9 "Endpoint backups",
+/// §7.11 "Backups"): only on the user's opt-in with the custodian's exact declaration, and only
+/// sealed to the user's recovery key. No secret with a partitioned budget slice is included.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBackupRequest {
+    /// The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.
+    pub recovery_key: String,
+    /// The opt-in declaration, word for word.
+    pub declaration: String,
+}
+
+/// A custody backup: only ciphertext sealed to the recovery key, and the secrets in it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretBackupView {
+    #[schemars(description = "Canonical RCE artifact: CustodyBackup, sealed to the recovery key.")]
+    pub backup: Rce<rtk_proto::CustodyBackup>,
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub secrets: Vec<SecretHandleId>,
+}
+
+/// Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,
+/// §7.11 "Backups"). The API carries only the sealed backup; the recovery key goes from the CLI
+/// straight to the custodian through the handoff this returns.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRestoreRequest {
+    #[schemars(description = "Canonical RCE artifact: CustodyBackup, sealed to the recovery key.")]
+    pub backup: Rce<rtk_proto::CustodyBackup>,
+}
+
 /// The canonical non-secret handle, never its envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretView {

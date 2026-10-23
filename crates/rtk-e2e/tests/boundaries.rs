@@ -2931,3 +2931,216 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
     assert_eq!(read.secret.unwrap().decode().unwrap().id(), handle);
     fixture.stop().await;
 }
+
+/// The handles `secret.list` shows, or none while the custodian is restarting.
+#[cfg(target_os = "linux")]
+async fn listed(fixture: &secret::Fixture) -> Option<Vec<rtk_types::SecretHandleId>> {
+    let response = fixture
+        .daemon
+        .call::<ops::SecretList>(&PageRequest {
+            space: None,
+            cursor: None,
+            limit: 10,
+        })
+        .await;
+    match response.reply {
+        Reply::Completed { result } => Some(
+            result
+                .items
+                .iter()
+                .map(|view| view.handle.decode().unwrap().id())
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// §7.9 "Endpoint backups", §7.11 "Backups": custodian keys are backed up only on the user's
+/// opt-in, wrapped under the recovery key, and the backup shows in the plaintext declaration as
+/// "secret custody backup"; a secret carrying a partitioned budget slice is never backed up, so
+/// a restore cannot re-spend uses. The backup crosses the API as ciphertext only. After the
+/// custodian is lost, the restore goes into the new, empty custodian with the recovery key
+/// streamed straight to it: the restored custodian holds and uses the backed-up secret again,
+/// never accepts the left-out partitioned one, and takes no second restore.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opted_in_custody_backup_restores_a_lost_custodian_without_partitioned_slices_sqlite() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let other = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([
+        Canary::new(canary.value().to_vec()).unwrap(),
+        Canary::new(other.value().to_vec()).unwrap(),
+    ])
+    .unwrap();
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    // An uncounted secret, and one with a partitioned slice; each is held after its first use.
+    let (kept, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "none"});
+        })
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let (sliced, proposal) = fixture.import_value(other.value(), |_| {}).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    assert!(ran(&use_once(&fixture, kept).await));
+    use_once(&fixture, sliced).await;
+    let mut held = listed(&fixture).await.unwrap();
+    held.sort();
+    let mut both = vec![kept, sliced];
+    both.sort();
+    assert_eq!(held, both);
+    let seed: [u8; 32] = rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+        .to_be_bytes()
+        .repeat(4)
+        .try_into()
+        .unwrap();
+    let recovery = data_encoding::HEXLOWER.encode(
+        &rtk_custodian::backup::recovery_key(&seed)
+            .public_key()
+            .to_bytes(),
+    );
+    let backup = |declaration: &str| {
+        serde_json::json!({"recovery_key": recovery, "declaration": declaration}).to_string()
+    };
+    // Without the opt-in declaration, word for word, nothing is backed up.
+    let (_, refused) = fixture
+        .daemon
+        .cli(
+            &["secret", "backup", "--args", &backup("back up my keys")],
+            None,
+        )
+        .await;
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    let (status, response) = fixture
+        .daemon
+        .cli(
+            &[
+                "secret",
+                "backup",
+                "--args",
+                &backup(rtk_custodian::keys::BACKUP_DECLARATION),
+            ],
+            None,
+        )
+        .await;
+    assert!(status.success(), "backup: {response}");
+    let view: SecretBackupView =
+        serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(
+        view.secrets,
+        vec![kept],
+        "the partitioned secret is left out"
+    );
+    assert!(
+        scanner.scan(response.to_string().as_bytes()).is_empty(),
+        "the backup crosses the API as ciphertext only"
+    );
+    let inventory = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest {
+                space: fixture.up.solo.space,
+            })
+            .await,
+    );
+    assert!(
+        inventory
+            .declared_destinations
+            .contains("secret custody backup"),
+        "{}",
+        inventory.declared_destinations
+    );
+    // The custodian is lost: its store, and with it its identity, is gone. The endpoint stays.
+    drop(fixture.daemon.process.take());
+    let custodian = fixture.daemon.state.path().join("custodian");
+    for name in ["custodian.db", "custodian.db-wal", "custodian.db-shm"] {
+        let _ = std::fs::remove_file(custodian.join(name));
+    }
+    fixture.restart(None).await;
+    assert_eq!(
+        listed(&fixture).await,
+        Some(Vec::new()),
+        "a new, empty custodian"
+    );
+    assert!(
+        !ran(&use_once(&fixture, kept).await),
+        "sealed to the lost custodian"
+    );
+    let files = tempfile::tempdir().unwrap();
+    let backup_file = files.path().join("backup");
+    std::fs::write(
+        &backup_file,
+        response["reply"]["result"]["backup"].as_str().unwrap(),
+    )
+    .unwrap();
+    let restore = |seed: &[u8; 32]| {
+        let key_file = files.path().join("recovery");
+        std::fs::write(&key_file, seed).unwrap();
+        let fixture = &fixture;
+        let backup_file = backup_file.clone();
+        async move {
+            fixture
+                .daemon
+                .cli(
+                    &[
+                        "secret",
+                        "restore",
+                        "--backup",
+                        backup_file.to_str().unwrap(),
+                        "--recovery-key-file",
+                        key_file.to_str().unwrap(),
+                    ],
+                    None,
+                )
+                .await
+                .1
+        }
+    };
+    // Another recovery key opens nothing.
+    let wrong = restore(&[7; 32]).await;
+    assert_eq!(wrong["reply"]["outcome"], "decrypt-failed", "{wrong}");
+    let restored = restore(&seed).await;
+    assert_eq!(restored["reply"]["status"], "completed", "{restored}");
+    assert!(restored["reply"]["result"]["restored_custodian"].is_string());
+    // The custodian restarts with the restored identity and holds the backed-up secret only.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let held = loop {
+        if let Some(held) = listed(&fixture).await
+            && !held.is_empty()
+        {
+            break held;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the custodian restarts"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    assert_eq!(held, vec![kept]);
+    let response = use_once(&fixture, kept).await;
+    assert!(
+        ran(&response),
+        "the restored secret is used again: {response}"
+    );
+    // The left-out partitioned secret is never accepted again: no restore re-spends its count.
+    use_once(&fixture, sliced).await;
+    assert_eq!(listed(&fixture).await, Some(vec![kept]));
+    // A custodian that holds a secret takes no restore.
+    let again = restore(&seed).await;
+    assert_eq!(again["reply"]["outcome"], "policy-denied", "{again}");
+    secret::scan_endpoint(
+        &scanner,
+        fixture.daemon.process.as_ref().unwrap().child.id(),
+    );
+    fixture.stop().await;
+}
