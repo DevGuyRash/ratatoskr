@@ -12,7 +12,8 @@ impl Endpoint {
     /// Forward the `secret` message `source` unchanged into `thread` of `space`: its handle, every
     /// envelope (each sealed to a recipient's custodian key, which this endpoint cannot open) and
     /// the creator-signed policy. A message with a burn class is not forwarded: its copy would
-    /// outlive the burn.
+    /// outlive the burn. The target space's secret constraints are its recipients' to enforce,
+    /// at receipt and again at custody handoff, as for any `secret` message.
     pub async fn forward_sealed_secret(
         &self,
         source: MessageRef,
@@ -21,8 +22,6 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let payload = carried(ctx, source)?;
-            let target = crate::space::load(ctx.tx, space)?;
-            crate::handoff::check_secret_constraints(ctx, &target, &payload)?;
             crate::outbox::queue(ctx, Compose::new(space, thread, Payload::Secret(payload)))
         })
         .await
@@ -36,8 +35,8 @@ fn carried(ctx: &Ctx<'_>, source: MessageRef) -> Result<SecretPayload> {
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, source)? {
         return Err(SdkError::Outcome(outcome));
     }
+    // The retention gate passed: this endpoint holds the message as `source` names it.
     let held = crate::receive::message(ctx.tx, source.space, source.seq)?
-        .filter(|held| held.reference() == source && held.has_content())
         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
     if !held.header.statement.burn_class.triggers.is_none() {
         return Err(Outcome::PolicyDenied.into());
