@@ -70,6 +70,41 @@ impl HostGateway for ProjectionGate {
     }
 }
 
+/// Once confined, this process can make no network connection of any family: every external
+/// effect goes through its supervisor, which journals and pins it (PRD §16.2, §16.6). The
+/// refusal must be the filter's (`EPERM` from `socket(2)`), not a network that happens to be
+/// unreachable.
+fn no_socket_can_be_made() {
+    use std::io::ErrorKind::PermissionDenied;
+    let refused = |what: &str, error: std::io::Error| {
+        assert_eq!(error.kind(), PermissionDenied, "{what}: {error}");
+    };
+    refused(
+        "tcp connect",
+        std::net::TcpStream::connect(("127.0.0.1", 9)).unwrap_err(),
+    );
+    refused(
+        "tcp listen",
+        std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap_err(),
+    );
+    refused(
+        "udp bind",
+        std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap_err(),
+    );
+    refused(
+        "unix connect to an existing listener",
+        std::os::unix::net::UnixStream::connect("/ipc/signal").unwrap_err(),
+    );
+    refused(
+        "unix listen",
+        std::os::unix::net::UnixListener::bind("/ipc/new.sock").unwrap_err(),
+    );
+    refused(
+        "socketpair",
+        std::os::unix::net::UnixStream::pair().unwrap_err(),
+    );
+}
+
 #[test]
 fn isolated_child() {
     if std::env::var_os("RTK_WASM_TEST_CHILD").is_none() {
@@ -122,9 +157,23 @@ fn isolated_child() {
                 std::fs::read("/ipc/device-key").is_err(),
                 "existing runtime threads must also be confined"
             );
+            no_socket_can_be_made();
         })
         .await
         .unwrap();
+        no_socket_can_be_made();
+        // A socket the process already holds is a connection it was handed. Writing to it is
+        // how it talks to its supervisor; naming another address to send to is not.
+        {
+            use std::os::fd::AsRawFd;
+            let addressed = nix::sys::socket::sendto(
+                signal.as_raw_fd(),
+                b"x",
+                &nix::sys::socket::UnixAddr::new("/ipc/signal").unwrap(),
+                nix::sys::socket::MsgFlags::empty(),
+            );
+            assert_eq!(addressed, Err(nix::errno::Errno::EPERM));
+        }
         // These marker paths are deliberately bind-mounted into the child. The host's
         // own filter, not just bwrap hiding them, must refuse opening all of them.
         for path in ["/ipc/device-key", "/ipc/custodian-key", "/ipc/mls-state"] {

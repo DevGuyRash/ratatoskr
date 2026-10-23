@@ -4,7 +4,9 @@
 //! request's authority and the journal key, decides whether it may happen. It checks the call
 //! against what it admitted, then runs it through the one effect runner: signed attempt
 //! journaled and acknowledged before the first byte, one call, durable outcome. The extension
-//! process never opens a socket and never sees a key, an idempotency key or a journal receipt.
+//! process opens no socket (its seccomp filter refuses every one, so a compromised runtime
+//! cannot reach a network around this module) and never sees a key, an idempotency key or a
+//! journal receipt.
 use rtk_proto::OutcomeStatus;
 use rtk_sdk::{
     BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
