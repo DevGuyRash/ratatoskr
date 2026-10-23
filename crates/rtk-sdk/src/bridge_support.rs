@@ -253,6 +253,28 @@ pub struct BridgeCandidate {
 }
 
 impl Endpoint {
+    /// The verifying key of an active device of `principal` and how long the principal's
+    /// credential holds, from the authenticated device-set chain this endpoint already has
+    /// (PRD §20.1: a ceremony confirmation is checked against the principal's enrolled
+    /// devices, never against a key the confirming party supplies).
+    pub async fn principal_device(
+        &self,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Result<(rtk_crypto::VerifyingKey, Timestamp)> {
+        self.run(move |ctx| {
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let devices = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let held = devices
+                .device(device)
+                .filter(|held| held.is_active())
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            Ok((held.current_key(), facts.credential.statement.expiry))
+        })
+        .await
+    }
+
     /// Domain control messages named `name` in one space after `after`, in sequence order.
     /// Only messages this endpoint validated or sent are returned.
     pub async fn control_records(
@@ -323,8 +345,16 @@ impl Endpoint {
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
             crate::space::require_sendable(&record)?;
-            if record.policy.kind != crate::SpaceKind::Group
-                || !record.policy.holds(ctx.principal()?, "send")
+            // A bridge mirrors a general space it was attached to, or the bridged pair space it
+            // is itself a party of (PRD §6.11); no other locked space admits one.
+            let me = ctx.principal()?;
+            let bridged = match &record.policy.kind {
+                crate::SpaceKind::Group => true,
+                crate::SpaceKind::BridgedPair { bridge, .. } => *bridge == me,
+                _ => false,
+            };
+            if !bridged
+                || !record.policy.holds(me, "send")
                 || route.source.is_empty()
                 || route.source.len() > 256
             {

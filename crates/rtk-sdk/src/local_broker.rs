@@ -273,10 +273,17 @@ pub(crate) fn initial_policy(
         } => rtk_identity::MembershipLock::BridgedPair {
             parties: [bridge, linked, counterpart].into(),
         },
+        // A platform-only user has no principal and no leaf: the bridge and the counterpart
+        // are the only admissible principals (PRD §6.11).
         rtk_mls::MembershipLock::BridgedPair {
+            bridge,
             linked_principal: None,
+            counterpart,
             ..
-        } => return Err(Outcome::UnsupportedForRecipient.into()),
+        } => rtk_identity::MembershipLock::UnlinkedBridgedPair {
+            bridge,
+            counterpart,
+        },
     };
     policy.visibility = record.policy.policy.discoverability;
     policy.confidentiality = record.policy.policy.confidentiality;
