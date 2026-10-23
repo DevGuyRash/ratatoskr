@@ -2862,6 +2862,72 @@ async fn daemon_bootstrap_restarts_after_key_persistence() {
     bootstrap_boundary("endpoint.created_keys").await;
 }
 
+/// §7.11 "Backups": a restore replaces the custodian's whole store with the restored one. A
+/// PostgreSQL store is not replaced: a restore into it is `capability-absent`, and the custodian
+/// keeps its identity.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custody_restore_into_a_postgresql_store_is_capability_absent_postgres() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Postgres, &canary).await;
+    let seed = [9u8; 32];
+    let recovery = data_encoding::HEXLOWER.encode(
+        &rtk_custodian::backup::recovery_key(&seed)
+            .public_key()
+            .to_bytes(),
+    );
+    let arguments = serde_json::json!({
+        "recovery_key": recovery,
+        "declaration": rtk_custodian::keys::BACKUP_DECLARATION,
+    })
+    .to_string();
+    let backup = || async {
+        let (status, response) = fixture
+            .daemon
+            .cli(&["secret", "backup", "--args", &arguments], None)
+            .await;
+        assert!(status.success(), "backup: {response}");
+        let view: SecretBackupView =
+            serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+        (
+            response["reply"]["result"]["backup"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            view.backup.decode().unwrap().custodian,
+        )
+    };
+    let (sealed, custodian) = backup().await;
+    let files = tempfile::tempdir().unwrap();
+    let (file, key) = (files.path().join("backup"), files.path().join("recovery"));
+    std::fs::write(&file, sealed).unwrap();
+    std::fs::write(&key, seed).unwrap();
+    let (_, refused) = fixture
+        .daemon
+        .cli(
+            &[
+                "secret",
+                "restore",
+                "--backup",
+                file.to_str().unwrap(),
+                "--recovery-key-file",
+                key.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(
+        refused["reply"]["outcome"], "capability-absent",
+        "{refused}"
+    );
+    assert_eq!(
+        backup().await.1,
+        custodian,
+        "the custodian keeps its identity"
+    );
+    fixture.stop().await;
+}
+
 /// §7.11 "Three ways to carry a secret", S1: a carrier forwards an envelope sealed to the
 /// final user's custodian key unchanged; it opens nothing and calls no custodian.
 /// `secret.forward` puts the `secret` message, as it is, into another space, through the CLI,
