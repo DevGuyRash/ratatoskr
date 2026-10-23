@@ -1376,6 +1376,25 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
             .await
             .is_err()
     );
+    // Nor does a deployment member: its seeds are the deployment's, not one custodian's.
+    let member_env = Env::new();
+    let mut member = member_env.config();
+    member.deployment_keys = Some(std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new()));
+    let opened = rtk_custodian::backup::RestoredCustody::open(
+        &backup,
+        &seed,
+        member_env.key_store.as_ref(),
+        &mut OsRng,
+    )
+    .unwrap();
+    assert_eq!(
+        Custodian::open_restored(member, &opened)
+            .await
+            .err()
+            .unwrap()
+            .outcome,
+        Outcome::CapabilityAbsent
+    );
     let adopted = Custodian::open_restored(elsewhere.config(), &restored)
         .await
         .unwrap();
