@@ -295,6 +295,9 @@ pub struct LinkRequest {
     /// The `Authorization` header, if any: a drop-box deposit's descriptor credential travels
     /// there and never in the URL (§13.4).
     pub authorization: Option<String>,
+    /// The `x-rtk-request-id` header, if any: a poster names its deposit so that a retry of an
+    /// ambiguous `POST` is the same deposit.
+    pub idempotency_key: Option<String>,
     /// The coarse class of the caller's address, which is all the broker records of it.
     pub client: AddressClass,
     /// The authority journal: whether the link was revoked or expired, and ending it.

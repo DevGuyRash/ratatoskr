@@ -18,6 +18,8 @@
 //! tightening by an included author, loss of the creator's capability token — reaches the
 //! broker as the creator endpoint's signed `link.invalidate`, which is journaled before it is
 //! acknowledged.
+mod deposits;
+
 use crate::context::{Caller, Shared};
 use crate::{BrokerError, BrokerResult, FrameService, ServiceRequest};
 use rtk_links::{
@@ -35,12 +37,16 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 5] = [
+const OPS: [&str; 9] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
     endpoint::REVOKE,
     endpoint::INVALIDATE,
+    rtk_links::deposits::POLL,
+    rtk_links::deposits::SCREEN,
+    rtk_links::deposits::STATUS,
+    rtk_links::deposits::LANDED,
 ];
 /// The most links one list reply carries.
 const MAX_PAGE: u16 = 256;
@@ -48,6 +54,7 @@ const MAX_PAGE: u16 = 256;
 pub(crate) struct Handler<P, J> {
     shared: OnceLock<Weak<Shared<P, J>>>,
     pending: PendingDeposits,
+    slots: deposits::Slots,
 }
 
 pub(crate) fn register<P, J>(router: &mut crate::router::Router) -> BrokerResult<Arc<Handler<P, J>>>
@@ -58,6 +65,7 @@ where
     let handler = Arc::new(Handler {
         shared: OnceLock::new(),
         pending: PendingDeposits::default(),
+        slots: deposits::Slots::default(),
     });
     for capability in CAPABILITIES {
         let capability: rtk_types::CapabilityId = capability
@@ -357,6 +365,16 @@ where
                 )
                 .await?
             }
+            rtk_links::deposits::POLL
+            | rtk_links::deposits::SCREEN
+            | rtk_links::deposits::STATUS
+            | rtk_links::deposits::LANDED => {
+                // Drop boxes are sealed boxes (L1, L2); an L0 handle takes no deposit.
+                if level == LinkLevel::L0 {
+                    return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+                }
+                self.deposit_op(&shared, request, &restore).await?
+            }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         };
         Ok(Frame {
@@ -429,12 +447,23 @@ where
             // L3 plaintext and instructions belong to the named gateway (§13.5).
             return Err(BrokerError::not_found());
         }
-        let facts = facts(&shared, row.declaration()).await?;
         let signer = BrokerSigner {
             id: shared.broker_id(),
             key: shared.keys.signing(),
             compute: shared.journals.compute().clone(),
         };
+        // A `POST` with a body to a drop box is a deposit (§13.5): the receiving endpoint
+        // screens it while this request waits. Redemption is the empty `POST`.
+        if request.post && !request.body.is_empty() {
+            if row.declaration().verb != rtk_links::LinkVerb::Post {
+                return Ok(None);
+            }
+            return self
+                .public_deposit(&shared, &store, &signer, row, request)
+                .await
+                .map(Some);
+        }
+        let facts = facts(&shared, row.declaration()).await?;
         let response = store
             .serve(
                 ServeRequest {
@@ -483,7 +512,7 @@ fn level_of(capability: &str) -> BrokerResult<LinkLevel> {
 }
 
 /// A frame body signed by the caller's device key.
-fn verified<T>(request: &ServiceRequest) -> BrokerResult<T>
+pub(super) fn verified<T>(request: &ServiceRequest) -> BrokerResult<T>
 where
     T: rtk_proto::Statement + serde::Serialize + serde::de::DeserializeOwned + Clone,
 {
@@ -493,7 +522,7 @@ where
 
 /// Current action-time facts for `d` (§13.8) from the broker's own authority state. Facts only
 /// an endpoint knows reach the broker as the creator's signed invalidation.
-async fn facts<P, J>(
+pub(super) async fn facts<P, J>(
     shared: &Shared<P, J>,
     d: &rtk_links::machine::Declaration,
 ) -> BrokerResult<ActionFacts>

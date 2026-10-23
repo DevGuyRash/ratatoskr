@@ -6671,6 +6671,7 @@ dependencies = [
 name = "rtk-sdk"
 version = "0.1.0"
 dependencies = [
+ "age",
  "biscuit-auth",
  "data-encoding",
  "deadpool-postgres",

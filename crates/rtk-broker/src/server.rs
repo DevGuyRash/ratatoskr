@@ -1313,6 +1313,11 @@ where
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let idempotency_key = request
+        .headers()
+        .get("x-rtk-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let client = if relayed {
         crate::router::AddressClass::Oblivious
     } else if is_private_address(ip) {
@@ -1334,6 +1339,7 @@ where
         accept,
         body,
         authorization,
+        idempotency_key,
         client,
         authority: crate::context::authority(&shared),
     };
