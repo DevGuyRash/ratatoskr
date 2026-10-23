@@ -639,3 +639,54 @@ async fn a_restart_withdraws_participation_that_lost_its_media() {
     second.close().await;
     t.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_epoch_change_reaches_every_live_media_process() {
+    use rtk_proto::PrincipalKind;
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let request = call_of(&a, &t, true).await;
+    completed(a.call::<api_ops::CallJoin>(&request).await);
+    completed(b.call::<api_ops::CallJoin>(&request).await);
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    let epoch =
+        t.a.endpoint
+            .call_session(request.announcement)
+            .await
+            .unwrap()
+            .call
+            .epoch();
+    // Admitting another member commits a new MLS epoch under both live calls. Every media
+    // process must take the new exporter keys or its frames stop decrypting.
+    let c = common::Member::enroll(&t.pki, 15003, PrincipalKind::Human).await;
+    common::introduce(&t.a, &c).await;
+    common::introduce(&t.b, &c).await;
+    let client = Arc::new(rtk_sdk::BrokerClient::start(
+        c.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    client.connected(common::WAIT).await.unwrap();
+    common::join(&t.pki, &t.a, &t.ac, &c, t.space).await;
+    for member in [&t.a, &t.b] {
+        common::eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .call_session(request.announcement)
+                .await
+                .unwrap()
+                .call
+                .epoch()
+                > epoch
+        })
+        .await;
+    }
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    assert!(hears(&b, &a, &request, t.b.device).await);
+    completed(a.call::<api_ops::CallEnd>(&request).await);
+    client.stop().await.unwrap();
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}

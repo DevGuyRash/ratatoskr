@@ -266,23 +266,22 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         )
         .await
         .unwrap();
-    // Calls are an optional build feature: without it the operation is absent, never a
-    // review gate; with it, an unassembled endpoint is simply unavailable.
-    let expected = if cfg!(feature = "calls") {
-        Outcome::TargetUnavailable
-    } else {
-        Outcome::CapabilityAbsent
-    };
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome,
-            result: None,
-            proposal_id: None,
-            reason: Some(_),
-            ..
-        } if outcome == expected
-    ));
+    // The shipped daemon serves calls: a space that is not there is simply not found, and
+    // a missing §22.4 record is no reason to refuse (it only labels the media unproven).
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                result: None,
+                proposal_id: None,
+                reason: Some(_),
+                ..
+            }
+        ),
+        "{:?}",
+        response.reply
+    );
 
     daemon.stop().await;
 }
