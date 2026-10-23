@@ -105,13 +105,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 if openpgp_certificate.is_some() {
                     return Err(crate::Error::Refused(rtk_types::Outcome::CapabilityAbsent));
                 }
-                // An OpenPGP key is verified against its certificate; no other key has one.
+                // An OpenPGP key is verified against its certificate; rtk-identity refuses one
+                // that arrives without it, and no other key has a certificate.
                 #[cfg(feature = "openpgp")]
                 let external = match (&body.key, &certificate) {
                     (KeyMaterial::OpenPgp { fingerprint, .. }, Some(certificate)) => {
                         Some((certificate, fingerprint.as_slice()))
                     }
-                    (KeyMaterial::OpenPgp { .. }, None) | (_, Some(_)) => return Err(denied()),
                     _ => None,
                 };
                 #[cfg(not(feature = "openpgp"))]
