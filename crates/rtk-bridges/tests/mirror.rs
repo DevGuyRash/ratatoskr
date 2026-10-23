@@ -305,6 +305,72 @@ async fn an_attachment_by_a_member_without_the_attach_right_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_request_crosses_only_as_a_locator() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    // Bob asks the space to approve a typed operation; what it says is for a device to render.
+    let thread = s
+        .bob
+        .endpoint
+        .space_info(s.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let outbox = s
+        .bob
+        .endpoint
+        .request_approval(rtk_sdk::ApprovalRequest {
+            space: s.space,
+            thread,
+            request: rtk_types::RequestId::from_bytes([77; 16]),
+            request_generation: rtk_types::Generation(1),
+            op: "deploy-the-secret-thing".into(),
+            args: b"confidential-argument".to_vec(),
+            scope: rtk_proto::ApprovalScope::Standing {
+                selector: "confidential-selector".into(),
+                reach_bound: 1,
+                expiry: s.world.pki.now().saturating_add(DurationMs::from_hours(1)),
+            },
+        })
+        .await
+        .unwrap();
+    let seq = s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member
+            .endpoint
+            .history(s.space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.message.seq == seq)
+    })
+    .await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(
+        (report.posted, report.withheld),
+        (0, 1),
+        "an approval request is a placeholder, never content: {report:?}"
+    );
+    let posted = String::from_utf8_lossy(&s.fake.bodies()[0]).into_owned();
+    assert!(
+        posted.contains("ratatoskr:loc/"),
+        "the locator crosses: {posted}"
+    );
+    for secret in [
+        "deploy-the-secret-thing",
+        "confidential-argument",
+        "confidential-selector",
+    ] {
+        assert!(
+            !posted.contains(secret),
+            "{secret} must not reach the platform"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_sealed_mode_is_refused_as_absent_where_no_bound_key_can_be_verified() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;

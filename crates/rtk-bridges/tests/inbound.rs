@@ -123,6 +123,31 @@ async fn the_bridges_own_posts_never_come_back_as_inbound_messages() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_button_on_the_platform_answers_nothing() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    world::link_bob(&s).await;
+    let button = s.slack_button("U-bob", "approve", "request-17").await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(button), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    // The press is data in the space, from a linked account: it proposes an operation that
+    // Bob must confirm on an enrolled device, and nothing records an approval.
+    let messages = s.bridged_messages_count(1).await;
+    assert_eq!(messages[0]["operation"]["name"], "slack.action");
+    assert_eq!(messages[0]["operation"]["args"]["action_id"], "approve");
+    let history = s.alice.endpoint.history(s.space).await.unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|row| row.kind == rtk_types::Kind::Approval),
+        "a platform account cannot answer a decision"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_drops_each_bad_event_and_commits_past_it() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;

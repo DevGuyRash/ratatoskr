@@ -703,6 +703,38 @@ impl rtk_env::Clock for OffsetClock {
 }
 
 impl Base {
+    /// A Slack button press (an interaction payload), signed as the platform signs it.
+    pub async fn slack_button(
+        &self,
+        user: &str,
+        action: &str,
+        value: &str,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
+        let payload = serde_json::json!({
+            "type": "block_actions",
+            "team": {"id": "team"},
+            "user": {"id": user},
+            "channel": {"id": "channel"},
+            "actions": [{"action_id": action, "value": value}],
+        });
+        let body: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("payload", &payload.to_string())
+            .finish();
+        let now = self.world.pki.now();
+        rtk_bridges::ingest::Verifier::Slack {
+            signing_secret: SecretHandleId::from_bytes([21; 16]),
+        }
+        .verify(
+            "slack/team",
+            &slack_headers(body.as_bytes(), now),
+            zeroize::Zeroizing::new(body.clone().into_bytes()),
+            now,
+            &ProviderMac,
+            &self.world.pki.pool,
+        )
+        .await
+        .unwrap()
+    }
     /// A Slack slash command from `user` in the mirrored channel, signed as the platform signs it.
     pub async fn slack_command(
         &self,

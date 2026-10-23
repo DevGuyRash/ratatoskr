@@ -419,6 +419,22 @@ async fn scenario() {
     assert_eq!(adopted, [Adoption::Adopted(id)]);
     let registration = base.bridge.registration(id).await.unwrap();
 
+    // The attachment is a declared plaintext recipient of the space (PRD §3.5, §7.5).
+    let mut inventory = None;
+    for _ in 0..40 {
+        let held = completed(
+            daemon
+                .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest { space })
+                .await,
+        );
+        if held.declared_destinations.contains("via mirror bridge") {
+            inventory = Some(held);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(inventory.is_some(), "the inventory names the bridge");
+
     // The author's own manifest opts in, and the daemon publishes it; a message is then posted
     // once, and an author who published nothing is only ever a placeholder (PRD §12.9).
     sdk_until(&base, || async {
@@ -626,6 +642,25 @@ async fn scenario() {
     base.says(&base.alice, &base.a, "after the detach").await;
     let _ = base.bridge.mirror_pass(&registration).await;
     assert_eq!(base.fake.count(), posts, "nothing reaches the platform");
+    // The bridge saw the removal in the authority journal and withdrew its declaration: the
+    // plaintext inventory stops naming it.
+    let mut named = true;
+    for _ in 0..40 {
+        let held = completed(
+            daemon
+                .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest { space })
+                .await,
+        );
+        named = held.declared_destinations.contains("via mirror bridge");
+        if !named {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        !named,
+        "a detached bridge is no longer a declared recipient"
+    );
     daemon.close().await;
 }
 
