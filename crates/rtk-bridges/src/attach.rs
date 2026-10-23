@@ -131,7 +131,7 @@ impl Approvals {
         plan: AttachPlan,
         principal: PrincipalId,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<Proposal> {
         let mut id = [0; 16];
         rng.fill_bytes(&mut id);
@@ -316,18 +316,12 @@ impl RegistrationJournal for BridgeJournal<'_> {
     }
 }
 
-/// The first step of an attachment: every guard is re-decided now from the endpoint's own
-/// facts, so a stale answer from an earlier call cannot attach (PRD §5.1: stale authority may
-/// not attach a bridge), and the attachment is recorded in the authority journal. The bridge
-/// is not yet a member and nothing crosses.
-pub async fn begin(
+/// The guards of an attachment, decided now from the endpoint's own facts, so a stale answer
+/// from an earlier call cannot attach (PRD §5.1: stale authority may not attach a bridge).
+async fn guards(
     endpoint: &rtk_sdk::Endpoint,
-    client: &rtk_sdk::BrokerClient,
-    store: BridgeStore,
-    milestones: &Milestones,
     plan: &AttachPlan,
-    now: Timestamp,
-) -> Result<Registration> {
+) -> Result<(Config, RegistrationChecks)> {
     // The stance is the platform's declared E3 class, not a choice (PRD §17.6).
     if plan.stance != plan.platform.outbound_kind().default_stance() {
         return Err(Outcome::PolicyDenied.into());
@@ -361,6 +355,28 @@ pub async fn begin(
         locked,
         private_repository: false,
     };
+    checks.authority.clone().map_err(Error)?;
+    checks.space_policy.clone().map_err(Error)?;
+    Ok((config, checks))
+}
+
+/// Whether `plan` could be attached now. It changes nothing, so a ceremony is not offered for an
+/// attachment the guards would refuse.
+pub async fn check(endpoint: &rtk_sdk::Endpoint, plan: &AttachPlan) -> Result<()> {
+    guards(endpoint, plan).await.map(drop)
+}
+
+/// The first step of an attachment: the guards are decided and the attachment is recorded in the
+/// authority journal. The bridge is not yet a member and nothing crosses.
+pub async fn begin(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    store: BridgeStore,
+    milestones: &Milestones,
+    plan: &AttachPlan,
+    now: Timestamp,
+) -> Result<Registration> {
+    let (config, checks) = guards(endpoint, plan).await?;
     Registration::attach(
         config,
         plan.bridge,

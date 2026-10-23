@@ -688,13 +688,13 @@ pub enum Progress {
 /// The outbound-connected inbound transports of a platform (PRD §17.6 platform table): Slack
 /// Socket Mode and the Discord gateway, IMAP mailbox reads, and Matrix and Telegram polling,
 /// each a bound use of the bridge's own credential through the custodian.
-pub struct CustodianInbound<'a, A, G = SocketGate> {
-    pub transport: &'a CustodianPlatform<A, G>,
+pub struct CustodianInbound<A, G = SocketGate> {
+    pub transport: Arc<CustodianPlatform<A, G>>,
     pub credential: SecretHandleId,
     pub store: crate::store::BridgeStore,
     pub clock: Arc<dyn rtk_env::Clock>,
 }
-impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<'_, A, G> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
     async fn position(&self, registration: &crate::registration::Registration) -> Result<Position> {
         Ok(self
             .store
@@ -706,7 +706,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<'_, A, G> {
             .unwrap_or_default())
     }
 }
-impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for CustodianInbound<'_, A, G> {
+impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for CustodianInbound<A, G> {
     type Ack = Progress;
     async fn next(
         &self,
@@ -797,7 +797,7 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
         self.commit_position(registration, acks).await
     }
 }
-impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<'_, A, G> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
     async fn commit_position(
         &self,
         registration: &crate::registration::Registration,

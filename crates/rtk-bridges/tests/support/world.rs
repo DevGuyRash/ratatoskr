@@ -126,7 +126,9 @@ pub async fn acknowledge_growth(
         .unwrap();
 }
 
-pub struct Scenario {
+/// The world before anything is attached: the broker, four members, the space Alice owns and
+/// grants `bridge:attach` in, and the bridge as a member endpoint with its platform fake.
+pub struct Base {
     pub world: deployment::Deployment,
     pub alice: sdk::Member,
     pub bob: sdk::Member,
@@ -139,34 +141,26 @@ pub struct Scenario {
     pub space: SpaceId,
     /// The bridge's own ledger space, where its post requests and attempts are journaled.
     pub carrier: SpaceId,
-    pub id: RegistrationId,
     pub fake: HttpsFake,
     pub bridge: Arc<Bridge<FakeTransport>>,
     pub store: BridgeStore,
+    pub _dir: tempfile::TempDir,
+}
+pub struct Scenario {
+    pub base: Base,
+    pub id: RegistrationId,
     pub attacher: Registration,
     pub attacher_store: BridgeStore,
     pub _dirs: Vec<tempfile::TempDir>,
 }
-impl Scenario {
-    /// Alice (owner) attaches the bridge; Bob has opted in; Carol has not.
-    pub async fn new() -> Box<Self> {
-        Self::with_clock(Arc::new(rtk_env::SystemClock)).await
+impl std::ops::Deref for Scenario {
+    type Target = Base;
+    fn deref(&self) -> &Base {
+        &self.base
     }
-    /// As [`Self::new`], with the clock the bridge itself reads.
-    ///
-    /// The world is large and so are the futures that build it; both live on the heap so a
-    /// test thread's stack holds neither.
-    pub async fn with_clock(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
-        let s = Self::invited(clock).await;
-        Box::pin(s.admitted()).await;
-        s
-    }
-    /// The attachment declared and the bridge invited, with nothing yet done on the bridge's
-    /// side: a bridge process's own rounds take it from here.
-    pub async fn invited(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
-        Box::pin(Self::build(clock)).await
-    }
-    async fn build(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+}
+impl Base {
+    pub async fn build(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
         let world = deployment::Deployment::start().await;
         let pki = &world.pki;
         let alice = {
@@ -270,23 +264,6 @@ impl Scenario {
             )),
             milestones(),
         ));
-        let attacher_dir = tempfile::tempdir().unwrap();
-        let attacher_store = BridgeStore::new(
-            rtk_store::EndpointStore::open(attacher_dir.path().join("attacher.db")).unwrap(),
-            pki.pool.clone(),
-        );
-        let id = RegistrationId::from_bytes([31; 16]);
-        let plan = AttachPlan {
-            registration: id,
-            space,
-            bridge: member.principal,
-            platform: Platform::Slack,
-            mode: BridgeMode::Mirror,
-            operator: OPERATOR.into(),
-            infrastructure: "Acme Cloud".into(),
-            stance: Platform::Slack.outbound_kind().default_stance(),
-            expires: pki.now().saturating_add(DurationMs::from_hours(4)),
-        };
         // Attaching is a floor right the template does not hand out; the policy issuer grants it.
         let mut rights = alice
             .endpoint
@@ -328,21 +305,6 @@ impl Scenario {
             })
             .await;
         }
-        let attacher = attach::begin(
-            &alice.endpoint,
-            &a,
-            attacher_store.clone(),
-            &milestones(),
-            &plan,
-            pki.now(),
-        )
-        .await
-        .unwrap();
-        // The invitation and the bridge's consent cross the broker; the bridge is not yet a
-        // member and the operator names the space it serves.
-        attach::invite(&alice.endpoint, &a, &attacher)
-            .await
-            .unwrap();
         Box::new(Self {
             world,
             alice,
@@ -355,13 +317,74 @@ impl Scenario {
             m,
             space,
             carrier,
-            id,
             fake,
             bridge,
             store,
+            _dir: bridge_dir,
+        })
+    }
+}
+impl Scenario {
+    /// Alice (owner) attaches the bridge; Bob has opted in; Carol has not.
+    pub async fn new() -> Box<Self> {
+        Self::with_clock(Arc::new(rtk_env::SystemClock)).await
+    }
+    /// As [`Self::new`], with the clock the bridge itself reads.
+    ///
+    /// The world is large and so are the futures that build it; both live on the heap so a
+    /// test thread's stack holds neither.
+    pub async fn with_clock(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        let s = Self::invited(clock).await;
+        Box::pin(s.admitted()).await;
+        s
+    }
+    /// The attachment declared and the bridge invited, with nothing yet done on the bridge's
+    /// side: a bridge process's own rounds take it from here.
+    pub async fn invited(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        Box::pin(Self::build(clock)).await
+    }
+    async fn build(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        let base = Box::pin(Base::build(clock)).await;
+        let (pki, alice, a) = (&base.world.pki, &base.alice, &base.a);
+        let (space, member) = (base.space, &base.member);
+        let attacher_dir = tempfile::tempdir().unwrap();
+        let attacher_store = BridgeStore::new(
+            rtk_store::EndpointStore::open(attacher_dir.path().join("attacher.db")).unwrap(),
+            pki.pool.clone(),
+        );
+        let id = RegistrationId::from_bytes([31; 16]);
+        let plan = AttachPlan {
+            registration: id,
+            space,
+            bridge: member.principal,
+            platform: Platform::Slack,
+            mode: BridgeMode::Mirror,
+            operator: OPERATOR.into(),
+            infrastructure: "Acme Cloud".into(),
+            stance: Platform::Slack.outbound_kind().default_stance(),
+            expires: pki.now().saturating_add(DurationMs::from_hours(4)),
+        };
+        let attacher = attach::begin(
+            &alice.endpoint,
+            a,
+            attacher_store.clone(),
+            &milestones(),
+            &plan,
+            pki.now(),
+        )
+        .await
+        .unwrap();
+        // The invitation and the bridge's consent cross the broker; the bridge is not yet a
+        // member and the operator names the space it serves.
+        attach::invite(&alice.endpoint, a, &attacher)
+            .await
+            .unwrap();
+        Box::new(Self {
+            base: *base,
+            id,
             attacher,
             attacher_store,
-            _dirs: vec![bridge_dir, attacher_dir],
+            _dirs: vec![attacher_dir],
         })
     }
     /// The bridge reads the declaration from the space and takes the attachment.
@@ -455,6 +478,9 @@ impl Scenario {
     pub async fn bob_opts_in(&self) {
         self.opts_in(&self.bob, &self.b).await;
     }
+}
+
+impl Base {
     pub async fn says(&self, who: &sdk::Member, client: &BrokerClient, text: &str) -> MessageRef {
         let thread = who
             .endpoint
@@ -559,7 +585,7 @@ impl rtk_bridges::ingest::AttachmentSource for NoFiles {
     }
 }
 
-impl Scenario {
+impl Base {
     /// A Slack message event for the mirrored channel, authenticated as the platform signs it.
     pub async fn slack_event(
         &self,
@@ -659,7 +685,7 @@ impl rtk_env::Clock for OffsetClock {
     }
 }
 
-impl Scenario {
+impl Base {
     /// A Slack slash command from `user` in the mirrored channel, signed as the platform signs it.
     pub async fn slack_command(
         &self,
@@ -692,10 +718,13 @@ impl Scenario {
 }
 
 pub fn account() -> Account {
+    account_of("U-bob")
+}
+pub fn account_of(user: &str) -> Account {
     Account {
         platform: Platform::Slack,
         workspace: "team".into(),
-        user: "U-bob".into(),
+        user: user.into(),
     }
 }
 /// What Bob's enrolled device signs after the proposal is rendered to him.
@@ -723,21 +752,27 @@ pub fn confirmation(
 }
 /// The code the bridge posted to Bob's platform account.
 pub fn code_sent_to_bob(s: &Scenario) -> String {
-    let seen = s.fake.seen.lock().unwrap();
-    let text = seen
-        .iter()
-        .filter_map(|seen| serde_json::from_slice::<serde_json::Value>(&seen.body).ok())
-        .find(|body| body["channel"] == "U-bob")
-        .expect("the code goes to the platform account")["text"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    text.split_whitespace()
-        .skip_while(|word| *word != "is")
-        .nth(1)
-        .unwrap()
-        .trim_end_matches('.')
-        .to_owned()
+    s.code_sent_to("U-bob")
+}
+impl Base {
+    /// The code the bridge posted to the platform account of `user`.
+    pub fn code_sent_to(&self, user: &str) -> String {
+        let seen = self.fake.seen.lock().unwrap();
+        let text = seen
+            .iter()
+            .filter_map(|seen| serde_json::from_slice::<serde_json::Value>(&seen.body).ok())
+            .find(|body| body["channel"] == user)
+            .expect("the code goes to the platform account")["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        text.split_whitespace()
+            .skip_while(|word| *word != "is")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches('.')
+            .to_owned()
+    }
 }
 pub async fn challenged(s: &Scenario) -> (MessageRef, Proposal) {
     let bridge = s.member.principal;

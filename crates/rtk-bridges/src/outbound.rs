@@ -120,6 +120,23 @@ pub trait PlatformTransport: Send + Sync {
         permit: &EffectPermit,
     ) -> impl Future<Output = CallResult> + Send;
 }
+/// A transport shared by the outbound posts and the inbound reads of one platform account.
+impl<T: PlatformTransport + ?Sized> PlatformTransport for Arc<T> {
+    fn origin(&self) -> &str {
+        (**self).origin()
+    }
+    fn request(&self, delivery: &Delivery, registration: &Registration) -> Result<PlatformRequest> {
+        (**self).request(delivery, registration)
+    }
+    fn send(
+        &self,
+        credential: SecretHandleId,
+        request: PlatformRequest,
+        permit: &EffectPermit,
+    ) -> impl Future<Output = CallResult> + Send {
+        (**self).send(credential, request, permit)
+    }
+}
 /// Real-time domain decisions. Called again before each network call, including retries;
 /// implementations obtain policy, burn and authority from their owning crates.
 /// For content posts, re-evaluate G3 (consent using `evaluate_derivative_export_kind`

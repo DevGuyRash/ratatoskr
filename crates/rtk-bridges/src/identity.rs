@@ -71,7 +71,7 @@ impl Identities {
         account: Account,
         principal: PrincipalId,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<(Proposal, LinkCode)> {
         account.validate()?;
         let mut bytes = [0; 16];
@@ -314,7 +314,7 @@ impl Identities {
         principal: Option<PrincipalId>,
         operation: Operation,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<Proposal> {
         operation.validate()?;
         let principal = principal.ok_or(Error(Outcome::CeremonyRequired))?;
