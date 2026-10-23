@@ -925,7 +925,9 @@ async fn up(daemon: &Daemon) -> UpResult {
 async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleId {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
-    let Reply::Completed { result: plan } = daemon
+    let Reply::Completed {
+        result: SecretPutResult::Handoff(plan),
+    } = daemon
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
@@ -1056,7 +1058,9 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
         panic!("up");
     };
     let metadata = import_metadata(&up);
-    let Reply::Completed { result: plan } = daemon
+    let Reply::Completed {
+        result: SecretPutResult::Handoff(plan),
+    } = daemon
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
@@ -1124,7 +1128,9 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
-    let Reply::Completed { result: plan } = daemon
+    let Reply::Completed {
+        result: SecretPutResult::Handoff(plan),
+    } = daemon
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {

@@ -704,7 +704,7 @@ catalogue! {
     StateWrite: "state.write", 2, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
     StateHistory: "state.history", 2, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 2, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
-    SecretPut: "secret.put", 8, SecretPutRequest => SecretIngestPlan, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
+    SecretPut: "secret.put", 9, SecretPutRequest => SecretPutResult, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
     SecretList: "secret.list", 3, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
     SecretGet: "secret.get", 3, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 2, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";

@@ -321,11 +321,11 @@ async fn real_secret_put_preserves_refusal_and_rejects_untrusted_handoffs() {
             let bytes = request(&mut stream).await;
             assert!(!bytes.windows(16).any(|part| part == b"value-from-stdin"));
             let plan = ops::SecretPut::response(rtk_api::dto::Reply::Completed {
-                result: rtk_api::dto::SecretIngestPlan {
+                result: rtk_api::dto::SecretPutResult::Handoff(rtk_api::dto::SecretIngestPlan {
                     custodian_socket: plan_socket.display().to_string(),
                     request: rtk_types::RequestId::from_bytes([7; 16]),
                     proposal: None,
-                },
+                }),
             })
             .unwrap();
             answer(&mut stream, &serde_json::to_value(plan).unwrap()).await;

@@ -176,6 +176,30 @@ pub struct SecretIngestPlan {
     pub proposal: Option<ProposalId>,
 }
 
+/// What `secret.put` produced: the custodian handoff for a value the CLI streams, or a secret
+/// the custodian already created (§7.11 "generate", when its policy needs no ceremony).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SecretPutResult {
+    /// The custodian handoff: completed means the plan exists, not that a value was ingested.
+    Handoff(SecretIngestPlan),
+    /// A generated secret, sealed in custody and published to its space.
+    Created(SecretCreated),
+}
+
+/// A secret the custodian generated at `secret.put`: only its handle and public part leave
+/// custody, and its `secret` message is sequenced in the space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretCreated {
+    pub secret: SecretView,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    /// The secret's `secret` message, as sequenced in its space.
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+}
+
 /// The canonical non-secret handle, never its envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretView {

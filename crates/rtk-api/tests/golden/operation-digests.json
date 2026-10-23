@@ -895,9 +895,9 @@
   },
   "secret.put": {
     "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
-    "request": "2414c3e178deef3b8d7688125b6d50d326004b00213330adfe978e91a782ef0f",
-    "response": "c5bbe256ef17a6076eb5833b3d656424d7b25fbbc31020421fca3518ed40d6f0",
-    "schema": "cli.json.secret.put/8"
+    "request": "b6a5506d995ee08e4377b89e132d760f2af60fceaa40c15fd041945528b4b110",
+    "response": "5b721b2b0b5c425eead70e62a0233db096fc080f01413981cf4cd1b6ded95b32",
+    "schema": "cli.json.secret.put/9"
   },
   "secret.relay": {
     "outcomes": "3fe190b7cf78623e6c750391fc8ee14c13d070599a40041686805db3b291143f",

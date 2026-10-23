@@ -448,14 +448,16 @@ impl Fixture {
             .await
     }
     /// Have the custodian generate `generate` (§7.11 "generate") under the fixture's policy,
-    /// adjusted by `adjust`: nothing is uploaded, and the put asks for the activation ceremony.
-    /// `rotates` names the handle whose next generation this is (§7.11 "rotate").
+    /// adjusted by `adjust`: nothing is uploaded. The put creates the secret at once, or, when
+    /// the policy carries pass-through uses whose controller grants need the ceremony, asks for
+    /// its activation. `rotates` names the handle whose next generation this is (§7.11
+    /// "rotate").
     pub async fn generate(
         &self,
         generate: serde_json::Value,
         rotates: Option<SecretHandleId>,
         adjust: impl FnOnce(&mut serde_json::Value),
-    ) -> (SecretHandleId, rtk_proto::Proposal) {
+    ) -> (SecretHandleId, Result<SecretCreated, rtk_proto::Proposal>) {
         let metadata = self.metadata(0, |metadata| {
             metadata["origin"] = "generate".into();
             metadata["declared_entropy_bits"] = serde_json::Value::Null;
@@ -469,17 +471,20 @@ impl Fixture {
             .daemon
             .cli(&["secret", "put", "--metadata", &request.to_string()], None)
             .await;
-        assert!(
-            !status.success(),
-            "a generated secret awaits its activation"
-        );
+        if status.success() {
+            let created: SecretCreated =
+                serde_json::from_value(response["reply"]["result"].clone())
+                    .unwrap_or_else(|_| panic!("a generated secret: {response}"));
+            return (created.secret.handle.decode().unwrap().id(), Ok(created));
+        }
         assert_eq!(
             response["reply"]["outcome"],
             "ceremony-required",
             "generate decision: {response}; daemon diagnostics: {}",
             String::from_utf8_lossy(&self.daemon.process.as_ref().unwrap().stderr())
         );
-        self.proposal(&response).await
+        let (handle, proposal) = self.proposal(&response).await;
+        (handle, Err(proposal))
     }
     /// Have the custodian redeem `code` (`code [LF verifier]`) at the fixture API's token
     /// endpoint (§7.11 "exchange"): the CLI streams the code straight to the custodian, which

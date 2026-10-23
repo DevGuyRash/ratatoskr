@@ -8321,7 +8321,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/8"
+    "schema": "cli.json.secret.put/9"
   },
   "secret.relay": {
     "operation": "secret.relay",

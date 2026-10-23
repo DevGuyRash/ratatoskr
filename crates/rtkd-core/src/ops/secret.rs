@@ -240,7 +240,7 @@ async fn prepare_put(
             let current = crate::secret_state::load(&context.state_dir, handle)?;
             if current.creator.principal != principal
                 || current.space != input.metadata.space
-                || current.activation.is_none()
+                || current.payload.is_none()
             {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,
@@ -436,10 +436,41 @@ async fn prepare_put(
         None => crate::secret_state::save(&context.state_dir, &record)?,
         Some(_) => crate::secret_state::save_rotation(&context.state_dir, &record)?,
     }
-    drop(_write);
-    if matches!(created, Some(creation::Creation::Generate(_))) {
-        // Nothing is uploaded: the custodian generates the value once the creator's
-        // confirming device activates the proposal and grants its pass-through uses.
+    if let Some(creation::Creation::Generate(spec)) = &created {
+        // Nothing is uploaded. A generated value's creation needs a ceremony only for the
+        // controller grants its pass-through uses carry (§7.11, §20.1); without any, the
+        // custodian generates it now, under the creator's `secret:create` authority.
+        if !policy
+            .uses
+            .iter()
+            .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+        {
+            let decision = creation::CreationDecision {
+                creation: creation::Creation::Generate(spec.clone()),
+                display_name: request.display_name.clone(),
+                declared_entropy_bits: request.declared_entropy_bits,
+                policy: policy.clone(),
+            };
+            let answer = creation::create(&record, decision, &context).await?;
+            let (record, message) =
+                install(&context, &endpoint, record, answer, None, Vec::new()).await?;
+            let handle = record
+                .payload
+                .as_ref()
+                .map(|payload| payload.handle.clone())
+                .ok_or_else(|| Error::malformed("generated secret"))?;
+            return crate::api::completed(
+                OperationId::SecretPut,
+                rtk_api::dto::SecretPutResult::Created(rtk_api::dto::SecretCreated {
+                    secret: view(&context.state_dir, &handle)?,
+                    generation: record.policy.generation,
+                    message,
+                }),
+            );
+        }
+        drop(_write);
+        // The custodian generates the value once the creator's confirming device activates the
+        // proposal and grants its pass-through uses.
         return crate::api::reported(
             OperationId::SecretPut,
             Outcome::CeremonyRequired,
@@ -447,6 +478,7 @@ async fn prepare_put(
             Some("confirm the secret's activation; the custodian then generates its value"),
         );
     }
+    drop(_write);
     let connection = custodian.http_creator(principal).await?;
     let import = crate::ingest_http::HttpImport { creator, request };
     let plan = prepare_import(connection.socket(), connection.token(), &import).await?;
@@ -469,7 +501,10 @@ async fn prepare_put(
         request: plan.request,
         proposal: Some(proposal.id),
     };
-    crate::api::completed(OperationId::SecretPut, plan)
+    crate::api::completed(
+        OperationId::SecretPut,
+        rtk_api::dto::SecretPutResult::Handoff(plan),
+    )
 }
 
 async fn prepare_import(
@@ -1136,7 +1171,7 @@ async fn ceremony_inner(
     let _write = crate::secret_state::lock(handle).await;
     // The active record answers for its own proposals; a rotation's proposal is answered by
     // the rotation waiting beside it until that activates.
-    let mut record = match crate::secret_state::load(&context.state_dir, handle) {
+    let record = match crate::secret_state::load(&context.state_dir, handle) {
         Ok(record) if record.proposal.id == proposal => record,
         active => match crate::secret_state::load_rotation(&context.state_dir, handle)? {
             Some(rotation) if rotation.proposal.id == proposal => rotation,
@@ -1331,7 +1366,7 @@ async fn ceremony_inner(
             "creator pass-through grant is required for each use",
         ));
     }
-    if record.activation.is_some() {
+    if record.payload.is_some() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "activation already completed",
@@ -1352,6 +1387,40 @@ async fn ceremony_inner(
         }
         Some(decision) => creation::create(&record, decision, &context).await?,
     };
+    let grants = grants_by_use
+        .into_values()
+        .map(|(grant, _)| grant)
+        .collect();
+    let (record, message) = install(
+        &context,
+        &endpoint,
+        record,
+        answer,
+        Some(confirmation),
+        grants,
+    )
+    .await?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: record.policy.generation,
+            seq: message.seq,
+        },
+    )
+    .map(Some)
+}
+
+/// Install a created or activated generation as the secret's active record and publish its
+/// `secret` message to the space (§7.11): from then on the handle shows that generation's
+/// public part, and an activated rotation replaces the generation before it.
+async fn install(
+    context: &Arc<DispatchContext>,
+    endpoint: &Arc<crate::endpoint::EndpointRuntime>,
+    mut record: crate::secret_state::Record,
+    answer: rtk_custodian::protocol::IngestAnswer,
+    activation: Option<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
+    grants: Vec<rtk_custodian::protocol::GrantFacts>,
+) -> Result<(crate::secret_state::Record, rtk_types::MessageRef)> {
     let payload = match answer {
         rtk_custodian::protocol::IngestAnswer::Sealed {
             payload, public, ..
@@ -1377,14 +1446,11 @@ async fn ceremony_inner(
         _ => return Err(Error::malformed("secret activation reply")),
     };
     record.payload = Some(payload.clone());
-    record.activation = Some(confirmation);
-    record.grants = grants_by_use
-        .into_values()
-        .map(|(grant, _)| grant)
-        .collect();
+    record.activation = activation;
+    record.grants = grants;
     // An activated rotation becomes the active record (§7.11 "rotate").
     crate::secret_state::save(&context.state_dir, &record)?;
-    crate::secret_state::remove_rotation(&context.state_dir, handle)?;
+    crate::secret_state::remove_rotation(&context.state_dir, record.policy.handle)?;
     let info = endpoint
         .endpoint()
         .space_info(record.space)
@@ -1399,20 +1465,14 @@ async fn ceremony_inner(
         ))
         .await
         .map_err(domain)?;
-    let seq = endpoint
+    endpoint
         .sequencer()
         .await?
         .wait_accepted(outbox, std::time::Duration::from_secs(30))
         .await
         .map_err(domain)?;
-    crate::api::completed(
-        operation,
-        rtk_api::dto::Committed {
-            generation: record.policy.generation,
-            seq,
-        },
-    )
-    .map(Some)
+    let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
+    Ok((record, message))
 }
 
 /// The identity facts a controller grant earned, taken from what verified it. A grant inside

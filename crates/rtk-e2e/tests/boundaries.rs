@@ -1618,9 +1618,12 @@ async fn public_key(
 }
 
 /// §7.11 "generate": the custodian creates an Ed25519 signing key once the creator's confirming
-/// device has activated its policy; nothing but the public key leaves custody. A typed JWT use
-/// signs with the key, and the signature verifies under the exported public key. A generator
-/// that cannot create the secret's kind is refused before anything is proposed.
+/// device has activated its policy; nothing but the public key leaves custody. The key's JWT use
+/// is through an adapter without a recorded review, admitted only as a pass-through use whose
+/// controller grant the activation ceremony signs (§7.11, §20.1), so the put waits for it, and
+/// the key does not exist until then. A typed JWT use signs with the key, and the signature
+/// verifies under the exported public key. A generator that cannot create the secret's kind is
+/// refused before anything is proposed.
 #[cfg(target_os = "linux")]
 async fn generated_key(backend: common::Backend) {
     use ed25519_dalek::Verifier;
@@ -1661,6 +1664,7 @@ async fn generated_key(backend: common::Backend) {
             jwt_signing,
         )
         .await;
+    let proposal = proposal.expect_err("a pass-through use's grant needs the ceremony");
     // Until its activation the key does not exist: there is no such handle.
     let missing = fixture
         .daemon
@@ -1699,9 +1703,9 @@ async fn a_generated_key_signs_in_custody_and_exports_only_its_public_part_postg
 
 /// §7.11 "rotate": a new value under the same handle ID, with the next policy generation;
 /// custodians use the newest generation they hold. While the rotation waits for its activation
-/// the active generation keeps signing; once activated, the same handle signs with the new key
-/// and shows the new public part, and nothing signs with the old key again. Only the creator's
-/// active secret rotates.
+/// the active generation keeps signing; once activated, the same handle signs with the new key,
+/// shows the new public part and the new generation's policy before its first use, and nothing
+/// signs with the old key again. Only the creator's active secret rotates.
 #[cfg(target_os = "linux")]
 async fn rotated_key(backend: common::Backend) {
     use ed25519_dalek::Verifier;
@@ -1709,6 +1713,7 @@ async fn rotated_key(backend: common::Backend) {
     let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
     let key = serde_json::json!({"kind": "ed25519-signing-key"});
     let (handle, proposal) = fixture.generate(key.clone(), None, jwt_signing).await;
+    let proposal = proposal.expect_err("the JWT use's grant needs the ceremony");
     // A secret that is not active yet has nothing to rotate.
     let golden: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
@@ -1755,6 +1760,7 @@ async fn rotated_key(backend: common::Backend) {
         })
         .await;
     assert_eq!(rotated, handle, "a rotation keeps the handle ID");
+    let rotation = rotation.expect_err("the rotated JWT use's grant needs the ceremony");
     let (rotated_policy, _) =
         rtkd_core::ops::secret::activation_decision(&rotation.decision).unwrap();
     assert_eq!(rotated_policy.generation, rtk_types::Generation(2));
@@ -2179,24 +2185,19 @@ async fn a_provider_call_reserves_its_maximum_and_settles_on_usage_postgres() {
     provider_reservation(common::Backend::Postgres).await;
 }
 
-/// SEC-7.11-CELL (T-CELL, veiled uses): a secret whose policy allows only veiled uses is mounted
-/// as `<handle>@veiled`. The confined tool names a use; the custodian runs the operator-provisioned
-/// program the policy names by digest in a fresh KVM cell with the value in its environment or on
-/// its standard input, and the tool receives only the one charged symbol the program chose. The
-/// value never reaches the tool or the endpoint. Needs a KVM host with QEMU; set
-/// `RTK_ALLOW_SKIP_KVM=1` to skip where T-CELL cannot be constructed.
+/// The cell init ships beside `rtkd`.
 #[cfg(target_os = "linux")]
-async fn veiled_run(backend: common::Backend) {
-    // The cell init ships beside `rtkd`.
+async fn build_cell_init() {
     tokio::task::spawn_blocking(|| {
         rtk_testkit::bin_path_with_features("rtk-custodian", "rtk-cell-init", &["cell-hypervisor"])
     })
     .await
     .unwrap();
-    let canary = Canary::generate(&mut rand_core::OsRng);
-    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
-    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
-    // The operator provisions the veiled program, `bash` with its libraries, by its digest.
+}
+
+/// The operator provisions the veiled program, `bash` with its libraries, by its digest.
+#[cfg(target_os = "linux")]
+fn provision_bash(fixture: &secret::Fixture) -> String {
     let bash = std::fs::read("/usr/bin/bash").unwrap();
     let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&bash));
     let program = fixture
@@ -2220,6 +2221,84 @@ async fn veiled_run(backend: common::Backend) {
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::copy(library, target).unwrap();
     }
+    digest
+}
+
+/// §7.11 "generate", §20.1: a generated value needs no ceremony unless its policy carries
+/// controller grants (pass-through uses). A token whose only use is veiled is created by the
+/// put itself, sequenced in its space, and used at once in a T-CELL cell, with no confirming
+/// device involved.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_generated_secret_without_pass_through_uses_is_created_without_a_ceremony_sqlite() {
+    build_cell_init().await;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture =
+        secret::Fixture::with_features(common::Backend::Sqlite, &canary, TYPED_FEATURES).await;
+    let digest = provision_bash(&fixture);
+    let (handle, created) = fixture
+        .generate(serde_json::json!({"kind": "token", "bytes": 32}), None, |metadata| {
+            metadata["policy"]["acknowledgments"] = serde_json::json!([]);
+            metadata["policy"]["contained_uses"] = serde_json::json!([]);
+            metadata["policy"]["veiled_uses"] = serde_json::json!([{
+                "form": {"kind": "env", "name": "API_TOKEN"},
+                "executable_digest": digest,
+                "arguments": ["-c", "test -n \"$API_TOKEN\" && echo 2"],
+                "alphabet_bits": 2
+            }]);
+        })
+        .await;
+    let created = match created {
+        Ok(created) => created,
+        Err(_) if std::env::var_os("RTK_ALLOW_SKIP_KVM").is_some() => {
+            eprintln!("T-CELL unavailable on this host; skipped");
+            fixture.stop().await;
+            return;
+        }
+        Err(proposal) => panic!("a ceremony was asked for: {proposal:?}"),
+    };
+    assert_eq!(created.secret.handle.decode().unwrap().id(), handle);
+    assert_eq!(created.generation, rtk_types::Generation(1));
+    assert_eq!(created.message.space, fixture.up.solo.space);
+    let body = serde_json::json!({"use": "veiled-0", "parameters": {}}).to_string();
+    let response = fixture
+        .daemon
+        .cli(
+            &[
+                "run",
+                "--secret",
+                &format!("V={handle}@veiled"),
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                "curl --fail --silent --show-error --data \"$1\" \"$V\"",
+                "tool",
+                &body,
+            ],
+            None,
+        )
+        .await
+        .1;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("veiled run: {response}"));
+    let answer: serde_json::Value = serde_json::from_str(result.output.trim()).unwrap();
+    assert_eq!(answer, serde_json::json!({"symbol": 2}), "the generated value is in use");
+    fixture.stop().await;
+}
+
+/// SEC-7.11-CELL (T-CELL, veiled uses): a secret whose policy allows only veiled uses is mounted
+/// as `<handle>@veiled`. The confined tool names a use; the custodian runs the operator-provisioned
+/// program the policy names by digest in a fresh KVM cell with the value in its environment or on
+/// its standard input, and the tool receives only the one charged symbol the program chose. The
+/// value never reaches the tool or the endpoint. Needs a KVM host with QEMU; set
+/// `RTK_ALLOW_SKIP_KVM=1` to skip where T-CELL cannot be constructed.
+#[cfg(target_os = "linux")]
+async fn veiled_run(backend: common::Backend) {
+    build_cell_init().await;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let digest = provision_bash(&fixture);
     // Each program answers from the value: 2 when it starts with its first character, else 3.
     let first = char::from(canary.value()[0]);
     let veiled = |metadata: &mut serde_json::Value| {

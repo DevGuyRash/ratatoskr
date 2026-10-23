@@ -10675,13 +10675,13 @@
           }
         ]
       },
-      "Reply_SecretIngestPlan": {
+      "Reply_SecretPutResult": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/SecretIngestPlan"
+                "$ref": "#/components/schemas/SecretPutResult"
               },
               "status": {
                 "const": "completed",
@@ -10718,7 +10718,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/SecretIngestPlan"
+                    "$ref": "#/components/schemas/SecretPutResult"
                   },
                   {
                     "type": "null"
@@ -12970,14 +12970,14 @@
         ],
         "type": "object"
       },
-      "Response_SecretIngestPlan": {
+      "Response_SecretPutResult": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
             "type": "string"
           },
           "reply": {
-            "$ref": "#/components/schemas/Reply_SecretIngestPlan"
+            "$ref": "#/components/schemas/Reply_SecretPutResult"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -13898,6 +13898,28 @@
         ],
         "type": "object"
       },
+      "SecretCreated": {
+        "additionalProperties": false,
+        "description": "A secret the custodian generated at `secret.put`: only its handle and public part leave\ncustody, and its `secret` message is sequenced in the space.",
+        "properties": {
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessageRef",
+            "description": "The secret's `secret` message, as sequenced in its space."
+          },
+          "secret": {
+            "$ref": "#/components/schemas/SecretView"
+          }
+        },
+        "required": [
+          "secret",
+          "generation",
+          "message"
+        ],
+        "type": "object"
+      },
       "SecretDestination": {
         "oneOf": [
           {
@@ -14457,6 +14479,19 @@
           "metadata"
         ],
         "type": "object"
+      },
+      "SecretPutResult": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SecretIngestPlan",
+            "description": "The custodian handoff: completed means the plan exists, not that a value was ingested."
+          },
+          {
+            "$ref": "#/components/schemas/SecretCreated",
+            "description": "A generated secret, sealed in custody and published to its space."
+          }
+        ],
+        "description": "What `secret.put` produced: the custodian handoff for a value the CLI streams, or a secret\nthe custodian already created (§7.11 \"generate\", when its policy needs no ceremony)."
       },
       "SecretRelayRequest": {
         "additionalProperties": false,
@@ -39352,7 +39387,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_SecretIngestPlan"
+                      "$ref": "#/components/schemas/Response_SecretPutResult"
                     },
                     {
                       "properties": {
@@ -39424,7 +39459,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.put/8"
+                          "const": "cli.json.secret.put/9"
                         }
                       }
                     }
@@ -39449,7 +39484,7 @@
         },
         "summary": "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.put/8",
+        "x-rtk-json-capability": "cli.json.secret.put/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
