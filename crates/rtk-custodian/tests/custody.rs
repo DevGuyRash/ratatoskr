@@ -1308,7 +1308,7 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
     let custodian = env.open().await;
     let creator = Creator::new(1);
     let key = custodian.identity().custodian_key;
-    let uncounted = policy(
+    let mut uncounted = policy(
         &creator,
         key,
         SecretKind::Token,
@@ -1316,6 +1316,8 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
         None,
         env.now(),
     );
+    // A signed charged-channel ceiling below the default.
+    uncounted.q_l = Some(16);
     let sliced = policy(
         &creator,
         key,
@@ -1325,11 +1327,13 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
         env.now(),
     );
     let payload = import_payload(&custodian, &creator, &sliced, &bearer(), env.now()).await;
-    import(&custodian, &creator, &uncounted, &bearer(), env.now()).await;
-    custodian
-        .accept(payload.clone(), creator.facts(IngestOrigin::Import))
-        .await
-        .unwrap();
+    let kept = import_payload(&custodian, &creator, &uncounted, &bearer(), env.now()).await;
+    for message in [&kept, &payload] {
+        custodian
+            .accept(message.clone(), creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap();
+    }
     let seed = [42u8; 32];
     let recovery = rtk_custodian::backup::recovery_key(&seed).public_key();
     assert_eq!(
@@ -1380,6 +1384,19 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
     assert_eq!(
         explanation.remaining_bits, 0.0,
         "a restore re-mints no leakage budget"
+    );
+    // The backed-up secret's message, delivered again, is the generation held: nothing changes.
+    adopted
+        .accept(kept, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    assert_eq!(
+        adopted
+            .explain(uncounted.handle)
+            .await
+            .unwrap()
+            .remaining_bits,
+        0.0
     );
     assert!(adopted.explain(sliced.handle).await.is_err());
     // The partitioned secret's message, delivered again, is never accepted here.
