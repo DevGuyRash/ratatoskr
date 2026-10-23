@@ -220,15 +220,15 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         .call::<ops::BridgeList>(&PageRequest::default(), DEADLINE)
         .await
         .unwrap();
+    // Attachments live at the broker: a daemon that is not up cannot read any, and says so.
     assert!(matches!(
         response.reply,
         Reply::Reported {
-            outcome: Outcome::CapabilityAbsent,
+            outcome: Outcome::TargetUnavailable,
             result: None,
             proposal_id: None,
-            reason: Some(reason),
             ..
-        } if reason == "bridge milestone not present in this build"
+        }
     ));
 
     let response = daemon
