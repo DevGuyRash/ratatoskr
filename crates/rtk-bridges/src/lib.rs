@@ -13,6 +13,7 @@ pub mod digest;
 pub mod email;
 mod error;
 pub mod identity;
+pub mod inbound;
 pub mod ingest;
 pub mod mirror;
 pub mod notice;

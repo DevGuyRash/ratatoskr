@@ -664,3 +664,167 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         crate::ingest::twilio_event(source, json)
     }
 }
+
+/// Where a bound connection last left off, per attachment: the acknowledgment the next socket
+/// read sends, the mailbox position, or the poll cursor. Written only after the SDK holds the
+/// receipts of everything before it.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Position {
+    acknowledge: Option<String>,
+    resume: Option<rtk_custodian::adapter::platform::Cursor>,
+    poll: Option<String>,
+    mail: Option<(u32, u32)>,
+}
+pub enum Progress {
+    None,
+    Socket {
+        acknowledge: Option<String>,
+        resume: Option<rtk_custodian::adapter::platform::Cursor>,
+    },
+    Poll(String),
+    Mail(u32, u32),
+}
+
+/// The outbound-connected inbound transports of a platform (PRD §17.6 platform table): Slack
+/// Socket Mode and the Discord gateway, IMAP mailbox reads, and Matrix and Telegram polling,
+/// each a bound use of the bridge's own credential through the custodian.
+pub struct CustodianInbound<'a, A, G = SocketGate> {
+    pub transport: &'a CustodianPlatform<A, G>,
+    pub credential: SecretHandleId,
+    pub store: crate::store::BridgeStore,
+    pub clock: Arc<dyn rtk_env::Clock>,
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<'_, A, G> {
+    async fn position(&self, registration: &crate::registration::Registration) -> Result<Position> {
+        Ok(self
+            .store
+            .get(crate::store::key(
+                "inbound-position",
+                &registration.config().id,
+            )?)
+            .await?
+            .unwrap_or_default())
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for CustodianInbound<'_, A, G> {
+    type Ack = Progress;
+    async fn next(
+        &self,
+        registration: &crate::registration::Registration,
+    ) -> Result<Vec<(Result<crate::inbound::Inbound>, Progress)>> {
+        use crate::inbound::Inbound;
+        let config = registration.config();
+        let position = self.position(registration).await?;
+        let source = format!("{}/{}", config.platform.name(), config.namespace);
+        let now = self.clock.now();
+        match self.transport.profile.platform.as_str() {
+            "slack" | "discord" => Ok(self
+                .transport
+                .receive(
+                    self.credential,
+                    &source,
+                    position.acknowledge,
+                    position.resume,
+                    now,
+                )
+                .await?
+                .into_iter()
+                .map(|session| {
+                    (
+                        session.event.map(Inbound::Event),
+                        Progress::Socket {
+                            acknowledge: session.acknowledge,
+                            resume: session.cursor,
+                        },
+                    )
+                })
+                .collect()),
+            "matrix" | "telegram" => {
+                let batch = self
+                    .transport
+                    .poll(
+                        self.credential,
+                        &source,
+                        &config.namespace,
+                        position.poll.clone(),
+                        now,
+                    )
+                    .await?;
+                let mut items: Vec<_> = batch
+                    .events
+                    .into_iter()
+                    .map(|event| (Ok(Inbound::Event(event)), Progress::None))
+                    .chain(
+                        batch
+                            .skipped
+                            .into_iter()
+                            .map(|outcome| (Err(outcome.into()), Progress::None)),
+                    )
+                    .collect();
+                match items.last_mut() {
+                    Some(last) => last.1 = Progress::Poll(batch.next_cursor),
+                    // Nothing to receipt: the cursor can move at once.
+                    None if position.poll.as_deref() != Some(batch.next_cursor.as_str()) => {
+                        self.commit_position(registration, vec![Progress::Poll(batch.next_cursor)])
+                            .await?;
+                    }
+                    None => {}
+                }
+                Ok(items)
+            }
+            #[cfg(feature = "email")]
+            "email" => {
+                let (after, validity) = position.mail.map_or((0, None), |(uid, v)| (uid, Some(v)));
+                Ok(self
+                    .transport
+                    .receive_mail(self.credential, "INBOX".into(), after, validity, false)
+                    .await?
+                    .into_iter()
+                    .map(|mail| {
+                        let progress = Progress::Mail(mail.uid, mail.uid_validity);
+                        (Ok(Inbound::Mail(mail)), progress)
+                    })
+                    .collect())
+            }
+            _ => Err(Outcome::CapabilityAbsent.into()),
+        }
+    }
+    async fn commit(
+        &self,
+        registration: &crate::registration::Registration,
+        acks: Vec<Progress>,
+    ) -> Result<()> {
+        self.commit_position(registration, acks).await
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<'_, A, G> {
+    async fn commit_position(
+        &self,
+        registration: &crate::registration::Registration,
+        acks: Vec<Progress>,
+    ) -> Result<()> {
+        let mut position = self.position(registration).await?;
+        for ack in acks {
+            match ack {
+                Progress::None => {}
+                Progress::Socket {
+                    acknowledge,
+                    resume,
+                } => {
+                    position.acknowledge = acknowledge;
+                    if resume.is_some() {
+                        position.resume = resume;
+                    }
+                }
+                Progress::Poll(cursor) => position.poll = Some(cursor),
+                Progress::Mail(uid, validity) => position.mail = Some((uid, validity)),
+            }
+        }
+        self.store
+            .put(
+                crate::store::key("inbound-position", &registration.config().id)?,
+                position,
+            )
+            .await
+    }
+}
