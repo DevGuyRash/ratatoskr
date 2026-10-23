@@ -2325,6 +2325,43 @@ async fn af5_without_an_acceptance_inventory_reports_everything_listed() {
     assert!(possibly_live(&world.custodian, policy.handle).await);
 }
 
+/// SEC-7.11-ORP-AF with SEC-7.11-ROTATE: a rotation launders no authority. A newer generation
+/// keeps the record its destination has had since the handle was first accepted, so a key minted
+/// at the issuer while the older generation was usable is still reported after the rotation.
+#[tokio::test]
+async fn af5_keeps_reporting_authority_minted_before_a_rotation() {
+    let world = World::start(true).await;
+    world.acme.lock().unwrap().listed = vec!["key-1".into()];
+    let (first, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    world.acme.lock().unwrap().listed.push("key-2".into());
+    let rotated = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(rotated.clone()).unwrap());
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    import(
+        &world.custodian,
+        &world.creator,
+        &second,
+        &rotated,
+        world.env.now(),
+    )
+    .await;
+    world
+        .env
+        .clock
+        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+    world.custodian.monitor_authority().await.unwrap();
+    assert_eq!(detections(&world.custodian, first.handle).await, vec![1]);
+    assert!(possibly_live(&world.custodian, first.handle).await);
+}
+
 /// SEC-7.11-ORP-AF: every destination where an adapter lists enumerable authority is watched,
 /// not only the first one a policy names. Listings run concurrently, each within its own
 /// deadline: an issuer slower than that deadline delays no other destination's listing, a pass
