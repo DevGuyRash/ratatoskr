@@ -140,7 +140,7 @@ async fn evidence_is_verified_before_a_binding_is_registered() {
     );
     // A status source must be an HTTPS document: a mail or database address is refused even
     // when the controller set authorized it, and nothing is registered.
-    let smtp = "smtp://keys.example.org/status".to_owned();
+    let smtp = "smtp://keys.example.org".to_owned();
     let mut for_smtp = statement.clone();
     let ControllerStatementBody::RoleBinding(body) = &mut for_smtp.body else {
         unreachable!("a role binding")
