@@ -343,7 +343,9 @@ fn confined(pid: u32, core: usize) -> Result<(), &'static str> {
             .ok_or("the cell's threads")?;
         let cpus = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(thread))
             .map_err(|_| "the cell's threads")?;
-        if (0..nix::sched::CpuSet::count()).any(|cpu| cpus.is_set(cpu).unwrap_or(false) != (cpu == core)) {
+        if (0..nix::sched::CpuSet::count())
+            .any(|cpu| cpus.is_set(cpu).unwrap_or(false) != (cpu == core))
+        {
             return Err("a thread of the cell may run off its core");
         }
         threads += 1;

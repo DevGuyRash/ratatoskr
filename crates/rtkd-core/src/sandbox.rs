@@ -405,7 +405,9 @@ mod linux_or_unix {
                 .filter(|cpu| allowed.is_set(*cpu).unwrap_or(false) && !self.excluded.contains(cpu))
                 .collect();
             if cores.is_empty() {
-                return Err(Error::absent("no core for an E cell outside the L cells' cores"));
+                return Err(Error::absent(
+                    "no core for an E cell outside the L cells' cores",
+                ));
             }
             Ok(Some(cores))
         }

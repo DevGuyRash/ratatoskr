@@ -779,10 +779,7 @@ fn allowed_cpus() -> Vec<usize> {
 #[cfg(target_os = "linux")]
 fn agent_cores(args: &[String]) {
     let excluded: usize = args[0].parse().unwrap();
-    let expected: Vec<usize> = args[1]
-        .split(',')
-        .map(|cpu| cpu.parse().unwrap())
-        .collect();
+    let expected: Vec<usize> = args[1].split(',').map(|cpu| cpu.parse().unwrap()).collect();
     assert_eq!(allowed_cpus(), expected, "the E cell's cores");
     let mut onto = nix::sched::CpuSet::new();
     onto.set(excluded).unwrap();
@@ -808,7 +805,10 @@ fn e_cells_stay_off_l_cell_cores() {
         return;
     }
     let cpus = allowed_cpus();
-    assert!(cpus.len() >= 2, "a host with a core for E cells and one for L cells");
+    assert!(
+        cpus.len() >= 2,
+        "a host with a core for E cells and one for L cells"
+    );
     let l_core = *cpus.last().unwrap();
     let expected: Vec<String> = cpus[..cpus.len() - 1]
         .iter()
@@ -817,13 +817,10 @@ fn e_cells_stay_off_l_cell_cores() {
     let launcher =
         SandboxLauncher::new(std::env::current_exe().unwrap()).excluding_cores(vec![l_core]);
     let mut request = SandboxRequest::new(std::env::current_exe().unwrap());
-    request.args = vec![
-        "agent-cores".into(),
-        l_core.to_string(),
-        expected.join(","),
-    ];
+    request.args = vec!["agent-cores".into(), l_core.to_string(), expected.join(",")];
     let (mut gate, inside) = UnixStream::pair().unwrap();
-    gate.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let mut child = launcher.launch(request, inside).unwrap();
     let mut answer = [0; 2];
     gate.read_exact(&mut answer).unwrap();

@@ -259,10 +259,8 @@ fn t_cell_keeps_a_core_of_its_own_and_is_unavailable_on_a_single_core() {
         let programs = programs.path().to_owned();
         std::thread::spawn(move || {
             pin(&cpus);
-            let backend = CellBackend::hypervisor(
-                Path::new(env!("CARGO_BIN_EXE_rtk-cell-init")),
-                &programs,
-            );
+            let backend =
+                CellBackend::hypervisor(Path::new(env!("CARGO_BIN_EXE_rtk-cell-init")), &programs);
             (backend.status(), backend.cores())
         })
         .join()

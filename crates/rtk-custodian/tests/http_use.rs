@@ -2280,9 +2280,10 @@ async fn af5_reports_from_the_first_listing_what_the_gate_did_not_create() {
     assert_eq!(world.fake.listings(), 1, "not listed again at once");
     // Listed again a minute before its cadence runs out: a pass that starts late and takes
     // its longest still lists it within the cadence.
-    world.env.clock.advance(
-        rtk_types::defaults::ORP_MONITOR_CADENCE.saturating_sub(DurationMs::from_mins(1)),
-    );
+    world
+        .env
+        .clock
+        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE.saturating_sub(DurationMs::from_mins(1)));
     world.custodian.monitor_authority().await.unwrap();
     assert_eq!(world.fake.listings(), 2);
     assert_eq!(detections(&world.custodian, policy.handle).await, vec![1]);
