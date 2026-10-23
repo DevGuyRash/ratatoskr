@@ -39,6 +39,24 @@ pub enum OpaqueOperation {
     WebSession(OpaquePurpose),
 }
 
+/// The purpose gate, ahead of everything else. A password never authenticates to the broker and
+/// never reads a link, so those purposes are `policy-denied` in every build; only a purpose that
+/// is allowed can be merely `capability-absent`.
+fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
+    match operation {
+        OpaqueOperation::Register(request) => {
+            rtk_authority::require_opaque(request.statement.purpose)
+        }
+        OpaqueOperation::Upload { authorization, .. } => {
+            rtk_authority::require_opaque(authorization.statement.purpose)
+        }
+        OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => {
+            rtk_authority::require_opaque(*purpose)
+        }
+        OpaqueOperation::Finish(_) => Ok(()),
+    }
+}
+
 #[cfg_attr(not(feature = "opaque"), allow(dead_code))]
 #[derive(Default)]
 pub(super) struct Sessions {
@@ -79,18 +97,9 @@ impl Sessions {
         secret: Option<Secret>,
         requester: rtk_authority::RequesterKey,
     ) -> rtk_authority::Result<(AuthorityResponse, Option<Secret>)> {
-        use rtk_authority::{Error, require_opaque};
+        use rtk_authority::Error;
         // A forbidden purpose is refused before any feature check or allocation.
-        match &operation {
-            OpaqueOperation::Register(request) => require_opaque(request.statement.purpose)?,
-            OpaqueOperation::Upload { authorization, .. } => {
-                require_opaque(authorization.statement.purpose)?
-            }
-            OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => {
-                require_opaque(*purpose)?
-            }
-            OpaqueOperation::Finish(_) => {}
-        }
+        check_purpose(&operation)?;
         #[cfg(not(feature = "opaque"))]
         {
             let _ = (authority, secret, requester);
@@ -226,6 +235,81 @@ impl Sessions {
                 }
             };
             Ok((response, outgoing))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_crypto::{KeyClass, SigningKey};
+    use rtk_types::{DeviceId, DurationMs, HasOutcome};
+
+    fn every_operation(purpose: OpaquePurpose) -> Vec<OpaqueOperation> {
+        let key = SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(1), KeyClass::Device);
+        let principal = PrincipalId::from_bytes([1; 16]);
+        let device = DeviceId::from_bytes([1; 16]);
+        let expiry = rtk_types::Timestamp::from_millis(1).saturating_add(DurationMs::from_mins(1));
+        vec![
+            OpaqueOperation::Register(
+                Signed::sign(
+                    OpaqueRegistration {
+                        purpose,
+                        principal,
+                        device,
+                        request: vec![],
+                        expiry,
+                    },
+                    &key,
+                )
+                .unwrap(),
+            ),
+            OpaqueOperation::Upload {
+                authorization: Signed::sign(
+                    OpaqueRegistrationUpload {
+                        purpose,
+                        principal,
+                        device,
+                        record_digest: [0; 32],
+                        backup_digest: None,
+                        nonce: [0; 16],
+                        expiry,
+                    },
+                    &key,
+                )
+                .unwrap(),
+                encrypted_backup: None,
+            },
+            OpaqueOperation::Login {
+                principal,
+                purpose,
+                request: vec![],
+            },
+            OpaqueOperation::WebSession(purpose),
+        ]
+    }
+
+    #[test]
+    fn broker_and_link_purposes_are_denied_on_every_operation_in_every_build() {
+        for purpose in [OpaquePurpose::BrokerAuthentication, OpaquePurpose::LinkRead] {
+            for operation in every_operation(purpose) {
+                assert_eq!(
+                    check_purpose(&operation).unwrap_err().outcome(),
+                    Outcome::PolicyDenied
+                );
+            }
+        }
+        for purpose in [
+            OpaquePurpose::BackupRetrieval,
+            OpaquePurpose::BridgeSession,
+            OpaquePurpose::GatewaySession,
+        ] {
+            for operation in every_operation(purpose) {
+                let expected = cfg!(feature = "opaque")
+                    .then_some(())
+                    .ok_or(Outcome::CapabilityAbsent);
+                assert_eq!(check_purpose(&operation).map_err(|e| e.outcome()), expected);
+            }
         }
     }
 }
