@@ -1175,11 +1175,16 @@ async fn two_starts_racing_for_the_fence_leave_exactly_one_writer() {
     .await;
     session.batch_execute("COMMIT").await.unwrap();
 
-    // Both come up. The fence moved twice, so the incarnations took different generations: the
-    // first start took generation 1, and these two took 2 and 3.
+    // The incarnations take different generations: the first start took generation 1, one of
+    // these two takes 2, and the other, refused as fenced, is restarted by its supervisor and
+    // takes 3. A status reply before that restart shows generation 2 and is no failure, so wait
+    // for the state the invariant is about: the fence at 3, seen from both.
     for daemon in [&first, &second] {
-        let reply = wait_for(|| async { daemon.call(AuthorityRequest::Status).await.ok() }).await;
-        assert_eq!(head(reply.0).generation, rtk_types::Generation(3));
+        wait_for(|| async {
+            let reply = daemon.call(AuthorityRequest::Status).await.ok()?;
+            (head(reply.0).generation == rtk_types::Generation(3)).then_some(())
+        })
+        .await;
     }
     let mut written = Vec::new();
     for (n, daemon) in [(9, &first), (10, &second)] {
