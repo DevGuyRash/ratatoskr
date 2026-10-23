@@ -2317,3 +2317,45 @@ fn within_space_derivatives_accept_the_default_and_preserve_author_denial() {
         DerivativeExportDecision::Denied
     );
 }
+
+#[test]
+fn extension_installation_and_each_capability_grant_are_separate_operations_with_their_own_right() {
+    // PRD §16.4: `ext:install` installs code without authority, and every capability is a
+    // separate grant made under the matching grant right.
+    let registry = OperationRegistry::core();
+    let mut operations = vec!["ext:install".to_owned()];
+    operations.extend(
+        [
+            "metadata",
+            "plaintext",
+            "output",
+            "log",
+            "state",
+            "resources",
+            "timer",
+            "network",
+        ]
+        .map(|capability| format!("ext:grant:{capability}")),
+    );
+    let mut rights = BTreeSet::new();
+    for operation in &operations {
+        let descriptor = registry.resolve(operation);
+        assert_eq!(descriptor.effect_class, EffectClass::E1, "{operation}");
+        assert!(!descriptor.approval_required, "{operation}");
+        assert_eq!(
+            descriptor
+                .required_rights
+                .iter()
+                .map(Right::as_str)
+                .collect::<Vec<_>>(),
+            [operation.as_str()],
+            "{operation} must require exactly its own right"
+        );
+        rights.extend(descriptor.required_rights);
+    }
+    assert_eq!(
+        rights.len(),
+        operations.len(),
+        "no two operations share a right"
+    );
+}
