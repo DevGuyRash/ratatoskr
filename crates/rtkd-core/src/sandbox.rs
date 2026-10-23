@@ -394,22 +394,21 @@ mod linux_or_unix {
     #[cfg(target_os = "linux")]
     impl SandboxLauncher {
         /// The cores an E cell may run on: every core this process may, but the excluded L-cell
-        /// cores. `None` when no core is excluded.
+        /// cores. `None` when no core is excluded. With none left, the cell's keeper cannot
+        /// place itself, and the launch is refused.
         fn e_cell_cores(&self) -> Result<Option<Vec<usize>>> {
             if self.excluded.is_empty() {
                 return Ok(None);
             }
             let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
                 .map_err(|_| Error::absent("E-cell cores"))?;
-            let cores: Vec<usize> = (0..nix::sched::CpuSet::count())
-                .filter(|cpu| allowed.is_set(*cpu).unwrap_or(false) && !self.excluded.contains(cpu))
-                .collect();
-            if cores.is_empty() {
-                return Err(Error::absent(
-                    "no core for an E cell outside the L cells' cores",
-                ));
-            }
-            Ok(Some(cores))
+            Ok(Some(
+                (0..nix::sched::CpuSet::count())
+                    .filter(|cpu| {
+                        allowed.is_set(*cpu).unwrap_or(false) && !self.excluded.contains(cpu)
+                    })
+                    .collect(),
+            ))
         }
     }
     #[cfg(target_os = "linux")]

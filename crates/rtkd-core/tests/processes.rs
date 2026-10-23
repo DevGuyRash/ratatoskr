@@ -822,10 +822,11 @@ fn e_cells_stay_off_l_cell_cores() {
     gate.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut child = launcher.launch(request, inside).unwrap();
-    let mut answer = [0; 2];
-    gate.read_exact(&mut answer).unwrap();
-    assert_eq!(&answer, b"OK");
-    assert!(child.wait().unwrap().success());
+    let exited = child.wait().unwrap();
+    let mut answer = Vec::new();
+    gate.read_to_end(&mut answer).unwrap();
+    assert_eq!(String::from_utf8_lossy(&answer), "OK");
+    assert!(exited.success());
     let (_gate, inside) = UnixStream::pair().unwrap();
     let refused = match SandboxLauncher::new(std::env::current_exe().unwrap())
         .excluding_cores(cpus)
