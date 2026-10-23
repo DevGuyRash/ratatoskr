@@ -276,10 +276,11 @@ fn t_cell_keeps_a_core_of_its_own_and_is_unavailable_on_a_single_core() {
         }
         (status, _) => panic!("this host cannot construct T-CELL: {status:?}"),
     }
-    // A constrained custodian: of two cores, the second is the cells'.
-    let (status, cores) = detect(host[..2].to_vec());
+    // A constrained custodian: of the two cores it may use, the later one is the cells'.
+    let pair = vec![host[0], *host.last().unwrap()];
+    let (status, cores) = detect(pair.clone());
     assert!(matches!(status, TCellStatus::Hypervisor { .. }));
-    assert_eq!(cores, vec![host[1]]);
+    assert_eq!(cores, vec![pair[1]]);
     // A single core: unavailable.
     let (status, cores) = detect(vec![host[0]]);
     assert!(
