@@ -1013,8 +1013,9 @@ async fn an_authority_without_its_provisioned_keys_creates_nothing() {
         .expect("the daemon fails closed instead of running without its required authority")
         .unwrap();
     assert!(!status.success());
-    assert!(!org.directory().join("primary.db").exists());
-    assert!(!org.directory().join("journal.db").exists());
+    for created in ["primary.db", "journal.db", "keys.rce"] {
+        assert!(!org.directory().join(created).exists(), "{created}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
