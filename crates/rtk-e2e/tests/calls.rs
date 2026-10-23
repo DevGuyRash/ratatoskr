@@ -283,6 +283,16 @@ async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
         .await;
     assert!(code.success());
     assert_eq!(value["reply"]["result"]["call"]["assurance"], "unreviewed");
+    // What a person reads says the same in words: the media is unproven in this build.
+    let (code, text) = daemon
+        .cli_human(&["call", "media-status", "--args", &arguments])
+        .await;
+    assert!(code.success());
+    assert!(
+        text.starts_with("call media is unproven in this build\n"),
+        "{text}"
+    );
+    assert!(text.contains("\"assurance\": \"unreviewed\""));
 
     // Capture is exactly one 20 ms frame; mute is a sequenced moderation state.
     assert!(matches!(
