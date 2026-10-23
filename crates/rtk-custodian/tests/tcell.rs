@@ -34,6 +34,26 @@ fn allowed(task: &Path) -> Vec<usize> {
         .unwrap_or_default()
 }
 
+/// The hardware threads of the physical core `cpu` belongs to, as the kernel lists them.
+fn physical_core(cpu: usize) -> Vec<usize> {
+    cpu_list(
+        &std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        ))
+        .unwrap(),
+    )
+}
+
+/// Whether `cpus` holds every hardware thread of each physical core it touches: no CPU outside
+/// it shares a core with one inside.
+fn whole_cores(cpus: &[usize]) -> bool {
+    cpus.iter().all(|cpu| {
+        physical_core(*cpu)
+            .iter()
+            .all(|thread| cpus.contains(thread))
+    })
+}
+
 /// The CPU sets of every thread of every QEMU machine this process started.
 fn cell_threads() -> Vec<Vec<usize>> {
     let mut sets = Vec::new();
@@ -201,12 +221,16 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
         let encoded = rtk_codec::to_vec(&answer).unwrap();
         assert!(!encoded.windows(value.len()).any(|w| w == value.as_slice()));
     }
-    // §7.11 T-CELL: "L cells run on cores not shared with E cells." The custodian keeps one
-    // core this process may run on for its cells; every thread of a running cell's machine may
-    // run there and nowhere else.
+    // §7.11 T-CELL: "L cells run on cores not shared with E cells." The custodian keeps for its
+    // cells a physical core this process may run on, every hardware thread of it; every thread
+    // of a running cell's machine may run there and nowhere else.
     let cores = custodian.cell_cores();
-    assert_eq!(cores.len(), 1, "one core kept for L cells");
-    assert!(allowed(Path::new("/proc/self")).contains(&cores[0]));
+    let host = allowed(Path::new("/proc/self"));
+    assert_eq!(cores, physical_core(*host.last().unwrap()));
+    assert!(
+        whole_cores(&cores),
+        "the cells' core is kept whole: {cores:?}"
+    );
     let watch = async {
         loop {
             let threads = cell_threads();
@@ -225,7 +249,9 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
     );
     let threads = threads.expect("the cell's machine ran");
     assert!(
-        threads.iter().all(|cpus| *cpus == cores),
+        threads
+            .iter()
+            .all(|cpus| !cpus.is_empty() && cpus.iter().all(|cpu| cores.contains(cpu))),
         "every thread of the cell runs on its core only: {threads:?}"
     );
     assert_eq!(symbol(&done(&answer)), 1, "destroyed at its run budget");
@@ -247,10 +273,12 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
     assert!(alive.stdout.is_empty(), "a cell is still running");
 }
 
-/// §7.11 T-CELL: "L cells run on cores not shared with E cells." The custodian keeps for its
-/// cells the last core it may run on, and reports it so the launcher keeps E cells off it. A
-/// custodian allowed a single core has nowhere else to put E cells: it constructs no T-CELL, and
-/// veiled uses stay unavailable.
+/// §7.11 T-CELL: "L cells run on cores not shared with E cells." A core is a physical core,
+/// whose hardware threads (SMT siblings) share its execution units. The custodian keeps for its
+/// cells the physical core of the last CPU it may run on, and reports every hardware thread of
+/// it, so the launcher keeps E cells off all of them. A custodian allowed a single physical core,
+/// even as two of its hardware threads, has nowhere else to put E cells: it constructs no
+/// T-CELL, and veiled uses stay unavailable.
 #[test]
 fn t_cell_keeps_a_core_of_its_own_and_is_unavailable_on_a_single_core() {
     let programs = tempfile::tempdir().unwrap();
@@ -268,7 +296,12 @@ fn t_cell_keeps_a_core_of_its_own_and_is_unavailable_on_a_single_core() {
     };
     match detect(host.clone()) {
         (TCellStatus::Hypervisor { .. }, cores) => {
-            assert_eq!(cores, vec![*host.last().unwrap()]);
+            assert_eq!(cores, physical_core(*host.last().unwrap()));
+            assert!(whole_cores(&cores), "{cores:?}");
+            assert!(
+                host.iter().any(|cpu| !cores.contains(cpu)),
+                "E cells keep a core"
+            );
         }
         (status, _) if std::env::var_os("RTK_ALLOW_SKIP_KVM").is_some() => {
             eprintln!("T-CELL unavailable on this host ({status:?}); skipped");
@@ -276,11 +309,34 @@ fn t_cell_keeps_a_core_of_its_own_and_is_unavailable_on_a_single_core() {
         }
         (status, _) => panic!("this host cannot construct T-CELL: {status:?}"),
     }
-    // A constrained custodian: of the two cores it may use, the later one is the cells'.
+    // A constrained custodian: of the two physical cores it may use, the later one is the
+    // cells', with its hardware threads the custodian may not use as well.
     let pair = vec![host[0], *host.last().unwrap()];
+    assert!(
+        !physical_core(pair[0]).contains(&pair[1]),
+        "two physical cores"
+    );
     let (status, cores) = detect(pair.clone());
     assert!(matches!(status, TCellStatus::Hypervisor { .. }));
-    assert_eq!(cores, vec![pair[1]]);
+    assert_eq!(cores, physical_core(pair[1]));
+    // Two hardware threads of one physical core: a single core, unavailable.
+    match host
+        .iter()
+        .map(|cpu| physical_core(*cpu))
+        .find(|core| core.len() > 1 && core.iter().all(|thread| host.contains(thread)))
+    {
+        Some(siblings) => {
+            let (status, cores) = detect(siblings.clone());
+            assert!(
+                matches!(status, TCellStatus::Unavailable { .. }),
+                "{siblings:?} are one physical core: {status:?}"
+            );
+            assert!(cores.is_empty());
+        }
+        None => {
+            eprintln!("no hardware-thread siblings on this host; the SMT case is not applicable")
+        }
+    }
     // A single core: unavailable.
     let (status, cores) = detect(vec![host[0]]);
     assert!(

@@ -465,8 +465,9 @@ impl Custodian {
         self.inner.cells.status()
     }
 
-    /// The cores this custodian's L cells run on: the launcher keeps E cells off them (§7.11
-    /// T-CELL: "L cells run on cores not shared with E cells").
+    /// The CPUs this custodian's L cells run on, every hardware thread of their physical core:
+    /// the launcher keeps E cells off them (§7.11 T-CELL: "L cells run on cores not shared with
+    /// E cells").
     pub fn cell_cores(&self) -> Vec<usize> {
         self.inner.cells.cores()
     }

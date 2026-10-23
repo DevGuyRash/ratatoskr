@@ -2381,9 +2381,23 @@ async fn veiled_run(backend: common::Backend) {
             .await,
     );
     let mount = format!("V={handle}@veiled");
-    // §7.11 T-CELL: "L cells run on cores not shared with E cells." The custodian keeps the last
-    // core it may run on for its cells; the confined tool, an E cell, runs on every other one.
+    // §7.11 T-CELL: "L cells run on cores not shared with E cells." The custodian keeps for its
+    // cells the physical core of the last CPU it may run on, every hardware thread of it; the
+    // confined tool, an E cell, runs on every other core's threads.
     let host = allowed_cpus(&std::fs::read_to_string("/proc/self/status").unwrap());
+    let last = host.last().unwrap();
+    let l_core = allowed_cpus(&format!(
+        "Cpus_allowed_list: {}",
+        std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{last}/topology/thread_siblings_list"
+        ))
+        .unwrap()
+    ));
+    let e_cpus: Vec<usize> = host
+        .iter()
+        .copied()
+        .filter(|cpu| !l_core.contains(cpu))
+        .collect();
     for (name, expected) in [("veiled-0", 2), ("veiled-1", 3)] {
         let body = serde_json::json!({"use": name, "parameters": {}}).to_string();
         let response = fixture
@@ -2420,8 +2434,8 @@ async fn veiled_run(backend: common::Backend) {
         );
         assert_eq!(
             allowed_cpus(cores),
-            host[..host.len() - 1],
-            "the confined tool stays off the L cells' core"
+            e_cpus,
+            "the confined tool stays off every hardware thread of the L cells' core"
         );
     }
     secret::scan_endpoint(

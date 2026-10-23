@@ -136,11 +136,12 @@ impl CellBackend {
         }
     }
 
-    /// The cores L cells run on, which no E cell may run on (§7.11 T-CELL); none without T-CELL.
+    /// The CPUs L cells run on, every hardware thread of their physical core, none of which an
+    /// E cell may run on (§7.11 T-CELL); none without T-CELL.
     pub fn cores(&self) -> Vec<usize> {
         match self {
             #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
-            Self::Hypervisor(hypervisor) => vec![hypervisor.core()],
+            Self::Hypervisor(hypervisor) => hypervisor.core().to_vec(),
             _ => Vec::new(),
         }
     }
