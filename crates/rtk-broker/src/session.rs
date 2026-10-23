@@ -2169,10 +2169,11 @@ where
         }
         (AUTHORITY_CAP, wire::ops::BRIDGE_DECLARE) => {
             let input: wire::BridgeDeclare = frame.open()?;
-            // Attaching a bridge is a space administration act (PRD §17.6): only an
-            // administrator's authenticated session reaches the authority journal.
+            // Attaching a bridge needs the named right (PRD §17.6) and nothing more: a delegate
+            // who holds `bridge:attach` need not administer the space, and an administrator
+            // without it cannot attach. Admission of the bridge has its own checks.
             let rights = member_of(shared, &caller, input.space).await?;
-            if !crate::policy::holds(&rights, crate::policy::rights::ADMIN) {
+            if !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let authority = crate::context::authority(shared);

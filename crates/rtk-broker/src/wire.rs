@@ -697,7 +697,7 @@ pub struct NotifyRemoved {
 }
 frame_body!(NotifyRemoved, AUTHORITY_CAP, ops::NOTIFY_REMOVED);
 /// Record a mirror or relay-sealed bridge attachment in the authority journal (PRD §17.6, §19).
-/// Only a space administrator declares one; the broker never sees the attachment's content.
+/// Only a holder of `bridge:attach` declares one; the broker never sees the attachment's content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeDeclare {
     pub space: SpaceId,

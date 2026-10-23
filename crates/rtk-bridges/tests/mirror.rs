@@ -408,6 +408,19 @@ async fn an_administrator_without_the_attach_right_is_refused() {
         ),
         "{refused:?}"
     );
+    // The broker's authority journal enforces the same right: an administrator without it is
+    // refused there too, whatever her endpoint believes.
+    let declare = |space| rtk_broker::wire::BridgeDeclare {
+        space,
+        registration: RegistrationId::from_bytes([35; 16]),
+    };
+    let refused =
+        s.a.request::<_, rtk_broker::wire::AuthorityAck>(&declare(other), sdk::WAIT)
+            .await;
+    assert_eq!(
+        refused.unwrap_err().outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
     // Where she holds it, the same plan is attachable.
     attach::check(
         &s.alice.endpoint,
@@ -418,6 +431,71 @@ async fn an_administrator_without_the_attach_right_is_refused() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegate_holding_only_the_attach_right_declares_without_administering() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    // Carol is an ordinary member. Alice delegates the one right, and nothing more.
+    let mut rights = s
+        .alice
+        .endpoint
+        .authority_view(s.space, s.carol.principal)
+        .await
+        .unwrap()
+        .rights;
+    assert!(
+        !rights.iter().any(|right| right.as_str() == "space:admin"),
+        "the delegate does not administer the space"
+    );
+    rights.insert(rtk_policy::Right::new("bridge:attach").unwrap());
+    let granted = s
+        .alice
+        .endpoint
+        .publish_authority(
+            s.space,
+            s.carol.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.a.wait_accepted(granted, sdk::WAIT).await.unwrap();
+    s.alice
+        .endpoint
+        .publish_managed_policy(&s.a, s.space)
+        .await
+        .unwrap();
+    let declare = rtk_broker::wire::BridgeDeclare {
+        space: s.space,
+        registration: RegistrationId::from_bytes([36; 16]),
+    };
+    // Before the grant took effect at the broker Carol was refused; now she is not.
+    sdk::eventually(&s.carol.endpoint, || async {
+        s.c.request::<_, rtk_broker::wire::AuthorityAck>(&declare, sdk::WAIT)
+            .await
+            .is_ok()
+    })
+    .await;
+    // Her endpoint's own guard agrees: a plan of hers passes without any administration.
+    let plan = AttachPlan {
+        registration: RegistrationId::from_bytes([37; 16]),
+        space: s.space,
+        bridge: s.member.principal,
+        platform: Platform::Slack,
+        mode: BridgeMode::Mirror,
+        operator: OPERATOR.into(),
+        infrastructure: "Acme Cloud".into(),
+        stance: Platform::Slack.outbound_kind().default_stance(),
+        expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
+    };
+    sdk::eventually(&s.carol.endpoint, || async {
+        attach::check(&s.carol.endpoint, &plan).await.is_ok()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
