@@ -1082,34 +1082,194 @@ async fn a_restored_local_journal_fails_closed_and_never_claims_independence() {
     daemon.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_configuration_the_pinned_root_did_not_sign_never_starts_the_authority() {
-    let mut org = Org::new();
-    org.configuration.organization.statement.version += 1;
-    org.write_configuration();
-    let mut daemon = Daemon::spawn(org.state.path(), &support::binary()).await;
-    let status = tokio::time::timeout(std::time::Duration::from_secs(120), daemon.child.wait())
+/// The endpoint serves while the authority does not: its status, without the authority among the
+/// running roles, and a cursor read of its history.
+async fn endpoint_still_serves(daemon: &Daemon) {
+    use rtk_api::{dto, ops};
+    let client = daemon.client();
+    let wait = std::time::Duration::from_secs(10);
+    let status = client
+        .call::<ops::DaemonStatus>(&dto::Empty {}, wait)
         .await
-        .expect("the daemon fails closed instead of running without its required authority")
         .unwrap();
-    assert!(!status.success());
-    assert!(!org.directory().join("primary.db").exists());
-    assert!(!org.directory().join("journal.db").exists());
+    let dto::Reply::Completed { result } = status.reply else {
+        panic!("a daemon status")
+    };
+    assert!(result.running.contains(&dto::DaemonRole::Endpoint));
+    assert!(!result.running.contains(&dto::DaemonRole::Authority));
+    let inbox = client
+        .call::<ops::Inbox>(
+            &dto::InboxRequest {
+                page: Default::default(),
+                wait: DurationMs::ZERO,
+                mentioned: false,
+                replied_to: false,
+            },
+            wait,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(inbox.reply, dto::Reply::Completed { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_authority_without_its_provisioned_keys_creates_nothing() {
+async fn a_configuration_the_pinned_root_did_not_sign_refuses_authority_calls_and_creates_nothing()
+{
+    let mut org = Org::new();
+    org.configuration.organization.statement.version += 1;
+    org.write_configuration();
+    let daemon = Daemon::start(org.state.path()).await;
+    endpoint_still_serves(&daemon).await;
+    // The typed reason is the diagnostic; no authority call is served.
+    for request in [
+        AuthorityRequest::Status,
+        AuthorityRequest::KeyBindings(rtk_types::PrincipalId::from_bytes([1; 16])),
+    ] {
+        assert_eq!(
+            daemon.call(request).await.err().unwrap().outcome(),
+            Outcome::SignatureInvalid
+        );
+    }
+    for created in ["primary.db", "journal.db"] {
+        assert!(!org.directory().join(created).exists(), "{created}");
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authority_without_its_provisioned_keys_refuses_authority_calls_and_creates_nothing() {
     let org = Org::new();
     std::fs::remove_file(org.directory().join("keys.rce")).unwrap();
-    let mut daemon = Daemon::spawn(org.state.path(), &support::binary()).await;
-    let status = tokio::time::timeout(std::time::Duration::from_secs(120), daemon.child.wait())
-        .await
-        .expect("the daemon fails closed instead of running without its required authority")
-        .unwrap();
-    assert!(!status.success());
+    let daemon = Daemon::start(org.state.path()).await;
+    endpoint_still_serves(&daemon).await;
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::Status)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::TargetUnavailable
+    );
     for created in ["primary.db", "journal.db", "keys.rce"] {
         assert!(!org.directory().join(created).exists(), "{created}");
     }
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_journal_the_authority_cannot_open_refuses_its_writes_and_leaves_the_endpoint_serving() {
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, enrolled) = org.enroll_human(&daemon, 2).await;
+    daemon.stop().await;
+
+    // The authority's journal becomes unreadable, as a failed disk or restore would leave it.
+    // (SQLite keeps recent commits in the write-ahead log beside the file.)
+    let files = ["journal.db", "journal.db-wal", "journal.db-shm"];
+    let saved: Vec<_> = files
+        .iter()
+        .map(|name| std::fs::read(org.directory().join(name)).ok())
+        .collect();
+    for name in &files[1..] {
+        let _ = std::fs::remove_file(org.directory().join(name));
+    }
+    std::fs::write(org.directory().join("journal.db"), vec![0x5a; 8192]).unwrap();
+    let daemon = Daemon::start(org.state.path()).await;
+    endpoint_still_serves(&daemon).await;
+    // The supervisor gives the role its restarts; the daemon outlives them all.
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    endpoint_still_serves(&daemon).await;
+    let plan = org.human_plan(9);
+    let command = org.invitation(&plan);
+    for request in [
+        AuthorityRequest::IssueTicket(command),
+        AuthorityRequest::Status,
+        AuthorityRequest::Lookup(rtk_kt::LookupIdentifier::Principal(human.principal)),
+    ] {
+        assert_eq!(
+            daemon.call(request).await.err().unwrap().outcome(),
+            Outcome::TargetUnavailable
+        );
+    }
+    daemon.stop().await;
+
+    // With the journal back, the next start serves what it held.
+    for (name, bytes) in files.iter().zip(saved) {
+        let path = org.directory().join(name);
+        match bytes {
+            Some(bytes) => std::fs::write(path, bytes).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let daemon = Daemon::start(org.state.path()).await;
+    wait_for(|| async { daemon.call(AuthorityRequest::Status).await.ok() }).await;
+    assert_eq!(
+        org.kt_devices(&daemon, human.principal).await,
+        vec![enrolled.certificate.statement]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_authority_is_restarted_by_the_supervisor_while_the_endpoint_keeps_serving() {
+    let org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let before = wait_for(|| async {
+        daemon
+            .call(AuthorityRequest::Status)
+            .await
+            .ok()
+            .map(|reply| head(reply.0).generation)
+    })
+    .await;
+    // The role is the daemon's child whose command line names it; kill only that process.
+    let daemon_pid = daemon.child.id().unwrap();
+    let role = std::fs::read_dir(format!("/proc/{daemon_pid}/task"))
+        .unwrap()
+        .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("children")).ok())
+        .flat_map(|children| {
+            children
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .find(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| {
+                line.split(|byte| *byte == 0)
+                    .any(|word| word == b"authority")
+            })
+        })
+        .expect("the supervised authority process");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(role.parse().unwrap()),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    // While it restarts the endpoint answers; afterwards the authority serves from a new
+    // incarnation, which took a later generation of the fence.
+    let after = wait_for(|| async { endpoint_still_serves_or_authority(&daemon).await }).await;
+    assert!(after > before, "a new incarnation took a later generation");
+    daemon.stop().await;
+}
+
+/// One round of the endpoint's reads, then the authority's generation once it answers again.
+async fn endpoint_still_serves_or_authority(daemon: &Daemon) -> Option<rtk_types::Generation> {
+    let client = daemon.client();
+    client
+        .call::<rtk_api::ops::DaemonStatus>(
+            &rtk_api::dto::Empty {},
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("the endpoint answers while the authority restarts");
+    daemon
+        .call(AuthorityRequest::Status)
+        .await
+        .ok()
+        .map(|reply| head(reply.0).generation)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -526,6 +526,8 @@ fn service_error(error: impl HasOutcome) -> Error {
 #[cfg(unix)]
 struct Control {
     context: Arc<rtkd_core::ops::DispatchContext>,
+    /// Why the provisioned identity authority was not started, answered to every authority call.
+    authority_refusal: Option<Outcome>,
 }
 #[cfg(unix)]
 impl rtkd_core::api::ApiExecutor for Control {
@@ -552,6 +554,12 @@ impl rtkd_core::api::ApiExecutor for Control {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "local API token revoked",
+            ));
+        }
+        if let Some(outcome) = &self.authority_refusal {
+            return Err(Error::refused(
+                outcome.clone(),
+                "identity authority provisioning",
             ));
         }
         let (_, role) = self
@@ -611,16 +619,29 @@ async fn run(
     };
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
-    // The authority is supervised only where the operator provisioned its root-signed
-    // configuration; its absence is not an error, and a provisioned one that cannot start is.
-    let authority_configured = state_dir.join("authority/configuration.rce").try_exists()?;
+    // The authority is supervised where the operator provisioned its root-signed configuration.
+    // It serves enrollment and status monitoring and nothing the endpoint needs, so neither a
+    // configuration that authorizes nothing nor a role that cannot start stops the daemon:
+    // authority calls are refused, with the typed reason where it is known, and the supervisor
+    // restarts a failed role with backoff.
     let mut plan = SupervisorPlan::user(std::env::current_exe()?);
-    if authority_configured {
-        plan.children.push(rtkd_core::supervisor::ChildSpec {
-            role: ProcessRole::Authority,
-            required: true,
-        });
-    }
+    let authority = if state_dir.join("authority/configuration.rce").try_exists()? {
+        match rtkd_core::roles::authority_provisioning(&state_dir) {
+            Ok(_) => {
+                plan.children.push(rtkd_core::supervisor::ChildSpec {
+                    role: ProcessRole::Authority,
+                    required: false,
+                });
+                Ok(true)
+            }
+            Err(error) => {
+                tracing::error!(outcome = %error.outcome(), "the identity authority is not started");
+                Err(error.outcome())
+            }
+        }
+    } else {
+        Ok(false)
+    };
     let supervisor = Supervisor::start_in(
         plan,
         RestartPolicy {
@@ -672,15 +693,16 @@ async fn run(
             .map_err(service_error)?;
         let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
         let mut peers = vec![(ProcessRole::Custodian, custodian)];
-        let mut running = vec![
+        let running = vec![
             rtk_api::dto::DaemonRole::Endpoint,
             rtk_api::dto::DaemonRole::Custodian,
         ];
-        if authority_configured {
-            let mut authority = supervisor.role(ProcessRole::Authority)?;
-            authority.wait_running().await?;
-            peers.push((ProcessRole::Authority, authority));
-            running.push(rtk_api::dto::DaemonRole::Authority);
+        if authority == Ok(true) {
+            // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
+            peers.push((
+                ProcessRole::Authority,
+                supervisor.role(ProcessRole::Authority)?,
+            ));
         }
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
@@ -708,6 +730,7 @@ async fn run(
         context.resume_joins().await;
         let executor = Arc::new(Control {
             context: context.clone(),
+            authority_refusal: authority.err(),
         });
         let socket = config
             .socket_directory()

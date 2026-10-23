@@ -215,6 +215,12 @@ impl Daemon {
             child,
         }
     }
+    /// The local API client any local program would use.
+    pub fn client(&self) -> rtk_api::LocalClient {
+        let mut client = rtk_api::LocalClient::new(&self.socket, nix::unistd::geteuid().as_raw());
+        client.set_token(clone_token(&self.token));
+        client
+    }
     pub async fn call(
         &self,
         request: AuthorityRequest,

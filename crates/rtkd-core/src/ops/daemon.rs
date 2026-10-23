@@ -179,6 +179,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     for (role, peer) in &context.peers {
         let daemon_role = match role {
             ProcessRole::Custodian => Some(rtk_api::dto::DaemonRole::Custodian),
+            ProcessRole::Authority => Some(rtk_api::dto::DaemonRole::Authority),
             ProcessRole::Broker => Some(rtk_api::dto::DaemonRole::Broker),
             _ => None,
         };

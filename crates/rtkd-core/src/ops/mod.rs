@@ -92,8 +92,12 @@ impl DispatchContext {
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;
-        for (_, peer) in &self.peers {
-            peer.check()?;
+        // The identity authority serves enrollment and status monitoring; the endpoint's own
+        // operations never depend on it, so its absence refuses only authority calls.
+        for (role, peer) in &self.peers {
+            if *role != ProcessRole::Authority {
+                peer.check()?;
+            }
         }
         self.endpoint
             .clone()

@@ -171,6 +171,26 @@ fn read_configuration(directory: &Path) -> Result<AuthorityRoleConfiguration> {
     .map_err(domain)
 }
 
+/// What must hold before the authority may run at all: its configuration decodes and the pinned
+/// org root signed it, and its encrypted keys exist. Nothing is created or opened. The daemon
+/// checks this before supervising the role, so a configuration that authorizes nothing is
+/// reported by its own typed refusal; the role checks it again, because it alone creates stores.
+pub fn authority_provisioning(state: &Path) -> Result<AuthorityRoleConfiguration> {
+    let directory = state.join("authority");
+    let configuration = read_configuration(&directory)?;
+    configuration
+        .organization
+        .verify(&configuration.root)
+        .map_err(domain)?;
+    if !directory.join("keys.rce").is_file() {
+        return Err(Error::refused(
+            Outcome::TargetUnavailable,
+            "authority keys unprovisioned",
+        ));
+    }
+    Ok(configuration)
+}
+
 /// Contested attempts to take the fence before giving up. Each lost round means another start
 /// took a generation in between, so a handful is far more than any real contention needs.
 const LEASE_ATTEMPTS: usize = 8;
@@ -221,23 +241,14 @@ fn pg_pool(database: &AuthorityDatabase) -> Result<deadpool_postgres::Pool> {
 
 /// Run the configured service behind the supervisor's credential-authenticated channel.
 pub async fn authority(context: RoleContext) -> Result<()> {
-    let directory = context
+    let state = context
         .state_directory
-        .as_ref()
-        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "authority state directory"))?
-        .join("authority");
+        .clone()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "authority state directory"))?;
+    let directory = state.join("authority");
     let pool = crate::custody::pool()?;
-    let setup = directory.clone();
-    let configuration = pool
-        .submit(move || read_configuration(&setup))
-        .map_err(domain)?
-        .await
-        .map_err(domain)??;
     // Nothing is created for a configuration the pinned root did not sign.
-    configuration
-        .organization
-        .verify(&configuration.root)
-        .map_err(domain)?;
+    let configuration = authority_provisioning(&state)?;
     let provisioned = provisioned(&directory, &configuration, &pool).await?;
     match configuration.postgres.clone() {
         None => {
@@ -303,12 +314,6 @@ async fn provisioned(
     let namespace = configuration.organization.statement.namespace.clone();
     let directory = directory.to_owned();
     pool.submit(move || -> Result<_> {
-        if !directory.join("keys.rce").is_file() {
-            return Err(Error::refused(
-                Outcome::TargetUnavailable,
-                "authority keys unprovisioned",
-            ));
-        }
         let keys = crate::custody::key_store(&directory)?;
         let seeds = seeds(&keys, &namespace)?;
         Ok(Provisioned {
