@@ -2328,7 +2328,7 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
             statement.invitee,
         )?;
     }
-    let policy = crate::governance::carried(ctx, statement.policy.clone())?;
+    let (policy, _) = crate::governance::carried(ctx, statement.space, statement.policy.clone())?;
     if !policy.holds(statement.inviter, "invite")
         && !(statement.join_intent.is_some() && policy.holds(statement.inviter, "admit"))
     {
@@ -3253,9 +3253,11 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         .find(|head| head.sender == ctx.inner.device)
         .copied();
     let previous = find(ctx.tx, space)?;
+    let (policy, unproven) = crate::governance::carried(ctx, space, statement.policy.clone())?;
+    crate::governance::keep_unproven(ctx, &unproven)?;
     let record = SpaceRecord {
         space,
-        policy: crate::governance::carried(ctx, statement.policy.clone())?,
+        policy,
         group: statement.group.clone(),
         state: SpaceState::Active,
         main_thread: statement.main_thread,

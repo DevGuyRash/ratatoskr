@@ -148,10 +148,11 @@ const MAX_GRANTS: usize = 256;
 /// The most in-flight requests one replacement stops.
 const MAX_STOPPED: usize = 256;
 
-/// The role record a pre-audit `rtk-sdk.role` control left in this endpoint's store. Its layout
-/// is unchanged, so those records keep decoding; such a role has no holders.
+/// A role without holders in this endpoint's store: one a pre-audit `rtk-sdk.role` control left
+/// (its layout is unchanged, so those records keep decoding), or a carried version this
+/// endpoint could not justify. It confers nothing and orders the role's next version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct LegacyRoleRecord {
+pub(crate) struct LegacyRoleRecord {
     space: SpaceId,
     role: String,
     version: Generation,
@@ -1172,27 +1173,71 @@ pub(crate) fn apply_grant_issuance(
     space::store(ctx.tx, &record)
 }
 
-/// The named roles and grants a policy carried into this endpoint (in an invitation) that it can
-/// authenticate: each signed by a recorded device of its editor or issuer, for this space. What
-/// it cannot authenticate confers nothing here; a later sequenced version replaces it.
-pub(crate) fn carried(ctx: &Ctx<'_>, mut policy: SpacePolicy) -> Result<SpacePolicy> {
-    let mut roles = BTreeMap::new();
-    for (name, signed) in std::mem::take(&mut policy.roles) {
+/// The named roles and grants a policy carried into this endpoint in an invitation, checked as
+/// far as an endpoint can without the space's history (§12.2, §12.3, §4.3). A role version
+/// counts when a recorded device of its editor signed it for this space and the editor holds the
+/// right the edit needs under the policy's member rights and the versions that already count
+/// (a least fixed point, so versions cannot vouch for one another). A grant counts when a
+/// recorded device of its issuer signed it for this space and it is not revoked here; its
+/// issuer's authority is checked again whenever it is used. A role version that does not count
+/// is returned as a role without holders: it confers nothing, and keeps the role's version so
+/// that this endpoint applies the role's next sequenced version as every other member does.
+pub(crate) fn carried(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    mut policy: SpacePolicy,
+) -> Result<(SpacePolicy, Vec<LegacyRoleRecord>)> {
+    let mut pending = BTreeMap::new();
+    let mut unproven = Vec::new();
+    for (name, signed) in std::mem::take(&mut policy.roles)
+        .into_iter()
+        .take(MAX_ROLES)
+    {
         let edit = &signed.statement;
-        if *name == edit.role
-            && roles.len() < MAX_ROLES
-            && signed_by(ctx, edit.editor, edit.issuer, |key| {
-                signed.verify(key).map(|_| ()).map_err(Into::into)
-            })?
-        {
-            roles.insert(name, signed);
+        if name != edit.role || edit.space != space {
+            continue;
+        }
+        if signed_by(ctx, edit.editor, edit.issuer, |key| {
+            signed.verify(key).map(|_| ()).map_err(Into::into)
+        })? {
+            pending.insert(name, signed);
+        } else {
+            unproven.push(LegacyRoleRecord::from(edit));
         }
     }
-    policy.roles = roles;
+    loop {
+        let justified: Vec<String> = pending
+            .iter()
+            .filter(|(_, signed)| {
+                let edit = &signed.statement;
+                covers(
+                    &policy.rights_at(edit.editor, edit.issued_at),
+                    edit.mutation.right(),
+                )
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if justified.is_empty() {
+            break;
+        }
+        for name in justified {
+            if let Some(signed) = pending.remove(&name) {
+                policy.roles.insert(name, signed);
+            }
+        }
+    }
+    unproven.extend(
+        pending
+            .values()
+            .map(|signed| LegacyRoleRecord::from(&signed.statement)),
+    );
+    let revoked = revoked_grants(ctx)?;
     let mut grants = Vec::new();
     for signed in std::mem::take(&mut policy.grants) {
         let issuance = &signed.statement;
         if grants.len() < MAX_GRANTS
+            && issuance.space == space
+            && !issuance.revocation.iter().any(|id| revoked.contains(id))
             && signed_by(ctx, issuance.issuer, issuance.device, |key| {
                 signed.verify(key).map(|_| ()).map_err(Into::into)
             })?
@@ -1201,7 +1246,7 @@ pub(crate) fn carried(ctx: &Ctx<'_>, mut policy: SpacePolicy) -> Result<SpacePol
         }
     }
     policy.grants = grants;
-    // Replacement authority is what the signed role versions show: the newest generation one
+    // Replacement authority is what the counted role versions show: the newest generation one
     // of them was issued under, stopping what they name. Nothing this endpoint holds was in
     // flight before it.
     let generation = policy
@@ -1221,7 +1266,30 @@ pub(crate) fn carried(ctx: &Ctx<'_>, mut policy: SpacePolicy) -> Result<SpacePol
             .flat_map(|edit| edit.stop.iter().copied())
             .collect(),
     });
-    Ok(policy)
+    Ok((policy, unproven))
+}
+
+/// Keep the carried role versions that do not count as roles without holders (see
+/// [`carried`]).
+pub(crate) fn keep_unproven(ctx: &Ctx<'_>, roles: &[LegacyRoleRecord]) -> Result<()> {
+    for role in roles {
+        ctx.tx
+            .put(kind::ROLE, &role_key(role.space, &role.role), role)?;
+    }
+    Ok(())
+}
+
+impl From<&RoleEdit> for LegacyRoleRecord {
+    fn from(edit: &RoleEdit) -> Self {
+        Self {
+            space: edit.space,
+            role: edit.role.clone(),
+            version: edit.version,
+            rights: edit.rights.clone(),
+            parents: edit.parents.clone(),
+            expires: edit.expires,
+        }
+    }
 }
 
 /// Whether `verify` accepts the key of `device`, a device of `principal` this endpoint
