@@ -61,6 +61,10 @@ pub fn workers() -> Workers {
     .unwrap()
 }
 pub fn opt_in() -> ConsentRule {
+    opt_in_for(Platform::Slack)
+}
+/// The rule an author's own manifest carries to opt in to `platform`'s bridge by this operator.
+pub fn opt_in_for(platform: Platform) -> ConsentRule {
     ConsentRule::new(
         ConsentSubject::ViaBridge,
         ConsentAction::Derivatives,
@@ -72,7 +76,7 @@ pub fn opt_in() -> ConsentRule {
         )),
         false,
         Some(BridgeTarget::Platform {
-            platform: "slack".into(),
+            platform: platform.name().into(),
             operator: OPERATOR.into(),
         }),
         None,
@@ -141,6 +145,7 @@ pub struct Base {
     pub space: SpaceId,
     /// The bridge's own ledger space, where its post requests and attempts are journaled.
     pub carrier: SpaceId,
+    pub platform: Platform,
     pub fake: HttpsFake,
     pub bridge: Arc<Bridge<FakeTransport>>,
     pub store: BridgeStore,
@@ -161,6 +166,10 @@ impl std::ops::Deref for Scenario {
 }
 impl Base {
     pub async fn build(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        Self::build_for(clock, Platform::Slack).await
+    }
+    /// The world for a bridge serving `platform`.
+    pub async fn build_for(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
         let world = deployment::Deployment::start().await;
         let pki = &world.pki;
         let alice = {
@@ -169,7 +178,7 @@ impl Base {
                 9201,
                 PrincipalKind::Human,
                 KeyCustody::PrincipalHeld,
-                vec![opt_in()],
+                vec![opt_in_for(platform)],
             )
             .await;
             world.register(&member).await;
@@ -181,7 +190,7 @@ impl Base {
                 9202,
                 PrincipalKind::Human,
                 KeyCustody::PrincipalHeld,
-                vec![opt_in()],
+                vec![opt_in_for(platform)],
             )
             .await;
             world.register(&member).await;
@@ -236,6 +245,11 @@ impl Base {
         world.publish(&member, &m, carrier).await;
         let transport_ca = rtk_testkit::TestCa::new();
         let fake = HttpsFake::start(&transport_ca).await;
+        // The workspace or mailbox the credential serves, and the conversation it mirrors.
+        let (namespace, target) = match platform {
+            Platform::Email => ("bridge@example.test", "human@example.test"),
+            _ => ("team", "channel"),
+        };
         let bridge_dir = tempfile::tempdir().unwrap();
         let store = BridgeStore::new(
             rtk_store::EndpointStore::open(bridge_dir.path().join("bridge.db")).unwrap(),
@@ -247,11 +261,11 @@ impl Base {
             store.clone(),
             carrier,
             Provision {
-                platform: Platform::Slack,
+                platform,
                 local: Local {
                     credential: SecretHandleId::from_bytes([8; 16]),
-                    namespace: "team".into(),
-                    target: "channel".into(),
+                    namespace: namespace.into(),
+                    target: target.into(),
                 },
                 private_repository: false,
             },
@@ -317,6 +331,7 @@ impl Base {
             m,
             space,
             carrier,
+            platform,
             fake,
             bridge,
             store,
@@ -334,17 +349,21 @@ impl Scenario {
     /// The world is large and so are the futures that build it; both live on the heap so a
     /// test thread's stack holds neither.
     pub async fn with_clock(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
-        let s = Self::invited(clock).await;
+        Self::on(clock, Platform::Slack).await
+    }
+    /// As [`Self::with_clock`], for a bridge serving `platform`.
+    pub async fn on(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
+        let s = Box::pin(Self::build(clock, platform)).await;
         Box::pin(s.admitted()).await;
         s
     }
     /// The attachment declared and the bridge invited, with nothing yet done on the bridge's
     /// side: a bridge process's own rounds take it from here.
     pub async fn invited(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
-        Box::pin(Self::build(clock)).await
+        Box::pin(Self::build(clock, Platform::Slack)).await
     }
-    async fn build(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
-        let base = Box::pin(Base::build(clock)).await;
+    async fn build(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
+        let base = Box::pin(Base::build_for(clock, platform)).await;
         let (pki, alice, a) = (&base.world.pki, &base.alice, &base.a);
         let (space, member) = (base.space, &base.member);
         let attacher_dir = tempfile::tempdir().unwrap();
@@ -357,11 +376,11 @@ impl Scenario {
             registration: id,
             space,
             bridge: member.principal,
-            platform: Platform::Slack,
+            platform: base.platform,
             mode: BridgeMode::Mirror,
             operator: OPERATOR.into(),
             infrastructure: "Acme Cloud".into(),
-            stance: Platform::Slack.outbound_kind().default_stance(),
+            stance: base.platform.outbound_kind().default_stance(),
             expires: pki.now().saturating_add(DurationMs::from_hours(4)),
         };
         let attacher = attach::begin(
@@ -437,7 +456,7 @@ impl Scenario {
     pub fn candidate(&self) -> BridgeCandidate {
         BridgeCandidate {
             registration: self.id,
-            platform: "slack".into(),
+            platform: self.platform.name().into(),
             operator: OPERATOR.into(),
         }
     }
@@ -496,7 +515,7 @@ impl Base {
         );
         compose.derivative_policy = DerivativePolicy {
             cross_post: DerivativeValue::Allow,
-            bridge_platforms: BTreeSet::from(["slack".to_owned()]),
+            bridge_platforms: BTreeSet::from([self.platform.name().to_owned()]),
             ..Default::default()
         };
         let id = who.endpoint.send(compose).await.unwrap();

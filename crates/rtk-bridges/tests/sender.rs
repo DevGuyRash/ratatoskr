@@ -77,6 +77,10 @@ struct Scenario {
 impl Scenario {
     /// `registrant_is_creator` selects who created the space: the registrant (bob) or alice.
     async fn new(mode: Mode, registrant_is_creator: bool) -> Self {
+        Self::on(Platform::Slack, mode, registrant_is_creator).await
+    }
+    /// As [`Self::new`], notifying through `platform`'s registration.
+    async fn on(platform: Platform, mode: Mode, registrant_is_creator: bool) -> Self {
         let world = deployment::Deployment::start().await;
         let bob = world
             .member(9101, PrincipalKind::Human, KeyCustody::PrincipalHeld)
@@ -123,6 +127,13 @@ impl Scenario {
         );
         let id = RegistrationId::from_bytes([11; 16]);
         let now = world.pki.now();
+        // The workspace or mailbox the credential serves, and where its notices go.
+        let (namespace, target) = match platform {
+            Platform::Email => ("bridge@example.test", "owner@example.test"),
+            Platform::Github => ("owner-repo", "issue-1"),
+            Platform::Sms => ("15550100000", "15550100001"),
+            _ => ("team", "channel"),
+        };
         let registration = Registration::create(
             Config {
                 id,
@@ -130,12 +141,12 @@ impl Scenario {
                 space,
                 registrant: bob.principal,
                 device: bob.device,
-                platform: Platform::Slack,
+                platform,
                 mode,
                 credential: Some(SecretHandleId::from_bytes([8; 16])),
                 destination_name: "Team workspace".into(),
-                namespace: "team".into(),
-                target: "channel".into(),
+                namespace: namespace.into(),
+                target: target.into(),
                 placement: rtk_labels::inventory::Placement::EndpointLocal,
                 expires: now.saturating_add(DurationMs::from_hours(4)),
             },
@@ -146,7 +157,7 @@ impl Scenario {
                 approval: Ok(()),
                 approved_text: None,
                 locked: false,
-                private_repository: false,
+                private_repository: platform == Platform::Github,
             },
             &milestones(),
             store,
@@ -252,12 +263,27 @@ fn clock() -> Arc<dyn rtk_env::Clock> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_fixed_schema_notice_is_ledgered_before_it_is_sent_and_released_once_delivered() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new(immediate(), true).await;
+    // The notice is the same closed schema through every platform's registration (PRD §17.6);
+    // each platform's own wire grammar is the custodian adapter's.
+    for platform in [
+        Platform::Email,
+        Platform::Slack,
+        Platform::Github,
+        Platform::Discord,
+        Platform::Sms,
+        Platform::Teams,
+    ] {
+        Box::pin(one_notice(platform)).await;
+    }
+}
+
+async fn one_notice(platform: Platform) {
+    let s = Scenario::on(platform, immediate(), true).await;
     s.peer_says("peer-supplied text must stay sealed").await;
     let sender = s.sender(clock());
     let pass = sender.pass(&s.registration, &s.aliases).await.unwrap();
     assert_eq!(pass.observed, 1);
-    assert!(pass.delivered, "{pass:?}");
+    assert!(pass.delivered, "{platform:?}: {pass:?}");
     let notices = s.notices();
     assert_eq!(notices.len(), 1);
     let notice = notices[0].as_object().unwrap();
@@ -274,6 +300,13 @@ async fn one_fixed_schema_notice_is_ledgered_before_it_is_sent_and_released_once
         "no peer-supplied string reaches the platform"
     );
     assert!(s.fake.bodies()[0].len() <= 512 + 64);
+    // It goes to the conversation the registration names, and only there.
+    let sent: serde_json::Value = serde_json::from_slice(&s.fake.bodies()[0]).unwrap();
+    assert_eq!(
+        sent["channel"],
+        s.registration.config().target,
+        "{platform:?}"
+    );
     // The activity is released: nothing new, nothing sent.
     let again = sender.pass(&s.registration, &s.aliases).await.unwrap();
     assert_eq!(

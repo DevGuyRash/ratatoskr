@@ -30,14 +30,18 @@ impl Drop for HttpsFake {
     }
 }
 impl HttpsFake {
-    /// Answers every request with a Slack-shaped success carrying a fresh post id.
+    /// Answers every request with a success carrying a fresh post id in each shape the
+    /// platforms use: Slack's `ts`, a forge or chat `id`, an SMS provider's `sid` or `data.id`.
     pub async fn start(ca: &TestCa) -> Self {
         Self::with(
             ca,
             Arc::new(|_, n| {
                 (
                     200,
-                    format!(r#"{{"ok":true,"ts":"post-{n}","id":{n}}}"#).into_bytes(),
+                    format!(
+                        r#"{{"ok":true,"ts":"post-{n}","id":{n},"sid":"post-{n}","data":{{"id":"post-{n}"}}}}"#
+                    )
+                    .into_bytes(),
                 )
             }),
         )
@@ -197,8 +201,17 @@ pub fn slack_request(
     registration: &Registration,
 ) -> rtk_bridges::Result<PlatformRequest> {
     use rtk_custodian::adapter::platform::Request;
-    let native = delivery.bound_request(registration, "team")?;
+    // A mailbox account is its address; a chat workspace is its team.
+    let account = match registration.config().platform {
+        rtk_bridges::Platform::Email => registration.config().namespace.clone(),
+        _ => "team".to_owned(),
+    };
+    let native = delivery.bound_request(registration, &account)?;
     let (path, body) = match Request::decode(&native.body).unwrap() {
+        Request::Mail { from, to, mime } => (
+            "/smtp/send",
+            serde_json::json!({"from":from,"to":to,"mime":data_encoding::BASE64.encode(&mime)}),
+        ),
         Request::Delete { target, post } => (
             "/api/chat.delete",
             serde_json::json!({"channel":target,"ts":post}),
