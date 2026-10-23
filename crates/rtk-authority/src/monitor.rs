@@ -157,6 +157,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         binding: rtk_identity::ExternalRoleBinding,
         authorization: BindingAuthorization,
     ) -> Result<()> {
+        self.register_binding(command, binding, authorization, None)
+            .await
+    }
+    /// `certificate` is the OpenPGP certificate `binding` was verified against, bounded by the
+    /// caller. It is kept beside the watch so a standalone revocation signature can later be
+    /// verified against it.
+    pub(crate) async fn register_binding(
+        &self,
+        command: Signed<OperatorCommand<MonitorRegistration>>,
+        binding: rtk_identity::ExternalRoleBinding,
+        authorization: BindingAuthorization,
+        certificate: Option<String>,
+    ) -> Result<()> {
         let mut tx = self.begin_kt().await?;
         let registration = self.operator(&command, &mut tx).await?;
         poll_schedule(
@@ -183,6 +196,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             source.destination()?;
         }
         let id = registration.key.id()?;
+        if let Some(armored) = certificate {
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("monitor-certificate", &(binding.principal(), id))?,
+                        &armored,
+                    )
+                    .await?,
+            );
+        }
         let index_key = key("monitor-index-position", &(binding.principal(), id))?;
         if self.db.raw(index_key).await?.is_none() {
             let count_key = key("monitor-index-count", &())?;
@@ -472,6 +495,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.sync().await?;
         self.require_external_binding(principal, id).await?;
         let initial: Watch = self.db.read(wk).await?.ok_or_else(missing)?;
+        #[cfg(feature = "openpgp")]
+        let certificate = self.watched_certificate(principal, id).await?;
         let fetch_now = self.clock.now();
         if fetch_now < initial.validity_start || fetch_now >= initial.expiry {
             return Err(denied());
@@ -516,10 +541,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 #[cfg(feature = "openpgp")]
                 {
                     let material = initial.registration.key.clone();
+                    let certificate = certificate.clone();
                     let revoked = self
                         .compute
                         .submit(move || -> Result<Option<ExternalRevocation>> {
-                            if let Some(revocation) = verify_external_revocation(&material, &body)?
+                            if let Some(revocation) =
+                                revocation_evidence(&material, certificate.as_ref(), &body)?
                             {
                                 return Ok(Some(revocation));
                             }
@@ -669,8 +696,29 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         Ok(())
     }
-    /// Anyone may submit a self-authenticating revocation. A revoked source never becomes a
-    /// fresh success watermark, and unrelated or forged certificates have no effect.
+    /// The certificate a binding was registered against, if it was registered with one.
+    #[cfg(feature = "openpgp")]
+    async fn watched_certificate(
+        &self,
+        principal: PrincipalId,
+        id: ControllerKeyId,
+    ) -> Result<Option<rtk_crypto::OpenPgpCert>> {
+        let Some(armored) = self
+            .db
+            .read::<String>(key("monitor-certificate", &(principal, id))?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.compute
+                .submit(move || rtk_crypto::OpenPgpCert::from_armored(&armored))?
+                .await??,
+        ))
+    }
+    /// Anyone may submit a self-authenticating revocation: a certificate carrying it, or the
+    /// standalone revocation signature itself. A revoked source never becomes a fresh success
+    /// watermark, and unrelated or forged evidence has no effect.
     #[cfg(feature = "openpgp")]
     pub async fn submit_external_revocation(
         &self,
@@ -685,9 +733,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read(key("monitor", &(principal, id))?)
             .await?
             .ok_or_else(missing)?;
+        let certificate = self.watched_certificate(principal, id).await?;
         let revocation = self
             .compute
-            .submit(move || verify_external_revocation(&watch.registration.key, &document))?
+            .submit(move || {
+                revocation_evidence(&watch.registration.key, certificate.as_ref(), &document)
+            })?
             .await??
             .ok_or_else(denied)?;
         self.record_external_revocation(principal, id, revocation, &mut tx)
@@ -703,7 +754,10 @@ pub struct ExternalRevocation {
     pub compromised_since: Option<Timestamp>,
 }
 
-/// Uses rPGP's cryptographic revocation checks, not a text marker or an HTTP status.
+/// Uses rPGP's cryptographic revocation checks, not a text marker or an HTTP status. The
+/// document is a certificate that carries its own revocation: a valid revocation of the primary
+/// key revokes any key bound under it, whether or not the document repeats the bound subkey;
+/// a subkey revocation counts only for exactly the bound subkey.
 #[cfg(feature = "openpgp")]
 pub fn verify_external_revocation(
     material: &KeyMaterial,
@@ -738,12 +792,12 @@ pub fn verify_external_revocation(
             s.typ() == Some(SignatureType::KeyRevocation) && s.verify_key(&cert.primary_key).is_ok()
         })
         .collect();
-    if fingerprint != primary {
-        let sub = cert
+    if fingerprint != primary
+        && let Some(sub) = cert
             .public_subkeys
             .iter()
             .find(|s| s.key.fingerprint().as_bytes() == fingerprint)
-            .ok_or_else(denied)?;
+    {
         signatures.extend(sub.signatures.iter().filter(|s| {
             s.typ() == Some(SignatureType::SubkeyRevocation)
                 && s.verify_subkey_binding(&cert.primary_key, &sub.key).is_ok()
@@ -758,6 +812,40 @@ pub fn verify_external_revocation(
         .filter_map(|s| s.created())
         .map(|t| Timestamp::from_millis(u64::from(t.as_secs()) * 1000))
         .min();
+    Ok(Some(ExternalRevocation {
+        document_digest: rtk_crypto::sha256(document),
+        compromised_since,
+    }))
+}
+
+/// Revocation evidence in either published form: a certificate that carries it, or the
+/// standalone revocation signature GnuPG emits, verified by the crypto owner against the
+/// certificate the binding was registered with. A standalone signature without that certificate
+/// cannot be judged and is refused.
+#[cfg(feature = "openpgp")]
+fn revocation_evidence(
+    material: &KeyMaterial,
+    certificate: Option<&rtk_crypto::OpenPgpCert>,
+    document: &[u8],
+) -> Result<Option<ExternalRevocation>> {
+    match verify_external_revocation(material, document) {
+        Err(Error::Refused(Outcome::Malformed)) => {}
+        decided => return decided,
+    }
+    let (KeyMaterial::OpenPgp { fingerprint, .. }, Some(certificate)) = (material, certificate)
+    else {
+        return Err(Error::Refused(Outcome::Malformed));
+    };
+    let text = std::str::from_utf8(document).map_err(|_| Error::Refused(Outcome::Malformed))?;
+    let compromised_since = certificate
+        .verify_revocation(fingerprint, text)?
+        .map(|created| -> Result<Timestamp> {
+            let since = created
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::Refused(Outcome::Malformed))?;
+            Ok(Timestamp::from_millis(since.as_millis() as u64))
+        })
+        .transpose()?;
     Ok(Some(ExternalRevocation {
         document_digest: rtk_crypto::sha256(document),
         compromised_since,

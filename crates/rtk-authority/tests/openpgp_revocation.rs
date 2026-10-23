@@ -1,0 +1,419 @@
+//! A valid OpenPGP revocation is self-authenticating in every form it is published in, and
+//! nothing else revokes (PRD §4.11): a certificate carrying it, the standalone revocation
+//! signature GnuPG emits, and a primary-key revocation of a bound signing subkey, whether the
+//! evidence arrives by polling the status source or by anyone's submission.
+#![cfg(feature = "openpgp")]
+mod support;
+use rtk_authority::*;
+use rtk_crypto::*;
+use rtk_env::Clock;
+use rtk_kt::{KtAttribute, LookupIdentifier, LookupResult};
+use rtk_proto::*;
+use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
+use rtk_types::*;
+use std::sync::Arc;
+use support::{Fixture, openpgp};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+type Service = Authority<SqlitePrimaryStore, SqliteJournalStore, MemoryKeyStore>;
+
+struct World {
+    f: Fixture,
+    a: Service,
+    principal: PrincipalId,
+}
+impl World {
+    async fn new() -> Self {
+        let mut f = Fixture::new();
+        let a = f
+            .open(
+                Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+                Arc::new(SqliteJournalStore::in_memory().unwrap()),
+            )
+            .await;
+        let (human, _) = f.enroll(&a, 2, PrincipalKind::Human).await;
+        Self {
+            principal: human.credential.statement.principal_id,
+            f,
+            a,
+        }
+    }
+    /// A new OpenPGP key bound to the principal, polled from `url`; `with_certificate` is
+    /// whether the binding is registered with the certificate it was verified against.
+    async fn bind(
+        &mut self,
+        subkey: bool,
+        url: &str,
+        with_certificate: bool,
+    ) -> (openpgp::Fixture, ControllerKeyId) {
+        let now = self.f.clock.now();
+        let window = (now, now.saturating_add(DurationMs::from_days(30)));
+        let controllers = self.f.controllers[&self.principal].clone();
+        let (key, controller_signature) = openpgp::Fixture::generate(
+            &mut self.f.rng,
+            self.principal,
+            window,
+            &controllers[0],
+            subkey,
+            false,
+        );
+        let KeyMaterial::OpenPgp { fingerprint, .. } = &key.material else {
+            unreachable!("an OpenPGP key")
+        };
+        let authorization = SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal: self.principal,
+                body: ControllerStatementBody::RoleBinding(RoleBinding {
+                    role: BindingRole::Controller,
+                    key: key.material.clone(),
+                    validity_start: window.0,
+                    expiry: window.1,
+                    status_sources: vec![url.to_owned()],
+                }),
+                signed_at: now,
+            },
+            &controllers.iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let registration = MonitorRegistration::new(
+            self.principal,
+            key.material.clone(),
+            vec![StatusSource::OpenPgp {
+                url: url.to_owned(),
+            }],
+        );
+        let command = self.f.command(registration);
+        let evidence = ExternalBindingEvidence {
+            controller_signature: BindingSignature::Ed25519(controller_signature),
+            external_signature: BindingSignature::OpenPgp {
+                signer: fingerprint.clone(),
+                armored: key.external_signature.clone(),
+            },
+            authorization: BindingAuthorization::Controllers(authorization),
+            openpgp_certificate: Some(key.certificate.clone()),
+        };
+        if with_certificate {
+            self.a.register_monitor(command, evidence).await.unwrap();
+        } else {
+            // The path of a caller that holds a verified binding but not its certificate.
+            let certificate = evidence.openpgp_certificate.clone().unwrap();
+            let cert = OpenPgpCert::from_armored(&certificate).unwrap();
+            let attestation = rtk_identity::IdentityAttestation::from_signatures(
+                self.principal,
+                key.material.clone(),
+                window.0,
+                window.1,
+                rtk_identity::AttestationSignature::Ed25519(controller_signature),
+                rtk_identity::AttestationSignature::OpenPgp {
+                    signer: fingerprint.clone(),
+                    armored: key.external_signature.clone(),
+                },
+                None,
+            )
+            .unwrap();
+            let BindingAuthorization::Controllers(authorization) = evidence.authorization else {
+                unreachable!("controllers")
+            };
+            let record = self.a.principal(self.principal).await.unwrap();
+            let binding = rtk_identity::ExternalRoleBinding::new_verified_external(
+                self.principal,
+                BindingRole::Controller,
+                attestation,
+                record
+                    .enrollment
+                    .credential
+                    .statement
+                    .controller_set
+                    .as_ref()
+                    .unwrap(),
+                &[],
+                &authorization,
+                Some((&cert, fingerprint)),
+                now,
+                now,
+                defaults::KT_MAX_STALENESS,
+                None,
+                None,
+            )
+            .unwrap();
+            self.a
+                .monitor_binding(
+                    command,
+                    binding,
+                    BindingAuthorization::Controllers(authorization),
+                )
+                .await
+                .unwrap();
+        }
+        let id = key.material.id().unwrap();
+        (key, id)
+    }
+    /// Whether KT shows the binding revoked, and with a compromise time.
+    async fn state(&self, id: ControllerKeyId) -> (bool, bool) {
+        let LookupResult::Found(found) = self
+            .a
+            .kt_lookup(LookupIdentifier::Principal(self.principal))
+            .await
+            .unwrap()
+        else {
+            panic!("the principal is published")
+        };
+        let entry = rtk_kt::verify_lookup(&found, self.a.kt_verification_keys().0).unwrap();
+        entry
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                KtAttribute::ExternalKeyRole(binding) if binding.key_fingerprint == id.0 => Some((
+                    binding.revoked_at.is_some(),
+                    binding.compromised_since.is_some(),
+                )),
+                _ => None,
+            })
+            .expect("the binding is published")
+    }
+    async fn submit(&self, id: ControllerKeyId, document: &str) -> Result<()> {
+        self.a
+            .submit_external_revocation(self.principal, id, document.as_bytes().to_vec())
+            .await
+    }
+}
+
+const SOURCE: &str = "https://keys.example.org/key";
+
+#[tokio::test]
+async fn every_published_form_of_a_valid_revocation_revokes_a_primary_or_subkey_binding() {
+    let mut w = World::new().await;
+    for subkey in [false, true] {
+        type Evidence = fn(&openpgp::Fixture) -> Option<&str>;
+        let forms: [(&str, Evidence); 5] = [
+            ("certificate carrying the revocation", |k| {
+                Some(&k.revoked_certificate)
+            }),
+            ("standalone signature", |k| Some(&k.primary_revocation)),
+            ("standalone signature in GnuPG's public-key armor", |k| {
+                Some(&k.primary_revocation_gnupg)
+            }),
+            ("certificate stripped to the primary", |k| {
+                Some(&k.stripped_revoked_certificate)
+            }),
+            ("revocation of exactly the bound subkey", |k| {
+                k.subkey_revocation.as_deref()
+            }),
+        ];
+        for (form, evidence) in forms {
+            let (key, id) = w.bind(subkey, SOURCE, true).await;
+            let Some(document) = evidence(&key) else {
+                continue; // a primary binding has no subkey to revoke
+            };
+            assert_eq!(w.state(id).await, (false, false), "{form}, subkey={subkey}");
+            w.submit(id, document)
+                .await
+                .unwrap_or_else(|e| panic!("{form}, subkey={subkey}: {e}"));
+            assert_eq!(w.state(id).await, (true, false), "{form}, subkey={subkey}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn evidence_that_is_not_a_valid_revocation_of_the_bound_key_revokes_nothing() {
+    let mut w = World::new().await;
+    for subkey in [false, true] {
+        let (key, id) = w.bind(subkey, SOURCE, true).await;
+        let (other, _) = w.bind(subkey, SOURCE, true).await;
+        let before = w.a.journal_head().await.unwrap();
+        for (form, document, outcome) in [
+            (
+                "signed by an unrelated key",
+                key.forged_revocation.clone(),
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "not a revocation signature",
+                key.not_a_revocation.clone(),
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "another key's genuine revocation",
+                key.other_keys_revocation.clone(),
+                Outcome::SignatureInvalid,
+            ),
+            // The other binding's revocation names a different primary and subkey.
+            (
+                "another binding's revocation",
+                other.primary_revocation.clone(),
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "the live certificate",
+                key.certificate.clone(),
+                Outcome::PolicyDenied,
+            ),
+            (
+                "garbage",
+                "-----BEGIN PGP SIGNATURE-----\n\nAAAA\n-----END PGP SIGNATURE-----".into(),
+                Outcome::Malformed,
+            ),
+        ] {
+            let error = w.submit(id, &document).await.unwrap_err();
+            assert_eq!(error.outcome(), outcome, "{form}, subkey={subkey}");
+        }
+        assert_eq!(w.state(id).await, (false, false), "subkey={subkey}");
+        assert_eq!(
+            w.a.journal_head().await.unwrap(),
+            before,
+            "nothing was journaled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_standalone_signature_needs_the_certificate_the_binding_was_registered_with() {
+    let mut w = World::new().await;
+    // A caller that built the verified binding itself has no certificate to judge against, so a
+    // standalone signature is refused rather than trusted; a certificate document still works.
+    let (key, id) = w.bind(true, SOURCE, false).await;
+    assert_eq!(
+        w.submit(id, &key.primary_revocation)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(w.state(id).await, (false, false));
+    w.submit(id, &key.revoked_certificate).await.unwrap();
+    assert_eq!(w.state(id).await, (true, false));
+}
+
+/// A TLS status source on loopback and the network that reaches it. The document it serves is
+/// set once the key it must revoke exists.
+async fn source() -> (rtk_net::Network, String, Arc<std::sync::Mutex<String>>) {
+    let ca = rtk_testkit::TestCa::new();
+    let cert = ca.issue_localhost();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}/key",
+        listener.local_addr().unwrap().port()
+    );
+    let destination = rtk_net::Destination::parse(&url).unwrap();
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy
+        .allowed_ports
+        .insert((destination.protocol(), destination.port()));
+    policy
+        .internal_destinations
+        .push(rtk_net::InternalDestination {
+            origin: destination.origin().clone(),
+            addresses: ["127.0.0.1".parse().unwrap()].into(),
+        });
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
+        None,
+        None,
+        Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+            1_791_000_000_000,
+        ))),
+    )
+    .unwrap();
+    let network = rtk_net::Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()));
+    let document = Arc::new(std::sync::Mutex::new(String::new()));
+    let served = document.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut stream) = acceptor.accept(socket).await else {
+                continue;
+            };
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                if stream.read_u8().await.map(|b| header.push(b)).is_err() || header.len() > 8192 {
+                    break;
+                }
+            }
+            let body = served.lock().unwrap().clone();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (network, url, document)
+}
+
+#[tokio::test]
+async fn polling_sees_a_standalone_or_primary_only_revocation_of_a_bound_subkey() {
+    type Evidence = fn(&openpgp::Fixture) -> String;
+    let forms: [(&str, Evidence); 4] = [
+        ("standalone signature", |k| k.primary_revocation.clone()),
+        ("GnuPG armor", |k| k.primary_revocation_gnupg.clone()),
+        ("certificate stripped to the primary", |k| {
+            k.stripped_revoked_certificate.clone()
+        }),
+        ("revocation of exactly the bound subkey", |k| {
+            k.subkey_revocation.clone().unwrap()
+        }),
+    ];
+    let mut w = World::new().await;
+    for (form, evidence) in forms {
+        let (network, url, document) = source().await;
+        let (key, id) = w.bind(true, &url, true).await;
+        // The live certificate refreshes the status: the fixture's subkey is validly bound.
+        *document.lock().unwrap() = key.certificate.clone();
+        let live =
+            w.a.poll_external_key(w.principal, id, &network)
+                .await
+                .unwrap();
+        assert!(!live.statement.advisory_only, "{form}");
+        assert_eq!(w.state(id).await, (false, false), "{form}");
+        // Then the key's revocation is published at the source.
+        w.f.clock.advance(DurationMs::from_hours(25));
+        *document.lock().unwrap() = evidence(&key);
+        let error =
+            w.a.poll_external_key(w.principal, id, &network)
+                .await
+                .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::PolicyDenied, "{form}");
+        assert_eq!(w.state(id).await, (true, false), "{form}");
+    }
+}
+
+#[tokio::test]
+async fn polling_a_forged_or_foreign_revocation_revokes_nothing_and_refreshes_nothing() {
+    let mut w = World::new().await;
+    let (network, url, document) = source().await;
+    let (key, id) = w.bind(true, &url, true).await;
+    let (other, _) = w.bind(true, SOURCE, true).await;
+    for (form, evidence) in [
+        ("signed by an unrelated key", key.forged_revocation.clone()),
+        ("not a revocation signature", key.not_a_revocation.clone()),
+        (
+            "another key's genuine revocation",
+            key.other_keys_revocation.clone(),
+        ),
+        (
+            "another binding's revocation",
+            other.primary_revocation.clone(),
+        ),
+    ] {
+        *document.lock().unwrap() = evidence;
+        let error =
+            w.a.poll_external_key(w.principal, id, &network)
+                .await
+                .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::SignatureInvalid, "{form}");
+        assert_eq!(w.state(id).await, (false, false), "{form}");
+        assert!(
+            w.a.external_status(w.principal, id)
+                .await
+                .unwrap()
+                .high_water
+                .is_none(),
+            "{form}"
+        );
+    }
+}

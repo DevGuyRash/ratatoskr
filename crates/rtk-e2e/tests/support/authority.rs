@@ -699,134 +699,23 @@ impl Postgres {
     }
 }
 
-/// An OpenPGP key a human binds to their principal: the live certificate, the same certificate
-/// with a key-revocation signature, and the evidence for both attestation directions.
-pub struct OpenPgpKey {
-    pub material: KeyMaterial,
-    pub certificate: String,
-    pub revoked: String,
-    external_signature: String,
-}
-impl OpenPgpKey {
-    pub fn generate(
-        rng: &mut SeededRng,
+#[path = "../../../rtk-authority/tests/support/openpgp.rs"]
+pub mod openpgp;
+
+impl Org {
+    /// Bind a freshly generated OpenPGP key (or its signing subkey) to `human`, polled from `url`
+    /// every `polling`. The request carries the key's own attestation and its certificate.
+    pub fn openpgp_binding(
+        &mut self,
         human: &Human,
-        window: (rtk_types::Timestamp, rtk_types::Timestamp),
-    ) -> (Self, rtk_authority::BindingSignature) {
-        use pgp::{
-            composed::{
-                ArmorOptions, DetachedSignature, KeyType, SignedKeyDetails, SignedPublicKey,
-            },
-            crypto::hash::HashAlgorithm,
-            packet::{
-                KeyFlags, PubKeyInner, PublicKey, SecretKey, SignatureConfig, SignatureType,
-                Subpacket, SubpacketData,
-            },
-            types::{KeyDetails, KeyVersion, Password, Timestamp as PgpTime},
-        };
-        let created = PgpTime::from_secs(1);
-        let (public, secret) = KeyType::Ed25519.generate(&mut *rng).unwrap();
-        let primary = PublicKey::from_inner(
-            PubKeyInner::new(
-                KeyVersion::V6,
-                KeyType::Ed25519.to_alg(),
-                created,
-                None,
-                public,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let secret = SecretKey::new(primary.clone(), secret).unwrap();
-        let mut flags = KeyFlags::default();
-        flags.set_sign(true);
-        let mut config = SignatureConfig::from_key(&mut *rng, &secret, SignatureType::Key).unwrap();
-        config.hashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::SignatureCreationTime(created)).unwrap(),
-            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
-            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
-        ];
-        let direct = config
-            .sign_key(&secret, &Password::empty(), &primary)
-            .unwrap();
-        let mut certificate = SignedPublicKey::new(
-            primary.clone(),
-            SignedKeyDetails::new(vec![], vec![direct], vec![], vec![]),
-            vec![],
-        );
-        let live = certificate
-            .to_armored_string(ArmorOptions::default())
-            .unwrap();
-        let fingerprint = rtk_crypto::OpenPgpCert::from_armored(&live)
-            .unwrap()
-            .fingerprint();
-        let material = KeyMaterial::OpenPgp {
-            fingerprint: fingerprint.clone(),
-            primary: fingerprint.clone(),
-        };
-        let class = rtk_crypto::StatementClass::new(
-            "ratatoskr.identity.identity-attestation",
-            KeyClass::Controller,
-        );
-        let body = AttestationBody {
-            principal: human.principal,
-            key: &material,
-            validity_start: window.0,
-            expiry: window.1,
-            direction: "controller-to-external",
-        };
-        let controller = human.controllers[0].sign(class, &body).unwrap();
-        let bytes = rtk_crypto::signed_bytes(
-            class,
-            &AttestationBody {
-                direction: "external-to-controller",
-                ..body
-            },
-        )
-        .unwrap();
-        let external_signature = DetachedSignature::sign_binary_data(
-            &mut *rng,
-            &secret,
-            &Password::empty(),
-            HashAlgorithm::Sha256,
-            bytes.as_slice(),
-        )
-        .unwrap()
-        .to_armored_string(ArmorOptions::default())
-        .unwrap();
-        let mut config =
-            SignatureConfig::from_key(&mut *rng, &secret, SignatureType::KeyRevocation).unwrap();
-        config.hashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::SignatureCreationTime(created)).unwrap(),
-            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
-        ];
-        certificate.details.revocation_signatures.push(
-            config
-                .sign_key(&secret, &Password::empty(), &primary)
-                .unwrap(),
-        );
-        (
-            Self {
-                material,
-                certificate: live,
-                revoked: certificate
-                    .to_armored_string(ArmorOptions::default())
-                    .unwrap(),
-                external_signature,
-            },
-            rtk_authority::BindingSignature::Ed25519(controller),
-        )
-    }
-    /// The registration request for this key, polled from `url` every `polling`.
-    pub fn registration(
-        &self,
-        org: &mut Org,
-        human: &Human,
-        controller_signature: rtk_authority::BindingSignature,
-        window: (rtk_types::Timestamp, rtk_types::Timestamp),
+        subkey: bool,
         url: String,
         polling: DurationMs,
-    ) -> AuthorityRequest {
+    ) -> (
+        openpgp::Fixture,
+        rtk_proto::ControllerKeyId,
+        AuthorityRequest,
+    ) {
         use rtk_authority::{
             BindingAuthorization, BindingSignature, ExternalBindingEvidence, MonitorRegistration,
             StatusSource,
@@ -835,7 +724,17 @@ impl OpenPgpKey {
             BindingRole, ControllerStatement, ControllerStatementBody, RoleBinding,
             SignedControllerStatement,
         };
-        let KeyMaterial::OpenPgp { fingerprint, .. } = &self.material else {
+        let now = SystemClock.now();
+        let window = (now, now.saturating_add(DurationMs::from_days(1)));
+        let (key, controller_signature) = openpgp::Fixture::generate(
+            &mut self.rng,
+            human.principal,
+            window,
+            &human.controllers[0],
+            subkey,
+            true,
+        );
+        let KeyMaterial::OpenPgp { fingerprint, .. } = &key.material else {
             unreachable!("an OpenPGP key")
         };
         let authorization = SignedControllerStatement::sign_ed25519(
@@ -843,33 +742,72 @@ impl OpenPgpKey {
                 principal: human.principal,
                 body: ControllerStatementBody::RoleBinding(RoleBinding {
                     role: BindingRole::Controller,
-                    key: self.material.clone(),
+                    key: key.material.clone(),
                     validity_start: window.0,
                     expiry: window.1,
                     status_sources: vec![url.clone()],
                 }),
-                signed_at: window.0,
+                signed_at: now,
             },
             &human.controllers.iter().collect::<Vec<_>>(),
         )
         .unwrap();
         let mut registration = MonitorRegistration::new(
             human.principal,
-            self.material.clone(),
+            key.material.clone(),
             vec![StatusSource::OpenPgp { url }],
         );
         registration.polling = polling;
-        AuthorityRequest::MonitorBinding {
-            command: org.command(registration),
+        let request = AuthorityRequest::MonitorBinding {
+            command: self.command(registration),
             evidence: Box::new(ExternalBindingEvidence {
-                controller_signature,
+                controller_signature: BindingSignature::Ed25519(controller_signature),
                 external_signature: BindingSignature::OpenPgp {
                     signer: fingerprint.clone(),
-                    armored: self.external_signature.clone(),
+                    armored: key.external_signature.clone(),
                 },
                 authorization: BindingAuthorization::Controllers(authorization),
-                openpgp_certificate: Some(self.certificate.clone()),
+                openpgp_certificate: Some(key.certificate.clone()),
             }),
-        }
+        };
+        let id = key.material.id().unwrap();
+        (key, id, request)
+    }
+    /// Whether KT shows the external-key binding revoked, and whether with a compromise time.
+    pub async fn binding_state(
+        &self,
+        daemon: &Daemon,
+        principal: PrincipalId,
+        id: rtk_proto::ControllerKeyId,
+    ) -> (bool, bool) {
+        let (AuthorityResponse::Lookup(result), _) = daemon
+            .call(AuthorityRequest::Lookup(
+                rtk_kt::LookupIdentifier::Principal(principal),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("a KT lookup")
+        };
+        let rtk_kt::LookupResult::Found(found) = *result else {
+            panic!("the principal is published")
+        };
+        let entry = rtk_kt::verify_lookup(&found, self.configuration.organization.statement.kt_vrf)
+            .unwrap();
+        entry
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint == id.0 =>
+                {
+                    Some((
+                        binding.revoked_at.is_some(),
+                        binding.compromised_since.is_some(),
+                    ))
+                }
+                _ => None,
+            })
+            .expect("the binding is published")
     }
 }

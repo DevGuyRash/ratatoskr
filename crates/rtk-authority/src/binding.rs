@@ -15,6 +15,9 @@ use rtk_proto::{ControllerStatementBody, KeyMaterial, Signed};
 use rtk_store::{JournalApplier, JournalStore};
 use serde::{Deserialize, Serialize};
 
+/// Bound on the certificate kept with a watch; the 1 MiB frame that carries it bounds it too.
+const MAX_CERTIFICATE: usize = 256 * 1024;
+
 /// One direction of an identity attestation, as produced by the key's own tooling.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BindingSignature {
@@ -54,6 +57,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         command: Signed<OperatorCommand<MonitorRegistration>>,
         evidence: ExternalBindingEvidence,
     ) -> Result<()> {
+        if evidence
+            .openpgp_certificate
+            .as_ref()
+            .is_some_and(|armored| armored.len() > MAX_CERTIFICATE)
+        {
+            return Err(crate::Error::Refused(rtk_types::Outcome::Malformed));
+        }
         let principal = command.statement.action.principal;
         let record = self.principal(principal).await?;
         let controllers = record
@@ -81,6 +91,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         };
         let body = body.clone();
         let approval = authorization.clone();
+        let kept_certificate = openpgp_certificate.clone();
         let now = self.clock.now();
         let binding = self
             .compute
@@ -181,6 +192,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 })
             })?
             .await??;
-        self.monitor_binding(command, binding, authorization).await
+        self.register_binding(command, binding, authorization, kept_certificate)
+            .await
     }
 }

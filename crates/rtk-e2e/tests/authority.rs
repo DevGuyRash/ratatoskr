@@ -1183,108 +1183,191 @@ async fn identity_facts_reach_kt_and_authority_events_reach_the_feed_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_external_openpgp_revocation_ends_the_binding_whether_polled_or_submitted() {
-    use rtk_authority::BindingSignature;
+async fn a_valid_openpgp_revocation_ends_the_binding_in_every_form_polled_or_submitted() {
     let mut org = Org::new();
     let source = support::StatusSource::start().await;
     org.trust_status_origin(&source.ca, &source.origin, source.address);
     let daemon = Daemon::start(org.state.path()).await;
     let (human, _) = org.enroll_human(&daemon, 2).await;
-    let now = SystemClock.now();
-    let window = (now, now.saturating_add(DurationMs::from_days(1)));
     let polling = DurationMs::from_secs(3);
-    let mut keys = Vec::new();
-    for path in ["/polled", "/submitted"] {
-        let (key, controller) = support::OpenPgpKey::generate(&mut org.rng, &human, window);
+    let serve = |path: &str, document: &str| {
         source
             .documents
             .lock()
             .unwrap()
-            .insert(path.into(), key.certificate.clone().into_bytes());
-        let request = key.registration(
-            &mut org,
+            .insert(path.into(), document.as_bytes().to_vec());
+    };
+
+    // Bindings to a signing subkey whose status is polled from a source. Each source serves the
+    // live certificate first, then the form of revocation under test.
+    type Form = fn(&support::openpgp::Fixture) -> String;
+    let polled: [(&str, &str, Form, bool); 5] = [
+        (
+            "/full",
+            "certificate carrying the revocation",
+            |k| k.revoked_certificate.clone(),
+            true,
+        ),
+        (
+            "/standalone",
+            "standalone signature in GnuPG's armor",
+            |k| k.primary_revocation_gnupg.clone(),
+            true,
+        ),
+        (
+            "/stripped",
+            "primary revocation on a certificate without the subkey",
+            |k| k.stripped_revoked_certificate.clone(),
+            true,
+        ),
+        (
+            "/subkey",
+            "revocation of exactly the subkey",
+            |k| k.subkey_revocation.clone().unwrap(),
+            true,
+        ),
+        (
+            "/forged",
+            "signature by an unrelated key",
+            |k| k.forged_revocation.clone(),
+            false,
+        ),
+    ];
+    let mut watched = Vec::new();
+    for (path, form, evidence, revokes) in polled {
+        let (key, id, request) =
+            org.openpgp_binding(&human, true, format!("{}{path}", source.origin), polling);
+        serve(path, &key.certificate);
+        daemon.call(request).await.unwrap();
+        watched.push((path, form, evidence, revokes, key, id));
+    }
+    // Live: each subkey's status is a fresh, non-advisory success.
+    let mut live = Vec::new();
+    for (_, form, _, _, _, id) in &watched {
+        let mark = wait_for(|| async {
+            org.external_status(&daemon, human.principal, *id)
+                .await
+                .high_water
+        })
+        .await;
+        assert!(!mark.statement.advisory_only, "{form}");
+        live.push(mark);
+    }
+    // The key's holder publishes revocation evidence at each source.
+    for (path, _, evidence, _, key, _) in &watched {
+        serve(path, &evidence(key));
+    }
+    for (_, form, _, revokes, _, id) in &watched {
+        if *revokes {
+            wait_for(|| async {
+                org.binding_state(&daemon, human.principal, *id)
+                    .await
+                    .0
+                    .then_some(())
+            })
+            .await;
+            // A compromise time travels with the revocation.
+            assert_eq!(
+                org.binding_state(&daemon, human.principal, *id).await,
+                (true, true),
+                "{form}"
+            );
+        }
+    }
+    // The forgery revoked nothing and refreshed nothing: its poll fails and backs off.
+    let (_, _, _, _, _, forged) = &watched[4];
+    assert_eq!(
+        org.binding_state(&daemon, human.principal, *forged).await,
+        (false, false)
+    );
+    assert_eq!(
+        org.external_status(&daemon, human.principal, *forged)
+            .await
+            .high_water,
+        Some(live[4].clone())
+    );
+
+    // Anyone may submit evidence, to a primary-key or a subkey binding.
+    let submit = |id: rtk_proto::ControllerKeyId, document: &str| {
+        AuthorityRequest::SubmitExternalRevocation {
+            principal: human.principal,
+            key: id,
+            document: document.as_bytes().to_vec(),
+        }
+    };
+    for subkey in [false, true] {
+        let (key, id, request) = org.openpgp_binding(
             &human,
-            BindingSignature::clone(&controller),
-            window,
-            format!("{}{path}", source.origin),
+            subkey,
+            format!("{}/submitted", source.origin),
             polling,
         );
         daemon.call(request).await.unwrap();
-        keys.push((path, key));
-    }
-    let id = |key: &support::OpenPgpKey| key.material.id().unwrap();
-    let revoked = |index: usize| {
-        let daemon = &daemon;
-        let principal = human.principal;
-        let key = id(&keys[index].1);
-        async move {
-            let (AuthorityResponse::KeyBindings(bindings), None) = daemon
-                .call(AuthorityRequest::KeyBindings(principal))
-                .await
-                .unwrap()
-            else {
-                panic!("key bindings")
-            };
-            bindings
-                .into_iter()
-                .find(|(binding, _, _)| binding.key.id().unwrap() == key)
-                .map(|(_, revoked, _)| revoked)
+        for (form, document, outcome) in [
+            (
+                "signature by an unrelated key",
+                &key.forged_revocation,
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "a genuine revocation of another key",
+                &key.other_keys_revocation,
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "not a revocation",
+                &key.not_a_revocation,
+                Outcome::SignatureInvalid,
+            ),
+            (
+                "the live certificate",
+                &key.certificate,
+                Outcome::PolicyDenied,
+            ),
+            (
+                "garbage",
+                &"not a certificate".to_owned(),
+                Outcome::Malformed,
+            ),
+        ] {
+            assert_eq!(
+                daemon
+                    .call(submit(id, document))
+                    .await
+                    .err()
+                    .unwrap()
+                    .outcome(),
+                outcome,
+                "{form}, subkey={subkey}"
+            );
         }
-    };
+        assert_eq!(
+            org.binding_state(&daemon, human.principal, id).await,
+            (false, false)
+        );
+        let revocation = if subkey {
+            &key.stripped_revoked_certificate
+        } else {
+            &key.primary_revocation
+        };
+        daemon.call(submit(id, revocation)).await.unwrap();
+        assert_eq!(
+            org.binding_state(&daemon, human.principal, id).await,
+            (true, true),
+            "subkey={subkey}"
+        );
+    }
 
-    // A live certificate is a fresh, non-advisory success: the key's own document, not a forge's.
-    let live = wait_for(|| async {
-        org.external_status(&daemon, human.principal, id(&keys[0].1))
-            .await
-            .high_water
-    })
-    .await;
-    assert!(!live.statement.advisory_only);
-    assert_eq!(revoked(0).await, Some(false));
-
-    // The key's holder publishes a revocation: the next poll revokes the binding in KT.
-    source
-        .documents
-        .lock()
-        .unwrap()
-        .insert(keys[0].0.into(), keys[0].1.revoked.clone().into_bytes());
-    wait_for(|| async { revoked(0).await.filter(|revoked| *revoked) }).await;
-    let refusal = daemon
-        .call(AuthorityRequest::ExternalStatus {
-            principal: human.principal,
-            key: id(&keys[0].1),
-        })
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(refusal.outcome(), Outcome::PolicyDenied);
-    // The other binding is untouched.
-    assert_eq!(revoked(1).await, Some(false));
-
-    // Anyone may submit evidence. A certificate that carries no revocation changes nothing; the
-    // revocation itself revokes with no authorization.
-    let submit = |document: &str| AuthorityRequest::SubmitExternalRevocation {
-        principal: human.principal,
-        key: id(&keys[1].1),
-        document: document.as_bytes().to_vec(),
-    };
-    assert!(daemon.call(submit(&keys[1].1.certificate)).await.is_err());
-    assert!(daemon.call(submit("not a certificate")).await.is_err());
-    assert_eq!(revoked(1).await, Some(false));
-    daemon.call(submit(&keys[1].1.revoked)).await.unwrap();
-    assert_eq!(revoked(1).await, Some(true));
     // The revocations are journaled: they survive a restart.
     daemon.stop().await;
     let daemon = Daemon::start(org.state.path()).await;
-    let (AuthorityResponse::KeyBindings(bindings), None) = daemon
-        .call(AuthorityRequest::KeyBindings(human.principal))
-        .await
-        .unwrap()
-    else {
-        panic!("key bindings")
-    };
-    assert_eq!(bindings.len(), 2);
-    assert!(bindings.iter().all(|(_, revoked, _)| *revoked));
+    for (_, form, _, revokes, _, id) in &watched {
+        assert_eq!(
+            org.binding_state(&daemon, human.principal, *id).await.0,
+            *revokes,
+            "{form}"
+        );
+    }
     daemon.stop().await;
 }
 

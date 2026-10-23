@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[cfg(feature = "openpgp")]
+pub mod openpgp;
 pub mod pg_tls;
 use rtk_authority::*;
 use rtk_crypto::rand_core::RngCore;

@@ -171,6 +171,22 @@ async fn evidence_is_verified_before_a_binding_is_registered() {
         .outcome(),
         Outcome::PolicyDenied
     );
+    // The certificate kept beside a watch is bounded before anything is verified.
+    assert_eq!(
+        a.register_monitor(
+            f.command(registration.clone()),
+            ExternalBindingEvidence {
+                controller_signature: controller_signature.clone(),
+                external_signature: external_signature.clone(),
+                authorization: BindingAuthorization::Controllers(authorization.clone()),
+                openpgp_certificate: Some("x".repeat(256 * 1024 + 1)),
+            },
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::Malformed
+    );
     // A certificate has no meaning for a key that is not OpenPGP.
     assert!(
         a.register_monitor(
