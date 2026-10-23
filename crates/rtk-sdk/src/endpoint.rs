@@ -978,5 +978,5 @@ fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
         }
         registry.register(descriptor)?;
     }
-    Ok(())
+    crate::links::register_operations(registry)
 }

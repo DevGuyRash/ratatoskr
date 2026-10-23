@@ -31,11 +31,17 @@ use zeroize::Zeroizing;
 
 mod dropbox;
 mod open;
+mod shortener;
 
 pub use dropbox::MAX_CIPHERTEXT;
 pub(crate) use dropbox::holds_send as holds_deposit;
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
+pub(crate) use shortener::register_operations;
+pub use shortener::{
+    MAX_TAG_BYTES, MAX_TAGS, SHORTEN, ShortReleased, ShortUrl, ShortenArgs, ShortenSpec, UNSHORTEN,
+    UnshortenArgs, short_share_url,
+};
 
 const RECORD: &str = "link-record";
 const REFERENCE: &str = "link-reference";
@@ -66,6 +72,8 @@ pub struct LinkCreate {
     /// A drop box (`verb = Post`): its quota, and for a secret box the receiver the custodian
     /// prepared (§13.5).
     pub drop: Option<DropSpec>,
+    /// A shortener to attach once the link is live (§13.7). It is part of the declaration.
+    pub shortener: Option<ShortenSpec>,
 }
 
 /// The most deposits one drop box may take (the per-link quota of §13.5).
@@ -95,6 +103,10 @@ struct Extras {
 /// `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
 /// machine's typed verdict (§13.5), so that the refusal is the policy's own.
 fn check_shape(input: &LinkCreate) -> Result<()> {
+    // A ticket is never shortened (§13.7), whether or not tickets are built here.
+    if let Some(shortener) = &input.shortener {
+        shortener.check(input.level, input.verb)?;
+    }
     if input.level == LinkLevel::L3 || matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
     {
         return Err(Outcome::CapabilityAbsent.into());
@@ -317,15 +329,18 @@ fn required_rights(input: &LinkCreate) -> Result<BTreeSet<rtk_policy::Right>> {
 }
 
 /// A token for this device's own link-creation request, limited to rights the requester holds.
-fn mint_own_capability(ctx: &mut Ctx<'_>, input: &LinkCreate) -> Result<rtk_proto::CapabilityRef> {
-    let record = crate::space::load(ctx.tx, input.space)?;
+fn mint_own_capability(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    required: BTreeSet<rtk_policy::Right>,
+) -> Result<rtk_proto::CapabilityRef> {
+    let record = crate::space::load(ctx.tx, space)?;
     let principal = ctx.principal()?;
-    let required = required_rights(input)?;
     if record.policy.creator != principal {
-        for (_, grant) in ctx.tx.scan::<crate::governance::GrantRecord>(
-            crate::store::kind::GRANT,
-            input.space.as_bytes(),
-        )? {
+        for (_, grant) in ctx
+            .tx
+            .scan::<crate::governance::GrantRecord>(crate::store::kind::GRANT, space.as_bytes())?
+        {
             if grant.principal == principal
                 && !grant.revoked
                 && grant.expiry > ctx.now
@@ -349,7 +364,7 @@ fn mint_own_capability(ctx: &mut Ctx<'_>, input: &LinkCreate) -> Result<rtk_prot
         ctx.inner.keystore.as_ref(),
         sealed,
         crate::space::ISSUER_INFO,
-        input.space.as_bytes(),
+        space.as_bytes(),
     )?;
     let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
         seed.as_slice()
@@ -358,14 +373,14 @@ fn mint_own_capability(ctx: &mut Ctx<'_>, input: &LinkCreate) -> Result<rtk_prot
     );
     let issuer = rtk_policy::CapabilityIssuer::from_bytes(&seed);
     let mut claims = rtk_policy::CapabilityClaims::new(
-        format!("space:{}", input.space.to_bare_string()),
-        format!("space:{}", input.space.to_bare_string()),
+        format!("space:{}", space.to_bare_string()),
+        format!("space:{}", space.to_bare_string()),
         ctx.inner.keys().verifying_key().to_bytes(),
         required,
         ctx.now,
         ctx.now.saturating_add(DurationMs::from_mins(10)),
     );
-    claims.scopes.insert(format!("space:{}", input.space));
+    claims.scopes.insert(format!("space:{}", space));
     Ok(rtk_proto::CapabilityRef(
         issuer
             .mint(&ctx.inner.registry, ctx.now, &claims, ctx.rng)?
@@ -633,7 +648,7 @@ fn plan(
         uses: input.drop.as_ref().map(|drop| drop.uses),
         sources: resolved.sources,
         gateway: None,
-        shortener: None,
+        shortener: input.shortener.as_ref().map(|spec| spec.origin.clone()),
         approve_on_redeem: false,
         join_target: None,
         guest_threads: BTreeSet::new(),
@@ -833,7 +848,7 @@ impl Endpoint {
             }
             let link = LinkId::from_bytes(ctx.random());
             let request = RequestId::from_bytes(ctx.random());
-            let capability = mint_own_capability(ctx, &input)?;
+            let capability = mint_own_capability(ctx, input.space, required_rights(&input)?)?;
             let created_at = ctx.now;
             let receiver = if input.verb == LinkVerb::Post {
                 let secret = input.drop.as_ref().and_then(|d| d.secret_receiver.clone());

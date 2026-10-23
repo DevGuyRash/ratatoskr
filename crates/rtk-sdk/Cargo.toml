@@ -59,6 +59,9 @@ tempfile.workspace = true
 
 [dev-dependencies]
 age.workspace = true
+rtk-custodian = { workspace = true, features = ["adapter-http"] }
+rtk-secrets.workspace = true
+serde_json.workspace = true
 tokio-util.workspace = true
 rtk-testkit.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }

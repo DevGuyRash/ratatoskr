@@ -198,6 +198,7 @@ fn view(space: SpaceId, messages: Vec<MessageRef>, level: LinkLevel, world: &Wor
         rights: Default::default(),
         paste: false,
         drop: None,
+        shortener: None,
     }
 }
 
@@ -717,6 +718,7 @@ fn drop_input(space: SpaceId, level: LinkLevel, uses: u32, world: &World) -> Lin
             uses,
             secret_receiver: None,
         }),
+        shortener: None,
     }
 }
 
@@ -1183,6 +1185,7 @@ fn handle_input(space: SpaceId, world: &World) -> LinkCreate {
         rights: Default::default(),
         paste: false,
         drop: None,
+        shortener: None,
     }
 }
 
@@ -1320,4 +1323,577 @@ async fn a_verb_is_refused_on_a_level_that_does_not_offer_it_with_the_policys_ow
     unbounded.drop = None;
     assert_eq!(refuse(unbounded).await, Some(Outcome::Malformed));
     shutdown(world).await;
+}
+
+// ---- Shorteners (PRD §13.7, §10.6, E5) -----------------------------------------------------
+
+mod shortener {
+    use super::*;
+    use rtk_custodian::adapter::{
+        BoundAdapter, Finish, Plan, PlanInput, ProjectedValue, StepResult, shlink::Adapter,
+    };
+    use rtk_net::{HttpRequest, SendProgress};
+    use rtk_sdk::{
+        CallResult, EffectPermit, ExternalDeclaration, ExternalResponse, ExternalSystem,
+        LookupAnswer,
+        links::{ShortReleased, ShortenArgs, ShortenSpec, UnshortenArgs},
+    };
+    use rtk_secrets::{
+        ledger::Charge,
+        policy::{Destination as PolicyDestination, Parameter, UseClause, UseForm},
+    };
+    use rtk_testkit::shortener::ShortenerFake;
+    use rtk_types::{EffectClass, MraClass, SecretHandleId, Timestamp, UseClass};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use zeroize::Zeroizing;
+
+    /// What the endpoint's custodian does with its bound shlink adapter, in the test: the real
+    /// adapter plans the request from the journaled arguments and the journaled external key,
+    /// the author's key is placed here (never by the endpoint code under test), and the real
+    /// adapter checks the answer before anything is released.
+    struct Custody {
+        network: rtk_net::Network,
+        origin: String,
+        caller: rtk_types::PrincipalId,
+        now: Timestamp,
+        key: &'static str,
+        /// Answer a create with another alias, as a hostile or broken shortener would.
+        wrong_alias: bool,
+        /// Lose every create's answer after the shortener acted.
+        lose_answer: bool,
+        creates: Mutex<u32>,
+        deletes: Mutex<u32>,
+    }
+
+    impl Custody {
+        fn clause(&self, name: &str) -> UseClause {
+            UseClause {
+                name: format!("bound:shlink:{name}"),
+                form: UseForm::Bound {
+                    adapter: "shlink".into(),
+                    operation: name.into(),
+                    domain: "shlink".into(),
+                },
+                destination: PolicyDestination::Origin {
+                    origin: self.origin.clone(),
+                    identity_pin: [2; 32],
+                },
+                class: UseClass::Mediated(MraClass::Mra3),
+                parameters: BTreeMap::new(),
+                effect: EffectClass::E3,
+                charged: false,
+                response_alphabet: Charge::bits(1).unwrap(),
+                rate: None,
+                twin: None,
+            }
+        }
+
+        async fn run(
+            &self,
+            name: &str,
+            params: BTreeMap<String, Parameter>,
+            expires: Timestamp,
+            permit: &EffectPermit,
+        ) -> Result<Finish, CallResult> {
+            let clause = self.clause(name);
+            let input = PlanInput {
+                model_reservation: None,
+                operation: Adapter.manifest().operation(name).unwrap(),
+                params: &params,
+                content: None,
+                clause: &clause,
+                domain: "shlink",
+                caller: self.caller,
+                now: self.now,
+                expires,
+                ext_key: Some(permit.ext_key),
+            };
+            let Plan::Http(plan) = Adapter.plan(&input).map_err(|_| CallResult::NotSent)? else {
+                panic!("a closed HTTP plan");
+            };
+            assert!(
+                plan.credential,
+                "the adapter asks the custodian to place the key"
+            );
+            let mut request = HttpRequest::new(
+                plan.method,
+                Destination::parse(&format!("{}{}", self.origin, plan.path)).unwrap(),
+                Zeroizing::new(plan.body),
+            );
+            for (name, value) in plan.headers {
+                request.headers.insert(name, value);
+            }
+            request
+                .headers
+                .insert("x-api-key", http::HeaderValue::from_static(self.key));
+            let response = self
+                .network
+                .send(request, Limits::default(), SendProgress::default())
+                .await
+                .map_err(|_| {
+                    CallResult::Ambiguous(ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    })
+                })?;
+            Adapter
+                .finish(
+                    &input,
+                    StepResult::Http {
+                        status: response.status.as_u16(),
+                        body: &response.body,
+                    },
+                )
+                .map_err(|error| match error.outcome {
+                    Outcome::OutcomeUnknown { .. } => CallResult::Ambiguous(ExternalResponse {
+                        status: Some(response.status.as_u16()),
+                        body: Vec::new(),
+                    }),
+                    other => CallResult::Refused(ExternalResponse {
+                        status: Some(response.status.as_u16()),
+                        body: other.to_string().into_bytes(),
+                    }),
+                })
+        }
+    }
+
+    impl ExternalSystem for Custody {
+        fn declaration(&self) -> ExternalDeclaration {
+            ExternalDeclaration {
+                durable_external_keys: false,
+                external_lookup: false,
+                external_retention: DurationMs::ZERO,
+                duplicate_tolerant: false,
+            }
+        }
+        fn target(&self) -> &str {
+            &self.origin
+        }
+        async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
+            if op == rtk_sdk::links::SHORTEN {
+                *self.creates.lock().unwrap() += 1;
+                let args: ShortenArgs = rtk_codec::from_slice(args).unwrap();
+                let params = BTreeMap::from([
+                    (
+                        "hosting".into(),
+                        Parameter::Text("principal-own-instance".into()),
+                    ),
+                    ("long_url".into(), Parameter::Text(args.long_url.clone())),
+                    (
+                        "expiry_ms".into(),
+                        Parameter::Integer(args.expiry.as_millis() as i64),
+                    ),
+                    (
+                        "max_visits".into(),
+                        Parameter::Integer(i64::from(args.max_visits)),
+                    ),
+                    (
+                        "tags_json".into(),
+                        Parameter::Text(serde_json::to_string(&args.tags).unwrap()),
+                    ),
+                ]);
+                let finish = self
+                    .run(
+                        "create",
+                        params,
+                        args.expiry.saturating_add(DurationMs::from_hours(1)),
+                        permit,
+                    )
+                    .await;
+                let Finish::Output(projection) = (match finish {
+                    Ok(finish) => finish,
+                    Err(result) => return result,
+                }) else {
+                    panic!("a projected output");
+                };
+                let Some(ProjectedValue::Text(url)) = projection.get("short_url") else {
+                    panic!("the create projection names a short URL");
+                };
+                if self.lose_answer {
+                    return CallResult::Ambiguous(ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    });
+                }
+                let url = if self.wrong_alias {
+                    format!("{}/{}", self.origin, "a".repeat(52))
+                } else {
+                    url.clone()
+                };
+                CallResult::Done(ExternalResponse {
+                    status: Some(200),
+                    body: ShortReleased { short_url: url }.body().unwrap(),
+                })
+            } else {
+                *self.deletes.lock().unwrap() += 1;
+                let args: UnshortenArgs = rtk_codec::from_slice(args).unwrap();
+                let params = BTreeMap::from([
+                    (
+                        "hosting".into(),
+                        Parameter::Text("principal-own-instance".into()),
+                    ),
+                    ("short_url".into(), Parameter::Text(args.short_url)),
+                ]);
+                match self
+                    .run(
+                        "delete",
+                        params,
+                        self.now.saturating_add(DurationMs::from_days(1)),
+                        permit,
+                    )
+                    .await
+                {
+                    Ok(Finish::Output(projection)) => {
+                        assert_eq!(
+                            projection.get("deleted"),
+                            Some(&ProjectedValue::Boolean(true))
+                        );
+                        CallResult::Done(ExternalResponse {
+                            status: Some(200),
+                            body: Vec::new(),
+                        })
+                    }
+                    Ok(_) => panic!("a projected output"),
+                    Err(result) => result,
+                }
+            }
+        }
+        async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
+            LookupAnswer::Unknown
+        }
+    }
+
+    struct Shop {
+        world: World,
+        fake: ShortenerFake,
+        space: SpaceId,
+        message: MessageRef,
+    }
+
+    impl Shop {
+        async fn start() -> Self {
+            let world = world().await;
+            let (space, message) = space_with_message(&world, "shorten me").await;
+            let fake = ShortenerFake::start(&world.ca, world.pki.now()).await;
+            Self {
+                world,
+                fake,
+                space,
+                message,
+            }
+        }
+
+        fn custody(&self, wrong_alias: bool, lose_answer: bool) -> Custody {
+            let port = common::port_of(&self.fake.url());
+            Custody {
+                network: loopback_network(&self.world.ca, self.world.pki.clock.clone(), &[port]),
+                origin: self.fake.url(),
+                caller: self.world.alice.principal,
+                now: self.world.pki.now(),
+                key: "author-one",
+                wrong_alias,
+                lose_answer,
+                creates: Mutex::new(0),
+                deletes: Mutex::new(0),
+            }
+        }
+
+        fn input(&self, level: LinkLevel) -> LinkCreate {
+            LinkCreate {
+                shortener: Some(ShortenSpec {
+                    origin: self.fake.url(),
+                    credential: SecretHandleId::from_bytes([7; 16]),
+                    max_visits: 9,
+                    tags: vec!["ratatoskr".into(), "team".into()],
+                }),
+                ..view(self.space, vec![self.message], level, &self.world)
+            }
+        }
+
+        async fn created(&self, input: LinkCreate) -> rtk_sdk::links::LinkCreated {
+            let prepared = self
+                .world
+                .alice
+                .endpoint
+                .prepare_link(input, self.world.origin(), None)
+                .await
+                .unwrap();
+            self.world.client.create_link(prepared.link).await.unwrap()
+        }
+
+        /// The shortener's own record of a short URL, read with the author's key.
+        async fn row(&self, custody: &Custody, short: &str) -> serde_json::Value {
+            let slug = short.rsplit('/').next().unwrap();
+            let mut request = HttpRequest::new(
+                http::Method::GET,
+                Destination::parse(&format!("{}/rest/v3/short-urls/{slug}", self.fake.url()))
+                    .unwrap(),
+                Zeroizing::new(Vec::new()),
+            );
+            request
+                .headers
+                .insert("x-api-key", http::HeaderValue::from_static(custody.key));
+            let response = custody
+                .network
+                .send(request, Limits::default(), SendProgress::default())
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+            serde_json::from_slice(&response.body).unwrap()
+        }
+
+        /// Open `url` as `rtk open` does: resolve the shortener with one non-consuming GET,
+        /// keep the fragment here, and fetch the box from the pinned broker.
+        async fn open(&self, url: &str) -> Result<Vec<u8>, rtk_links::Error> {
+            let ports = [self.world.port, common::port_of(&self.fake.url())];
+            let network = loopback_network(&self.world.ca, self.world.pki.clock.clone(), &ports);
+            let mut open = OpenUrl::parse(url).unwrap();
+            rtk_links::client::fetch_box(&network, &mut open, false)
+                .await
+                .map(|bytes| bytes.to_vec())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
+        let shop = Shop::start().await;
+        let alice = &shop.world.alice.endpoint;
+        let created = shop.created(shop.input(LinkLevel::L1)).await;
+        let link = created.summary.declaration.link;
+
+        // The declaration names the shortener, and nothing has been sent to it yet: the
+        // broker never calls a shortener.
+        assert_eq!(
+            created.summary.declaration.shortener.as_deref(),
+            Some(shop.fake.url().as_str())
+        );
+        let line = created.summary.declaration.shortener_disclosure().unwrap();
+        assert!(
+            line.contains(&shop.fake.url()) && line.contains("click metadata"),
+            "{line}"
+        );
+        assert_eq!(alice.link_short_url(link).await.unwrap(), None);
+
+        // The endpoint shortens the live link through its custodian, once.
+        let custody = shop.custody(false, false);
+        let short = shop
+            .world
+            .client
+            .shorten_link(link, &custody)
+            .await
+            .unwrap();
+        assert!(short.as_str().starts_with(&format!("{}/", shop.fake.url())));
+        assert_eq!(
+            alice.link_short_url(link).await.unwrap(),
+            Some(short.clone())
+        );
+        let again = shop
+            .world
+            .client
+            .shorten_link(link, &custody)
+            .await
+            .unwrap();
+        assert_eq!(again, short);
+        assert_eq!(
+            *custody.creates.lock().unwrap(),
+            1,
+            "a retry never asks twice"
+        );
+
+        // The shareable URL is the short URL with the key appended as its fragment, which the
+        // shortener never received.
+        let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+        let share = rtk_sdk::links::short_share_url(&short, &credential).unwrap();
+        let (head, fragment) = share.split_once('#').unwrap();
+        assert_eq!(head, short.as_str());
+        assert!(fragment.starts_with("v1."));
+        // A holder opens the shortened URL natively: one GET to the shortener resolves it, the
+        // fragment stays on the holder's device, and the broker serves the box.
+        let boxed = shop.open(&share).await.unwrap();
+        assert!(boxed.starts_with(b"age-encryption.org"));
+        // What the shortener holds is the long URL without a fragment, and the lifetime and
+        // visit limit the link has.
+        let row = shop.row(&custody, short.as_str()).await;
+        assert_eq!(row["longUrl"], created.summary.public_url.as_str());
+        assert!(!row["longUrl"].as_str().unwrap().contains('#'));
+        assert_eq!(row["meta"]["maxVisits"], 9);
+        assert_eq!(row["tags"], serde_json::json!(["ratatoskr", "team"]));
+        assert_eq!(row["hasRedirectRules"], false);
+
+        // Cleanup is for a link that no longer serves.
+        assert_eq!(
+            shop.world
+                .client
+                .unshorten_link(link, &custody)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert!(alice.links_to_unshorten().await.unwrap().is_empty());
+        shop.world
+            .client
+            .revoke_link(shop.space, link)
+            .await
+            .unwrap();
+        assert_eq!(
+            shop.world
+                .plain(&created.summary.public_url, false)
+                .await
+                .status,
+            404
+        );
+        assert_eq!(alice.links_to_unshorten().await.unwrap(), vec![link]);
+        shop.world
+            .client
+            .unshorten_link(link, &custody)
+            .await
+            .unwrap();
+        assert!(
+            shop.open(&share).await.is_err(),
+            "the short name resolves to not-found"
+        );
+        assert_eq!(alice.link_short_url(link).await.unwrap(), None);
+        assert!(alice.links_to_unshorten().await.unwrap().is_empty());
+        shop.world
+            .client
+            .unshorten_link(link, &custody)
+            .await
+            .unwrap();
+        assert_eq!(*custody.deletes.lock().unwrap(), 1);
+        shutdown(shop.world).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_ambiguous_shortening_is_outcome_unknown_and_the_link_stays_valid() {
+        let shop = Shop::start().await;
+        let alice = &shop.world.alice.endpoint;
+        for (wrong_alias, lose_answer) in [(true, false), (false, true)] {
+            let created = shop.created(shop.input(LinkLevel::L1)).await;
+            let link = created.summary.declaration.link;
+            let custody = shop.custody(wrong_alias, lose_answer);
+            let error = shop
+                .world
+                .client
+                .shorten_link(link, &custody)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.outcome(),
+                Outcome::OutcomeUnknown { reason: None },
+                "a short URL that is not this effect's, or a lost answer, is unknown"
+            );
+            assert_eq!(alice.link_short_url(link).await.unwrap(), None);
+            // E3 is never repeated silently: asking again does not call the shortener again.
+            let calls = *custody.creates.lock().unwrap();
+            assert_eq!(calls, 1);
+            let retried = shop.world.client.shorten_link(link, &custody).await;
+            assert_eq!(
+                retried.unwrap_err().outcome(),
+                Outcome::OutcomeUnknown { reason: None }
+            );
+            assert_eq!(*custody.creates.lock().unwrap(), calls);
+            // The link stays valid without its short name.
+            assert!(
+                shop.world
+                    .plain(&created.summary.public_url, false)
+                    .await
+                    .status
+                    == 200
+            );
+        }
+        shutdown(shop.world).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tickets_other_levels_and_malformed_shorteners_are_refused_before_anything_exists() {
+        let shop = Shop::start().await;
+        let alice = &shop.world.alice.endpoint;
+        let prepare = |input: LinkCreate| {
+            let alice = alice.clone();
+            let origin = shop.world.origin();
+            async move { alice.prepare_link(input, origin, None).await.map(|_| ()) }
+        };
+        // A ticket is never shortened, however it would otherwise be refused (§13.7).
+        for verb in [rtk_links::LinkVerb::JoinGuest, rtk_links::LinkVerb::Enroll] {
+            let input = LinkCreate {
+                verb,
+                ..shop.input(LinkLevel::L1)
+            };
+            assert_eq!(
+                prepare(input).await.unwrap_err().outcome(),
+                Outcome::PolicyDenied
+            );
+        }
+        // A handle serves no content, and a gateway link is shortened by its gateway.
+        for level in [LinkLevel::L0, LinkLevel::L3] {
+            let input = LinkCreate {
+                level,
+                ..shop.input(level)
+            };
+            assert_eq!(
+                prepare(input).await.unwrap_err().outcome(),
+                Outcome::PolicyDenied
+            );
+        }
+        // The shortener must be an exact HTTPS origin with a visit limit and bounded tags.
+        let broken = [
+            ShortenSpec {
+                origin: "http://short.example".into(),
+                ..shop.input(LinkLevel::L1).shortener.unwrap()
+            },
+            ShortenSpec {
+                origin: "https://short.example/path".into(),
+                ..shop.input(LinkLevel::L1).shortener.unwrap()
+            },
+            ShortenSpec {
+                max_visits: 0,
+                ..shop.input(LinkLevel::L1).shortener.unwrap()
+            },
+            ShortenSpec {
+                tags: vec!["twice".into(), "twice".into()],
+                ..shop.input(LinkLevel::L1).shortener.unwrap()
+            },
+            ShortenSpec {
+                tags: vec!["bad\nlabel".into()],
+                ..shop.input(LinkLevel::L1).shortener.unwrap()
+            },
+        ];
+        for (index, spec) in broken.into_iter().enumerate() {
+            let input = LinkCreate {
+                shortener: Some(spec),
+                ..shop.input(LinkLevel::L1)
+            };
+            // An origin the network layer refuses is a policy refusal; the rest are malformed.
+            let expected = if index < 2 {
+                Outcome::PolicyDenied
+            } else {
+                Outcome::Malformed
+            };
+            assert_eq!(
+                prepare(input).await.unwrap_err().outcome(),
+                expected,
+                "{index}"
+            );
+        }
+        // A link made without a shortener cannot be shortened later, and nothing reached one.
+        let plain = LinkCreate {
+            shortener: None,
+            ..shop.input(LinkLevel::L1)
+        };
+        let created = shop.created(plain).await;
+        let custody = shop.custody(false, false);
+        assert_eq!(
+            shop.world
+                .client
+                .shorten_link(created.summary.declaration.link, &custody)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(*custody.creates.lock().unwrap(), 0);
+        shutdown(shop.world).await;
+    }
 }
