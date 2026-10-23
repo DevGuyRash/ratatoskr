@@ -18,17 +18,69 @@ pub trait BoundUseAuthorizer: Send + Sync {
         request: &Request,
         effect: Option<&EffectPermit>,
     ) -> impl Future<Output = Result<UseCall>> + Send;
+    /// Publish the custodian-signed use-ledger record of a finished use to the secret's
+    /// space (PRD §7.11). The default has nowhere to publish.
+    fn record_use(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = ledger;
+        async { Ok(()) }
+    }
 }
-/// Native platform client over the custodian's authenticated local socket. This object
-/// contains a client token for IPC and a SecretHandleId at call time, never provider values.
-pub struct CustodianPlatform<A> {
+/// How an endpoint reaches its custodian's gate: the authenticated local socket of a
+/// separately run custodian, or the supervisor's channel to the managed custodian child.
+pub trait Gate: Send + Sync {
+    fn call(&self, call: GateCall) -> impl Future<Output = Result<GateAnswer>> + Send;
+}
+impl<A: BoundUseAuthorizer + ?Sized> BoundUseAuthorizer for Arc<A> {
+    fn authorize_bound(
+        &self,
+        handle: SecretHandleId,
+        profile: &Profile,
+        request: &Request,
+        effect: Option<&EffectPermit>,
+    ) -> impl Future<Output = Result<UseCall>> + Send {
+        (**self).authorize_bound(handle, profile, request, effect)
+    }
+    fn record_use(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        (**self).record_use(ledger)
+    }
+}
+impl<G: Gate + ?Sized> Gate for Arc<G> {
+    fn call(&self, call: GateCall) -> impl Future<Output = Result<GateAnswer>> + Send {
+        (**self).call(call)
+    }
+}
+/// The custodian's authenticated use socket. The token is for IPC only.
+pub struct SocketGate {
     socket: PathBuf,
     token: Arc<rtk_ipc::ClientToken>,
+}
+impl SocketGate {
+    pub fn new(socket: PathBuf, token: Arc<rtk_ipc::ClientToken>) -> Self {
+        Self { socket, token }
+    }
+}
+impl Gate for SocketGate {
+    async fn call(&self, call: GateCall) -> Result<GateAnswer> {
+        rtk_custodian::serve::gate(&self.socket, &self.token, &call)
+            .await
+            .map_err(crate::error::mapped)
+    }
+}
+/// Native platform client over the custodian's gate. This object contains a gate and a
+/// SecretHandleId at call time, never provider values.
+pub struct CustodianPlatform<A, G = SocketGate> {
+    gate: G,
     origin: rtk_net::Origin,
     profile: Profile,
     authorizer: A,
 }
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer> CustodianPlatform<A, SocketGate> {
     pub fn new(
         socket: PathBuf,
         token: Arc<rtk_ipc::ClientToken>,
@@ -36,9 +88,13 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         profile: Profile,
         authorizer: A,
     ) -> Self {
+        Self::with_gate(SocketGate::new(socket, token), origin, profile, authorizer)
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    pub fn with_gate(gate: G, origin: rtk_net::Origin, profile: Profile, authorizer: A) -> Self {
         Self {
-            socket,
-            token,
+            gate,
             origin,
             profile,
             authorizer,
@@ -83,24 +139,33 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         }
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            rtk_custodian::serve::gate(&self.socket, &self.token, &GateCall::Use(Box::new(call))),
+            self.gate.call(GateCall::Use(Box::new(call))),
         )
         .await
-        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))?
-        .map_err(crate::error::mapped)?;
+        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))??;
         match answer {
-            GateAnswer::Use(answer) => match answer.result {
-                rtk_proto::UseResult::Done { output, .. } => {
-                    Output::decode(&output).map_err(crate::error::mapped)
+            GateAnswer::Use(answer) => {
+                if let Some(ledger) = answer.ledger.clone() {
+                    // The use happened or was refused on the record; if that record cannot be
+                    // published the caller cannot know what the space was told.
+                    self.authorizer
+                        .record_use(ledger)
+                        .await
+                        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))?;
                 }
-                rtk_proto::UseResult::Refused(o) => Err(o.into()),
-            },
+                match answer.result {
+                    rtk_proto::UseResult::Done { output, .. } => {
+                        Output::decode(&output).map_err(crate::error::mapped)
+                    }
+                    rtk_proto::UseResult::Refused(o) => Err(o.into()),
+                }
+            }
             GateAnswer::Refused(o) => Err(o.into()),
             _ => Err(Outcome::Malformed.into()),
         }
     }
 }
-impl<A: BoundUseAuthorizer> PlatformTransport for CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, G> {
     fn origin(&self) -> &str {
         self.origin.as_str()
     }
@@ -172,7 +237,7 @@ pub struct SessionEvent {
     pub acknowledge: Option<String>,
     pub cursor: Option<rtk_custodian::adapter::platform::Cursor>,
 }
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     pub async fn receive(
         &self,
         handle: SecretHandleId,
@@ -232,11 +297,13 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         }))
     }
 }
-pub struct AuthenticatedFiles<'a, A> {
-    pub transport: &'a CustodianPlatform<A>,
+pub struct AuthenticatedFiles<'a, A, G = SocketGate> {
+    pub transport: &'a CustodianPlatform<A, G>,
     pub credential: SecretHandleId,
 }
-impl<A: BoundUseAuthorizer> crate::ingest::AttachmentSource for AuthenticatedFiles<'_, A> {
+impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
+    for AuthenticatedFiles<'_, A, G>
+{
     async fn fetch(
         &self,
         file: &crate::ingest::IncomingFile,
@@ -282,7 +349,7 @@ pub struct MailboxEvent {
     pub uid_validity: u32,
 }
 #[cfg(feature = "email")]
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     pub async fn receive_mail(
         &self,
         handle: SecretHandleId,
@@ -351,7 +418,7 @@ pub struct PollBatch {
     /// Typed per-event refusals; they do not hold the batch cursor back.
     pub skipped: Vec<Outcome>,
 }
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     pub async fn poll(
         &self,
         handle: SecretHandleId,
@@ -510,7 +577,7 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
 }
 
 #[cfg(feature = "sms")]
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     /// Twilio does not timestamp its request signature. Verify the exact configured callback
     /// URL/form, then fetch the message over authenticated TLS to check its creation time and
     /// sender. An old signed request cannot become a new event after dedup retention expires.
