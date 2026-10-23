@@ -959,8 +959,9 @@ async fn typed_use(
             ),
             _ => return Err(Error::malformed("typed secret use parameter")),
         };
-        // The gate binds the document by its digest; the tool names none.
-        if name == "content_sha256" {
+        // The gate binds the document by its digest and a provider call by its reservation's
+        // (§14.3); the tool names neither.
+        if name == "content_sha256" || name == "reservation_sha256" {
             return Err(crate::adapter::schema::outside());
         }
         parameters.insert(name, value);
@@ -1021,8 +1022,14 @@ async fn typed_use(
     else {
         return Err(Outcome::PolicyDenied.into());
     };
-    // The gate signed exactly the tool's parameters and the document's digest; the document
-    // joins the call in custody.
+    // The gate signed exactly the tool's parameters, the document's digest and, for a provider
+    // call, the digest of the reservation it carries; the document joins the call in custody.
+    if let Some(reservation) = &call.facts.model_reservation {
+        signed.insert(
+            "reservation_sha256".into(),
+            Parameter::Text(reservation.digest()?),
+        );
+    }
     let statement = &call.passport.statement;
     if statement.cell_key != session.cell_key
         || statement.handle != session.handle
