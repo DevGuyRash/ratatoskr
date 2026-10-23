@@ -543,3 +543,88 @@ async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published
     api.close().await;
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shortener_is_refused_with_the_secret_use_outcome_and_nothing_is_created() {
+    let (state, runtime, server, space, _info) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let expiry = runtime
+        .endpoint()
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_hours(2));
+    let request = |shortener: Option<ShortenerInput>, level, verb| LinkCreateRequest {
+        passphrase_transfer: None,
+        uses: None,
+        shortener,
+        space,
+        level,
+        verb,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![],
+        expiry,
+        rights: vec![],
+        gateway: None,
+        approval: None,
+    };
+    let shortener = |origin: &str| ShortenerInput {
+        origin: origin.into(),
+        credential: rtk_types::SecretHandleId::from_bytes([5; 16]),
+        max_visits: 3,
+        tags: vec!["ratatoskr".into()],
+    };
+    let outcome = |reply: Reply<LinkView>| match reply {
+        Reply::Reported { outcome, .. } => outcome,
+        other => panic!("a refusal, not {other:?}"),
+    };
+    // The shortener's key is an S2 use, which this build's SC-3 custody refuses (§7.11, E5).
+    let refused = api
+        .call::<ops::LinkCreate>(&request(
+            Some(shortener("https://short.example")),
+            LinkLevel::L1,
+            rtk_policy::LinkVerb::View,
+        ))
+        .await;
+    assert_eq!(outcome(refused.reply), Outcome::UnsupportedForRecipient);
+    // A request that is wrong in itself is refused as the policy refuses it, whatever the
+    // custody: a ticket is never shortened, nor is a handle, and the origin must be exact.
+    for (origin, level, verb, expected) in [
+        (
+            "https://short.example",
+            LinkLevel::L1,
+            rtk_policy::LinkVerb::JoinGuest,
+            Outcome::PolicyDenied,
+        ),
+        (
+            "https://short.example",
+            LinkLevel::L0,
+            rtk_policy::LinkVerb::View,
+            Outcome::PolicyDenied,
+        ),
+        (
+            "https://short.example/path",
+            LinkLevel::L1,
+            rtk_policy::LinkVerb::View,
+            Outcome::PolicyDenied,
+        ),
+    ] {
+        let refused = api
+            .call::<ops::LinkCreate>(&request(Some(shortener(origin)), level, verb))
+            .await;
+        assert_eq!(
+            outcome(refused.reply),
+            expected,
+            "{origin} {level:?} {verb:?}"
+        );
+    }
+    let page = completed(
+        api.call::<ops::LinkList>(&PageRequest {
+            space: Some(space),
+            cursor: None,
+            limit: 10,
+        })
+        .await,
+    );
+    assert!(page.items.is_empty(), "a refused shortener creates nothing");
+    api.close().await;
+    server.shutdown().await;
+}

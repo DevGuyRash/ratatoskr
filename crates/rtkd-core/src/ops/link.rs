@@ -285,17 +285,60 @@ fn link_view(
     }
 }
 
+/// A shortener is called with the creator's own shlink key, held as a sealed secret and used
+/// through the custodian's bound shlink adapter (§13.7, E5). That is an S2 use, which needs SC-1
+/// or SC-2 custody and X1 or X2 on the path of use (§7.11, §12.6): the refusal `secret.use`
+/// gives. Whether the request itself is well formed is decided first, so a ticket or a handle
+/// with a shortener is refused as the policy refuses it, whatever the custody.
+///
+/// A caller with a separated custodian ([`rtk_sdk::links::BrokerClient::shorten_link`] takes the
+/// [`rtk_sdk::ExternalSystem`] that uses it) attaches its shortener after the link is live; this
+/// build assembles neither the system-install separation nor a remote custodian.
+fn shortener_refusal(
+    shortener: &rtk_api::dto::ShortenerInput,
+    input: &rtk_api::dto::LinkCreateRequest,
+    context: &DispatchContext,
+) -> Error {
+    let spec = match u32::try_from(shortener.max_visits) {
+        Ok(max_visits) => rtk_sdk::links::ShortenSpec {
+            origin: shortener.origin.clone(),
+            credential: shortener.credential,
+            max_visits,
+            tags: shortener.tags.clone(),
+        },
+        Err(_) => return Error::malformed("shortener visit limit"),
+    };
+    if let Err(error) = spec.check(input.level, input.verb) {
+        return domain(error);
+    }
+    if context.classes.custodian == rtk_types::CustodianClass::Sc3
+        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+    {
+        return Error::refused(
+            Outcome::UnsupportedForRecipient,
+            "a shortener's key is an S2 use and needs SC-1 or SC-2 custody and X1 or X2 on the path of use",
+        );
+    }
+    Error::refused(
+        Outcome::CapabilityAbsent,
+        "a shortener needs a separated custodian construction this build lacks",
+    )
+}
+
 async fn create(
     operation: OperationId,
     input: rtk_api::dto::LinkCreateRequest,
     endpoint: &Arc<EndpointRuntime>,
     context: &Arc<DispatchContext>,
 ) -> Result<Value> {
-    if input.gateway.is_some() || input.shortener.is_some() || input.approval.is_some() {
+    if input.gateway.is_some() || input.approval.is_some() {
         return Err(Error::refused(
             Outcome::CapabilityAbsent,
             "this link form is not available yet",
         ));
+    }
+    if let Some(shortener) = &input.shortener {
+        return Err(shortener_refusal(shortener, &input, context));
     }
     // Levels L0 to L2 are the broker's own; L3 is served through a named gateway.
     if !matches!(
@@ -339,6 +382,7 @@ async fn create(
             rights: input.rights.into_iter().collect(),
             paste: false,
             drop,
+            shortener: None,
         },
         pass,
         endpoint,
@@ -528,6 +572,7 @@ async fn paste(
             rights: Default::default(),
             paste: true,
             drop: None,
+            shortener: None,
         },
         pass,
         endpoint,
