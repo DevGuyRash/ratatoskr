@@ -84,6 +84,10 @@ impl Daemon {
         Self::start_binary(state, &daemon_binary().await).await
     }
     async fn start_binary(state: &Path, binary: &Path) -> Self {
+        Self::start_expecting(state, binary, true).await
+    }
+    /// Start the daemon, expecting a custodian of its own to run, or none (a remote one).
+    async fn start_expecting(state: &Path, binary: &Path, local_custodian: bool) -> Self {
         use std::io::Write;
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *seed);
@@ -125,7 +129,10 @@ impl Daemon {
                     let Reply::Completed { result } = response.reply else {
                         panic!("daemon status was refused");
                     };
-                    assert!(result.running.contains(&DaemonRole::Custodian));
+                    assert_eq!(
+                        result.running.contains(&DaemonRole::Custodian),
+                        local_custodian
+                    );
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1266,4 +1273,379 @@ async fn explain_secret_hides_custodian_metadata_from_a_non_recipient() {
         "non-recipient must not see an existing custodian handle: {response:?}"
     );
     daemon.stop().await;
+}
+
+/// The completed result of a reply, or a panic naming the reply.
+fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
+    match response.reply {
+        Reply::Completed { result } => result,
+        reply => panic!("required completed operation, got {reply:?}"),
+    }
+}
+
+/// DMN-17.5-REMOTE-CUSTODIAN (§17.5 "Any platform, remote custodian": SC-1). A daemon configured
+/// with a remote custodian starts no custodian of its own: every gate call goes to that
+/// custodian's existing use API, over mutually authenticated TLS with pinned SPKIs, after its
+/// signed SC-1 statement verifies against the configured identity. The daemon reports SC-1 and
+/// lists, reads and explains the remote custodian's secrets; what only a custodian on this host
+/// can do (ingest, cells) is `capability-absent`. A pin that does not match the custodian's
+/// certificate starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
+    use rtk_custodian::remote::serve_remote;
+    use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
+    let remote_state = tempfile::tempdir().unwrap();
+    let directory = remote_state.path().join("custodian");
+    rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
+    let machine = MachineId::detect().unwrap();
+    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::create(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        Default::default(),
+        &machine,
+    )
+    .unwrap();
+    let now = SystemClock.now();
+    let custodian = Custodian::open(CustodianConfig {
+        deployment_keys: None,
+        verifier: None,
+        store: StoreConfig::Sqlite(directory.join("custodian.db")),
+        key_store: Arc::new(keys),
+        clock: Arc::new(SystemClock),
+        network: None,
+        compute: Arc::new(
+            ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap()).unwrap(),
+        ),
+        conformance: ConformanceInput {
+            issued_at: now,
+            facts: Conformance {
+                claimed: CustodianClass::Sc1,
+                signed_build_statement: true,
+                kt_digest_bound: true,
+                every_construction_listed: true,
+                reproducible_harness_pass: true,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest: [7; 32],
+            constructions: vec!["test fixture: a custodian on another machine".into()],
+        },
+        cells: CellBackend::Unavailable,
+        rng: Box::new(OsRng),
+        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: Default::default(),
+    })
+    .await
+    .unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let server = ca.issue_localhost();
+    let client = ca.issue_client("rtkd.test");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(serve_remote(
+        custodian.clone(),
+        listener,
+        TlsIdentity::from_pkcs8(
+            server.chain(),
+            zeroize::Zeroizing::new(server.key_der().secret_der().to_vec()),
+        )
+        .unwrap(),
+        TrustRoots::Private(vec![ca.cert_der()]),
+        vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let state = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(files.path().join("client.der"), client.chain()[0].as_ref()).unwrap();
+    std::fs::write(
+        files.path().join("client.key"),
+        client.key_der().secret_der(),
+    )
+    .unwrap();
+    let identity = custodian.identity();
+    let configure = |pin: [u8; 32]| {
+        let toml = format!(
+            "[custodian]\nendpoint = \"https://127.0.0.1:{port}\"\naddresses = [\"127.0.0.1\"]\nca = \"{ca}\"\nspki = [\"{pin}\", \"{backup}\"]\ncustodian_key = \"{key}\"\nstatement_key = \"{statement}\"\nclient_certificate = \"{certificate}\"\nclient_key = \"{client_key}\"\n",
+            ca = files.path().join("ca.der").display(),
+            pin = data_encoding::HEXLOWER.encode(&pin),
+            backup = "17".repeat(32),
+            key = data_encoding::HEXLOWER.encode(&identity.custodian_key.to_bytes()),
+            statement = data_encoding::HEXLOWER.encode(&identity.statement_key.to_bytes()),
+            certificate = files.path().join("client.der").display(),
+            client_key = files.path().join("client.key").display(),
+        );
+        rtk_ipc::ensure_secure_socket_dir(state.path()).unwrap();
+        std::fs::write(state.path().join("daemon.toml"), toml).unwrap();
+    };
+    // A pin that is not the custodian's certificate's: the daemon starts nothing.
+    configure([23; 32]);
+    let mut refused = Command::new(daemon_binary().await)
+        .args(["run", "--state-dir"])
+        .arg(state.path())
+        .arg("--token-stdin")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut seed = zeroize::Zeroizing::new([0; 32]);
+        OsRng.fill_bytes(&mut *seed);
+        refused.stdin.take().unwrap().write_all(&*seed).unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = refused.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = refused.kill();
+            let _ = refused.wait();
+            panic!("a daemon pinned to another custodian kept running");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        !status.success(),
+        "a daemon pinned to another custodian ran"
+    );
+    configure(SpkiPin::from_certificate(&server.chain()[0]).unwrap().0);
+    // No custodian runs beside this daemon: its custodian is the remote one, at SC-1.
+    let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
+    let local = std::fs::read_dir(state.path())
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.file_name() == "custodian");
+    assert!(!local, "no local custodian state");
+    let status = completed(
+        daemon
+            .client
+            .call::<ops::DaemonStatus>(&Empty {}, DEADLINE)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(status.classes.custodian, CustodianClass::Sc1);
+    let up = up(&daemon).await;
+    let (handle, _) = remote_secret(&custodian, up.principal, up.solo.space, now).await;
+    let listed = completed(
+        daemon
+            .client
+            .call::<ops::SecretList>(
+                &PageRequest {
+                    space: None,
+                    cursor: None,
+                    limit: 10,
+                },
+                DEADLINE,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        listed
+            .items
+            .iter()
+            .map(|view| view.handle.decode().unwrap().id())
+            .collect::<Vec<_>>(),
+        vec![handle],
+        "the remote custodian's inventory"
+    );
+    let view = completed(
+        daemon
+            .client
+            .call::<ops::SecretGet>(&SecretRequest { handle }, DEADLINE)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        view.handle.decode().unwrap().display_name(),
+        "remote fixture"
+    );
+    // Ingest stays on the custodian's own host.
+    let put = daemon
+        .client
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                metadata: import_metadata(&up),
+                generate: None,
+                exchange: None,
+                rotates: None,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            put.reply,
+            Reply::Reported {
+                outcome: Outcome::CapabilityAbsent,
+                ..
+            }
+        ),
+        "{:?}",
+        put.reply
+    );
+    // Refused before anything is prepared: no activation proposal or policy record waits.
+    assert!(
+        std::fs::read_dir(state.path().join("secret-policies"))
+            .map(|entries| entries.count() == 0)
+            .unwrap_or(true),
+        "a refused put leaves no secret record"
+    );
+    daemon.stop().await;
+    let _ = stop.send(());
+    serving.await.unwrap().unwrap();
+}
+
+/// A generated token held by `custodian` for `principal` in `space`.
+async fn remote_secret(
+    custodian: &Custodian,
+    principal: PrincipalId,
+    space: SpaceId,
+    now: Timestamp,
+) -> (SecretHandleId, Timestamp) {
+    let key = custodian.identity().custodian_key;
+    let mut entropy = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *entropy);
+    let issuer = rtk_policy::CapabilityIssuer::from_bytes(&entropy);
+    let holder = SigningKey::generate(&mut OsRng, KeyClass::Session);
+    let mut id = [0; 16];
+    OsRng.fill_bytes(&mut id);
+    let handle = SecretHandleId::from_bytes(id);
+    let expires = now.saturating_add(DurationMs::from_hours(1));
+    let policy = UsePolicy {
+        handle,
+        lineage: LineageId::from_bytes(id),
+        creator: principal,
+        generation: Generation(1),
+        evidence: CapabilityEvidence {
+            kind: SecretKind::Opaque,
+            recognized_kind: None,
+            policy_decrypts: false,
+            policy_mints: false,
+            destination_mints: false,
+            issuer_scope_mints: false,
+            creator_declares_minting: false,
+            production: false,
+        },
+        recipients: vec![Recipient {
+            principal,
+            agent: false,
+            custodian: key.into(),
+        }],
+        uses: vec![UseClause {
+            name: "http-header".into(),
+            form: UseForm::Contained {
+                form: ContainedForm::HttpHeader,
+                position: "authorization".into(),
+                method: Some("GET".into()),
+                path_prefix: Some("/resource".into()),
+            },
+            destination: Destination::Origin {
+                origin: "https://example.org".into(),
+                identity_pin: [3; 32],
+            },
+            class: UseClass::Mediated(MraClass::Mra4),
+            parameters: Default::default(),
+            effect: EffectClass::E1,
+            charged: false,
+            response_alphabet: Charge::bits(1).unwrap(),
+            rate: Some(Rate {
+                count: 1,
+                per: DurationMs::from_mins(1),
+            }),
+            twin: None,
+        }],
+        relay: None,
+        depth: 0,
+        budget: BudgetPolicy {
+            carry: None,
+            mode: BudgetMode::None,
+            count: None,
+            slices: Vec::new(),
+        },
+        expires,
+        reveal: Reveal::Never,
+        acknowledgments: Acknowledgments {
+            reviewed_not_tested: true,
+            ..Default::default()
+        },
+        high_value: false,
+        require_charged: false,
+        require_attested: false,
+        q_l: None,
+        revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
+    };
+    let credential = PolicyCredential::mint(
+        policy.clone(),
+        &issuer,
+        holder.verifying_key().to_bytes(),
+        now,
+        expires,
+        &mut OsRng,
+    )
+    .unwrap();
+    let bundle = PolicyBundle {
+        policy,
+        root: None,
+        relays: Vec::new(),
+        token: credential.token().to_bytes(),
+        grant: None,
+    }
+    .encode()
+    .unwrap();
+    let creator = CreatorContext {
+        principal,
+        root: issuer.root().unwrap(),
+        source: ValueSource::Stdin,
+        unconfined_same_user_agent: false,
+    };
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(
+            &creator,
+            rtk_proto::IngestRequest {
+                space,
+                display_name: "remote fixture".into(),
+                kind: SecretKind::Opaque,
+                origin: rtk_proto::IngestOrigin::Generate,
+                declared_entropy_bits: None,
+                policy: bundle,
+                recipients: vec![rtk_proto::CustodianRecipient {
+                    principal,
+                    device: DeviceId::from_bytes([9; 16]),
+                    custodian_key: key,
+                }],
+                value_len: 0,
+            },
+            GenerateSpec::Token { bytes: 32 },
+        )
+        .await
+    else {
+        panic!("custodian generation refused");
+    };
+    custodian
+        .accept(
+            payload,
+            AcceptFacts {
+                creator_root: creator.root,
+                space,
+                sequencer: None,
+                twin_of: None,
+                origin: rtk_proto::IngestOrigin::Generate,
+                relay_signers: Vec::new(),
+                activation: None,
+            },
+        )
+        .await
+        .unwrap();
+    (handle, expires)
 }

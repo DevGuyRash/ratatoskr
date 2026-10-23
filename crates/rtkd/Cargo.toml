@@ -29,7 +29,7 @@ serde_json.workspace = true
 zeroize.workspace = true
 
 [features]
-default = ["broker", "egress-proxy", "notify", "acme", "ohttp", "cell-hypervisor"]
+default = ["broker", "egress-proxy", "notify", "acme", "ohttp", "cell-hypervisor", "remote-custodian"]
 acme = ["rtk-broker?/acme", "rtkd-core/acme"]
 ohttp = ["rtk-broker?/ohttp", "rtkd-core/ohttp"]
 notify = ["rtkd-core/notify"]
@@ -46,6 +46,7 @@ adapter-git = ["rtkd-core/adapter-git"]
 adapter-registry = ["rtkd-core/adapter-registry"]
 adapter-ci = ["rtkd-core/adapter-ci"]
 cell-hypervisor = ["rtkd-core/cell-hypervisor"]
+remote-custodian = ["rtkd-core/remote-custodian"]
 adapter-ssh = ["rtkd-core/adapter-ssh"]
 adapter-postgres = ["rtkd-core/adapter-postgres"]
 adapter-llm = ["rtkd-core/adapter-llm"]

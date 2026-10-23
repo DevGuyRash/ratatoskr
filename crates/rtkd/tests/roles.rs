@@ -171,7 +171,7 @@ async fn real_custodian_has_private_state_distinct_creator_credentials_and_fails
         panic!("custodian did not run")
     };
     assert_ne!(pid, std::process::id());
-    let peer = CustodianPeer(handle.clone());
+    let peer = CustodianPeer::Local(handle.clone());
     let info = peer.describe().await.unwrap();
     assert_eq!(
         info.conformance.statement.earned,
@@ -732,7 +732,7 @@ fn http_ingest_supervisor_fixture() {
         let RoleState::Running { pid, .. } = role.wait_running().await.unwrap() else {
             panic!("custodian readiness")
         };
-        let peer = CustodianPeer(role);
+        let peer = CustodianPeer::Local(role);
         let info = peer.describe().await.unwrap();
         let lease = peer
             .http_creator(rtk_types::PrincipalId::from_bytes([17; 16]))

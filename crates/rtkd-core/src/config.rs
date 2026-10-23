@@ -110,6 +110,62 @@ struct RawConfig {
     loopback: LoopbackConfig,
     agent: Option<AgentConfig>,
     trust: TrustConfig,
+    custodian: Option<RemoteCustodian>,
+}
+/// A remote custodian (§17.5 "Any platform, remote custodian": SC-1). When configured, the
+/// daemon starts no custodian of its own and sends every gate call to this one's use API, over
+/// mutually authenticated TLS 1.3, after its signed SC-1 conformance statement verifies against
+/// the identity named here. Only file paths and public keys are configured, never a key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCustodian {
+    /// The use API: an `https` URL.
+    pub endpoint: String,
+    /// The addresses its name resolves to, pinned (§17.3).
+    pub addresses: Vec<std::net::IpAddr>,
+    /// The CA its certificate chains to (DER file).
+    pub ca: PathBuf,
+    /// SHA-256 of its certificate's SPKI (hex): the active pin, then at least one backup.
+    pub spki: Vec<String>,
+    /// Its custodian HPKE key (hex), as its KT entry publishes it.
+    pub custodian_key: String,
+    /// The Ed25519 key its statements are signed with (hex).
+    pub statement_key: String,
+    /// This daemon's client certificate (DER file) and PKCS#8 key (DER file).
+    pub client_certificate: PathBuf,
+    pub client_key: PathBuf,
+}
+impl RemoteCustodian {
+    fn validate(&self) -> Result<()> {
+        if !self.endpoint.starts_with("https://")
+            || self.endpoint.len() > 2048
+            || self.addresses.is_empty()
+            || self.addresses.len() > 8
+            || !(2..=16).contains(&self.spki.len())
+            || self
+                .spki
+                .iter()
+                .any(|pin| pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err(Error::malformed("remote custodian configuration"));
+        }
+        self.identity().map(|_| ())
+    }
+    /// The custodian identity the configured keys name.
+    pub fn identity(&self) -> Result<rtk_custodian::protocol::CustodianIdentity> {
+        let key = |hex: &str| -> Result<[u8; 32]> {
+            data_encoding::HEXLOWER_PERMISSIVE
+                .decode(hex.as_bytes())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| Error::malformed("remote custodian key"))
+        };
+        Ok(rtk_custodian::protocol::CustodianIdentity {
+            custodian_key: rtk_crypto::X25519Public::from_bytes(key(&self.custodian_key)?),
+            statement_key: rtk_crypto::VerifyingKey::from_bytes(&key(&self.statement_key)?)
+                .map_err(|_| Error::malformed("remote custodian statement key"))?,
+        })
+    }
 }
 // PRD §25 C1 / Appendix I: omission defaults belong to the human-readable config,
 // not persisted RCE records, whose complete field layouts are canonical.
@@ -256,6 +312,10 @@ impl DaemonConfig {
     pub fn credentials(&self) -> &BTreeMap<String, SecretHandleId> {
         &self.0.credentials
     }
+    /// The remote custodian this daemon uses instead of its own, if one is configured.
+    pub fn remote_custodian(&self) -> Option<&RemoteCustodian> {
+        self.0.custodian.as_ref()
+    }
     pub fn loopback(&self) -> &LoopbackConfig {
         &self.0.loopback
     }
@@ -287,6 +347,9 @@ impl DaemonConfig {
                 != self.0.trust.release_signers.len()
         {
             return Err(Error::malformed("release signer pins"));
+        }
+        if let Some(custodian) = &self.0.custodian {
+            custodian.validate()?;
         }
         if self.0.credentials.len() > 128 || self.0.bounds.len() > Param::ALL.len() {
             return Err(Error::malformed("configuration collection bound"));

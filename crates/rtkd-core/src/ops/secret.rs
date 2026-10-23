@@ -481,6 +481,8 @@ async fn prepare_put(
         .custodian
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+    // A value is created or ingested only by a custodian on this host (§17.5).
+    custodian.ingests_locally()?;
     let info = custodian.describe().await?;
     let mut policy = policy_from_input(
         &input.metadata,

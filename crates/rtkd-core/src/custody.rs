@@ -380,11 +380,36 @@ fn decode<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> {
     .map_err(domain)
 }
 
-/// Non-value-bearing gate handle. Liveness is checked by the supervisor on every call and a
-/// lost response is never retried. Creator credentials have no Debug/Serialize implementation.
+/// Non-value-bearing gate handle: the `rtkd custodian` child, or a remote custodian's use API.
+/// Liveness of the child is checked by the supervisor on every call and a lost response is never
+/// retried. Creator credentials have no Debug/Serialize implementation.
 #[derive(Clone)]
-pub struct CustodianPeer(pub RoleHandle);
+pub enum CustodianPeer {
+    /// The custodian child this daemon supervises.
+    Local(RoleHandle),
+    /// A remote custodian (§17.5 "Any platform, remote custodian": SC-1), reached only through
+    /// its mutually authenticated use API.
+    #[cfg(feature = "remote-custodian")]
+    Remote(Arc<RemoteCustodian>),
+}
 impl CustodianPeer {
+    /// Whether this custodian ingests from a local creator: only one on this host does
+    /// (§17.5: a remote custodian's ingest stays on its own host).
+    pub fn ingests_locally(&self) -> Result<()> {
+        self.local().map(|_| ())
+    }
+    /// The supervised child, for what only a custodian on this host can do: ingest from a local
+    /// creator, confined cells and the egress proxy. A remote custodian takes gate calls only.
+    fn local(&self) -> Result<&RoleHandle> {
+        match self {
+            Self::Local(handle) => Ok(handle),
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "a remote custodian takes gate calls only; its ingest and cells stay on its own host",
+            )),
+        }
+    }
     pub async fn activate(
         &self,
         creator: rtk_custodian::protocol::CreatorContext,
@@ -395,7 +420,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::Activate {
                     creator,
                     handle,
@@ -423,7 +448,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::Exchange {
                     creator,
                     request,
@@ -448,7 +473,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::Generate {
                     creator,
                     request,
@@ -472,7 +497,7 @@ impl CustodianPeer {
         child.evidence()?;
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::IsolatedCell {
                     principal,
                     key,
@@ -499,7 +524,7 @@ impl CustodianPeer {
     ) -> Result<rtk_types::SecretHandle> {
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::AcceptInCell {
                     payload,
                     facts,
@@ -532,7 +557,7 @@ impl CustodianPeer {
         // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
         let mut bytes = Zeroizing::new(encode(&Command::Proxy(request))?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
+        match decode(&self.local()?.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => {
                 crate::secret_proxy::ProxyConnection::connect(&socket, token, listener, output)
                     .await
@@ -553,7 +578,7 @@ impl CustodianPeer {
     )> {
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::Backup {
                     recovery,
                     declaration,
@@ -566,16 +591,24 @@ impl CustodianPeer {
         }
     }
     pub async fn describe(&self) -> Result<CustodianInfo> {
-        match decode(&self.0.call(encode(&Command::Describe)?).await?)? {
+        #[cfg(feature = "remote-custodian")]
+        if let Self::Remote(remote) = self {
+            return remote.describe().await;
+        }
+        match decode(&self.local()?.call(encode(&Command::Describe)?).await?)? {
             Answer::Description(info) => Ok(*info),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian description")),
             _ => Err(Error::malformed("custodian description reply")),
         }
     }
     pub async fn gate(&self, request: GateCall) -> Result<GateAnswer> {
+        #[cfg(feature = "remote-custodian")]
+        if let Self::Remote(remote) = self {
+            return remote.client.call(&request).await.map_err(domain);
+        }
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::Gate(Box::new(request)))?)
                 .await?,
         )? {
@@ -612,13 +645,100 @@ impl CustodianPeer {
             Command::Creator(principal)
         })?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
+        match decode(&self.local()?.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => Ok(CreatorConnection { socket, token }),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "creator lease")),
             _ => Err(Error::malformed("creator lease reply")),
         }
     }
 }
+/// A remote custodian selected by configuration (§17.5 "Any platform, remote custodian"): the
+/// existing use API over mutually authenticated TLS 1.3 with pinned SPKIs. Every call is preceded
+/// by the custodian's signed conformance statement, verified against the configured identity and
+/// required to have earned SC-1; ingest and cells stay on the custodian's own host.
+#[cfg(feature = "remote-custodian")]
+pub struct RemoteCustodian {
+    client: rtk_custodian::remote::RemoteClient,
+    identity: CustodianIdentity,
+}
+#[cfg(feature = "remote-custodian")]
+impl RemoteCustodian {
+    /// Connect as `config` names and verify the custodian's SC-1 statement before any use.
+    pub async fn connect(config: &crate::config::RemoteCustodian) -> Result<Self> {
+        let read = |path: &Path| std::fs::read(path).map_err(Error::from);
+        let target = rtk_net::Destination::parse(&config.endpoint).map_err(domain)?;
+        let origin = rtk_net::Origin::parse(&config.endpoint).map_err(domain)?;
+        let mut policy = rtk_net::NetworkPolicy::default();
+        policy
+            .allowed_ports
+            .insert((target.protocol(), target.port()));
+        policy.allowed_origins.insert(origin.clone());
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin,
+                addresses: config.addresses.iter().copied().collect(),
+            });
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let network = rtk_custodian::NetworkConfig {
+            policy,
+            dns: Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
+            roots: rtk_net::tls::TrustRoots::Private(vec![read(&config.ca)?.into()]),
+            clock,
+        };
+        let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
+            vec![read(&config.client_certificate)?.into()],
+            Zeroizing::new(read(&config.client_key)?),
+        )
+        .map_err(domain)?;
+        let pin = |hex: &str| -> Result<rtk_net::tls::SpkiPin> {
+            let bytes: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
+                .decode(hex.as_bytes())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| Error::malformed("remote custodian SPKI pin"))?;
+            Ok(rtk_net::tls::SpkiPin(bytes))
+        };
+        let (active, backups) = config
+            .spki
+            .split_first()
+            .ok_or_else(|| Error::malformed("remote custodian SPKI pins"))?;
+        let pins = rtk_net::tls::SpkiPins::new(
+            pin(active)?,
+            backups.iter().map(|hex| pin(hex)).collect::<Result<_>>()?,
+        )
+        .map_err(domain)?;
+        let expected = config.identity()?;
+        let client = rtk_custodian::remote::RemoteClient::new(
+            network,
+            &config.endpoint,
+            &identity,
+            pins,
+            expected.clone(),
+        )
+        .map_err(domain)?;
+        let remote = Self {
+            client,
+            identity: expected,
+        };
+        remote.describe().await?;
+        Ok(remote)
+    }
+    /// The custodian's identity and its verified SC-1 statement. Veiled cells run beside a
+    /// custodian on the agent's host; this daemon has none.
+    async fn describe(&self) -> Result<CustodianInfo> {
+        let conformance = self.client.conformance().await.map_err(domain)?;
+        Ok(CustodianInfo {
+            identity: self.identity.clone(),
+            conformance,
+            t_cell: rtk_custodian::TCellStatus::Unavailable {
+                reason: "T-CELL unavailable: veiled cells run beside a custodian on this host, and this daemon's custodian is remote".to_owned(),
+            },
+            cell_cores: Vec::new(),
+        })
+    }
+}
+
 /// The caller streams directly to this socket with `rtk_custodian::serve::put_secret`.
 /// Neither method routes value bytes through the endpoint or the supervisor.
 pub struct CreatorConnection {

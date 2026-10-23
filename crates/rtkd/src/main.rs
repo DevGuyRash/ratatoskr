@@ -556,21 +556,48 @@ async fn run(
     };
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
-    let supervisor = Supervisor::start_in(
-        SupervisorPlan::user(std::env::current_exe()?),
-        RestartPolicy {
-            start_timeout: std::time::Duration::from_secs(30),
-            ..Default::default()
-        },
-        Arc::new(rtk_env::SystemClock),
-        state_dir.clone(),
-    )?;
+    // A configured remote custodian (§17.5, SC-1) replaces the custodian child: no local
+    // custodian runs, and every gate call goes to its use API.
+    let remote = config.remote_custodian().cloned();
+    let supervisor = match remote {
+        Some(_) => None,
+        None => Some(Supervisor::start_in(
+            SupervisorPlan::user(std::env::current_exe()?),
+            RestartPolicy {
+                start_timeout: std::time::Duration::from_secs(30),
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+            state_dir.clone(),
+        )?),
+    };
     let result = async {
-        let mut custodian = supervisor.role(ProcessRole::Custodian)?;
-        custodian.wait_running().await?;
-        rtkd_core::custody::CustodianPeer(custodian.clone())
-            .describe()
-            .await?;
+        let (custodian_peer, peers) = match (&supervisor, &remote) {
+            (Some(supervisor), _) => {
+                let mut custodian = supervisor.role(ProcessRole::Custodian)?;
+                custodian.wait_running().await?;
+                let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
+                peer.describe().await?;
+                (peer, vec![(ProcessRole::Custodian, custodian)])
+            }
+            #[cfg(feature = "remote-custodian")]
+            (None, Some(remote)) => (
+                rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+                    rtkd_core::custody::RemoteCustodian::connect(remote).await?,
+                )),
+                Vec::new(),
+            ),
+            #[cfg(not(feature = "remote-custodian"))]
+            (None, Some(_)) => {
+                return Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "remote custodian selection is not built",
+                ));
+            }
+            (None, None) => {
+                return Err(Error::refused(Outcome::Malformed, "custodian selection"));
+            }
+        };
         let report = rtkd_core::platform::classify(
             &HostProbe::unsupported(Platform::current()),
             ClassContext {
@@ -581,7 +608,12 @@ async fn run(
         let classes = rtk_api::dto::ClassReport {
             construction_id: Some(report.construction_id.to_owned()),
             enforcement: report.x.class,
-            custodian: report.sc.class,
+            // A remote custodian's class is the SC-1 its verified statement earned (§17.5).
+            custodian: if remote.is_some() {
+                rtk_types::CustodianClass::Sc1
+            } else {
+                report.sc.class
+            },
             controller: report.cc.class,
             delegate: report.delegate.class,
             basis: rtk_api::dto::ClassBasis::Declared,
@@ -605,17 +637,20 @@ async fn run(
             .configure_operational_defaults(config.operational().clone())
             .await
             .map_err(service_error)?;
-        let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
             endpoint: Some(Arc::new(endpoint)),
             config: config_store,
             classes,
-            running: vec![
-                rtk_api::dto::DaemonRole::Endpoint,
-                rtk_api::dto::DaemonRole::Custodian,
-            ],
-            peers: vec![(ProcessRole::Custodian, custodian)],
+            running: if peers.is_empty() {
+                vec![rtk_api::dto::DaemonRole::Endpoint]
+            } else {
+                vec![
+                    rtk_api::dto::DaemonRole::Endpoint,
+                    rtk_api::dto::DaemonRole::Custodian,
+                ]
+            },
+            peers,
             custodian: Some(custodian_peer),
             state_dir: state_dir.clone(),
             embedded_broker: false,
@@ -708,6 +743,9 @@ async fn run(
         signal_result.map_err(Error::from)
     }
     .await;
-    let cleanup = supervisor.shutdown().await;
+    let cleanup = match supervisor {
+        Some(supervisor) => supervisor.shutdown().await,
+        None => Ok(()),
+    };
     result.and(cleanup)
 }
