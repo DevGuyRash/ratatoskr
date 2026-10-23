@@ -2564,7 +2564,19 @@ impl Endpoint {
     /// Set an endpoint-local reminder (§6.10): stored and fired on this endpoint only, never
     /// failed over to another device, and gone with this device.
     pub async fn set_reminder(&self, at: Timestamp, note: String) -> Result<ReminderId> {
-        self.run(move |ctx| {
+        if note.len() > MAX_REMINDER_NOTE {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            let pending = ctx
+                .tx
+                .scan::<ReminderRecord>(kind::REMINDER, &[])?
+                .into_iter()
+                .filter(|(_, record)| record.fired_at.is_none())
+                .count();
+            if pending >= MAX_PENDING_REMINDERS {
+                return Err(Outcome::Overloaded.into());
+            }
             let id = ReminderId(ctx.random());
             ctx.tx.put(
                 kind::REMINDER,
@@ -2581,26 +2593,84 @@ impl Endpoint {
     }
 
     /// Fire every reminder that is due. One that came due while the endpoint was not running
-    /// fires at the next check, marked `late`.
+    /// fires at the next check after it starts, marked `late`, as does one fired more than a
+    /// minute after it was due. A fired reminder is kept, with when it fired, for a week.
     pub async fn due_reminders(&self) -> Result<Vec<Reminder>> {
-        self.run(|ctx| {
-            let all: Vec<(Vec<u8>, ReminderRecord)> = ctx.tx.scan(kind::REMINDER, &[])?;
-            let mut due = Vec::new();
-            for (key, mut record) in all {
-                if record.fired_at.is_some() || record.at > ctx.now {
-                    continue;
+        let opened_at = self.inner.opened_at;
+        let due = self
+            .run(move |ctx| {
+                let all: Vec<(Vec<u8>, ReminderRecord)> = ctx.tx.scan(kind::REMINDER, &[])?;
+                let mut due = Vec::new();
+                for (key, mut record) in all {
+                    if let Some(fired_at) = record.fired_at {
+                        if ctx.now.saturating_since(fired_at) > FIRED_REMINDER_RETENTION {
+                            ctx.tx.delete(kind::REMINDER, &key)?;
+                            ctx.tx.delete(REMINDER_FIRED, &key)?;
+                        }
+                        continue;
+                    }
+                    if record.at > ctx.now {
+                        continue;
+                    }
+                    let late = record.at < opened_at
+                        || ctx.now.saturating_since(record.at) > REMINDER_LATE;
+                    record.fired_at = Some(ctx.now);
+                    ctx.tx.put(kind::REMINDER, &key, &record)?;
+                    ctx.tx.put(REMINDER_FIRED, &key, &late)?;
+                    let id: [u8; 16] = crate::store::exact(&key, "reminder key")?;
+                    due.push(Reminder {
+                        id: ReminderId(id),
+                        at: record.at,
+                        late,
+                        note: record.note,
+                    });
                 }
-                record.fired_at = Some(ctx.now);
-                ctx.tx.put(kind::REMINDER, &key, &record)?;
-                let id: [u8; 16] = crate::store::exact(&key, "reminder key")?;
-                due.push(Reminder {
-                    id: ReminderId(id),
+                Ok(due)
+            })
+            .await?;
+        if !due.is_empty() {
+            self.notify();
+        }
+        Ok(due)
+    }
+
+    /// This endpoint's reminders in due order, each with when it fired, if it has.
+    pub async fn reminders(&self) -> Result<Vec<ReminderStatus>> {
+        self.run(|ctx| {
+            let mut all = Vec::new();
+            for (key, record) in ctx.tx.scan::<ReminderRecord>(kind::REMINDER, &[])? {
+                let id = ReminderId(crate::store::exact(&key, "reminder key")?);
+                let late = match record.fired_at {
+                    Some(fired_at) => ctx
+                        .tx
+                        .get::<bool>(REMINDER_FIRED, &key)?
+                        .unwrap_or_else(|| fired_at.saturating_since(record.at) > REMINDER_LATE),
+                    None => false,
+                };
+                all.push(ReminderStatus {
+                    id,
                     at: record.at,
-                    late: ctx.now.saturating_since(record.at) > REMINDER_LATE,
                     note: record.note,
+                    fired_at: record.fired_at,
+                    late,
                 });
             }
-            Ok(due)
+            all.sort_by_key(|reminder| (reminder.at, reminder.id));
+            Ok(all)
+        })
+        .await
+    }
+
+    /// When the next unfired reminder is due.
+    pub async fn next_reminder(&self) -> Result<Option<Timestamp>> {
+        self.run(|ctx| {
+            Ok(ctx
+                .tx
+                .scan::<ReminderRecord>(kind::REMINDER, &[])?
+                .into_iter()
+                .filter(|(_, record)| record.fired_at.is_none())
+                .map(|(_, record)| record.at)
+                .min())
         })
         .await
     }
@@ -2608,6 +2678,14 @@ impl Endpoint {
 
 /// How late a reminder may fire and still be on time.
 const REMINDER_LATE: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
+/// How long a fired reminder stays listed.
+const FIRED_REMINDER_RETENTION: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);
+/// The longest reminder note.
+const MAX_REMINDER_NOTE: usize = 4096;
+/// The most reminders one endpoint holds unfired.
+const MAX_PENDING_REMINDERS: usize = 1024;
+/// Whether a fired reminder fired late, recorded when it fired.
+const REMINDER_FIRED: &str = "reminder-fired";
 
 /// An endpoint-local reminder's ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2630,6 +2708,21 @@ pub struct Reminder {
     /// What it says.
     pub note: String,
     /// Whether it fired late (the endpoint was not running when it came due).
+    pub late: bool,
+}
+
+/// A reminder as this endpoint holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReminderStatus {
+    /// Its ID.
+    pub id: ReminderId,
+    /// When it is due.
+    pub at: Timestamp,
+    /// What it says.
+    pub note: String,
+    /// When it fired, once it has.
+    pub fired_at: Option<Timestamp>,
+    /// Whether it fired late.
     pub late: bool,
 }
 

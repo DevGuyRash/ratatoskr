@@ -34,6 +34,7 @@ pub mod link;
 pub mod message;
 pub mod notification;
 mod notify;
+mod reminder;
 pub mod request;
 pub mod secret;
 pub mod space;
@@ -348,6 +349,7 @@ pub async fn dispatch_with_caller(
         ThreadCreate | ThreadList | ThreadFollow | ThreadUnfollow => {
             thread::dispatch(operation, request, context).await
         }
+        ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend | NoticePost
         | NoticeList | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke

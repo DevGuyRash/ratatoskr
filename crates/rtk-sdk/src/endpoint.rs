@@ -127,6 +127,9 @@ pub(crate) struct Inner {
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
     pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
+    /// When this endpoint was opened: a reminder due before it came due while the endpoint was
+    /// not running (§6.10).
+    pub opened_at: Timestamp,
 }
 
 impl Inner {
@@ -459,6 +462,7 @@ impl Endpoint {
         startup: StartupState,
     ) -> Endpoint {
         let (changes, _) = watch::channel(0);
+        let opened_at = config.clock.now();
         Endpoint {
             pool: config.pool,
             delegate: None,
@@ -483,6 +487,7 @@ impl Endpoint {
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 webauthn: std::sync::OnceLock::new(),
+                opened_at,
             }),
         }
     }

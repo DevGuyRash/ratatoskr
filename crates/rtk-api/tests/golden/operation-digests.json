@@ -749,6 +749,18 @@
     "response": "26cf16d3c130976775ffbf27406bc1421ad58296b7c58e1eb9712fa59159f666",
     "schema": "cli.json.rehearse/4"
   },
+  "reminder.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "09b715a97e12738f56bb368b0e788be230e3b9d5a95eb737c35e7c64db7575e0",
+    "response": "cd38164ff21e937c32d6295edf467b72def4bbfe92287e5a1ede1d40ffd29f67",
+    "schema": "cli.json.reminder.list/1"
+  },
+  "reminder.set": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "d9e50453b5e990b67224aef51ad915e54ed56a51798b2a9811c51ebd843efa14",
+    "response": "f290f160f5344b334aa1fe9eade360762997b1a795851b4a9466613de331266d",
+    "schema": "cli.json.reminder.set/1"
+  },
   "report": {
     "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
     "request": "a384fcdd7c57d9ce72c8a08278b18f3fd259aa5985c1d2479bbaebd5a02c5c9e",

@@ -111,11 +111,76 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(0), "{value}");
         assert_eq!(value["operation"], "locator.resolve");
-        assert_eq!(value["reply"]["result"]["text"], "native locator content");
+        assert_eq!(value["reply"]["result"]["kind"], "message");
         assert_eq!(
-            value["reply"]["result"]["message"],
+            value["reply"]["result"]["message"]["text"],
+            "native locator content"
+        );
+        assert_eq!(
+            value["reply"]["result"]["message"]["message"],
             serde_json::to_value(delivered.message).unwrap()
         );
     }
+    daemon.stop();
+}
+
+/// PRD §6.10 and P15: reminders are set and listed through the CLI, and the daemon fires them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_sets_a_reminder_the_daemon_fires() {
+    use rtk_env::Clock;
+    use support::Daemon;
+    let mut daemon = Daemon::start().await;
+    let rtk = |args: Vec<String>| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
+        command
+            .env_clear()
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args(args)
+            .kill_on_drop(true);
+        command
+    };
+    let at = rtk_env::SystemClock
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_secs(1));
+    let output = rtk(vec![
+        "reminder".into(),
+        "set".into(),
+        "--args".into(),
+        serde_json::json!({"at": at, "note": "from the command line"}).to_string(),
+    ])
+    .output()
+    .await
+    .unwrap();
+    let set: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{set}");
+    assert_eq!(set["operation"], "reminder.set");
+    let reminder = set["reply"]["result"]["reminder"].clone();
+    let listed = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let output = rtk(vec![
+                "reminder".into(),
+                "list".into(),
+                "--args".into(),
+                r#"{"limit":10}"#.into(),
+            ])
+            .output()
+            .await
+            .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{value}");
+            let item = value["reply"]["result"]["items"][0].clone();
+            if !item["fired_at"].is_null() {
+                break item;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the daemon fires the reminder");
+    assert_eq!(listed["reminder"], reminder);
+    assert_eq!(listed["note"], "from the command line");
+    assert_eq!(listed["late"], false);
     daemon.stop();
 }
