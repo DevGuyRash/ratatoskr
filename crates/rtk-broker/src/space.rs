@@ -2082,7 +2082,7 @@ where
                 Some(bytes) => decode(&bytes)?,
                 None => ClaimRecord::default(),
             };
-        if record.closed_at.is_some() && matches!(change, StateChange::Claim | StateChange::Renew) {
+        if record.closed_at.is_some() && change.lease().is_some() {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
         // A claim held by a device that was revoked or left the space is fenced (§4.7): the
@@ -2105,10 +2105,13 @@ where
             record.declined.clone(),
         )?;
         coordinator.set_quorum(QuorumStatus::Established);
-        let lease = DurationMs::from_millis(self.shared.limits.claim_lease_ms);
+        let lease = change.lease().unwrap_or(DurationMs::ZERO);
+        if lease.as_millis() > self.shared.limits.claim_lease_ms {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let mut closed = false;
         match change {
-            StateChange::Claim => {
+            StateChange::Claim | StateChange::ClaimFor(_) => {
                 if matches!(coordinator.state(), ClaimState::Held(current) if current.valid_at(now))
                 {
                     // Exactly one claim generation is valid at a time: a contender loses.
@@ -2129,7 +2132,7 @@ where
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
             }
-            StateChange::Renew => {
+            StateChange::Renew | StateChange::RenewFor(_) => {
                 coordinator.renew(caller.device, header.claim_generation, now, lease)?;
             }
             StateChange::Decline => {

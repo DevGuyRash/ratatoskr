@@ -426,7 +426,7 @@ impl Endpoint {
             if held.claim.is_none_or(|claim| {
                 claim.device != ctx.inner.device
                     || claim.generation != generation
-                    || claim.at.saturating_add(crate::CLAIM_LEASE) <= ctx.now
+                    || claim.expires() <= ctx.now
             }) {
                 return Err(Outcome::Fenced.into());
             }

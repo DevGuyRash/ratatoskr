@@ -133,7 +133,7 @@ pub use frame::{
     SendMessage, TransportError, caps, ops,
 };
 pub use header::{
-    AncestryDigest, Audience, BudgetClaim, CapabilityRef, ChainLink, HeaderBurnClass,
+    AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink, HeaderBurnClass,
     IdempotencyKey, PublicHeader, SignedHeader, SizeBucket, StateChange,
 };
 pub use identity::{

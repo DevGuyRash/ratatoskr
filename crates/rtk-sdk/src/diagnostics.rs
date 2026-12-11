@@ -395,7 +395,7 @@ impl Endpoint {
                 Some(claim)
                     if claim.device == ctx.inner.device
                         && claim.principal == ctx.principal()?
-                        && claim.at.saturating_add(crate::effect::CLAIM_LEASE) > ctx.now =>
+                        && claim.expires() > ctx.now =>
                 {
                     Ok(Some(claim.generation))
                 }

@@ -1450,11 +1450,8 @@ impl BrokerClient {
         match claim {
             Some(claim)
                 if claim.device == self.endpoint.device()
-                    && claim.at.saturating_add(crate::effect::CLAIM_LEASE)
-                        > self.endpoint.now() => {}
-            Some(claim)
-                if claim.at.saturating_add(crate::effect::CLAIM_LEASE) > self.endpoint.now() =>
-            {
+                    && claim.expires() > self.endpoint.now() => {}
+            Some(claim) if claim.expires() > self.endpoint.now() => {
                 return Err(Outcome::Fenced.into());
             }
             Some(claim) => {

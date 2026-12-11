@@ -417,7 +417,7 @@ pub struct EffectRunner {
 }
 
 /// How long a claim's lease lasts once taken.
-pub const CLAIM_LEASE: DurationMs = DurationMs::from_mins(10);
+pub use rtk_proto::CLAIM_LEASE;
 const WAIT: Duration = Duration::from_secs(30);
 /// How many automatic retries one run makes for an E3 `at-least-once` effect.
 const AT_LEAST_ONCE_RETRIES: u32 = 3;
@@ -509,16 +509,13 @@ pub(crate) fn verify_local_permit(
     // The journal backs the permit, so the request it was journaled for is this endpoint's own
     // record, and what the request keeps is read as such: a record missing or damaged there is a
     // fault of this endpoint's storage, never a verdict on the permit.
-    let request: RequestRecord = ctx.tx.require(
-        kind::REQUEST,
-        &crate::request::key(permit.space, permit.request),
-        "request record",
-    )?;
+    let request = crate::request::load(ctx.tx, permit.space, permit.request)?
+        .ok_or_else(|| crate::store::missing("request record"))?;
     let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
     if request.op != op
         || claim.device != permit.executor
         || claim.generation != permit.claim_generation
-        || claim.at.saturating_add(CLAIM_LEASE) <= ctx.now
+        || claim.expires() <= ctx.now
         || request.deadline <= ctx.now
     {
         return Err(Outcome::Fenced.into());
@@ -726,6 +723,19 @@ impl EffectRunner {
         request: RequestId,
         generation: Generation,
     ) -> Result<()> {
+        self.claim_for(client, space, request, generation, CLAIM_LEASE)
+            .await
+    }
+
+    /// Acquire a generation with the signed lease duration the broker must enforce.
+    pub async fn claim_for(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+        generation: Generation,
+        lease: DurationMs,
+    ) -> Result<()> {
         let _guard = self.lock(space, request).await;
         let held = self.request_record(space, request).await?;
         if held.history_only {
@@ -734,7 +744,7 @@ impl EffectRunner {
         let thread = held.header.statement.thread;
         let id = self
             .endpoint
-            .claim(space, thread, request, generation)
+            .claim_for(space, thread, request, generation, lease)
             .await?;
         client.wait_accepted(id, WAIT).await?;
         self.endpoint
@@ -746,7 +756,7 @@ impl EffectRunner {
                 if claim.device != ctx.inner.device || claim.generation != generation {
                     return Err(Outcome::Fenced.into());
                 }
-                let lease_expires = claim.at.saturating_add(CLAIM_LEASE);
+                let lease_expires = claim.expires();
                 let key = log_key(space, request);
                 let mut log = match read_log(ctx, &key)? {
                     Some(mut log) => {
@@ -885,11 +895,8 @@ impl EffectRunner {
                     || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?
                         .stop_execution;
                 let resync = crate::rejoin::rejoin_state(ctx.tx)?.resync_pending;
-                let request: RequestRecord = ctx.tx.require(
-                    kind::REQUEST,
-                    &crate::request::key(message.space, request_id),
-                    "request record",
-                )?;
+                let request = crate::request::load(ctx.tx, message.space, request_id)?
+                    .ok_or_else(|| crate::store::missing("request record"))?;
                 let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
                 Ok((burn, authority, paused, resync, claim))
             })
@@ -911,7 +918,7 @@ impl EffectRunner {
             consent: Ok(()),
             current_holder: claim.device,
             claim_generation: claim.generation,
-            lease_expires: claim.at.saturating_add(CLAIM_LEASE),
+            lease_expires: claim.expires(),
             deadline: held.deadline,
             evidence_complete: !resync && !log.evidence_gap,
             broker_regressed: self.endpoint.broker_regressed(),

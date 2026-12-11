@@ -31,6 +31,15 @@ pub(crate) struct ClaimRecord {
     pub principal: PrincipalId,
     pub generation: Generation,
     pub at: Timestamp,
+    #[serde(skip)]
+    expires_at: Option<Timestamp>,
+}
+
+impl ClaimRecord {
+    pub fn expires(self) -> Timestamp {
+        // A pre-upgrade claim has no proven broker deadline. Fence it until a sequenced renewal.
+        self.expires_at.unwrap_or(self.at)
+    }
 }
 
 /// A request this endpoint holds, sent or received. Its arguments are content and live in the
@@ -73,7 +82,12 @@ pub(crate) fn load(
     space: SpaceId,
     request: RequestId,
 ) -> Result<Option<RequestRecord>> {
-    tx.get(kind::REQUEST, &key(space, request))
+    let key = key(space, request);
+    let mut record: Option<RequestRecord> = tx.get(kind::REQUEST, &key)?;
+    if let Some(claim) = record.as_mut().and_then(|record| record.claim.as_mut()) {
+        claim.expires_at = tx.get("claim-deadline", &key)?;
+    }
+    Ok(record)
 }
 
 pub(crate) fn require(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<RequestRecord> {
@@ -207,8 +221,13 @@ pub(crate) fn apply_claim(
     let Some(mut held) = load(tx, header.space, header.request_id)? else {
         return Ok(());
     };
+    let expires = || {
+        at.checked_add(change.lease().ok_or(Outcome::Malformed)?)
+            .filter(|expiry| *expiry > at)
+            .ok_or(Outcome::Malformed)
+    };
     match change {
-        StateChange::Claim => {
+        StateChange::Claim | StateChange::ClaimFor(_) => {
             if held
                 .claim
                 .is_none_or(|claim| header.claim_generation > claim.generation)
@@ -218,14 +237,16 @@ pub(crate) fn apply_claim(
                     principal,
                     generation: header.claim_generation,
                     at,
+                    expires_at: Some(expires()?),
                 });
             }
         }
-        StateChange::Renew => {
+        StateChange::Renew | StateChange::RenewFor(_) => {
             if let Some(claim) = held.claim.as_mut()
                 && claim.device == header.sender_device
                 && claim.generation == header.claim_generation
             {
+                claim.expires_at = Some(claim.expires().max(expires()?));
                 claim.at = at;
             }
         }
@@ -237,6 +258,13 @@ pub(crate) fn apply_claim(
             }
         }
         _ => return Ok(()),
+    }
+    // Keep the existing request encoding. The deadline is written atomically with the claim.
+    let key = key(header.space, header.request_id);
+    if let Some(deadline) = held.claim.and_then(|claim| claim.expires_at) {
+        tx.put("claim-deadline", &key, &deadline)?;
+    } else {
+        tx.delete("claim-deadline", &key)?;
     }
     store(tx, &held)
 }

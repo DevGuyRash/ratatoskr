@@ -154,6 +154,8 @@ pub struct RequestSnapshot {
     pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
+    /// Sequencer deadline, including earlier renewals that extended it further.
+    pub claim_expires_at: Option<Timestamp>,
 }
 
 /// A request for approval of a typed operation (§6.9).
@@ -1728,6 +1730,7 @@ impl Endpoint {
                 accepted: lifecycle.accepted(),
                 outcome: lifecycle.outcome_at(ctx.now),
                 result: record.result,
+                claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record
                     .claim
                     .map(|claim| (claim.device, claim.generation, claim.at)),
@@ -2113,15 +2116,26 @@ impl Endpoint {
         request: RequestId,
         generation: Generation,
     ) -> Result<OutboxId> {
-        self.progress_change(
-            space,
-            thread,
-            request,
-            "claimed".into(),
-            StateChange::Claim,
-            generation,
-        )
-        .await
+        self.claim_for(space, thread, request, generation, crate::CLAIM_LEASE)
+            .await
+    }
+
+    /// Claim a request for a bounded interval from sequencing (§14.2).
+    pub async fn claim_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
+    ) -> Result<OutboxId> {
+        let change = if lease == crate::CLAIM_LEASE {
+            StateChange::Claim
+        } else {
+            StateChange::ClaimFor(lease)
+        };
+        self.progress_change(space, thread, request, "claimed".into(), change, generation)
+            .await
     }
 
     /// Release a claim by an authenticated, fenced decline (§6.6, §14.2).
@@ -2152,7 +2166,26 @@ impl Endpoint {
         note: String,
         generation: Generation,
     ) -> Result<OutboxId> {
-        self.progress_change(space, thread, request, note, StateChange::Renew, generation)
+        self.renew_for(space, thread, request, note, generation, crate::CLAIM_LEASE)
+            .await
+    }
+
+    /// Renew without shortening a lease that is already valid further into the future.
+    pub async fn renew_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        note: String,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
+    ) -> Result<OutboxId> {
+        let change = if lease == crate::CLAIM_LEASE {
+            StateChange::Renew
+        } else {
+            StateChange::RenewFor(lease)
+        };
+        self.progress_change(space, thread, request, note, change, generation)
             .await
     }
 
@@ -2191,17 +2224,22 @@ impl Endpoint {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
             }
             let andon = crate::andon::in_force(ctx.tx, space, ctx.principal()?)?;
-            if (change == StateChange::Claim && andon.engaged())
-                || (change == StateChange::Renew && andon.stop_execution)
+            if change.lease().is_some_and(|lease| {
+                lease == rtk_types::DurationMs::ZERO || ctx.now.checked_add(lease).is_none()
+            }) {
+                return Err(Outcome::Malformed.into());
+            }
+            if (change.is_claim() && andon.engaged())
+                || (change.is_renewal() && andon.stop_execution)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if change == StateChange::Renew {
+            if change.is_renewal() {
                 let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
                 if claim.device != ctx.inner.device
                     || claim.principal != ctx.principal()?
                     || claim.generation != generation
-                    || claim.at.saturating_add(crate::effect::CLAIM_LEASE) <= ctx.now
+                    || claim.expires() <= ctx.now
                     || held.deadline <= ctx.now
                     || held.result.is_some()
                 {
@@ -2216,7 +2254,7 @@ impl Endpoint {
             }
             // A claim is the first step toward executing: never on a request whose content
             // is burned, or whose trigger elapsed (it burns here first).
-            if change == StateChange::Claim
+            if change.is_claim()
                 && let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())?
             {
                 return Ok(Err(outcome));
