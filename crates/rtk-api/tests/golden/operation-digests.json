@@ -613,9 +613,9 @@
   },
   "locator.resolve": {
     "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
-    "request": "408001ccc95c7c1ba4ba3acd492dadb6834eb24a2ef8756f68ed7a78f6ba2f6d",
-    "response": "f0c2fb795fa064c078df9d931daa81ca2b8877c89b9a421e3e347e28a9e5db53",
-    "schema": "cli.json.locator.resolve/2"
+    "request": "74b9e2c064e55f8678e83ee578cd84e6d70a9475cfd5112dacb94c9069e5ead4",
+    "response": "c66557bacaa643f5391cbd3a15acbed17bce7bca6a3b888ab139f1208e65c0b9",
+    "schema": "cli.json.locator.resolve/3"
   },
   "message.cross-post": {
     "outcomes": "10ef0337328f9d54b9d6ee0b4b819af8a222153a8485e5b3971b29bd027960a2",

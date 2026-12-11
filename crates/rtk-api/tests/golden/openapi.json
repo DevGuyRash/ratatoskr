@@ -5187,6 +5187,69 @@
         ],
         "type": "object"
       },
+      "LocatorView": {
+        "description": "Where a locator opens at the holder's endpoint (§6.12): a message in place (an edited one at\nits latest version, with `edited` naming the located original), a thread, or a space. Private,\nunknown and burned targets are typed refusals, never a result.",
+        "oneOf": [
+          {
+            "properties": {
+              "edited": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MessageRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "const": "message",
+                "type": "string"
+              },
+              "message": {
+                "$ref": "#/components/schemas/MessageView"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "thread",
+                "type": "string"
+              },
+              "thread": {
+                "$ref": "#/components/schemas/ThreadView"
+              }
+            },
+            "required": [
+              "kind",
+              "thread"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "space",
+                "type": "string"
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceView"
+              }
+            },
+            "required": [
+              "kind",
+              "space"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "MemberRequest": {
         "additionalProperties": false,
         "description": "Scope membership decisions to one principal in a space.",
@@ -9546,6 +9609,79 @@
           }
         ]
       },
+      "Reply_LocatorView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/LocatorView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LocatorView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_MessageView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -13154,6 +13290,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_LocateResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_LocatorView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_LocatorView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -32469,7 +32625,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_MessageView"
+                      "$ref": "#/components/schemas/Response_LocatorView"
                     },
                     {
                       "properties": {
@@ -32541,7 +32697,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.locator.resolve/2"
+                          "const": "cli.json.locator.resolve/3"
                         }
                       }
                     }
@@ -32564,9 +32720,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Resolve a locator with uniform not-visible for private or unknown targets.",
+        "summary": "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.locator.resolve/2",
+        "x-rtk-json-capability": "cli.json.locator.resolve/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

@@ -434,16 +434,15 @@ async fn canonical(backend: super::common::Backend) {
         link.starts_with(&format!("https://{address}/r#")),
         "a locator uses the broker origin, not its WSS path"
     );
-    assert_eq!(
-        completed(
-            a.call::<ops::LocatorResolve>(&LocatorResolveRequest {
-                locator: located.locator
-            })
-            .await
-        )
-        .message,
-        replied.message
-    );
+    let LocatorView::Message { message, .. } = completed(
+        a.call::<ops::LocatorResolve>(&LocatorResolveRequest {
+            locator: located.locator,
+        })
+        .await,
+    ) else {
+        panic!("a message locator opens the message");
+    };
+    assert_eq!(message.message, replied.message);
     let page = super::common::Https::new(address, &env.ca)
         .request("GET", "/r", Vec::new(), &[])
         .await;

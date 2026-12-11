@@ -100,12 +100,81 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     let resolved = completed(
         daemon
             .call::<ops::LocatorResolve>(&LocatorResolveRequest {
-                locator: located.locator,
+                locator: located.locator.clone(),
             })
             .await,
     );
+    let LocatorView::Message {
+        message: resolved,
+        edited: None,
+    } = resolved
+    else {
+        panic!("a message locator opens the message: {resolved:?}");
+    };
     assert_eq!(resolved.message, delivered.message);
     assert_eq!(resolved.text.as_deref(), Some("bootstrap delivery proof"));
+    // PRD §6.12: once the target is edited, its locator opens the latest version, marked edited.
+    outcome(
+        daemon
+            .call::<ops::MessageEdit>(&MessageEditRequest {
+                message: delivered.message,
+                text: "bootstrap delivery proof, edited".into(),
+                idempotency_key: RequestId::from_bytes([96; 16]),
+            })
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let (latest, edited) = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let LocatorView::Message {
+                message,
+                edited: Some(edited),
+            } = completed(
+                daemon
+                    .call::<ops::LocatorResolve>(&LocatorResolveRequest {
+                        locator: located.locator.clone(),
+                    })
+                    .await,
+            ) {
+                break (message, edited);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the edit is sequenced");
+    assert_eq!(edited, delivered.message);
+    assert_ne!(latest.message, delivered.message);
+    assert_eq!(
+        latest.text.as_deref(),
+        Some("bootstrap delivery proof, edited")
+    );
+    // A thread locator opens the thread it names.
+    let thread = completed(
+        daemon
+            .call::<ops::Locate>(&LocateRequest {
+                target: rtk_proto::LocatorTarget {
+                    space: up.solo.space,
+                    kind: rtk_proto::LocatorKind::Thread,
+                    seq: rtk_types::Seq(0),
+                    header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
+                },
+                web: false,
+            })
+            .await,
+    );
+    let LocatorView::Thread { thread } = completed(
+        daemon
+            .call::<ops::LocatorResolve>(&LocatorResolveRequest {
+                locator: thread.locator,
+            })
+            .await,
+    ) else {
+        panic!("a thread locator opens the thread");
+    };
+    assert_eq!(thread.space, up.solo.space);
+    assert_eq!(thread.thread, resolved.thread);
+    assert_eq!(thread.title, "main");
 
     daemon.restart().await;
     let reopened = daemon.up().await;

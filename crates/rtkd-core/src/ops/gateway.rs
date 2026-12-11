@@ -106,10 +106,7 @@ impl Manager {
     }
 }
 
-pub(super) async fn dispatch(
-    request: Request,
-    context: Arc<DispatchContext>,
-) -> Result<Value> {
+pub(super) async fn dispatch(request: Request, context: Arc<DispatchContext>) -> Result<Value> {
     context.endpoint()?;
     context.gateway.call(&context.state_dir, request).await
 }

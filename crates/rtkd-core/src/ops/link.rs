@@ -57,66 +57,37 @@ pub(super) async fn dispatch(
                 .resolve_locator_artifact(locator)
                 .await
                 .map_err(domain)?;
-            let message = match resolution {
-                rtk_sdk::LocatorResolution::Resolved(message)
-                | rtk_sdk::LocatorResolution::Superseded {
-                    latest: message, ..
-                } => message,
-                rtk_sdk::LocatorResolution::Thread { .. }
-                | rtk_sdk::LocatorResolution::Space(_) => {
-                    return crate::api::reported(
+            use rtk_api::dto::LocatorView;
+            use rtk_sdk::LocatorResolution;
+            let (message, edited) = match resolution {
+                LocatorResolution::Resolved(message) => (message, None),
+                LocatorResolution::Superseded { original, latest } => (latest, Some(original)),
+                LocatorResolution::Thread { space, thread } => {
+                    let thread = super::thread::view(endpoint.endpoint(), space, thread)
+                        .await?
+                        .ok_or_else(|| Error::refused(Outcome::NotVisible, "located thread"))?;
+                    return crate::api::completed(operation, LocatorView::Thread { thread });
+                }
+                LocatorResolution::Space(space) => {
+                    let info = endpoint
+                        .endpoint()
+                        .space_info(space)
+                        .await
+                        .map_err(domain)?;
+                    return crate::api::completed(
                         operation,
-                        Outcome::TargetMismatch,
-                        None,
-                        Some("locator does not name a message"),
+                        LocatorView::Space {
+                            space: space_view(&info),
+                        },
                     );
                 }
             };
-            let visible = endpoint
-                .endpoint()
-                .visible_message(message)
-                .await
-                .map_err(domain)?;
-            let text = match &visible.payload {
-                rtk_proto::Payload::Text(payload) => Some(payload.text.clone()),
-                _ => None,
-            };
-            let secret = match &visible.payload {
-                rtk_proto::Payload::Secret(payload) => Some(
-                    rtk_api::dto::Rce::new(&payload.handle)
-                        .map_err(|_| Error::malformed("secret handle"))?,
-                ),
-                _ => None,
-            };
-            let refs = visible
-                .refs
-                .iter()
-                .map(|locator| {
-                    rtk_api::dto::Rce::new(locator).map_err(|_| Error::malformed("message locator"))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let message = super::message::read(&endpoint, message).await?;
             crate::api::completed(
                 operation,
-                rtk_api::dto::MessageView {
-                    message: visible.message,
-                    author: visible.author,
-                    thread: visible.thread,
-                    kind: visible.kind,
-                    text,
-                    secret,
-                    reply_to: visible.reply_to,
-                    refs,
-                    attachments: visible
-                        .attachments
-                        .into_iter()
-                        .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
-                            index,
-                            name: attachment.name,
-                            media_type: attachment.media_type,
-                            size: attachment.size,
-                        })
-                        .collect(),
-                    at: visible.at,
+                LocatorView::Message {
+                    message: Box::new(message),
+                    edited,
                 },
             )
         }

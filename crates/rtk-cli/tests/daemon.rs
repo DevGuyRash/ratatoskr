@@ -83,39 +83,75 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
     })
     .await
     .expect("message reaches the local endpoint");
-    let located = completed(
-        daemon
-            .call::<ops::Locate>(&LocateRequest {
-                target: rtk_proto::LocatorTarget {
-                    space: delivered.message.space,
-                    kind: rtk_proto::LocatorKind::Message,
-                    seq: delivered.message.seq,
-                    header_digest: delivered.message.header_digest,
-                },
-                web: true,
-            })
-            .await,
-    );
-    let native = rtk_sdk::native_locator(&located.locator.decode().unwrap());
-    for url in [native, located.url.unwrap()] {
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
-            .env_clear()
-            .env("RTK_API_TOKEN", daemon.authorization.as_str())
-            .args(["--json", "--state-dir"])
-            .arg(daemon.state.path())
-            .args(["open", &url])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(output.status.code(), Some(0), "{value}");
-        assert_eq!(value["operation"], "locator.resolve");
-        assert_eq!(value["reply"]["result"]["text"], "native locator content");
-        assert_eq!(
-            value["reply"]["result"]["message"],
-            serde_json::to_value(delivered.message).unwrap()
+    use rtk_proto::{LocatorKind, LocatorTarget};
+    use rtk_types::{HeaderDigest, Seq};
+    let space = up.solo.space;
+    for kind in [
+        LocatorKind::Message,
+        LocatorKind::Thread,
+        LocatorKind::Space,
+    ] {
+        let (seq, header_digest) = if kind == LocatorKind::Message {
+            (delivered.message.seq, delivered.message.header_digest)
+        } else {
+            (Seq(0), HeaderDigest::from_bytes([0; 32]))
+        };
+        let located = completed(
+            daemon
+                .call::<ops::Locate>(&LocateRequest {
+                    target: LocatorTarget {
+                        space,
+                        kind,
+                        seq,
+                        header_digest,
+                    },
+                    web: true,
+                })
+                .await,
         );
+        let native = rtk_sdk::native_locator(&located.locator.decode().unwrap());
+        for url in [native, located.url.unwrap()] {
+            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+                .env_clear()
+                .env("RTK_API_TOKEN", daemon.authorization.as_str())
+                .args(["--json", "--state-dir"])
+                .arg(daemon.state.path())
+                .args(["open", &url])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{value}");
+            assert_eq!(value["operation"], "locator.resolve");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/3");
+            let result = &value["reply"]["result"];
+            match kind {
+                LocatorKind::Message => {
+                    assert_eq!(result["kind"], "message");
+                    assert_eq!(result["message"]["text"], "native locator content");
+                    assert_eq!(
+                        result["message"]["message"],
+                        serde_json::json!(delivered.message)
+                    );
+                    assert!(result["edited"].is_null());
+                }
+                LocatorKind::Thread => {
+                    assert_eq!(result["kind"], "thread");
+                    assert_eq!(
+                        result["thread"]["thread"],
+                        serde_json::json!(delivered.thread)
+                    );
+                    assert_eq!(result["thread"]["title"], "main");
+                }
+                LocatorKind::Space => {
+                    assert_eq!(result["kind"], "space");
+                    assert_eq!(result["space"]["space"], serde_json::json!(space));
+                    assert_eq!(result["space"]["name"], up.solo.name);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
     daemon.stop();
 }
