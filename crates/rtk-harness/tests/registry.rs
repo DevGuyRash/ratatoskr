@@ -33,6 +33,57 @@ fn every_scenario_has_execution_results_or_explicit_missing_owners() {
 }
 
 #[test]
+fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
+    let report = run_scenarios(17).unwrap();
+    for (id, expected) in [
+        (
+            "H-CNT-1",
+            &[
+                "Pb1",
+                "Pb2",
+                "Pb3",
+                "Pb4",
+                "Pb5",
+                "BeforeAppend",
+                "AfterAppend",
+                "DuringApply",
+                "AfterApply",
+            ][..],
+        ),
+        (
+            "H-REST-2",
+            &[
+                "AtMostOnce, JournalsIntact",
+                "AtMostOnce, EvidenceJournalLost",
+                "AtLeastOnce, JournalsIntact",
+                "AtLeastOnce, EvidenceJournalLost",
+            ][..],
+        ),
+        (
+            "H-ADM-4",
+            &["credential proxy", "custodian", "gateway", "bridge"][..],
+        ),
+        ("H-ADM-2", &["admission", "history"][..]),
+    ] {
+        let result = report.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(
+            result.evidence,
+            EvidenceStatus::Rehearsed,
+            "{id}: {result:?}"
+        );
+        for case in expected {
+            assert!(
+                result
+                    .checks
+                    .iter()
+                    .any(|(name, passed)| *passed && name.contains(case)),
+                "{id} omitted {case}"
+            );
+        }
+    }
+}
+
+#[test]
 fn merged_retention_and_approval_machines_execute_their_standing_regressions() {
     for seed in [0, 1, 29, u64::MAX] {
         let report = run_scenarios(seed).unwrap();

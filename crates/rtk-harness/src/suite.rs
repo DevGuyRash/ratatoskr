@@ -1,4 +1,5 @@
 //! Additional standing scenarios driving merged machines.
+mod admission;
 mod approvals;
 mod outbound;
 mod retention;
@@ -71,6 +72,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     let mut rng = SeededRng::from_u64(seed);
     let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
     let broker_key = SigningKey::generate(&mut rng, KeyClass::Broker);
+    admission::run(&mut results, &device_key, now)?;
     // Claims, partitions, stale holders and all-declined anycast.
     let mut claims =
         rtk_delivery::ClaimCoordinator::anycast(request(), BTreeSet::from([d(1), d(2)]))?;

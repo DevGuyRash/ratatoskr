@@ -1906,12 +1906,12 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
     crate::check_trace(&case.trace, &fixtures.private)
 }
 
-/// Whole-scenario prerequisites have no executable product owner in this checkout.
+/// Whole-scenario paths this model does not exercise.
 /// Passing the available machine checks must never erase these §21.3 obligations.
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
-        "AT-CAN-07/08: rtk-secrets and rtk-custodian are stubs; no real bound-use projection, secret relay or slice accounting can run",
-        "AT-CAN-11: rtk-explain is a stub; endpoint result captures are not explain output",
+        "AT-CAN-07/08: this run omits custodian bound-use projection, secret relay and slice accounting",
+        "AT-CAN-11: this run captures endpoint results without rendering rtk-explain output",
         "INV-73: PostgreSQL and complete service/adversarial/federation fault combinations require their real drivers",
     ].map(str::to_owned).to_vec()
 }

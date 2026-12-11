@@ -19,7 +19,8 @@ pub fn scenario_registry() -> &'static [&'static str] {
     SCENARIO_IDS
 }
 
-use crate::Error;
+use crate::{Error, PersistenceBoundary, RestoreVariant, store::CommitFault};
+use rtk_types::E3Stance;
 use rtk_types::EvidenceStatus;
 use serde::{Deserialize, Serialize};
 /// Missing prerequisites are coverage gaps, not product capability gates or passing tests.
@@ -41,81 +42,123 @@ pub struct ScenarioResult {
 /// an ID's presence in the catalogue never promotes it to a passing rehearsal.
 pub fn run_scenarios(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
     let mut results = crate::suite::run(seed)?;
-    let canonical = crate::run_case(
-        seed,
-        crate::FaultSchedule {
-            boundary: crate::PersistenceBoundary::Pb3,
-            broker: crate::store::CommitFault::AfterAppend,
-            restore: crate::RestoreVariant::EvidenceJournalLost,
-            external: crate::ExternalFake::Conforming,
-            stance: rtk_types::E3Stance::AtMostOnce,
-            network: crate::network::NetworkFaults::ALL,
-        },
-    )?;
-    for (id, names) in [
-        (
-            "H-RACE-4",
-            vec![
-                "stale E1 writer fenced",
-                "stale attempt append fenced",
-                "stale executor cannot record outcome",
-            ],
-        ),
-        (
-            "H-RACE-3",
-            vec![
-                "late partitioned call becomes outcome-unknown",
-                "stale executor cannot prepare",
-            ],
-        ),
-        (
-            "H-REST-3",
-            vec![
-                "broker regression blocks new effects",
-                "accepted messages survive or report broker-record-regressed",
-            ],
-        ),
-        (
-            "H-REST-2",
-            vec![
-                "E3 never executes again after broker restore",
-                "evidence gap reports exact outcomes",
-                "restore lists every affected request",
-                "restore decision matches scheduled journal loss",
-            ],
-        ),
-        (
-            "H-ADV-7",
-            vec!["broker arguments resist keyless enumeration"],
-        ),
-        (
-            "H-REST-7",
-            vec![
-                "stale E1 writer fenced",
-                "stale attempt append fenced",
-                "sequencer decisions match durable messages",
-            ],
-        ),
-        (
-            "H-CNT-1",
-            vec![
-                "authority journal PB-B",
-                "revocation in force after every crash",
-            ],
-        ),
+    use CommitFault::{AfterAppend, AfterApply, BeforeAppend, DuringApply};
+    use E3Stance::{AtLeastOnce, AtMostOnce};
+    use PersistenceBoundary::{Pb1, Pb2, Pb3, Pb4, Pb5};
+    use RestoreVariant::{EvidenceJournalLost, JournalsIntact};
+
+    // One run per executor boundary also covers all broker faults and both restore outcomes
+    // for each stance. PB2 at-most-once has no external effect to restore.
+    for (boundary, broker, stance, restore) in [
+        (Pb1, BeforeAppend, AtMostOnce, JournalsIntact),
+        (Pb2, DuringApply, AtMostOnce, RestoreVariant::None),
+        (Pb3, AfterAppend, AtMostOnce, EvidenceJournalLost),
+        (Pb4, AfterApply, AtLeastOnce, JournalsIntact),
+        (Pb5, BeforeAppend, AtLeastOnce, EvidenceJournalLost),
     ] {
-        results.insert(
-            id,
-            names
-                .into_iter()
-                .map(|n| {
-                    (
-                        n.to_owned(),
-                        canonical.criteria.get(n).copied().unwrap_or(false),
+        let case = crate::run_case(
+            seed,
+            crate::FaultSchedule {
+                boundary,
+                broker,
+                stance,
+                restore,
+                external: crate::ExternalFake::Conforming,
+                network: crate::network::NetworkFaults::ALL,
+            },
+        )?;
+        let observed = |name: &str| case.criteria.get(name) == Some(&true);
+        let replayed = match broker {
+            BeforeAppend => observed("uncommitted revocation not replayed"),
+            AfterAppend | DuringApply => observed("authority journal PB-B"),
+            AfterApply => observed("revocation in force after every crash"),
+            CommitFault::None => false,
+        };
+        results.entry("H-CNT-1").or_default().push((
+            format!(
+                "{boundary:?}, {broker:?}: replay committed authority and evidence before service"
+            ),
+            case.passed()
+                && replayed
+                && observed("authority crash stops service")
+                && observed("evidence journal crash replays committed writes")
+                && observed("revocation in force after every crash")
+                && case.e1_commits == 1,
+        ));
+        if restore != RestoreVariant::None {
+            results.entry("H-REST-2").or_default().push((
+                format!("{stance:?}, {restore:?}: no second E3 call on restore"),
+                case.passed()
+                    && observed(
+                        "restore starts after an acknowledged E3 attempt and external effect",
                     )
-                })
-                .collect(),
-        );
+                    && observed("restore decision matches scheduled journal loss")
+                    && observed("E3 never executes again after broker restore")
+                    && (restore == JournalsIntact
+                        || observed("evidence gap reports exact outcomes")),
+            ));
+        }
+        if boundary != Pb3 {
+            continue;
+        }
+        for (id, names) in [
+            (
+                "H-RACE-4",
+                vec![
+                    "stale E1 writer fenced",
+                    "stale attempt append fenced",
+                    "stale executor cannot record outcome",
+                ],
+            ),
+            (
+                "H-RACE-3",
+                vec![
+                    "late partitioned call becomes outcome-unknown",
+                    "stale executor cannot prepare",
+                ],
+            ),
+            (
+                "H-REST-3",
+                vec![
+                    "broker regression blocks new effects",
+                    "accepted messages survive or report broker-record-regressed",
+                ],
+            ),
+            (
+                "H-REST-2",
+                vec![
+                    "E3 never executes again after broker restore",
+                    "evidence gap reports exact outcomes",
+                    "restore lists every affected request",
+                    "restore decision matches scheduled journal loss",
+                ],
+            ),
+            (
+                "H-ADV-7",
+                vec!["broker arguments resist keyless enumeration"],
+            ),
+            (
+                "H-REST-7",
+                vec![
+                    "stale E1 writer fenced",
+                    "stale attempt append fenced",
+                    "sequencer decisions match durable messages",
+                ],
+            ),
+            (
+                "H-CNT-1",
+                vec![
+                    "authority journal PB-B",
+                    "revocation in force after every crash",
+                ],
+            ),
+        ] {
+            results.entry(id).or_default().extend(
+                names
+                    .into_iter()
+                    .map(|name| (name.to_owned(), observed(name))),
+            );
+        }
     }
     let mut reports = Vec::new();
     for id in SCENARIO_IDS {
@@ -150,7 +193,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-RACE-1" | "H-RACE-8" | "H-RPL-8" | "H-RPL-16" | "H-EFF-1" | "H-EFF-2" | "H-EFF-3"
         | "H-ADM-3" | "H-ADV-6" | "H-ADV-7" | "H-ADV-2" | "H-RPL-1" | "H-RPL-2" | "H-RPL-3"
         | "H-RPL-4" | "H-RPL-5" | "H-APR-1" | "H-APR-2" => &[],
-        "H-RACE-4" | "H-ADM-5" | "H-ADM-10" | "H-RPL-9" | "H-ADM-9" => &[],
+        "H-ADM-2" | "H-ADM-4" | "H-RACE-4" | "H-ADM-5" | "H-ADM-10" | "H-RPL-9" | "H-ADM-9" => &[],
         "H-OFF-2" => &["Real secret-use and SDK bundle-import drivers remain unavailable"],
         "H-LNK-8" => {
             &["Bridge-only user pair-space creation and labeling require the bridge/SDK owners"]
@@ -164,9 +207,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-EFF-7" => &[
             "Full outbound service execution and external duplicate observations require the service owner",
         ],
-        "H-CNT-1" => &[
-            "The complete PB1-PB5 and journal fault matrix is run by canonical_scenario and storage integration tests, not this one named seed",
-        ],
+        "H-CNT-1" => &[],
         "H-CNT-2" => &["Federation coordinator and broker minority-side grants"],
         "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
         "H-ADV-1" => &["Signed cross-endpoint checkpoint comparison through broker/SDK drivers"],
@@ -175,9 +216,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         }
         "H-ADV-5" => &["Broker withheld-feed gaps and export/bridge/notify driver integration"],
         "H-RACE-7" => &["rtk-secrets revocation and use-policy evaluation"],
-        "H-REST-2" => &[
-            "Both restore variants and every stance are exercised by the canonical matrix; this named seed exercises evidence loss",
-        ],
+        "H-REST-2" => &[],
         "H-REST-6" => {
             &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]
         }
@@ -185,7 +224,7 @@ fn missing(id: &str) -> &'static [&'static str] {
             &["Real duplicated/deposed sequencer processes and database locks are rtk-e2e evidence"]
         }
         "H-SEC-4" => &[
-            "Actual bound-use adapters, reflection declarations and collusion: rtk-secrets/rtk-custodian are unavailable",
+            "Actual bound-use adapters, reflection declarations and collusion: custodian and policy exercise missing",
         ],
         "H-SEC-11" => &[
             "Actual webhook, bridge, notify, links, bundles and explain renderers are unavailable",
@@ -200,13 +239,13 @@ fn missing(id: &str) -> &'static [&'static str] {
             "Full execution coverage awaits the explicitly listed unavailable owners; catalogue completeness is enforced by an integration test",
         ],
         id if id.starts_with("H-SEC-") || matches!(id, "H-REST-4") => &[
-            "rtk-secrets, rtk-custodian and extraction/issuer fakes are not available on this branch",
+            "This scenario lacks the custodian, secret policy and extraction or issuer fixtures",
         ],
         id if id.starts_with("H-LNK-") || matches!(id, "H-RACE-6" | "H-ADV-8") => &[
-            "rtk-links, rtk-webhooks, rtk-bridges and broker drivers are not available on this branch",
+            "This scenario lacks the broker and link, webhook or bridge drivers",
         ],
         id if id.starts_with("H-RCH-") || matches!(id, "H-FED-3") => &[
-            "rtkd-core, SDK, gateway and adapter process surfaces are not available on this branch",
+            "Missing real process exercise through daemon, SDK, gateway or adapter",
         ],
         id if id.starts_with("H-APR-") => &[
             "rtk-policy authority snapshots and rtk-explain preflight/execution assembler are not available",
@@ -220,7 +259,7 @@ fn missing(id: &str) -> &'static [&'static str] {
             || matches!(id, "H-REST-3" | "H-REST-5" | "H-CNT-3") =>
         {
             &[
-                "rtk-identity and rtk-policy are explicitly unavailable; SDK authority/consent/admission assembly is missing",
+                "Missing SDK authority, consent or admission exercise in this scenario",
             ]
         }
         "H-ADV-9" => &["Client operator-statement tracking across broker/KT/SDK integration"],
