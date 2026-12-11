@@ -153,7 +153,7 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
                 "shortener effect binding",
             ));
         }
-        let until = rfc3339(command.expiry)?;
+        let until = expiry_text(command.expiry)?;
         let body=serde_json::to_vec(&serde_json::json!({"longUrl":command.long_url,"customSlug":command.slug,"validUntil":until,"maxVisits":command.max_visits,"tags":["ratatoskr"],"findIfExists":false,"crawlable":false,"forwardQuery":false})).map_err(|_|Error::malformed())?;
         let permit = effect.start(
             "shortener.create",
@@ -490,6 +490,16 @@ impl EffectCall<'_> {
             .map_err(|e| Error::new(e.outcome(), "shortener attempt gate"))
     }
 }
+/// The alias a custodian-held shlink binding derives from the journaled external key of one
+/// effect (§10.6): a retry of the same effect asks for the same alias, and no other effect can.
+/// The endpoint checks that a released short URL ends in exactly this alias.
+pub fn custody_alias(ext_key: &rtk_proto::ExtKey) -> String {
+    let mut bytes = b"ratatoskr.shlink.custody-alias/1".to_vec();
+    bytes.extend_from_slice(&ext_key.0);
+    data_encoding::BASE32_NOPAD
+        .encode(&rtk_crypto::sha256(&bytes))
+        .to_ascii_lowercase()
+}
 pub fn slug(effect: EffectId) -> String {
     let mut bytes = b"ratatoskr.shlink.slug/1".to_vec();
     bytes.extend_from_slice(effect.as_bytes());
@@ -523,17 +533,11 @@ fn parse_result(bytes: &[u8], command: &ShortenCommand, origin: &Origin) -> Resu
     }
     let response: Response = serde_json::from_slice(bytes).map_err(|_| Error::malformed())?;
     let expected = format!("{}/{}", origin.as_str(), command.slug);
-    let valid_until = time::OffsetDateTime::parse(
-        &response.meta.valid_until,
-        &time::format_description::well_known::Rfc3339,
-    )
-    .map_err(|_| Error::malformed())?;
     if response.short_code != command.slug
         || response.short_url != expected
         || response.long_url != command.long_url
         || response.meta.max_visits != command.max_visits
-        || u64::try_from(valid_until.unix_timestamp()).ok()
-            != Some(command.expiry.as_millis() / 1000)
+        || !expiry_matches(&response.meta.valid_until, command.expiry)?
         || response.has_redirect_rules
     {
         return Err(Error::denied());
@@ -551,7 +555,9 @@ fn unknown() -> Error {
         "shortener outcome unknown",
     )
 }
-fn rfc3339(at: Timestamp) -> Result<String> {
+/// Shlink's second-precision validity. Rounding down never extends the broker's expiry.
+/// The bound custody adapter uses the same representation as the endpoint adapter.
+pub fn expiry_text(at: Timestamp) -> Result<String> {
     // shlink represents validity with second precision. Round down; the broker still
     // enforces the exact millisecond expiry and the shortener never outlives that limit.
     time::OffsetDateTime::from_unix_timestamp(
@@ -560,4 +566,17 @@ fn rfc3339(at: Timestamp) -> Result<String> {
     .map_err(|_| Error::malformed())?
     .format(&time::format_description::well_known::Rfc3339)
     .map_err(|_| Error::malformed())
+}
+
+/// Compare a Shlink validity timestamp with the exact link expiry rounded down to seconds.
+/// Different RFC 3339 offsets are accepted only when they represent the same instant;
+/// fractional seconds cannot silently extend the lifetime.
+pub fn expiry_matches(value: &str, expiry: Timestamp) -> Result<bool> {
+    if value.len() > 64 {
+        return Err(Error::malformed());
+    }
+    let at = time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map_err(|_| Error::malformed())?;
+    Ok(at.nanosecond() == 0
+        && u64::try_from(at.unix_timestamp()).ok() == Some(expiry.as_millis() / 1000))
 }

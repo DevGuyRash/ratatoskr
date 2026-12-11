@@ -560,6 +560,44 @@ pub(crate) fn verify_local_permit(
     Ok(())
 }
 
+/// Return the exact acknowledged evidence for an SDK-owned adapter's live call. This does
+/// not grant authority: the adapter must also call [`verify_local_permit`] in this
+/// transaction. It lets the adapter present the very event the broker's journal holds.
+pub(crate) fn local_attempt_event(
+    ctx: &Ctx<'_>,
+    permit: &EffectPermit,
+) -> Result<(AttemptEvent, Seq)> {
+    let log: AttemptLog = ctx
+        .tx
+        .get(kind::ATTEMPT, &log_key(permit.space, permit.request))?
+        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+    let record = log
+        .record
+        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+    let position = log
+        .record_position
+        .filter(|seq| seq.0 > 0)
+        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+    if !log.record_acked
+        || log.call_started != Some(permit.attempt)
+        || log.space != permit.space
+        || log.request != permit.request
+        || log.effect != permit.effect
+        || log.claim_generation != permit.claim_generation
+        || record.statement.attempt_id != permit.attempt
+        || record.statement.executor != permit.executor
+        || permit.executor != ctx.inner.device
+        || record.statement.claim_generation != permit.claim_generation
+        || record.statement.disclosure_ref != permit.disclosure
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    Ok((
+        AttemptEvent::new(record, log.disclosure, log.approvals)?,
+        position,
+    ))
+}
+
 fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     let tx = ctx.tx;
     let key = log_key(log.space, log.request);

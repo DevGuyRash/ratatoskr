@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkCreateRequest {
+    /// Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query
+    /// or a JSON value. It never leaves the caller's staging namespace and this endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_transfer: Option<TransferId>,
+    /// How many deposits a drop box (`verb = post`) takes: its quota (§13.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<u32>,
     pub shortener: Option<ShortenerInput>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -42,6 +49,13 @@ pub struct LinkRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkOpenRequest {
+    /// Caller-private handoff of the link's holder factor (its URL with the key in the
+    /// fragment), for a link this endpoint did not create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_transfer: Option<TransferId>,
+    /// Caller-private passphrase handoff for an L2 box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_transfer: Option<TransferId>,
     #[schemars(with = "Via<LinkId>")]
     pub link: LinkId,
     #[schemars(
@@ -54,6 +68,13 @@ pub struct LinkOpenRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkPostRequest {
+    /// Caller-private handoff of the drop box's URL with its key fragment, for a box this
+    /// endpoint has not opened yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_transfer: Option<TransferId>,
+    /// Caller-private passphrase handoff for an L2 drop box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_transfer: Option<TransferId>,
     #[schemars(with = "Via<LinkId>")]
     pub link: LinkId,
     #[serde(with = "base64_bytes")]
@@ -66,6 +87,13 @@ pub struct LinkPostRequest {
 /// Public link metadata. Key fragments and bearer credentials never enter this serializable type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LinkView {
+    /// The creator's private handoff of the shareable URL with its key fragment, available
+    /// only in the caller's own staging namespace and only in the reply to the creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_transfer: Option<TransferId>,
+    /// The exact size in bytes of that handoff, which a transfer read must be given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_size: Option<u32>,
     #[schemars(with = "Via<LinkId>")]
     pub link: LinkId,
     #[schemars(with = "Via<LinkLevel>")]
@@ -86,6 +114,9 @@ pub struct LinkView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PasteRequest {
+    /// Caller-private passphrase handoff: with it the paste is an L2 link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_transfer: Option<TransferId>,
     pub content: AttachmentInput,
     pub once: bool,
     #[schemars(with = "Via<Timestamp>")]

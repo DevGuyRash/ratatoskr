@@ -409,7 +409,15 @@ async fn explain(
                 level: Some(declaration.level),
                 kind: Some(rtk_api::dto::RegistrationKind::Link(declaration.verb)),
                 mode: Some(rtk_api::dto::RegistrationMode::Link(declaration.mode)),
-                declaration: declaration.audience().into(),
+                // The shortener operator is named in the link's disclosure (§13.7).
+                declaration: [
+                    Some(declaration.audience().to_owned()),
+                    declaration.shortener_disclosure(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" "),
                 deliveries: vec![],
                 notices: vec![],
                 redemptions: observed.redemptions,

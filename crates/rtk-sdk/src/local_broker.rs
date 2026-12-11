@@ -259,6 +259,13 @@ pub(crate) fn initial_policy(
             .ok_or(Outcome::PolicyDenied)?
             .extend(crate::space::rights(&["secret:create", "secret:use"]));
     }
+    // The creator may disclose links of its space (§13.5, §13.10): native request revalidation
+    // intersects these broker rights with the stricter MLS policy.
+    policy
+        .roles
+        .get_mut("owner")
+        .ok_or(Outcome::PolicyDenied)?
+        .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
     policy.lock = match record.group.membership.clone() {
         rtk_mls::MembershipLock::Unlocked => rtk_identity::MembershipLock::None,
         rtk_mls::MembershipLock::Solo(principal) => rtk_identity::MembershipLock::Solo(principal),

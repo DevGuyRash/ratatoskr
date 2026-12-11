@@ -1258,6 +1258,12 @@ pub(crate) fn sendable(
         {
             continue;
         }
+        // A screened drop-box deposit waits for the broker's receipt (§13.5).
+        if let Some(entry) = &next
+            && crate::links::holds_deposit(ctx, entry.id)?
+        {
+            continue;
+        }
         if let Some(entry) = &next
             && ctx.tx.exists("derived-burn-pending", &entry.id.0)?
         {

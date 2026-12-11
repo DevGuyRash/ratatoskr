@@ -248,7 +248,14 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
     let mut ids: BTreeSet<CapabilityId> = rtk_proto::mandatory()
         .map(|def| def.capability_id())
         .collect();
-    for extra in ["space.direct", "locator", "register"] {
+    for extra in [
+        "space.direct",
+        "locator",
+        "register",
+        "link.l0",
+        "link.l1",
+        "link.l2",
+    ] {
         if let Some(def) = rtk_types::capabilities::lookup(extra)
             && !def.is_withdrawn()
         {
@@ -971,5 +978,5 @@ fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
         }
         registry.register(descriptor)?;
     }
-    Ok(())
+    crate::links::register_operations(registry)
 }

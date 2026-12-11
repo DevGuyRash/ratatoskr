@@ -10587,6 +10587,17 @@
             "mode": {
               "$ref": "#/$defs/RetrievalMode"
             },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+            },
             "rights": {
               "items": {
                 "$ref": "#/$defs/Right"
@@ -10605,6 +10616,16 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "uses": {
+              "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "verb": {
               "$ref": "#/$defs/LinkVerb"
@@ -14690,6 +14711,17 @@
             "mode": {
               "$ref": "#/$defs/RetrievalMode"
             },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+            },
             "rights": {
               "items": {
                 "$ref": "#/$defs/Right"
@@ -14708,6 +14740,16 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "uses": {
+              "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "verb": {
               "$ref": "#/$defs/LinkVerb"
@@ -14829,9 +14871,14 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.create/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.create/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an authorized link; secrets and generated credentials are delivered separately.",
@@ -14871,6 +14918,17 @@
         "mode": {
           "$ref": "#/$defs/RetrievalMode"
         },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+        },
         "rights": {
           "items": {
             "$ref": "#/$defs/Right"
@@ -14889,6 +14947,16 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "uses": {
+          "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "verb": {
           "$ref": "#/$defs/LinkVerb"
@@ -14932,7 +15000,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a link by its public non-credential ID.",
@@ -14992,7 +15060,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15053,8 +15121,30 @@
               ],
               "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
+            "credential_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+            },
             "link": {
               "$ref": "#/$defs/LinkId"
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for an L2 box."
             }
           },
           "required": [
@@ -15068,9 +15158,14 @@
           "maxLength": 5592408,
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -15086,8 +15181,30 @@
           ],
           "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
         },
+        "credential_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+        },
         "link": {
           "$ref": "#/$defs/LinkId"
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for an L2 box."
         }
       },
       "required": [
@@ -15123,8 +15240,30 @@
               ],
               "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
+            "credential_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+            },
             "link": {
               "$ref": "#/$defs/LinkId"
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for an L2 box."
             }
           },
           "required": [
@@ -15138,9 +15277,14 @@
           "maxLength": 5592408,
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -15156,8 +15300,30 @@
           ],
           "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
         },
+        "credential_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+        },
         "link": {
           "$ref": "#/$defs/LinkId"
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for an L2 box."
         }
       },
       "required": [
@@ -15188,11 +15354,33 @@
               "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
               "type": "string"
             },
+            "credential_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+            },
             "idempotency_key": {
               "$ref": "#/$defs/RequestId"
             },
             "link": {
               "$ref": "#/$defs/LinkId"
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for an L2 drop box."
             }
           },
           "required": [
@@ -15205,9 +15393,14 @@
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.post/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.post/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Deposit ciphertext in a drop box with scoped send idempotency.",
@@ -15218,11 +15411,33 @@
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
         },
+        "credential_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+        },
         "idempotency_key": {
           "$ref": "#/$defs/RequestId"
         },
         "link": {
           "$ref": "#/$defs/LinkId"
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for an L2 drop box."
         }
       },
       "required": [
@@ -15414,6 +15629,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff: with it the paste is an L2 link."
             }
           },
           "required": [
@@ -15449,7 +15675,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste/3:request",
+      "$id": "urn:ratatoskr:cli.json.paste/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",
@@ -15472,6 +15698,17 @@
               "type": "null"
             }
           ]
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff: with it the paste is an L2 link."
         }
       },
       "required": [

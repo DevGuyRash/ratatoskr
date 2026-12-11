@@ -6152,6 +6152,7 @@ dependencies = [
  "rtk-delivery",
  "rtk-env",
  "rtk-ipc",
+ "rtk-links",
  "rtk-net",
  "rtk-policy",
  "rtk-proto",
@@ -6524,6 +6525,7 @@ dependencies = [
  "rtk-types",
  "rustls",
  "serde",
+ "serde_bytes",
  "serde_json",
  "subtle",
  "tempfile",
@@ -6672,6 +6674,7 @@ dependencies = [
 name = "rtk-sdk"
 version = "0.1.0"
 dependencies = [
+ "age",
  "biscuit-auth",
  "data-encoding",
  "deadpool-postgres",

@@ -428,6 +428,8 @@ pub struct RateLimits {
     pub pings: Rate,
     /// Link fetches, per address.
     pub link_fetches: Rate,
+    /// Link and paste creations, per identity and per org (§13.3).
+    pub link_creations: Rate,
     /// OHTTP envelopes per address before decapsulation, scaled for aggregated relay traffic.
     pub oblivious_requests: Rate,
     /// Each limit is divided by this for probationary identities.
@@ -447,6 +449,7 @@ impl Default for RateLimits {
             sessions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
+            link_creations: Rate::new(60, 3_600_000),
             oblivious_requests: Rate::new(120, 60_000),
             probationary_divisor: 4,
             org_multiplier: 50,

@@ -288,7 +288,10 @@ where
         })
     }
 }
-async fn roster<P, J>(shared: &Shared<P, J>, space: SpaceId) -> BrokerResult<crate::wire::Roster>
+pub(crate) async fn roster<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+) -> BrokerResult<crate::wire::Roster>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,

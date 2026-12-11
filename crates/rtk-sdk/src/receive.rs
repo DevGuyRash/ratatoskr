@@ -536,7 +536,16 @@ fn dispatch_consent(
         space_confidentiality: Some(record.policy.policy.confidentiality),
         ..Default::default()
     };
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
+    // Creating a link is the creator's own act on its own endpoint, which is also the executor:
+    // the operator's allow-list for dispatch (§12.9) includes it, while a published rule of the
+    // principal's own that denies it still does.
+    if sender == ctx.principal()? && crate::links::is_creation(op) {
+        policy
+            .get_or_insert_with(Default::default)
+            .operation_allow_list
+            .insert(op.to_owned());
+    }
     Ok(rtk_policy::evaluate_private_consent(
         ctx.now,
         manifest.as_ref(),

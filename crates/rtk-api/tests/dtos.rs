@@ -303,3 +303,42 @@ proptest::proptest! {
         let _ = Rce::<rtk_proto::IngestRequest>::from_bytes(bytes);
     }
 }
+
+/// The request bodies of `link.create`, `link.open`, `link.post` and `paste` before the private
+/// handoffs and the drop box quota were added decode unchanged, and a reply without them
+/// decodes as one that carries no handoff.
+#[test]
+fn link_requests_and_views_of_the_earlier_layout_still_decode() {
+    let id =
+        |byte: u8| serde_json::to_value(LinkId::from_bytes([byte; 16])).expect("an ID serializes");
+    let space = serde_json::to_value(SpaceId::from_bytes([2; 16])).unwrap();
+    let message = serde_json::to_value(message_ref()).unwrap();
+    let create = json!({
+        "shortener": null, "space": space, "level": "L1", "verb": "view", "mode": "repeatable",
+        "messages": [message], "expiry": 1_791_000_000_000_u64, "rights": [],
+        "gateway": null, "approval": null,
+    });
+    let create: LinkCreateRequest = serde_json::from_value(create).unwrap();
+    assert!(create.passphrase_transfer.is_none() && create.uses.is_none());
+    let open: LinkOpenRequest =
+        serde_json::from_value(json!({"link": id(7), "capability_ref": null})).unwrap();
+    assert!(open.credential_transfer.is_none() && open.passphrase_transfer.is_none());
+    let post: LinkPostRequest = serde_json::from_value(json!({
+        "link": id(7), "ciphertext": "AQID", "idempotency_key": serde_json::to_value(RequestId::from_bytes([9; 16])).unwrap(),
+    }))
+    .unwrap();
+    assert!(post.credential_transfer.is_none() && post.passphrase_transfer.is_none());
+    let view: LinkView = serde_json::from_value(json!({
+        "link": id(7), "level": "L1", "verb": "view", "mode": "repeatable",
+        "public_url": "https://broker.example/l/AB", "expiry": 1_791_000_000_000_u64,
+        "credential_proposal": null, "revoked": false,
+    }))
+    .unwrap();
+    assert!(view.credential_transfer.is_none() && view.credential_size.is_none());
+    // A request that does not use the new fields serializes exactly as it did.
+    assert!(
+        !serde_json::to_string(&create)
+            .unwrap()
+            .contains("passphrase_transfer")
+    );
+}

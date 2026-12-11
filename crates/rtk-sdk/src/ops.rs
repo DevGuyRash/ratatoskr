@@ -3085,7 +3085,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
     })
 }
 
-fn queue_request(
+pub(crate) fn queue_request(
     ctx: &mut Ctx<'_>,
     spec: RequestSpec,
     budget: Option<rtk_proto::BudgetClaim>,

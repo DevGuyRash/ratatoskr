@@ -137,6 +137,7 @@ mod keys;
 mod label_state;
 mod ledger_retention;
 mod lineage;
+pub mod links;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
 mod mention;

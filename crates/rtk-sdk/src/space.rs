@@ -278,6 +278,16 @@ pub(crate) const OWNER_RIGHTS: &[&str] = &[
     "andon",
 ];
 
+/// Rights to disclose links of one's own space (§13.4, §13.5); each link is further bounded
+/// by the ceiling, author consent and the space's policy. `declassify` is also an owner right
+/// of a general space, and a note-to-self holds it for pastes (§13.10).
+pub(crate) const LINK_RIGHTS: [&str; 4] = [
+    "declassify",
+    "link:create:L0",
+    "link:create:L1",
+    "link:create:L2",
+];
+
 pub(crate) fn rights(names: &[&str]) -> BTreeSet<Right> {
     names
         .iter()
@@ -297,6 +307,8 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
             &[
                 MEMBER_RIGHTS,
                 &["invite", "admit", "secret:create", "secret:use"],
+                // A paste is an L1 or L2 link of a note (§13.10).
+                &["declassify", "link:create:L1", "link:create:L2"],
             ]
             .concat(),
         );
@@ -307,6 +319,7 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
     let mut names: Vec<&str> = MEMBER_RIGHTS.to_vec();
     if principal == policy.creator {
         names.extend_from_slice(OWNER_RIGHTS);
+        names.extend_from_slice(&LINK_RIGHTS);
         return rights(&names);
     }
     if policy.policy.publishers_only {
