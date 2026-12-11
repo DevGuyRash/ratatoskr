@@ -44,7 +44,9 @@ fn records(tx: &Tx<'_>) -> Result<Vec<Reminder>> {
             let bytes = row.get::<_, Vec<u8>>(1)?;
             let (record, late) = match store::decode::<Record>(&bytes) {
                 Ok(record) => {
-                    let late = record.fired_at.is_some_and(|at| at.saturating_since(record.at) > LATE);
+                    let late = record
+                        .fired_at
+                        .is_some_and(|at| at.saturating_since(record.at) > LATE);
                     (record, late)
                 }
                 Err(_) => store::stored::<(Record, bool)>(REMINDER, &bytes)?,

@@ -68,11 +68,19 @@ async fn the_daemon_fires_reminders_and_marks_one_missed_while_down_late() {
     // A damaged timer must not keep the scheduler from firing a healthy one on restart.
     let state = rtk_store::EndpointStore::open(daemon.state.path().join("endpoint.db")).unwrap();
     let result = state.with_txn(|tx| {
-        tx.execute_batch("INSERT INTO sdk_records(kind, key, value)
-            VALUES ('reminder', zeroblob(16), x'ffff'), ('reminder', x'00', x'ffff')")
-            .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
+        tx.execute_batch(
+            "INSERT INTO sdk_records(kind, key, value)
+            VALUES ('reminder', zeroblob(16), x'ffff'), ('reminder', x'00', x'ffff')",
+        )
+        .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))
     });
-    assert!(matches!(result, Ok(()) | Err(rtk_store::StoreError::CommittedCheckpointPending)), "{result:?}");
+    assert!(
+        matches!(
+            result,
+            Ok(()) | Err(rtk_store::StoreError::CommittedCheckpointPending)
+        ),
+        "{result:?}"
+    );
     drop(state);
     while rtk_env::SystemClock.now() <= missed.at.saturating_add(DurationMs::from_secs(1)) {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -84,7 +92,11 @@ async fn the_daemon_fires_reminders_and_marks_one_missed_while_down_late() {
         "a reminder that came due while the daemon was down is late"
     );
     daemon.restart().await;
-    assert_eq!(fired(&daemon, missed.reminder).await, view, "restart preserves the first firing time and late flag");
+    assert_eq!(
+        fired(&daemon, missed.reminder).await,
+        view,
+        "restart preserves the first firing time and late flag"
+    );
     let listed = completed(
         daemon
             .call::<ops::ReminderList>(&PageRequest::default())
