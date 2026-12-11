@@ -1,14 +1,11 @@
 use super::*;
 use rtk_sdk::identity_ops::IdentityDecision;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("device operation mismatch"));
-    }
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     match (operation, request) {

@@ -2,14 +2,11 @@ use super::*;
 use rtk_policy::SpaceTemplate;
 use rtk_sdk::SpaceKind;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("space operation mismatch"));
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::SpaceList, Request::SpaceList(input)) => {
@@ -18,7 +15,7 @@ pub async fn dispatch(
                 if input.space.is_some_and(|selected| selected != space) {
                     continue;
                 }
-                items.push(view(
+                items.push(space_view(
                     &endpoint
                         .endpoint()
                         .space_info(space)
@@ -30,7 +27,7 @@ pub async fn dispatch(
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => crate::api::completed(
             operation,
-            view(
+            space_view(
                 &endpoint
                     .endpoint()
                     .space_info(input.space)
@@ -273,7 +270,7 @@ pub async fn dispatch(
             match direct {
                 rtk_sdk::DirectSpace::Existing(space) => crate::api::completed(
                     operation,
-                    view(
+                    space_view(
                         &endpoint
                             .endpoint()
                             .space_info(space)
@@ -337,7 +334,7 @@ pub async fn dispatch(
             }
             crate::api::completed(
                 operation,
-                view(
+                space_view(
                     &endpoint
                         .endpoint()
                         .space_info(space)
@@ -430,7 +427,7 @@ async fn create(
         .send_modify(|value| *value = value.wrapping_add(1));
     crate::api::completed(
         operation,
-        view(
+        space_view(
             &endpoint
                 .endpoint()
                 .space_info(space)
@@ -438,12 +435,6 @@ async fn create(
                 .map_err(domain)?,
         ),
     )
-}
-
-fn view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
-    let mut view = super::space_view(info);
-    view.required_capabilities = info.required_capabilities.clone();
-    view
 }
 
 fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
@@ -501,7 +492,7 @@ pub(super) async fn commit_policy(
     if operation == OperationId::SpaceUpdate {
         crate::api::completed(
             operation,
-            view(
+            space_view(
                 &endpoint
                     .endpoint()
                     .space_info(space)

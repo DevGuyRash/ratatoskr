@@ -4,11 +4,7 @@ use super::*;
 use rtk_proto::Payload;
 use rtk_sdk::{HistoryStatus, VisibleMessage};
 
-fn diagnostics_unavailable(operation: OperationId, reason: &'static str) -> Result<Value> {
-    crate::api::reported(operation, Outcome::TargetUnavailable, None, Some(reason))
-}
-
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
@@ -31,7 +27,7 @@ pub async fn dispatch(
             preflight(operation, input, &context).await
         }
         (OperationId::Rehearse, Request::Rehearse(_)) => {
-            diagnostics_unavailable(operation, "rehearsal harness is linked by the CLI surface")
+            unavailable(operation, "rehearsal harness is linked by the CLI surface")
         }
         (OperationId::StateRead, Request::StateRead(input))
         | (OperationId::StateWatch, Request::StateWatch(input)) => {
@@ -150,7 +146,7 @@ async fn preflight_endpoint(
     }
 
     let rtk_api::dto::PreflightAction::Send(send) = input.action else {
-        return diagnostics_unavailable(operation, "preflight action mismatch");
+        return unavailable(operation, "preflight action mismatch");
     };
     let evaluated = endpoint
         .evaluate_preflight(

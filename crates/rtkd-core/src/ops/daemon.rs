@@ -27,14 +27,11 @@ impl Lifecycle {
     }
 }
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("daemon operation mismatch"));
-    }
     match (operation, request) {
         (OperationId::DaemonStatus, Request::DaemonStatus(_)) => status(operation, &context).await,
         (OperationId::DaemonStart, Request::DaemonStart(input)) => {

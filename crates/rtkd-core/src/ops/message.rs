@@ -2,24 +2,11 @@ use super::*;
 use rtk_proto::{Payload, TextPayload};
 use rtk_sdk::{Compose, HistoryEntry, SealedBodyView};
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("message operation mismatch"));
-    }
-    if matches!(
-        operation,
-        OperationId::NoticePost
-            | OperationId::NoticeList
-            | OperationId::SubscriptionRequest
-            | OperationId::ReputationInspect
-            | OperationId::ReputationRespond
-    ) {
-        return super::notification::dispatch(operation, request, context).await;
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::MessageSend, Request::MessageSend(input)) => {

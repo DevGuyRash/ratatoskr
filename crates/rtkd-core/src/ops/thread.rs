@@ -1,13 +1,10 @@
 use super::*;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("thread operation mismatch"));
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::ThreadCreate, Request::ThreadCreate(input)) => {

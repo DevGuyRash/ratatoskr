@@ -178,14 +178,11 @@ async fn read_range(path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("transfer operation mismatch"));
-    }
     // Contiguous offsets and the data/metadata commit form one operation. In particular,
     // concurrent API connections must not both append at the same committed offset.
     static TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

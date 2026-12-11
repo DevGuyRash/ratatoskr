@@ -39,9 +39,6 @@ pub(super) async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if operation != request.operation() {
-        return Err(Error::malformed("notify operation mismatch"));
-    }
     #[cfg(not(feature = "notify"))]
     {
         let _ = context;

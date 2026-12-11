@@ -26,15 +26,11 @@ use std::{
 /// Import preparation exchanges metadata only. The CLI uploads the value directly to the
 /// custodian child, whose independent activation ceremony remains mandatory. A completed plan
 /// is not an activated secret or permission to use it.
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("secret operation mismatch"));
-    }
-
     match request {
         Request::SecretGet(request) => {
             if operation != OperationId::SecretGet {

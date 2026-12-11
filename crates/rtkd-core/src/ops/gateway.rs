@@ -106,14 +106,11 @@ impl Manager {
     }
 }
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("gateway operation mismatch"));
-    }
     context.endpoint()?;
     context.gateway.call(&context.state_dir, request).await
 }

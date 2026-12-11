@@ -10,14 +10,11 @@ const BROKER_WAIT: Duration = Duration::from_secs(30);
 /// Dispatch the request lifecycle through the endpoint's typed request machine. The daemon owns
 /// only DTO translation and waits for the broker acknowledgment; claim fencing, ancestry and
 /// result validation stay in `rtk-sdk`/`rtk-broker`.
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("request operation mismatch"));
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
