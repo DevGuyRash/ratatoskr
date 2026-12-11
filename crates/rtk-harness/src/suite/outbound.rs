@@ -47,6 +47,7 @@ pub(super) fn run(
         network: Ok(()),
         relay_header_protection: true,
     };
+    projections(results, now, &allowed, &bridge)?;
     let mut unprotected = bridge.clone();
     unprotected.relay_header_protection = false;
     let mut direct = bridge.clone();
@@ -283,5 +284,126 @@ pub(super) fn run(
         }
     }
     results.insert("H-EFF-7", outcomes);
+    Ok(())
+}
+
+fn projections(
+    results: &mut Results,
+    now: Timestamp,
+    egress: &EgressAuthorization,
+    bridge: &BridgeAuthorization,
+) -> std::result::Result<(), Error> {
+    use rtk_policy::{
+        ConsentProjection, DerivativeExportDecision as Decision, DerivativeKind as Kind,
+        PolicyError, ProjectionStore, evaluate_derivative_export_kind,
+    };
+    let mut projections = ProjectionStore::default();
+    let registration = rtk_types::RegistrationId::from_bytes([0; 16]);
+    let platform = Kind::Bridge {
+        platform: "chat".into(),
+    };
+    let policy = DerivativePolicy {
+        cross_post: DerivativeValue::Allow,
+        webhook: DerivativeValue::Allow,
+        bridge_platforms: ["chat".to_owned()].into(),
+        ..Default::default()
+    };
+    let window = DurationMs::from_hours(1);
+    let expired = now
+        .saturating_add(window)
+        .saturating_add(DurationMs::from_millis(1));
+    let decide = |store: &ProjectionStore, author, time, kind, attachment| {
+        evaluate_derivative_export_kind(
+            time,
+            author,
+            space(),
+            &policy,
+            store,
+            kind,
+            attachment,
+            window,
+        )
+    };
+    let checks = results.entry("H-RPL-15").or_default();
+    for (n, name) in [
+        (1, "author before attachment"),
+        (2, "author joining later"),
+        (3, "silent headless agent"),
+    ] {
+        let mut projection = ConsentProjection {
+            principal: p(n),
+            space: space(),
+            cg: 1,
+            value: DerivativeValue::Allow,
+            bridge_attachments: BTreeSet::new(),
+            published_at: now,
+        };
+        if n != 3 {
+            projections.accept(projection.clone())?;
+        }
+        let result = decide(
+            &projections,
+            p(n),
+            now,
+            platform.clone(),
+            Some(registration),
+        );
+        checks.push(check(
+            &format!("{name} withheld until opt-in"),
+            if n == 3 {
+                result == Err(PolicyError::PolicyStaleSyncRequired)
+            } else {
+                result == Ok(Decision::Withheld)
+            },
+        ));
+        projection.cg += 1;
+        projection.bridge_attachments.insert(registration);
+        projections.accept(projection)?;
+        checks.push(check(
+            &format!("{name} opt-in only covers the named platform and attachment"),
+            decide(
+                &projections,
+                p(n),
+                now,
+                platform.clone(),
+                Some(registration),
+            )? == Decision::Allowed
+                && decide(&projections, p(n), now, platform.clone(), None)? == Decision::Withheld
+                && decide(
+                    &projections,
+                    p(n),
+                    now,
+                    Kind::Bridge {
+                        platform: "other".into(),
+                    },
+                    Some(registration),
+                )? == Decision::Withheld,
+        ));
+    }
+    let checks = results.entry("H-RPL-14").or_default();
+    for (name, author, time) in [("stale", p(1), expired), ("unknown", p(4), now)] {
+        let gate = |kind| {
+            decide(&projections, author, time, kind, Some(registration))
+                .map(|_| ())
+                .map_err(|error| error.outcome())
+        };
+        let unavailable = Outcome::PolicyStaleSyncRequired;
+        checks.push(check(
+            &format!("{name} projection blocks export"),
+            gate(Kind::CrossPost) == Err(unavailable.clone()),
+        ));
+        let mut mirror = bridge.clone();
+        mirror.consent = gate(platform.clone());
+        checks.push(check(
+            &format!("{name} projection blocks mirrored content"),
+            bridge_route(&mirror, false) == BridgeRoute::Placeholder(unavailable.clone()),
+        ));
+        let mut delivery = egress.clone();
+        delivery.author_consent = gate(Kind::Webhook);
+        checks.push(check(
+            &format!("{name} projection defers webhook"),
+            authorize_egress(&delivery) == AuthorizationDecision::Deferred(unavailable),
+        ));
+    }
     Ok(())
 }

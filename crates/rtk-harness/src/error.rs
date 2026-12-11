@@ -55,6 +55,7 @@ domain_error!(
     rtk_identity::IdentityError,
     rtk_links::Error,
     rtk_policy::PolicyError,
+    rtk_secrets::Error,
     rtk_proto::ProtoError,
     rtk_crypto::CryptoError,
     rtk_store::StoreError,

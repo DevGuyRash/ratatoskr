@@ -218,7 +218,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         }
         "H-ADV-5" => &["Broker withheld-feed gaps and export/bridge/notify driver integration"],
         "H-RACE-7" => &["rtk-secrets revocation and use-policy evaluation"],
-        "H-REST-2" => &[],
+        "H-REST-2" | "H-REST-4" | "H-RPL-14" | "H-RPL-15" => &[],
         "H-REST-6" => {
             &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]
         }
@@ -240,7 +240,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-META-1" => &[
             "Full execution coverage awaits the explicitly listed unavailable owners; catalogue completeness is enforced by an integration test",
         ],
-        id if id.starts_with("H-SEC-") || matches!(id, "H-REST-4") => {
+        id if id.starts_with("H-SEC-") => {
             &["This scenario lacks the custodian, secret policy and extraction or issuer fixtures"]
         }
         id if id.starts_with("H-LNK-") || matches!(id, "H-RACE-6" | "H-ADV-8") => {

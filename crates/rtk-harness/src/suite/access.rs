@@ -179,5 +179,54 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
             evaluate(101) == ConsentResult::Ask,
         ));
     }
+    // A snapshot clone has the same next ordinal, while the outside observer retains its log.
+    use rtk_secrets::{
+        CustodianId, SliceId,
+        budget::{BudgetMode, BudgetPolicy, CountBudget, SliceGrant, SpendAudit},
+    };
+    let custodian = CustodianId([7; 32]);
+    let slice = SliceId([1; 16]);
+    let mut budget = CountBudget::new(
+        &BudgetPolicy {
+            mode: BudgetMode::Partitioned,
+            count: Some(1),
+            carry: None,
+            slices: vec![SliceGrant {
+                id: slice,
+                custodian,
+                size: 1,
+            }],
+        },
+        [custodian].into(),
+    )?;
+    let mut snapshot = budget.clone();
+    let mut audit = SpendAudit::default();
+    let first = budget.spend_partitioned(custodian, slice)?;
+    audit.observe(first)?;
+    results.entry("H-RACE-7").or_default().push(check(
+        "parallel claims on a partitioned last use serialize",
+        refused(
+            budget.spend_partitioned(custodian, slice),
+            Outcome::SecretBudgetExhausted,
+        ) && budget.total_remaining() == Some(0),
+    ));
+    let repeated = snapshot.spend_partitioned(custodian, slice)?;
+    results.insert(
+        "H-REST-4",
+        vec![
+            check(
+                "first spend accepted without contradiction",
+                !audit.contradicted(),
+            ),
+            check(
+                "restoring a slice without a counter repeats its ordinal",
+                repeated == first,
+            ),
+            check(
+                "independent audit detects the repeated ordinal",
+                audit.observe(repeated).is_err() && audit.contradicted(),
+            ),
+        ],
+    );
     Ok(())
 }
