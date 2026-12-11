@@ -1,6 +1,8 @@
 //! Additional standing scenarios driving merged machines.
+mod access;
 mod admission;
 mod approvals;
+mod membership;
 mod outbound;
 mod retention;
 mod trust;
@@ -547,6 +549,8 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     approvals::run(&mut results, &mut rng, now)?;
     outbound::run(&mut results, &mut rng, now, &device_key)?;
     trust::run(&mut results, &mut rng, now)?;
+    membership::run(&mut results, &mut rng, now)?;
+    access::run(&mut results, &mut rng, now)?;
     Ok(results)
 }
 

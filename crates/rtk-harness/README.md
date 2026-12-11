@@ -1,6 +1,6 @@
 # rtk-harness
 
-`rtk-harness` rehearses the merged decision machines with an injected `ManualClock`, a seeded RNG, a finite network scheduler and the real `rtk-store` journal-first protocol over SQLite. It is a library for development and the future `rtk rehearse` command. Individual successful real-machine runs can produce `rehearsed` evidence. The whole canonical report stays `implemented-unproven` while its explicit prerequisites are missing; no harness run produces `implementation-tested` evidence.
+`rtk-harness` rehearses the merged decision machines with an injected `ManualClock`, a seeded RNG, a finite network scheduler and the real `rtk-store` journal-first protocol over SQLite. The CLI runs it with `rtk --json rehearse --seed 0`. Individual successful real-machine runs can produce `rehearsed` evidence. The whole canonical report stays `implemented-unproven` while its explicit prerequisites are missing; no harness run produces `implementation-tested` evidence.
 
 ## Running and replaying
 
@@ -26,6 +26,8 @@ The canonical simulation does not drive the complete secret-use, relay and expla
 ## Coverage and evidence
 
 Each seed runs PB1 through PB5 with broker failures before append, after append, during apply and after commit. H-CNT-1 checks committed and uncommitted revocations and evidence replay. H-REST-2 uses both E3 stances with intact and lost evidence journals. PB2 at-most-once has no completed external call to restore. The full provider and network matrix remains available through `canonical_scenario_with_seed`. H-ADM-2 follows a member admitted under open policy through link expiry, tightening and removal. H-ADM-4 checks both declared host operation and undeclared service placement.
+
+H-ADM-1 and H-ADM-6 through H-ADM-8 validate signed credentials, invitee consent, direct membership locks and the join ceremony. H-LNK-4 checks who can redeem a join link. H-RPL-7 opens a sealed locator with and without membership, including after burn. H-RPL-13 combines concurrent consent restrictions in both orders and checks expiry. H-SEC-1 exercises the S2 recipient floor. H-APR-3 races revocation against the E1 commit and E2/E3 journal acknowledgments.
 
 `scenario_registry()` contains the 102 permanent H-* IDs. `run_scenarios(seed)` returns checks and missing prerequisites for every ID. `Coverage::Rehearsed` requires executable coverage without a listed prerequisite gap; the `evidence` field is rehearsed only if the checks passed. Presence in the registry alone is never a passing test. Catalogue integration tests compare the registry directly with spec 16.
 

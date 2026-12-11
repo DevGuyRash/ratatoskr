@@ -1,0 +1,183 @@
+//! Local locator visibility, recipient capabilities and consent races (§6.12, §7.11, §12.9).
+use super::*;
+use rtk_links::locator::{
+    LocatorKey, LocatorKind, LocatorTarget, Resolution, TargetState, native, parse, resolve,
+};
+use rtk_policy::{ConsentResult, ConsentWorld, evaluate_private_consent, merge_narrowings};
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    PrincipalKind,
+};
+use rtk_secrets::custody::{
+    CapabilityEvidence, CarryMode, ClassBasis, Custody, RecipientPath, check_recipient,
+};
+use rtk_types::{CustodianClass, EnforcementClass, SecretKind};
+
+pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) -> Result<(), Error> {
+    let key = LocatorKey::generate(rng);
+    let target = LocatorTarget {
+        space: space(),
+        kind: LocatorKind::Message,
+        seq: Seq(1),
+        header_digest: message().header_digest,
+    };
+    let locator = parse(&native(&key.seal(&target, rng)?))?;
+    let mut state = TargetState {
+        target,
+        visible: true,
+        burned: false,
+        header_digest: message().header_digest,
+        superseded: false,
+    };
+    let keys = std::slice::from_ref(&key);
+    let checks = results.entry("H-RPL-7").or_default();
+    checks.push(check(
+        "current member resolves locally",
+        resolve(&locator, keys, &state)? == Resolution::Resolved,
+    ));
+    checks.push(check(
+        "non-member without keys learns nothing",
+        refused(resolve(&locator, &[], &state), Outcome::NotVisible),
+    ));
+    let host = LocatorKey::from_sealed_control(key.id, zeroize::Zeroizing::new([0; 32]));
+    checks.push(check(
+        "host with only the key identifier learns nothing",
+        refused(resolve(&locator, &[host], &state), Outcome::NotVisible),
+    ));
+    state.visible = false;
+    let saved = key.open(&locator)?;
+    checks.push(check(
+        "former member retains the reference but cannot read the message",
+        saved.space == space()
+            && saved.seq == Seq(1)
+            && refused(resolve(&locator, keys, &state), Outcome::NotVisible),
+    ));
+    state.burned = true;
+    checks.push(check(
+        "burn state stays private from a former member",
+        refused(resolve(&locator, keys, &state), Outcome::NotVisible),
+    ));
+    state.visible = true;
+    checks.push(check(
+        "current member sees only a tombstone after burn",
+        refused(resolve(&locator, keys, &state), Outcome::TargetBurned),
+    ));
+
+    let evidence = CapabilityEvidence {
+        kind: SecretKind::Token,
+        recognized_kind: None,
+        policy_decrypts: false,
+        policy_mints: false,
+        destination_mints: false,
+        issuer_scope_mints: false,
+        creator_declares_minting: false,
+        production: false,
+    };
+    let capable = RecipientPath {
+        mode: CarryMode::S2Bound,
+        agent: true,
+        enforcement: EnforcementClass::X1,
+        custody: Custody {
+            class: CustodianClass::Sc2,
+            basis: ClassBasis::Declared,
+        },
+        veiled: false,
+        signed_same_host_ack: false,
+        require_attested: false,
+    };
+    let checks = results.entry("H-SEC-1").or_default();
+    checks.push(check(
+        "X1 with SC-2 can receive this S2 token",
+        check_recipient(&evidence, capable).is_ok(),
+    ));
+    for (name, path) in [
+        (
+            "X0 agent",
+            RecipientPath {
+                enforcement: EnforcementClass::X0,
+                ..capable
+            },
+        ),
+        (
+            "SC-3 member",
+            RecipientPath {
+                agent: false,
+                custody: Custody {
+                    class: CustodianClass::Sc3,
+                    ..capable.custody
+                },
+                ..capable
+            },
+        ),
+    ] {
+        for mode in [
+            CarryMode::S2Bound,
+            CarryMode::S2Contained,
+            CarryMode::S1,
+            CarryMode::S3,
+        ] {
+            let result = check_recipient(&evidence, RecipientPath { mode, ..path });
+            checks.push(check(
+                &format!("{name} {mode:?}"),
+                match mode {
+                    CarryMode::S2Bound | CarryMode::S2Contained => {
+                        refused(result, Outcome::UnsupportedForRecipient)
+                    }
+                    CarryMode::S1 | CarryMode::S3 => result.is_ok(),
+                },
+            ));
+        }
+    }
+
+    let manifest = |version, ceiling, millis| -> Result<ConsentManifest, Error> {
+        Ok(ConsentManifest {
+            principal: p(1),
+            version,
+            base_version: (version > 1).then_some(1),
+            issued_at: now,
+            rules: vec![ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Wake,
+                ConsentDecision::Allow,
+                Some(ceiling),
+                ConsentScope::Global,
+                Some(now.saturating_add(DurationMs::from_millis(millis))),
+                false,
+                None,
+                None,
+            )?],
+        })
+    };
+    let base = manifest(1, WakeLevel::Urgent, 1000)?;
+    let lower = manifest(2, WakeLevel::Normal, 1000)?;
+    let shorter = manifest(2, WakeLevel::Urgent, 100)?;
+    let checks = results.entry("H-RPL-13").or_default();
+    for (order, left, right) in [
+        ("lower first", &lower, &shorter),
+        ("shorter first", &shorter, &lower),
+    ] {
+        let merged = merge_narrowings(&base, left, right)?;
+        let evaluate = |ms| {
+            evaluate_private_consent(
+                now.saturating_add(DurationMs::from_millis(ms)),
+                Some(&merged),
+                ConsentAction::Wake,
+                &ConsentWorld::default(),
+                PrincipalKind::Human,
+                None,
+            )
+        };
+        checks.push(check(
+            &format!("{order} preserves the lower ceiling"),
+            evaluate(99)
+                == ConsentResult::Allow {
+                    ceiling: Some(WakeLevel::Normal),
+                },
+        ));
+        checks.push(check(
+            &format!("{order} expires to ask without reviving the old grant"),
+            evaluate(101) == ConsentResult::Ask,
+        ));
+    }
+    Ok(())
+}

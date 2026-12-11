@@ -52,6 +52,9 @@ macro_rules! domain_error {
 }
 domain_error!(
     rtk_delivery::DeliveryError,
+    rtk_identity::IdentityError,
+    rtk_links::Error,
+    rtk_policy::PolicyError,
     rtk_proto::ProtoError,
     rtk_crypto::CryptoError,
     rtk_store::StoreError,

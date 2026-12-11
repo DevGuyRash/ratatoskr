@@ -194,6 +194,8 @@ fn missing(id: &str) -> &'static [&'static str] {
         | "H-ADM-3" | "H-ADV-6" | "H-ADV-7" | "H-ADV-2" | "H-RPL-1" | "H-RPL-2" | "H-RPL-3"
         | "H-RPL-4" | "H-RPL-5" | "H-APR-1" | "H-APR-2" => &[],
         "H-ADM-2" | "H-ADM-4" | "H-RACE-4" | "H-ADM-5" | "H-ADM-10" | "H-RPL-9" | "H-ADM-9" => &[],
+        "H-ADM-1" | "H-ADM-6" | "H-ADM-7" | "H-ADM-8" | "H-LNK-4" | "H-RPL-7" | "H-RPL-13"
+        | "H-SEC-1" | "H-APR-3" => &[],
         "H-OFF-2" => &["Real secret-use and SDK bundle-import drivers remain unavailable"],
         "H-LNK-8" => {
             &["Bridge-only user pair-space creation and labeling require the bridge/SDK owners"]
