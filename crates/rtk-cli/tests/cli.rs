@@ -112,11 +112,12 @@ fn rehearsal_failure_reports_seed_and_missing_prerequisite() {
 }
 
 #[test]
-fn bridged_dm_reports_its_catalogue_dependency() {
+fn bridged_dm_rejects_a_second_target() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
         .args([
             "--json",
             "dm",
+            "another-peer",
             "--from-bridged",
             "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         ])
@@ -124,12 +125,6 @@ fn bridged_dm_reports_its_catalogue_dependency() {
         .output()
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(4));
-    assert_eq!(value["reply"]["outcome"], "target-unavailable");
-    assert!(
-        value["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("rtk-api DmRequest")
-    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(value["reply"]["outcome"], "malformed");
 }

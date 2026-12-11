@@ -6,8 +6,6 @@ Minor items left open after opposite-family verification; each names its crate a
 
 Source review: `.git/verify-final-fs-cli.md`.
 
-- **m1 token persistence** (`rtkd-core`): persist and revoke per-client local API credentials through daemon-owned lifecycle operations; CLI/MCP signal cleanup now independently reaps their owned daemon leases.
-- **N7** (`command.rs`, `dm --from-bridged`): the CLI form is named by spec 04 §6.11, but `rtk-api::dto::DmRequest` still requires a `target`; the catalogue owner must make that field optional (or add the bridged-target DTO) before the surface can forward the form. The CLI keeps this as an API dependency rather than returning a silent capability gate.
 - **R3 KT trust provisioning** (source review `.git/verify-final-fs-cli-r2.md`; `rtkd-core` installer/operator handoff, consumed by `rtk-cli`): no shipped workspace path writes `<state-dir>/kt-trust.rce`. Provision the public log origin/key, VRF key and independently declared witness policy through the installation trust channel before native link opening can succeed (PRD §7.6; spec 05 E-7.6-5). Until that handoff exists, an operator must supply the canonical file described in `crates/rtk-cli/README.md` or select it with `RTK_KT_TRUST`; a fresh installation fails closed with `policy-input-stale`, as the native binary regression verifies. Fetching these pins from the link server would not supply independent trust.
 
 ## rtk-labels

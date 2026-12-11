@@ -402,8 +402,20 @@ fn policy_and_discovery_inputs_preserve_the_spec_choices() {
     );
     check(
         "dm",
-        json!({"target":{"kind":"id","principal":principal},"from_bridged":null,"new":true}),
+        json!({"target":{"kind":"id","principal":principal},"new":true}),
     );
+    let source = SpaceId::from_bytes([7; 16]);
+    check("dm", json!({"from_bridged":source}));
+    let dm = operation("dm").unwrap();
+    let schema = jsonschema::validator_for(&dm.request_schema()).unwrap();
+    for invalid in [
+        json!({}),
+        json!({"from_bridged":source, "target":{"kind":"id","principal":principal}}),
+        json!({"from_bridged":source, "new":true}),
+    ] {
+        assert!(dm.decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert!(!schema.is_valid(&invalid));
+    }
     check(
         "call.set_speaking_mode",
         json!({"space":space,"if_generation":1,"hidden_speaking":true}),

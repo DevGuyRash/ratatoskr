@@ -155,3 +155,24 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
     }
     daemon.stop();
 }
+
+/// A solo lock cannot supply the linked pair required by §6.11. The endpoint decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
+    let mut daemon = support::Daemon::start().await;
+    let solo = daemon.up().await.solo.space;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env_clear()
+        .env("RTK_API_TOKEN", daemon.authorization.as_str())
+        .args(["--json", "--state-dir"])
+        .arg(daemon.state.path())
+        .args(["dm", "--from-bridged", &solo.to_string()])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema"], "cli.json.dm/4");
+    assert_eq!(value["reply"]["outcome"], "not-admitted");
+    daemon.stop();
+}

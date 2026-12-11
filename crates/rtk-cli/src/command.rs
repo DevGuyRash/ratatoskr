@@ -608,20 +608,20 @@ fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
         }
         return Ok(Invocation::new(OperationId::Dm, json_arguments(Some(raw))?));
     }
-    if args.target.is_none() && args.from_bridged.is_some() {
-        return Err(SurfaceError::TargetUnavailable);
-    }
-    let target = args.target.as_deref().ok_or(SurfaceError::Malformed)?;
-    let target = match parse_id::<PrincipalId>(target) {
-        Ok(principal) => PrincipalTarget::Id { principal },
-        Err(_) => PrincipalTarget::Handle {
-            handle: target.to_owned(),
+    let request = match (args.target.as_deref(), args.from_bridged.as_deref()) {
+        (None, Some(source)) if !args.new => DmRequest::FromBridged {
+            from_bridged: parse_id(source)?,
         },
-    };
-    let request = DmRequest {
-        new: args.new,
-        target,
-        from_bridged: args.from_bridged.as_deref().map(parse_id).transpose()?,
+        (Some(target), None) => DmRequest::Direct {
+            new: args.new,
+            target: match parse_id::<PrincipalId>(target) {
+                Ok(principal) => PrincipalTarget::Id { principal },
+                Err(_) => PrincipalTarget::Handle {
+                    handle: target.to_owned(),
+                },
+            },
+        },
+        _ => return Err(SurfaceError::Malformed),
     };
     Ok(Invocation::new(
         OperationId::Dm,
@@ -2063,13 +2063,7 @@ where
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
         Err((operation, error)) => {
-            let reason = if operation == OperationId::Dm && error == SurfaceError::TargetUnavailable
-            {
-                "rtk-api DmRequest requires a target for --from-bridged; spec 04 §6.11"
-            } else {
-                "command arguments"
-            };
-            let value = reported(operation, error.outcome(), Some(reason));
+            let value = reported(operation, error.outcome(), Some("command arguments"));
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
@@ -2605,9 +2599,12 @@ mod tests {
         })
         .unwrap();
         let request: DmRequest = serde_json::from_slice(&invocation.arguments).unwrap();
-        assert!(request.new);
-        assert!(
-            matches!(request.target, PrincipalTarget::Id { principal: value } if value == principal)
+        assert_eq!(
+            request,
+            DmRequest::Direct {
+                new: true,
+                target: PrincipalTarget::Id { principal }
+            }
         );
         assert!(
             parse_secret_mounts(&RunArgs {

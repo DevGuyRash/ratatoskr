@@ -265,7 +265,6 @@
     "query": ""
   },
   "dm": {
-    "from_bridged": null,
     "new": false,
     "target": {
       "kind": "id",

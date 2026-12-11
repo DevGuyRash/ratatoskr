@@ -113,15 +113,20 @@ pub struct ThreadView {
     pub title: String,
 }
 
-/// Open or create a direct space, optionally replacing a bridged conversation without copying history.
+/// A direct target, or a source whose authenticated pair lock determines the peer (§6.11).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DmRequest {
-    #[serde(default)]
-    pub new: bool,
-    pub target: PrincipalTarget,
-    #[schemars(with = "Option<Via<SpaceId>>")]
-    pub from_bridged: Option<SpaceId>,
+#[serde(untagged, deny_unknown_fields)]
+#[schemars(extend("type" = "object"))]
+pub enum DmRequest {
+    Direct {
+        target: PrincipalTarget,
+        #[serde(default)]
+        new: bool,
+    },
+    FromBridged {
+        #[schemars(with = "Via<SpaceId>")]
+        from_bridged: SpaceId,
+    },
 }
 
 /// Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.

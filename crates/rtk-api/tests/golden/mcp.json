@@ -4220,34 +4220,41 @@
   },
   {
     "name": "dm",
-    "description": "Open a direct space with contact consent.",
+    "description": "Open a direct space with contact consent using a target or a linked bridged pair.",
     "inputSchema": {
       "$defs": {
         "DmRequest": {
-          "additionalProperties": false,
-          "description": "Open or create a direct space, optionally replacing a bridged conversation without copying history.",
-          "properties": {
-            "from_bridged": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/SpaceId"
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "new": {
+                  "default": false,
+                  "type": "boolean"
                 },
-                {
-                  "type": "null"
+                "target": {
+                  "$ref": "#/$defs/PrincipalTarget"
                 }
-              ]
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
             },
-            "new": {
-              "default": false,
-              "type": "boolean"
-            },
-            "target": {
-              "$ref": "#/$defs/PrincipalTarget"
+            {
+              "additionalProperties": false,
+              "properties": {
+                "from_bridged": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "from_bridged"
+              ],
+              "type": "object"
             }
-          },
-          "required": [
-            "target"
           ],
+          "description": "A direct target, or a source whose authenticated pair lock determines the peer (§6.11).",
           "type": "object"
         },
         "PrincipalId": {
@@ -4297,32 +4304,39 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/3:request",
+      "$id": "urn:ratatoskr:cli.json.dm/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Open or create a direct space, optionally replacing a bridged conversation without copying history.",
-      "properties": {
-        "from_bridged": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SpaceId"
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "new": {
+              "default": false,
+              "type": "boolean"
             },
-            {
-              "type": "null"
+            "target": {
+              "$ref": "#/$defs/PrincipalTarget"
             }
-          ]
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
         },
-        "new": {
-          "default": false,
-          "type": "boolean"
-        },
-        "target": {
-          "$ref": "#/$defs/PrincipalTarget"
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from_bridged": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "from_bridged"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "target"
       ],
+      "description": "A direct target, or a source whose authenticated pair lock determines the peer (§6.11).",
       "type": "object"
     },
     "annotations": {

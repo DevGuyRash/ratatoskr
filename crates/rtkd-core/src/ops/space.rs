@@ -246,25 +246,29 @@ pub(super) async fn dispatch(
             remove(operation, input.space, endpoint.principal(), &endpoint).await
         }
         (OperationId::Dm, Request::Dm(input)) => {
-            let peer = match input.target {
-                rtk_api::dto::PrincipalTarget::Id { principal } => principal,
-                rtk_api::dto::PrincipalTarget::Handle { handle } => endpoint
-                    .endpoint()
-                    .resolve_known_handle(handle)
-                    .await
-                    .map_err(domain)?,
-            };
+            use rtk_api::dto::{DmRequest, PrincipalTarget};
             let template = endpoint.release_template(SpaceTemplate::Direct)?;
-            let direct = if let Some(source) = input.from_bridged {
-                endpoint
-                    .endpoint()
-                    .open_direct_from_bridged(source, template)
-                    .await
-            } else {
-                endpoint
-                    .endpoint()
-                    .open_direct(template, peer, input.new, None)
-                    .await
+            let direct = match input {
+                DmRequest::FromBridged { from_bridged } => {
+                    endpoint
+                        .endpoint()
+                        .open_direct_from_bridged(from_bridged, template)
+                        .await
+                }
+                DmRequest::Direct { target, new } => {
+                    let peer = match target {
+                        PrincipalTarget::Id { principal } => principal,
+                        PrincipalTarget::Handle { handle } => endpoint
+                            .endpoint()
+                            .resolve_known_handle(handle)
+                            .await
+                            .map_err(domain)?,
+                    };
+                    endpoint
+                        .endpoint()
+                        .open_direct(template, peer, new, None)
+                        .await
+                }
             }
             .map_err(domain)?;
             match direct {

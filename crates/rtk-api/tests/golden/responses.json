@@ -722,7 +722,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/3"
+    "schema": "cli.json.dm/4"
   },
   "enroll": {
     "operation": "enroll",
