@@ -1615,9 +1615,7 @@ pub fn evaluate_derivative_export_kind(
         return Ok(DerivativeExportDecision::Denied);
     }
     if let DerivativeKind::Bridge { platform } = kind
-        && (!projection
-            .bridge_attachments
-            .contains(&attachment.unwrap_or(RegistrationId::from_bytes([0; 16])))
+        && (attachment.is_none_or(|id| !projection.bridge_attachments.contains(&id))
             || !message_policy.bridge_platforms.contains(&platform))
     {
         return Ok(DerivativeExportDecision::Withheld);

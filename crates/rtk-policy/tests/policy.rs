@@ -2317,3 +2317,47 @@ fn within_space_derivatives_accept_the_default_and_preserve_author_denial() {
         DerivativeExportDecision::Denied
     );
 }
+
+#[test]
+fn an_unbound_mirror_is_withheld_even_if_an_attachment_has_the_zero_id() {
+    let author = rtk_types::PrincipalId::from_bytes([1; 16]);
+    let space = SpaceId::from_bytes([4; 16]);
+    let zero = rtk_types::RegistrationId::from_bytes([0; 16]);
+    let mut store = ProjectionStore::default();
+    store
+        .accept(ConsentProjection {
+            principal: author,
+            space,
+            cg: 1,
+            published_at: Timestamp::UNIX_EPOCH,
+            value: rtk_proto::DerivativeValue::Allow,
+            bridge_attachments: [zero].into(),
+        })
+        .unwrap();
+    let policy = rtk_proto::DerivativePolicy {
+        cross_post: rtk_proto::DerivativeValue::Allow,
+        bridge_platforms: ["chat".to_owned()].into(),
+        ..Default::default()
+    };
+    let decide = |id| {
+        evaluate_derivative_export_kind(
+            Timestamp::UNIX_EPOCH,
+            author,
+            space,
+            &policy,
+            &store,
+            DerivativeKind::Bridge {
+                platform: "chat".into(),
+            },
+            id,
+            rtk_types::DurationMs::from_hours(1),
+        )
+        .unwrap()
+    };
+    assert_eq!(decide(None), DerivativeExportDecision::Withheld);
+    assert_eq!(decide(Some(zero)), DerivativeExportDecision::Allowed);
+    assert_eq!(
+        decide(Some(rtk_types::RegistrationId::from_bytes([1; 16]))),
+        DerivativeExportDecision::Withheld
+    );
+}
