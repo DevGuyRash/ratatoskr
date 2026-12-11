@@ -238,15 +238,15 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-META-1" => &[
             "Full execution coverage awaits the explicitly listed unavailable owners; catalogue completeness is enforced by an integration test",
         ],
-        id if id.starts_with("H-SEC-") || matches!(id, "H-REST-4") => &[
-            "This scenario lacks the custodian, secret policy and extraction or issuer fixtures",
-        ],
-        id if id.starts_with("H-LNK-") || matches!(id, "H-RACE-6" | "H-ADV-8") => &[
-            "This scenario lacks the broker and link, webhook or bridge drivers",
-        ],
-        id if id.starts_with("H-RCH-") || matches!(id, "H-FED-3") => &[
-            "Missing real process exercise through daemon, SDK, gateway or adapter",
-        ],
+        id if id.starts_with("H-SEC-") || matches!(id, "H-REST-4") => {
+            &["This scenario lacks the custodian, secret policy and extraction or issuer fixtures"]
+        }
+        id if id.starts_with("H-LNK-") || matches!(id, "H-RACE-6" | "H-ADV-8") => {
+            &["This scenario lacks the broker and link, webhook or bridge drivers"]
+        }
+        id if id.starts_with("H-RCH-") || matches!(id, "H-FED-3") => {
+            &["Missing real process exercise through daemon, SDK, gateway or adapter"]
+        }
         id if id.starts_with("H-APR-") => &[
             "rtk-policy authority snapshots and rtk-explain preflight/execution assembler are not available",
         ],
@@ -258,9 +258,7 @@ fn missing(id: &str) -> &'static [&'static str] {
             || id.starts_with("H-RACE-")
             || matches!(id, "H-REST-3" | "H-REST-5" | "H-CNT-3") =>
         {
-            &[
-                "Missing SDK authority, consent or admission exercise in this scenario",
-            ]
+            &["Missing SDK authority, consent or admission exercise in this scenario"]
         }
         "H-ADV-9" => &["Client operator-statement tracking across broker/KT/SDK integration"],
         _ => &[
