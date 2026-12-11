@@ -757,6 +757,8 @@ catalogue! {
     BlobRemove: "blob.remove", 3, BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";
     BundleExport: "bundle.export", 4, BundleExportRequest => Vec<CompletedTransfer>, Bundle, false, "Export signed bundles in bundle-number order, or encoded QR parts in sequence/part order, as caller-owned transfers.";
     BundleImport: "bundle.import", 4, BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
+    ReminderSet: "reminder.set", 1, ReminderSetRequest => ReminderView, Write, false, "Set an endpoint-local reminder that fires on this device only; one missed while the device was down fires at restart marked late.";
+    ReminderList: "reminder.list", 1, PageRequest => Page<ReminderView>, Read, false, "List this device's reminders with when each fired and whether it fired late.";
     NoticePost: "notice.post", 2, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
     NoticeList: "notice.list", 2, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
     Andon: "andon", 2, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";

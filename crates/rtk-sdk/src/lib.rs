@@ -146,6 +146,8 @@ mod native_broker;
 mod operational;
 mod operator_labels;
 mod ops;
+mod reminder;
+pub use reminder::{Reminder, ReminderId};
 mod outbound;
 mod outbox;
 mod posture;
@@ -232,8 +234,8 @@ pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
-    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
-    ReminderId, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
+    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
+    ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
     web_locator,
 };
 pub use outbound::OutboundEvent;

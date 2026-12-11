@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
     pub shutdown: tokio_util::sync::CancellationToken,
+    pub(super) reminders: Arc<tokio::sync::Notify>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             endpoint_running: Arc::new(AtomicBool::new(true)),
             shutdown: Default::default(),
+            reminders: Default::default(),
         }
     }
 }

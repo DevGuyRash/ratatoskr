@@ -153,20 +153,22 @@ impl AgentDirectory {
         drop(state);
         Ok(directory)
     }
+    pub(crate) async fn endpoints(&self) -> Vec<Arc<crate::endpoint::EndpointRuntime>> {
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, runtime, _)| runtime.clone())
+            .collect()
+    }
     /// PRD C1: all persisted endpoint identities, including revoked clients, keep the same
     /// active deployment settings and participate in detail-key retirement.
     pub async fn configure_operational_defaults(
         &self,
         settings: &rtk_types::OperationalDefaults,
     ) -> Result<()> {
-        let endpoints = self
-            .0
-            .lock()
-            .await
-            .agents
-            .values()
-            .map(|(_, endpoint, _)| endpoint.clone())
-            .collect::<Vec<_>>();
+        let endpoints = self.endpoints().await;
         for endpoint in endpoints {
             endpoint
                 .endpoint()
@@ -177,14 +179,7 @@ impl AgentDirectory {
         Ok(())
     }
     pub async fn maintain_disclosure_details(&self) -> Result<()> {
-        let endpoints = self
-            .0
-            .lock()
-            .await
-            .agents
-            .values()
-            .map(|(_, endpoint, _)| endpoint.clone())
-            .collect::<Vec<_>>();
+        let endpoints = self.endpoints().await;
         let mut failure = None;
         for endpoint in endpoints {
             if let Err(error) = endpoint.endpoint().maintain_disclosure_details().await {
@@ -204,14 +199,7 @@ impl AgentDirectory {
     }
     /// PRD §3.8: every managed endpoint monitors its own authenticated broker connection.
     pub async fn refresh_operator_labels(&self) {
-        let endpoints = self
-            .0
-            .lock()
-            .await
-            .agents
-            .values()
-            .map(|(_, endpoint, _)| endpoint.clone())
-            .collect::<Vec<_>>();
+        let endpoints = self.endpoints().await;
         for endpoint in endpoints {
             if let Err(error) = endpoint.refresh_broker_operator_labels().await {
                 tracing::warn!(outcome = %error.outcome(), "managed endpoint operator statement read failed");

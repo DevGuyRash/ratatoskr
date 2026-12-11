@@ -25,6 +25,7 @@ pub mod link;
 pub mod message;
 pub mod notification;
 mod notify;
+mod reminder;
 pub mod request;
 pub mod secret;
 pub mod space;
@@ -351,6 +352,7 @@ pub async fn dispatch_with_caller(
         | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
         }
+        ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
         }

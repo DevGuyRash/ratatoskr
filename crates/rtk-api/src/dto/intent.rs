@@ -479,6 +479,15 @@ pub struct TransferId(
     pub [u8; 16],
 );
 
+/// An endpoint-local reminder (§6.10), named only on the device that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ReminderId(
+    #[serde(with = "hex16")]
+    #[schemars(schema_with = "hex16::schema")]
+    pub [u8; 16],
+);
+
 mod hex16 {
     use serde::Deserialize;
     pub fn serialize<S: serde::Serializer>(bytes: &[u8; 16], s: S) -> Result<S::Ok, S::Error> {

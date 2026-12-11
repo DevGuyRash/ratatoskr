@@ -753,6 +753,7 @@ async fn run(
             config.loopback(),
         )
         .await?;
+        let reminders = tokio::spawn(context.clone().run_reminders());
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?.clone();
         let retention_endpoint = operator_runtime.endpoint().clone();
@@ -808,6 +809,7 @@ async fn run(
             .await;
         context.close_joins().await;
         context.lifecycle.shutdown.cancel();
+        let _ = reminders.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }

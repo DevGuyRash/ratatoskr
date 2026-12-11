@@ -201,6 +201,8 @@ pub fn exchange(
         Request::BlobRemove(args) => Box::pin(unary::<ops::BlobRemove>(client, args)),
         Request::BundleExport(args) => Box::pin(unary::<ops::BundleExport>(client, args)),
         Request::BundleImport(args) => Box::pin(unary::<ops::BundleImport>(client, args)),
+        Request::ReminderSet(args) => Box::pin(unary::<ops::ReminderSet>(client, args)),
+        Request::ReminderList(args) => Box::pin(unary::<ops::ReminderList>(client, args)),
         Request::NoticePost(args) => Box::pin(unary::<ops::NoticePost>(client, args)),
         Request::NoticeList(args) => Box::pin(unary::<ops::NoticeList>(client, args)),
         Request::Andon(args) => Box::pin(unary::<ops::Andon>(client, args)),

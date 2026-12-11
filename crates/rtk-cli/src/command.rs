@@ -152,6 +152,11 @@ pub enum Command {
         #[command(subcommand)]
         command: NoticeCommand,
     },
+    /// Endpoint-local reminders: they fire on this device only (§6.10).
+    Reminder {
+        #[command(subcommand)]
+        command: ReminderCommand,
+    },
     Andon(JsonArgs),
     Burn(JsonArgs),
     Checkpoint(JsonArgs),
@@ -380,6 +385,7 @@ simple_group!(GatewayCommand { Start => "start", Status => "status", Stop => "st
 simple_group!(CallCommand { Start => "start", Join => "join", Leave => "leave", End => "end", Mute => "mute", Record => "record" });
 simple_group!(BundleCommand { Export => "export", Import => "import" });
 simple_group!(NoticeCommand { Post => "post", List => "list" });
+simple_group!(ReminderCommand { Set => "set", List => "list" });
 simple_group!(DeviceCommand { List => "list", Get => "get", Revoke => "revoke", Rotate => "rotate" });
 simple_group!(KeyCommand { List => "list", Bind => "bind", Revoke => "revoke" });
 #[derive(Subcommand, Debug)]
@@ -1368,6 +1374,11 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             NoticeCommand::List(a) => generic(OperationId::NoticeList, &a),
         }
         .map(Some),
+        Command::Reminder { command } => match command {
+            ReminderCommand::Set(a) => generic(OperationId::ReminderSet, &a),
+            ReminderCommand::List(a) => generic(OperationId::ReminderList, &a),
+        }
+        .map(Some),
         Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
@@ -1546,6 +1557,10 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Notice { command } => match command {
             NoticeCommand::Post(_) => OperationId::NoticePost,
             NoticeCommand::List(_) => OperationId::NoticeList,
+        },
+        Command::Reminder { command } => match command {
+            ReminderCommand::Set(_) => OperationId::ReminderSet,
+            ReminderCommand::List(_) => OperationId::ReminderList,
         },
         Command::Andon(_) => OperationId::Andon,
         Command::Burn(_) => OperationId::Burn,

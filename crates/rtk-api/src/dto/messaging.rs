@@ -493,6 +493,28 @@ pub struct NoticeRequest {
     pub notice: rtk_proto::NoticePayload,
 }
 
+/// Set a reminder on this device (§6.10). It fires here only, with no failover.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReminderSetRequest {
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    pub note: String,
+}
+
+/// A reminder this device holds: when it is due, and once it fired, when and whether late
+/// (it came due while the device was not running, or fired over a minute after it was due).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReminderView {
+    pub reminder: ReminderId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    pub note: String,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub fired_at: Option<Timestamp>,
+    pub late: bool,
+}
+
 /// Scoped pause/resume/force-close control interpreted by the domain evaluator.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
