@@ -60,6 +60,13 @@ where
             supersedes: None,
         }),
     );
+    let deadline = pki
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_hours(2));
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at: deadline }]),
+        hide_until_floor: false,
+    });
     compose.attachments.push(first);
     let id = alice.endpoint.send(compose).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
@@ -79,6 +86,51 @@ where
             .unwrap()
             .as_slice(),
         bytes
+    );
+    // A public SDK caller supplies no separate lineage. The prepared copy carries its
+    // source and inherits the absolute burn deadline even when sent as ordinary text.
+    let copied = alice
+        .endpoint
+        .copy_stored_attachment(
+            message,
+            0,
+            space,
+            "copy.txt".into(),
+            "text/plain".into(),
+            quota,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    assert_ne!(copied.info().ciphertext_hash, info.ciphertext_hash);
+    let mut forwarded = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "file copy".into(),
+            supersedes: None,
+        }),
+    );
+    forwarded.attachments.push(copied);
+    let outbox = alice.endpoint.send(forwarded).await.unwrap();
+    a.wait_accepted(outbox, WAIT).await.unwrap();
+    let reference = alice.endpoint.sent_ref(outbox).await.unwrap();
+    let copy = alice.endpoint.body(reference).await.unwrap();
+    assert_eq!(copy.lineage.derived_from, [message].into());
+    let header = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.message_ref() == reference)
+        .unwrap()
+        .header;
+    assert!(
+        header
+            .statement
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&rtk_types::BurnTrigger::AtTime { at: deadline })
     );
     let before = blobs.reads();
     let (range, total) = bob

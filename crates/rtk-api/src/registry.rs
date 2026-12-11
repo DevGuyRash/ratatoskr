@@ -278,6 +278,11 @@ impl OperationSpec {
         if self.id == MessageEdit {
             result.extend([F::TargetBurned, F::NotVisible]);
         }
+        if self.id == MessageSend {
+            // A stored attachment is copied only through its source's read, burn and STREAM
+            // authentication gates (§7.9).
+            result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]);
+        }
         if self.id == IntroductionSend {
             result.push(F::NotVisible);
         }

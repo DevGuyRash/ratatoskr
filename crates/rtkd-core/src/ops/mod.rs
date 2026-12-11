@@ -455,7 +455,7 @@ fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_
     match value {
         Value::Object(fields) => {
             for (name, value) in fields {
-                if matches!(name.as_str(), "space" | "space_id")
+                if matches!(name.as_str(), "space" | "space_id" | "from_bridged")
                     && let Ok(space) = serde_json::from_value::<rtk_types::SpaceId>(value.clone())
                 {
                     spaces.insert(space);

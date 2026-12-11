@@ -41,7 +41,7 @@ pub(super) async fn dispatch(
 ) -> Result<Value> {
     #[cfg(not(feature = "notify"))]
     {
-        let _ = context;
+        let _ = (context, request);
         crate::api::reported(
             operation,
             Outcome::CapabilityAbsent,

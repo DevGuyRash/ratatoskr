@@ -59,6 +59,26 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             use rtk_api::dto::LocatorView;
             use rtk_sdk::LocatorResolution;
+            // The encrypted locator names no plaintext space for the router to check.
+            if let Some(caller) = context.caller.and_then(|caller| caller.frontend) {
+                let space = match &resolution {
+                    LocatorResolution::Resolved(message)
+                    | LocatorResolution::Superseded {
+                        latest: message, ..
+                    } => message.space,
+                    LocatorResolution::Thread { space, .. } | LocatorResolution::Space(space) => {
+                        *space
+                    }
+                };
+                caller.require_space(
+                    endpoint
+                        .endpoint()
+                        .space_info(space)
+                        .await
+                        .map_err(domain)?
+                        .label,
+                )?;
+            }
             let (message, edited) = match resolution {
                 LocatorResolution::Resolved(message) => (message, None),
                 LocatorResolution::Superseded { original, latest } => (latest, Some(original)),
@@ -96,7 +116,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::LinkGet, Request::LinkGet(input)) => {
             let client = endpoint.sequencer().await?;
-            let space = link_scope(&endpoint, input.link).await?;
+            let space = link_scope(&endpoint, &context, input.link).await?;
             let summary = client
                 .link_get(space, input.link, broker_origin(&endpoint, &context).await?)
                 .await
@@ -163,7 +183,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::LinkRevoke, Request::LinkRevoke(input)) => {
             let client = endpoint.sequencer().await?;
-            let space = link_scope(&endpoint, input.link).await?;
+            let space = link_scope(&endpoint, &context, input.link).await?;
             let committed = client
                 .revoke_link(space, input.link)
                 .await
@@ -221,14 +241,26 @@ fn frontend(context: &DispatchContext, label: rtk_types::ConfidentialityLabel) -
 /// The space of a link this endpoint created.
 async fn link_scope(
     endpoint: &EndpointRuntime,
+    context: &DispatchContext,
     link: rtk_types::LinkId,
 ) -> Result<rtk_types::SpaceId> {
-    endpoint
+    let space = endpoint
         .endpoint()
         .link_scope(link)
         .await
         .map_err(domain)?
-        .ok_or_else(|| Error::refused(Outcome::NotFound, "link"))
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "link"))?;
+    if let Some(caller) = context.caller.and_then(|caller| caller.frontend) {
+        caller.require_space(
+            endpoint
+                .endpoint()
+                .space_info(space)
+                .await
+                .map_err(domain)?
+                .label,
+        )?;
+    }
+    Ok(space)
 }
 
 fn link_view(
@@ -465,25 +497,7 @@ async fn paste(
         // A retry: the first attempt queued the note, whose attachment is not prepared again.
         Some(outbox) => outbox,
         None => {
-            let reader: Box<dyn std::io::Read + Send> = match input.content.source {
-                rtk_api::dto::AttachmentSource::Inline { data } => {
-                    if data.len() as u64 > LIMIT {
-                        return Err(Error::refused(Outcome::Overloaded, "paste size bound"));
-                    }
-                    Box::new(std::io::Cursor::new(zeroize::Zeroizing::new(data)))
-                }
-                rtk_api::dto::AttachmentSource::Staged { upload } => {
-                    let (file, size) =
-                        super::transfer::open_completed(context, upload, LIMIT).await?;
-                    Box::new(std::io::Read::take(file.into_std().await, size))
-                }
-                rtk_api::dto::AttachmentSource::Stored { .. } => {
-                    return Err(Error::refused(
-                        Outcome::PolicyDenied,
-                        "a paste is new content, not a stored attachment",
-                    ));
-                }
-            };
+            let reader = super::transfer::reader(context, input.content.source, LIMIT).await?;
             let attachment = endpoint
                 .endpoint()
                 .prepare_attachment(
@@ -551,12 +565,15 @@ async fn holder_url(
 ) -> Result<zeroize::Zeroizing<String>> {
     let bytes = match transfer {
         Some(id) => super::transfer::read_completed(context, id, 4096).await?,
-        None => endpoint
-            .endpoint()
-            .link_credential(link)
-            .await
-            .map_err(domain)?
-            .ok_or_else(|| Error::refused(Outcome::NotFound, "link credential"))?,
+        None => {
+            link_scope(endpoint, context, link).await?;
+            endpoint
+                .endpoint()
+                .link_credential(link)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "link credential"))?
+        }
     };
     // Either the creator's private export or a URL as it was shared.
     let url = if bytes.starts_with(b"rtk-link-credential/1") {

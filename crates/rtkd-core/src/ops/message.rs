@@ -35,30 +35,46 @@ pub(super) async fn dispatch(
                 })
                 .transpose()?;
             compose.retention = input.retention;
+            if input.attachments.len() > MAX_ATTACHMENTS {
+                return Err(Error::malformed("attachments"));
+            }
             if !input.attachments.is_empty() {
                 let blobs = endpoint.sequencer().await?;
                 for attachment in input.attachments {
-                    let rtk_api::dto::AttachmentSource::Inline { data } = attachment.source else {
-                        return unavailable(
-                            operation,
-                            "attachment staging or stored-copy source is unavailable",
-                        );
+                    let prepared = match attachment.source {
+                        source @ (rtk_api::dto::AttachmentSource::Inline { .. }
+                        | rtk_api::dto::AttachmentSource::Staged { .. }) => {
+                            let reader =
+                                super::transfer::reader(&context, source, MAX_ATTACHMENT_BYTES)
+                                    .await?;
+                            endpoint
+                                .endpoint()
+                                .prepare_attachment(
+                                    input.space,
+                                    reader,
+                                    attachment.name,
+                                    attachment.media_type,
+                                    MAX_ATTACHMENT_BYTES,
+                                    blobs.as_ref(),
+                                )
+                                .await
+                        }
+                        rtk_api::dto::AttachmentSource::Stored { message, index } => {
+                            endpoint
+                                .endpoint()
+                                .copy_stored_attachment(
+                                    message,
+                                    index as usize,
+                                    input.space,
+                                    attachment.name,
+                                    attachment.media_type,
+                                    MAX_ATTACHMENT_BYTES,
+                                    blobs.as_ref(),
+                                )
+                                .await
+                        }
                     };
-                    let reader = std::io::Cursor::new(zeroize::Zeroizing::new(data));
-                    compose.attachments.push(
-                        endpoint
-                            .endpoint()
-                            .prepare_attachment(
-                                input.space,
-                                reader,
-                                attachment.name,
-                                attachment.media_type,
-                                64 * 1024 * 1024,
-                                blobs.as_ref(),
-                            )
-                            .await
-                            .map_err(domain)?,
-                    );
+                    compose.attachments.push(prepared.map_err(domain)?);
                 }
             }
             compose.mentions = input.mentions;
@@ -232,6 +248,11 @@ pub(super) async fn dispatch(
         ),
     }
 }
+
+/// The most attachments one message carries.
+const MAX_ATTACHMENTS: usize = 64;
+/// The largest attachment a local API send encrypts.
+const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Journal and deliver a franked report only to its declared moderator.
 async fn report_endpoint(

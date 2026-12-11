@@ -11,6 +11,12 @@ pub(crate) fn compose(
     burn: &mut HeaderBurnClass,
 ) -> Result<MessageLineage> {
     let mut sources = compose.derived_from.clone();
+    sources.extend(
+        compose
+            .attachments
+            .iter()
+            .filter_map(|attachment| attachment.source),
+    );
     if let Some(source) = compose.reply_to
         && crate::receive::message(ctx.tx, source.space, source.seq)?
             .is_some_and(|m| m.reference() == source && m.has_content())

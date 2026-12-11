@@ -1054,7 +1054,22 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .unwrap(),
         frontend: Some(rtkd_core::frontend::FrontendClass::HostTrusting),
     };
+    let locator = a
+        .create_locator_artifact(rtk_proto::LocatorTarget {
+            space: source,
+            kind: rtk_proto::LocatorKind::Message,
+            seq: reference.seq,
+            header_digest: reference.header_digest,
+        })
+        .await
+        .unwrap();
     for request in [
+        rtk_api::Request::LocatorResolve(LocatorResolveRequest {
+            locator: Rce::new(&locator).unwrap(),
+        }),
+        rtk_api::Request::Dm(DmRequest::FromBridged {
+            from_bridged: source,
+        }),
         rtk_api::Request::MessageRead(
             serde_json::from_value(serde_json::json!({"message": reference})).unwrap(),
         ),

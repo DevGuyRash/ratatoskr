@@ -193,8 +193,35 @@ async fn prepare_namespace(context: &DispatchContext) -> Result<()> {
     Ok(())
 }
 
+/// Stream new content to the SDK. Existing messages must go through managed copying.
+pub(super) async fn reader(
+    context: &DispatchContext,
+    source: rtk_api::dto::AttachmentSource,
+    max: u64,
+) -> Result<Box<dyn std::io::Read + Send>> {
+    use rtk_api::dto::AttachmentSource;
+    match source {
+        AttachmentSource::Inline { data } => {
+            if data.len() as u64 > max {
+                return Err(Error::refused(Outcome::Overloaded, "attachment size bound"));
+            }
+            Ok(Box::new(std::io::Cursor::new(zeroize::Zeroizing::new(
+                data,
+            ))))
+        }
+        AttachmentSource::Staged { upload } => {
+            let (file, size) = open_completed(context, upload, max).await?;
+            Ok(Box::new(std::io::Read::take(file.into_std().await, size)))
+        }
+        AttachmentSource::Stored { .. } => Err(Error::refused(
+            Outcome::PolicyDenied,
+            "stored attachment requires managed copying",
+        )),
+    }
+}
+
 /// Open a caller-owned upload only after its last chunk has committed.
-pub(super) async fn open_completed(
+async fn open_completed(
     context: &DispatchContext,
     id: TransferId,
     max: u64,

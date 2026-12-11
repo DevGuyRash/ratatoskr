@@ -413,7 +413,10 @@ fn policy_and_discovery_inputs_preserve_the_spec_choices() {
         json!({"from_bridged":source, "target":{"kind":"id","principal":principal}}),
         json!({"from_bridged":source, "new":true}),
     ] {
-        assert!(dm.decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert!(
+            dm.decode_request(&serde_json::to_vec(&invalid).unwrap())
+                .is_err()
+        );
         assert!(!schema.is_valid(&invalid));
     }
     check(
