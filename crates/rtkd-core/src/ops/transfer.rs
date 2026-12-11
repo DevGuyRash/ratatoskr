@@ -561,7 +561,7 @@ async fn import(
         }
         let (data, _) = paths(context, *upload)?;
         let bytes = tokio::fs::read(data).await?;
-        match endpoint.endpoint().import_bundle(bytes.clone()).await {
+        match import_bytes(&endpoint, bytes.clone()).await {
             Ok(report) => merge_import(&mut result, report),
             Err(error) if error.outcome() == Outcome::Malformed => {
                 let part = match rtk_proto::QrPart::decode(&bytes) {
@@ -596,7 +596,7 @@ async fn import(
                 match assembly.add(&part, now) {
                     Ok(Some(bundle)) => {
                         qr = None;
-                        match endpoint.endpoint().import_bundle(bundle).await {
+                        match import_bytes(&endpoint, bundle).await {
                             Ok(report) => merge_import(&mut result, report),
                             Err(error) => {
                                 result.rejected += 1;
@@ -644,6 +644,16 @@ async fn import(
         }
     }
     crate::api::completed(operation, result)
+}
+
+async fn import_bytes(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    bytes: Vec<u8>,
+) -> std::result::Result<rtk_sdk::BundleImport, rtk_sdk::SdkError> {
+    match endpoint.sequencer().await {
+        Ok(client) => client.import_bundle(bytes).await,
+        Err(_) => endpoint.endpoint().import_bundle(bytes).await,
+    }
 }
 
 fn merge_import(result: &mut rtk_api::dto::BundleResult, report: rtk_sdk::BundleImport) {

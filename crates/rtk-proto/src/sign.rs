@@ -176,6 +176,10 @@ pub mod classes {
     /// A bundle manifest with its freshness stamp (§5.1), signed by the exporting device.
     pub const BUNDLE_MANIFEST: StatementClass =
         StatementClass::new("ratatoskr.bundle", KeyClass::Device);
+    /// An outbound send a bundle carries to the sequencer (§5.1), signed whole by its sending
+    /// device: the stand-in for the frame batch signature that covers a send on the network.
+    pub const BUNDLE_OUTBOUND: StatementClass =
+        StatementClass::new("ratatoskr.bundle.outbound", KeyClass::Device);
     /// A directory card (§13.1).
     pub const CARD: StatementClass = StatementClass::new("ratatoskr.card", KeyClass::Device);
 
@@ -217,6 +221,7 @@ pub mod classes {
         CONTROLLER_ROLE_BINDING,
         CEREMONY_CONFIRMATION,
         BUNDLE_MANIFEST,
+        BUNDLE_OUTBOUND,
         CARD,
     ];
 }

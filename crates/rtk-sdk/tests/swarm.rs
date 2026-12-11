@@ -233,10 +233,10 @@ where
             .verify(&alice.endpoint.device_key())
             .unwrap();
         for item in bundle.items() {
-            if let BundleItem::Outbound(send) = item
-                && send.header.statement.request_id == request
+            if let BundleItem::SignedOutbound(send) = item
+                && send.statement.header.statement.request_id == request
             {
-                commitment = Some(send.header.statement.content_commitment);
+                commitment = Some(send.statement.header.statement.content_commitment);
             }
         }
     }
@@ -456,10 +456,10 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
             .verify(&alice.endpoint.device_key())
             .unwrap();
         for item in bundle.items() {
-            if let BundleItem::Outbound(send) = item
-                && send.header.statement.request_id == request
+            if let BundleItem::SignedOutbound(send) = item
+                && send.statement.header.statement.request_id == request
             {
-                commitment = Some(send.header.statement.content_commitment);
+                commitment = Some(send.statement.header.statement.content_commitment);
             }
         }
     }

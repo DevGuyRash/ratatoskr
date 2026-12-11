@@ -143,7 +143,8 @@ fn export(
             items.push(BundleItem::Secret(secret));
         }
     }
-    // Sends written while offline travel as outbound items addressed to the sequencer.
+    // Sends written while offline travel as outbound items addressed to the sequencer, each
+    // signed whole by this device so that whoever carries the bundle can change none of it.
     let outbound = if include_outbox && crate::recovery_evidence::require_ready(ctx).is_ok() {
         outbox::prepare_queued(ctx, space)?;
         outbox::entries(ctx.tx, space)?
@@ -157,11 +158,14 @@ fn export(
             generation,
         } = entry.state
         {
-            items.push(BundleItem::Outbound(rtk_proto::SendMessage {
-                header,
-                mls,
-                device_generation: generation,
-            }));
+            items.push(BundleItem::SignedOutbound(rtk_proto::Signed::sign(
+                rtk_proto::SendMessage {
+                    header,
+                    mls,
+                    device_generation: generation,
+                },
+                ctx.inner.keys().signing(),
+            )?));
         }
     }
     let settings = ctx.operational()?;
@@ -280,7 +284,8 @@ fn apply_item(
             return Ok(None);
         }
         // These are carried for the sequencer and confer no authority at an endpoint.
-        BundleItem::Outbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
+        BundleItem::Outbound(_) => return Ok(Some(Outcome::SignatureInvalid)),
+        BundleItem::SignedOutbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
     };
     let annotation = deliver.annotation.verify(&ctx.inner.trust.broker)?.clone();
     let message = annotation.message_ref();
@@ -360,6 +365,15 @@ impl Endpoint {
         bytes: Vec<u8>,
         welcomes: Vec<crate::Welcome>,
     ) -> Result<BundleImport> {
+        self.import_via(bytes, welcomes, None).await
+    }
+
+    async fn import_via(
+        &self,
+        bytes: Vec<u8>,
+        welcomes: Vec<crate::Welcome>,
+        client: Option<&crate::BrokerClient>,
+    ) -> Result<BundleImport> {
         if welcomes.len() > 64
             || welcomes
                 .iter()
@@ -367,7 +381,7 @@ impl Endpoint {
         {
             return Err(Outcome::Overloaded.into());
         }
-        let (items, id, freshness, bundle_space) = self
+        let (items, id, freshness, bundle_space, exporter) = self
             .run(move |ctx| {
                 let settings = ctx.operational()?;
                 if bytes.len() as u64 > settings.bundle_max_size {
@@ -383,16 +397,26 @@ impl Endpoint {
                     }
                     .into());
                 }
-                Ok((
-                    bundle.items().to_vec(),
-                    id,
-                    freshness,
-                    bundle.manifest().space,
-                ))
+                let (space, exporter) = (bundle.manifest().space, bundle.manifest().exporter);
+                Ok((bundle.into_items(), id, freshness, space, exporter))
             })
             .await?;
         let mut report = Vec::with_capacity(items.len());
+        let welcomes = std::sync::Arc::new(welcomes);
         for (index, item) in items.into_iter().enumerate() {
+            if let Some(client) = client
+                && let BundleItem::SignedOutbound(message) = item
+            {
+                let key = progress_key(&id, index);
+                let outcome = client
+                    .relay_send(key, bundle_space, exporter, message)
+                    .await
+                    .err()
+                    .map(|e| e.outcome());
+                report.push(ImportedItem { index, outcome });
+                rtk_env::failpoint!("import.after_item")?;
+                continue;
+            }
             let freshness = freshness.clone();
             let welcomes = welcomes.clone();
             let outcome = self
@@ -527,5 +551,77 @@ impl Endpoint {
         })
         .await?;
         self.secret_for_custodian(message, custodian).await
+    }
+}
+
+impl crate::BrokerClient {
+    /// Import locally and carry the exporter's signed sends to the sequencer (§5.1).
+    pub async fn import_bundle(&self, bytes: Vec<u8>) -> Result<BundleImport> {
+        self.endpoint
+            .import_via(bytes, Vec::new(), Some(self))
+            .await
+    }
+
+    async fn relay_send(
+        &self,
+        key: Vec<u8>,
+        space: SpaceId,
+        exporter: rtk_types::DeviceId,
+        message: rtk_proto::Signed<rtk_proto::SendMessage>,
+    ) -> Result<()> {
+        let header = &message.statement.header;
+        if header.statement.sender_device != exporter || header.statement.space != space {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let digest = header.digest()?;
+        let progress = key.clone();
+        let relayed = self
+            .endpoint
+            .run(move |ctx| {
+                if ctx
+                    .tx
+                    .get::<Progress>(kind::IMPORT_PROGRESS, &progress)?
+                    .is_some_and(|p| p.outcome.is_none())
+                {
+                    return Ok(None);
+                }
+                let principal =
+                    facts::principal_of(ctx.tx, exporter)?.ok_or(Outcome::NotAdmitted)?;
+                let facts = facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
+                let certificate = facts
+                    .entry(exporter)
+                    .ok_or(Outcome::NotAdmitted)?
+                    .certificate
+                    .clone();
+                Ok(Some(rtk_broker::wire::RelayedSend {
+                    message,
+                    certificate,
+                    credential: facts.credential,
+                }))
+            })
+            .await?;
+        let Some(relayed) = relayed else {
+            return Ok(());
+        };
+        let accepted: rtk_proto::SendAccepted = self
+            .request(&relayed, std::time::Duration::from_secs(10))
+            .await?;
+        let broker = &self.endpoint.inner.trust.broker;
+        let reference = accepted.annotation.verify(broker)?.message_ref();
+        let receipt = accepted.receipt.verify(broker)?;
+        if reference.space != space
+            || reference.header_digest != digest
+            || receipt.kind() != rtk_proto::ReceiptKind::AcceptedByBroker
+            || receipt.subject() != &rtk_proto::ReceiptSubject::Message(reference)
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        // A crash before this write is covered by the sequencer's sender-scoped deduplication.
+        self.endpoint
+            .run_changed(move |ctx| {
+                ctx.tx
+                    .put(kind::IMPORT_PROGRESS, &key, &Progress { outcome: None })
+            })
+            .await
     }
 }
