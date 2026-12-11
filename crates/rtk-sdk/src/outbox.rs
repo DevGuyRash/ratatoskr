@@ -593,9 +593,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
         wake_requested: compose.wake,
         wake_targets: compose.wake_targets,
         budget_claim: compose.budget_claim,
-        burn_class: compose
-            .burn
-            .unwrap_or_else(|| record.policy.default_burn.clone()),
+        burn_class,
         effect_class,
         capability_ref: delegated_capability.or(capability),
     };
