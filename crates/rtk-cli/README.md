@@ -14,6 +14,16 @@ After decryption exposes only creator/device hints, the opener posts canonical R
 
 Human output writes the verified content. Native JSON output identifies `cli.json.native-link-box/1` and the existing `link.l1` or `link.l2` capability. Its completed reply contains `content` as an array of byte values and `provenance` as the signed `rtk-links::linkbox::Provenance` record. This schema preserves opaque box content and its authenticated provenance. Typed refusals retain the catalogue operation's reported envelope and canonical exit code.
 
+## Offline bundles
+
+Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write encoded QR parts. The files contain ciphertext and visible transport metadata. Keep them private.
+
+Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
+
+## Claims and reminders
+
+Use `rtk claim --args @claim.json`, `rtk claim renew --args @claim.json` and `rtk claim release --args @claim.json` with the request's space, request ID, fencing generation and lease in milliseconds. The default broker ceiling is ten minutes. The sequencer measures the lease from acceptance and refuses longer leases. Renewing preserves the later of the current expiry and the requested deadline. A generation that has already expired cannot be renewed.
+
 Use `rtk reminder set --args '{"at":1893456000000,"note":"check the handoff"}'` to schedule a note on this endpoint. The due time is Unix time in milliseconds. Run `rtk reminder list --args '{"limit":20}'` to see pending notes and the last seven days of firings. A running daemon fires reminders locally. A note due while the daemon is stopped fires on its next start with `late` set. Other devices never take it over.
 
 State watches emit each validated SSE response immediately. `--timeout-seconds` bounds connection setup and idle reads; it does not bound the entire watch lifetime. The CLI emits any terminal transport error after the responses already received and retains the canonical exit code. MCP stdio streams send standard `notifications/progress` messages when the caller supplies `_meta.progressToken`, and return a bounded batch of observed responses plus the terminal typed outcome when their 60-second call budget expires.

@@ -71,7 +71,14 @@ pub enum Command {
     Send(SendArgs),
     Inbox(JsonArgs),
     Ack(JsonArgs),
-    Claim(JsonArgs),
+    /// Acquire, renew or release a claim for a request.
+    #[command(args_conflicts_with_subcommands = true)]
+    Claim {
+        #[command(flatten)]
+        args: JsonArgs,
+        #[command(subcommand)]
+        command: Option<ClaimCommand>,
+    },
     Result(JsonArgs),
     Accept(JsonArgs),
     Approve(JsonArgs),
@@ -379,11 +386,93 @@ simple_group!(ConsentCommand { List => "list", Narrow => "narrow", Loosen => "lo
 simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert", Object => "object" });
 simple_group!(StateCommand { Read => "read", Write => "write", History => "history", Watch => "watch" });
 simple_group!(WebhookCommand { Register => "register", Get => "get", List => "list", Remove => "remove", Challenge => "challenge", Verify => "verify", Rotate => "rotate", Redrive => "redrive" });
+simple_group!(ClaimCommand { Renew => "renew", Release => "release" });
 simple_group!(BridgeCommand { Attach => "attach", Detach => "detach", List => "list", Link => "link", Confirm => "confirm" });
 simple_group!(NotifyCommand { Add => "add", Remove => "remove", List => "list" });
 simple_group!(GatewayCommand { Start => "start", Status => "status", Stop => "stop" });
 simple_group!(CallCommand { Start => "start", Join => "join", Leave => "leave", End => "end", Mute => "mute", Record => "record" });
-simple_group!(BundleCommand { Export => "export", Import => "import" });
+#[derive(Subcommand, Debug)]
+pub enum BundleCommand {
+    /// Save signed bundles or encoded QR parts in their transport order.
+    Export {
+        #[arg(long, conflicts_with_all = ["space", "after", "include_outbox", "qr"])]
+        args: Option<String>,
+        #[arg(long, required_unless_present = "args")]
+        space: Vec<rtk_types::SpaceId>,
+        #[arg(long)]
+        after: Option<u64>,
+        #[arg(long)]
+        include_outbox: bool,
+        #[arg(long)]
+        qr: bool,
+        /// New private directory for the numbered files. Without this option the API returns staged transfers.
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+    },
+    /// Import signed bundles or encoded QR parts in the order supplied.
+    Import {
+        #[arg(long, conflicts_with = "file")]
+        args: Option<String>,
+        #[arg(long, num_args=1.., required_unless_present = "args")]
+        file: Vec<PathBuf>,
+    },
+}
+
+fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError> {
+    match command {
+        BundleCommand::Export {
+            args,
+            space,
+            after,
+            include_outbox,
+            qr,
+            output_dir,
+        } => {
+            let arguments = match args {
+                Some(raw) => json_arguments(Some(&raw))?,
+                None => serde_json::to_vec(&BundleExportRequest {
+                    spaces: space,
+                    after: after.map(rtk_types::Seq),
+                    include_outbox,
+                    qr,
+                })
+                .map_err(|_| SurfaceError::Malformed)?,
+            };
+            let mut invocation = Invocation::new(OperationId::BundleExport, arguments);
+            invocation.bundle_output = output_dir;
+            Ok(invocation)
+        }
+        BundleCommand::Import {
+            args: Some(raw), ..
+        } => Ok(Invocation::new(
+            OperationId::BundleImport,
+            json_arguments(Some(&raw))?,
+        )),
+        BundleCommand::Import { file, .. } => {
+            if file.len() > rtk_proto::MAX_QR_PARTS {
+                return Err(SurfaceError::BoundViolated(
+                    rtk_types::Param::BundleMaxQrParts,
+                ));
+            }
+            let uploads: Vec<_> = file
+                .into_iter()
+                .map(|path| crate::transfer::Upload {
+                    id: crate::transfer::transfer_id(),
+                    source: crate::transfer::Source::File(path),
+                })
+                .collect();
+            let args = BundleImportRequest {
+                uploads: uploads.iter().map(|upload| upload.id).collect(),
+            };
+            let mut invocation = Invocation::new(
+                OperationId::BundleImport,
+                serde_json::to_vec(&args).map_err(|_| SurfaceError::Malformed)?,
+            );
+            invocation.uploads = uploads;
+            Ok(invocation)
+        }
+    }
+}
 simple_group!(NoticeCommand { Post => "post", List => "list" });
 simple_group!(ReminderCommand { Set => "set", List => "list" });
 simple_group!(DeviceCommand { List => "list", Get => "get", Revoke => "revoke", Rotate => "rotate" });
@@ -723,10 +812,12 @@ fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceEr
             return Err(SurfaceError::Malformed);
         }
         let generated = crate::link::generate_passphrase()?;
-        let id = crate::link::transfer_id();
-        uploads.push(crate::link::Upload {
+        let id = crate::transfer::transfer_id();
+        uploads.push(crate::transfer::Upload {
             id,
-            bytes: Zeroizing::new(generated.expose_secret().as_bytes().to_vec()),
+            source: crate::transfer::Source::Bytes(Zeroizing::new(
+                generated.expose_secret().as_bytes().to_vec(),
+            )),
         });
         object.insert(
             "passphrase_transfer".into(),
@@ -738,10 +829,8 @@ fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceEr
         OperationId::LinkCreate,
         serde_json::to_vec(&object).map_err(|_| SurfaceError::Malformed)?,
     );
-    invocation.link_handoff = Some(crate::LinkHandoff {
-        uploads,
-        passphrase,
-    });
+    invocation.uploads = uploads;
+    invocation.passphrase = passphrase;
     Ok(invocation)
 }
 
@@ -766,19 +855,21 @@ fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
     } else {
         "application/octet-stream"
     };
-    let body_id = crate::link::transfer_id();
-    let mut uploads = vec![crate::link::Upload {
+    let body_id = crate::transfer::transfer_id();
+    let mut uploads = vec![crate::transfer::Upload {
         id: body_id,
-        bytes: content,
+        source: crate::transfer::Source::Bytes(content),
     }];
     let mut passphrase = None;
     let mut passphrase_transfer = None;
     if args.passphrase {
         let generated = crate::link::generate_passphrase()?;
-        let id = crate::link::transfer_id();
-        uploads.push(crate::link::Upload {
+        let id = crate::transfer::transfer_id();
+        uploads.push(crate::transfer::Upload {
             id,
-            bytes: Zeroizing::new(generated.expose_secret().as_bytes().to_vec()),
+            source: crate::transfer::Source::Bytes(Zeroizing::new(
+                generated.expose_secret().as_bytes().to_vec(),
+            )),
         });
         passphrase_transfer = Some(id);
         passphrase = Some(generated);
@@ -798,10 +889,8 @@ fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
         OperationId::Paste,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
     );
-    invocation.link_handoff = Some(crate::LinkHandoff {
-        uploads,
-        passphrase,
-    });
+    invocation.uploads = uploads;
+    invocation.passphrase = passphrase;
     Ok(invocation)
 }
 
@@ -1206,7 +1295,13 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Send(args) => send_invocation(&args).map(Some),
         Command::Inbox(args) => generic(OperationId::Inbox, &args).map(Some),
         Command::Ack(args) => generic(OperationId::Ack, &args).map(Some),
-        Command::Claim(args) => generic(OperationId::Claim, &args).map(Some),
+        Command::Claim { args, command } => {
+            let args = match command {
+                Some(ClaimCommand::Renew(input) | ClaimCommand::Release(input)) => input,
+                None => args,
+            };
+            generic(operation, &args).map(Some)
+        }
         Command::Result(args) => generic(OperationId::Result, &args).map(Some),
         Command::Accept(args) => generic(OperationId::Accept, &args).map(Some),
         Command::Approve(args) => generic(OperationId::Approve, &args).map(Some),
@@ -1364,11 +1459,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             CallCommand::Record(a) => generic(OperationId::CallRecord, &a),
         }
         .map(Some),
-        Command::Bundle { command } => match command {
-            BundleCommand::Export(a) => generic(OperationId::BundleExport, &a),
-            BundleCommand::Import(a) => generic(OperationId::BundleImport, &a),
-        }
-        .map(Some),
+        Command::Bundle { command } => bundle_invocation(command).map(Some),
         Command::Notice { command } => match command {
             NoticeCommand::Post(a) => generic(OperationId::NoticePost, &a),
             NoticeCommand::List(a) => generic(OperationId::NoticeList, &a),
@@ -1417,7 +1508,11 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Send(_) => OperationId::MessageSend,
         Command::Inbox(_) => OperationId::Inbox,
         Command::Ack(_) => OperationId::Ack,
-        Command::Claim(_) => OperationId::Claim,
+        Command::Claim { command, .. } => match command {
+            None => OperationId::Claim,
+            Some(ClaimCommand::Renew(_)) => OperationId::ClaimRenew,
+            Some(ClaimCommand::Release(_)) => OperationId::ClaimRelease,
+        },
         Command::Result(_) => OperationId::Result,
         Command::Accept(_) => OperationId::Accept,
         Command::Approve(_) => OperationId::Approve,
@@ -1551,8 +1646,8 @@ fn operation_hint(command: &Command) -> OperationId {
             CallCommand::Record(_) => OperationId::CallRecord,
         },
         Command::Bundle { command } => match command {
-            BundleCommand::Export(_) => OperationId::BundleExport,
-            BundleCommand::Import(_) => OperationId::BundleImport,
+            BundleCommand::Export { .. } => OperationId::BundleExport,
+            BundleCommand::Import { .. } => OperationId::BundleImport,
         },
         Command::Notice { command } => match command {
             NoticeCommand::Post(_) => OperationId::NoticePost,
@@ -2288,22 +2383,17 @@ where
     let call_timeout = Duration::from_secs(cli.timeout_seconds.max(1));
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.
-    let mut staged = Vec::new();
-    if let Some(handoff) = invocation.link_handoff.as_ref() {
-        for upload in &handoff.uploads {
-            if let Err(error) = crate::link::upload(&client, upload, call_timeout).await {
-                for id in staged {
-                    crate::link::discard(&client, id, call_timeout).await;
-                }
-                crate::link::discard(&client, upload.id, call_timeout).await;
-                let value = reported(operation, error, Some("private handoff"));
-                emit_line(render(&value, cli.json));
-                if let Some(lease) = lease {
-                    lease.shutdown().await;
-                }
-                return response_exit_code(&value);
+    for (index, upload) in invocation.uploads.iter().enumerate() {
+        if let Err(error) = crate::transfer::upload(&client, upload, call_timeout).await {
+            for staged in &invocation.uploads[..=index] {
+                crate::transfer::discard(&client, staged.id, call_timeout).await;
             }
-            staged.push(upload.id);
+            let value = reported(operation, error, Some("private handoff"));
+            emit_line(render(&value, cli.json));
+            if let Some(lease) = lease {
+                lease.shutdown().await;
+            }
+            return response_exit_code(&value);
         }
     }
     let mut fetch_arguments =
@@ -2353,8 +2443,8 @@ where
         }
         break result.map(|body| vec![body]);
     };
-    for id in staged {
-        crate::link::discard(&client, id, call_timeout).await;
+    for staged in &invocation.uploads {
+        crate::transfer::discard(&client, staged.id, call_timeout).await;
     }
     let bodies = match bodies {
         Ok(bodies) => bodies,
@@ -2417,16 +2507,25 @@ where
                 }
             }
         }
+        if let Some(directory) = &invocation.bundle_output
+            && value["reply"]["status"] == "completed"
+            && let Err(outcome) =
+                crate::transfer::export(&client, directory, &value["reply"]["result"], call_timeout)
+                    .await
+        {
+            value = reported(
+                operation,
+                outcome,
+                Some("cannot write bundle to a new directory"),
+            );
+        }
         let mut shown = false;
         if matches!(operation, OperationId::Paste | OperationId::LinkCreate)
             && value["reply"]["status"] == "completed"
         {
             match crate::link::deliver(&client, &mut value, call_timeout).await {
                 Ok(Some(url)) => {
-                    let passphrase = invocation
-                        .link_handoff
-                        .as_mut()
-                        .and_then(|handoff| handoff.passphrase.take());
+                    let passphrase = invocation.passphrase.take();
                     if cli.json {
                         if let Some(passphrase) = &passphrase {
                             value["reply"]["result"]["passphrase"] =

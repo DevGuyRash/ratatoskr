@@ -83,6 +83,7 @@ pub(crate) struct NativeOpen {
 pub mod command;
 mod link;
 mod ticket;
+mod transfer;
 pub mod workspace;
 
 /// Errors at the surface transport boundary. A response received from the daemon is never
@@ -569,14 +570,9 @@ pub struct Invocation {
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
     pub(crate) ticket: Option<ticket::Pending>,
-    pub(crate) link_handoff: Option<LinkHandoff>,
-}
-
-/// The private factors of a link or paste this invocation hands to the daemon (a passphrase, the
-/// pasted content) and the one it shows its owner afterwards.
-pub(crate) struct LinkHandoff {
-    pub(crate) uploads: Vec<link::Upload>,
+    pub(crate) uploads: Vec<transfer::Upload>,
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
+    pub(crate) bundle_output: Option<PathBuf>,
 }
 
 impl Invocation {
@@ -589,7 +585,9 @@ impl Invocation {
             native_open: None,
             native_public_open: None,
             ticket: None,
-            link_handoff: None,
+            uploads: Vec::new(),
+            passphrase: None,
+            bundle_output: None,
         }
     }
 }

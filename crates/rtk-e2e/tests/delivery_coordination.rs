@@ -974,3 +974,153 @@ async fn workflow_execution_preserves_the_daemons_default_consent_after_restart(
     assert!(state.ready(first));
     assert!(!state.ready(second));
 }
+
+/// A real sequenced request in a solo space for the CLI transport cases (§5.1, §14.2).
+async fn cli_request() -> (Daemon, RequestSubmitRequest) {
+    support::binary("rtk-cli", "rtk").await;
+    let daemon = Daemon::start().await;
+    let space = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    )
+    .solo
+    .space;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                cursor: None,
+                limit: 10,
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    let submitted = request(&daemon, space, thread, 193).await;
+    (daemon, submitted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_claims_expire_at_the_sequencers_deadline_and_cannot_be_revived() {
+    use rtk_env::Clock;
+    let (daemon, input) = cli_request().await;
+    let mut args = ClaimRequest {
+        space: input.space,
+        request: input.request,
+        generation: Some(Generation(1)),
+        lease: DurationMs::from_secs(6),
+    };
+    let before = rtk_env::SystemClock.now();
+    let (code, value) = daemon
+        .cli(
+            &["claim", "--args", &serde_json::to_string(&args).unwrap()],
+            None,
+        )
+        .await;
+    assert!(code.success(), "{value}");
+    let held: ClaimResult = completed(serde_json::from_value(value).unwrap());
+    assert!(held.expires >= before.saturating_add(args.lease));
+    assert!(held.expires <= rtk_env::SystemClock.now().saturating_add(args.lease));
+    args.lease = DurationMs::from_millis(1);
+    let (code, value) = daemon
+        .cli(
+            &[
+                "claim",
+                "renew",
+                "--args",
+                &serde_json::to_string(&args).unwrap(),
+            ],
+            None,
+        )
+        .await;
+    assert!(code.success(), "{value}");
+    let renewed: ClaimResult = completed(serde_json::from_value(value).unwrap());
+    assert_eq!(
+        renewed.expires, held.expires,
+        "a shorter renewal cannot shorten the live lease"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(
+        held.expires
+            .saturating_since(rtk_env::SystemClock.now())
+            .as_millis()
+            + 50,
+    ))
+    .await;
+    outcome(daemon.call::<ops::ClaimRenew>(&args).await, Outcome::Fenced);
+    args.generation = Some(Generation(2));
+    args.lease = DurationMs::from_secs(30);
+    let next = completed(daemon.call::<ops::Claim>(&args).await);
+    assert_eq!(next.generation, Generation(2));
+    let (code, value) = daemon
+        .cli(
+            &[
+                "claim",
+                "release",
+                "--args",
+                &serde_json::to_string(&args).unwrap(),
+            ],
+            None,
+        )
+        .await;
+    assert!(code.success(), "{value}");
+    assert_eq!(value["operation"], "claim.release");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
+    use std::os::unix::fs::PermissionsExt;
+    let (daemon, input) = cli_request().await;
+    let root = tempfile::tempdir().unwrap();
+    let space = input.space.to_string();
+    for qr in [false, true] {
+        let dir = root.path().join(if qr { "qr" } else { "files" });
+        let mut args = vec![
+            "bundle",
+            "export",
+            "--space",
+            &space,
+            "--output-dir",
+            dir.to_str().unwrap(),
+        ];
+        if qr {
+            args.push("--qr");
+        }
+        let (code, result) = daemon.cli(&args, None).await;
+        assert!(code.success(), "{result}");
+        let transfers: Vec<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
+        assert!(!transfers.is_empty());
+        let paths: Vec<_> = transfers
+            .iter()
+            .enumerate()
+            .map(|(index, t)| {
+                let path = dir.join(format!("{:06}.rtk", index + 1));
+                let metadata = std::fs::metadata(&path).unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+                assert_eq!(metadata.len(), t.size);
+                path
+            })
+            .collect();
+        let original = std::fs::read(&paths[0]).unwrap();
+        assert!(!original.windows(4).any(|w| w == b"work"));
+        assert!(!daemon.cli(&args, None).await.0.success());
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), original);
+        let mut import = vec!["bundle", "import", "--file"];
+        import.extend(paths.iter().map(|p| p.to_str().unwrap()));
+        let (code, reply) = daemon.cli(&import, None).await;
+        assert!(code.success(), "{reply}");
+        let result: BundleResult = completed(serde_json::from_value(reply).unwrap());
+        assert_eq!(result.rejected, 0, "{result:?}");
+        assert!(
+            result.accepted + result.history > 0,
+            "the submitted request must travel"
+        );
+        let (code, reply) = daemon.cli(&import, None).await;
+        assert!(code.success(), "{reply}");
+        let replay: BundleResult = completed(serde_json::from_value(reply).unwrap());
+        assert_eq!(result, replay);
+    }
+}
