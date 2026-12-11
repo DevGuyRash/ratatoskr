@@ -423,7 +423,7 @@ pub async fn dispatch_with_caller(
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
         GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
-            gateway::dispatch(operation, request, context).await
+            gateway::dispatch(request, context).await
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList

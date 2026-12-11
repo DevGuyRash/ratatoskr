@@ -107,7 +107,6 @@ impl Manager {
 }
 
 pub(super) async fn dispatch(
-    operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
