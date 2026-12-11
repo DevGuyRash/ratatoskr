@@ -74,7 +74,6 @@ Source review: `.git/verify-final-w3-rtk-api.md`. I1 was addressed during integr
 - **T1** (`tests/secret_policy.rs`, request envelope): add an unknown envelope member and a duplicate `operation` to `dispatch_envelopes_require_objects_and_operation_strings`, asserting refusal through both `Request::from_json` and ordinary serde decoding.
 - **T2** (`tests/dtos.rs`, preflight decoder): loop over all ten supported operations from the request corpus, asserting the expected variant through decode/re-encode equality, and refuse an eleventh operation.
 - **T3** (`tests/schemas.rs`, integer bounds): walk OpenAPI, every MCP input schema and every standalone request/response schema, asserting that every integer node has both `minimum` and `maximum` so a future unsupported integer width cannot become unbounded silently.
-- **N6** (`registry.rs` and `dto/intent.rs`, object-only decoding): explain the mirror enum and reparse on the first use, and share the small `object_json(deserializer)` object check so repeated variants and field attributes do not drift unnoticed.
 
 ## rtk-secrets
 

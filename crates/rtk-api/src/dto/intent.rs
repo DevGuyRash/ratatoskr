@@ -175,6 +175,8 @@ pub enum SecretParameterRule {
     Boolean {},
 }
 
+// Each tagged rule uses a remote derive to deserialize the original enum after
+// object validation. Calling the enum's own Deserialize here would recurse.
 impl<'de> Deserialize<'de> for SecretParameterRule {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -190,10 +192,7 @@ impl<'de> Deserialize<'de> for SecretParameterRule {
             Enumeration { values: Vec<String> },
             Boolean {},
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -236,10 +235,7 @@ impl<'de> Deserialize<'de> for ContainedForm {
             File { path: String },
             Stdin {},
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -284,10 +280,7 @@ impl<'de> Deserialize<'de> for SecretDestination {
                 arguments: Vec<String>,
             },
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -326,10 +319,7 @@ impl<'de> Deserialize<'de> for VeiledForm {
             File { path: String },
             Stdin {},
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -375,10 +365,7 @@ impl<'de> Deserialize<'de> for SecretBudgetInput {
                 slices: Vec<SecretBudgetSlice>,
             },
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }

@@ -429,6 +429,18 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     bounded(bytes)?;
     serde_json::from_slice(bytes).map_err(|_| ApiError::new(ErrorKind::InvalidInput))
 }
+/// Require a JSON object before invoking the typed decoder. Keep the original bytes so
+/// it can reject duplicate fields that a round trip through a JSON map would discard.
+pub(crate) fn object_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<serde_json::value::RawValue>, D::Error> {
+    let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    if !json.get().trim_start().starts_with('{') {
+        return Err(serde::de::Error::custom("expected a JSON object"));
+    }
+    Ok(json)
+}
+
 // Keep arguments as JSON so serde's buffered enum decoder cannot admit numeric tags.
 // RawValue also preserves duplicate fields for the operation's decoder to reject.
 #[derive(Deserialize)]
@@ -449,10 +461,7 @@ fn operation_name<'de, D: serde::Deserializer<'de>>(
 
 impl<'de> Deserialize<'de> for RequestEnvelope {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a request object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
