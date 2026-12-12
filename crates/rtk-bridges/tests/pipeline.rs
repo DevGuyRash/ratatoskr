@@ -2679,7 +2679,7 @@ async fn other_issues_and_sms_senders_never_receive_an_ingest_receipt() {
         "3",
         "github/owner/repo",
         Verifier::Github {
-            registration: github,
+            registration: Box::new(github),
         },
         headers,
         body,
@@ -2725,7 +2725,7 @@ async fn other_issues_and_sms_senders_never_receive_an_ingest_receipt() {
             "+12025550100",
             "telnyx/profile",
             Verifier::Telnyx {
-                registration: telnyx,
+                registration: Box::new(telnyx),
             },
             headers,
             body,

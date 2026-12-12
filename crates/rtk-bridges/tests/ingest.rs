@@ -155,7 +155,9 @@ async fn github_dedup_key_uses_signed_body_and_not_the_unsigned_delivery_header(
         vec![TrustedKey::CompatHmac(SecretHandleId::from_bytes([6; 16]))],
     )
     .unwrap();
-    let verifier = Verifier::Github { registration };
+    let verifier = Verifier::Github {
+        registration: Box::new(registration),
+    };
     let body=br#"{"action":"created","repository":{"full_name":"owner/repo"},"comment":{"id":12,"user":{"id":7},"body":"hello"},"issue":{"number":3}}"#;
     let mut headers = http::HeaderMap::new();
     headers.insert(
@@ -469,7 +471,9 @@ async fn telnyx_provider_signature_produces_bridged_sms_data() {
         )],
     )
     .unwrap();
-    let verifier = Verifier::Telnyx { registration };
+    let verifier = Verifier::Telnyx {
+        registration: Box::new(registration),
+    };
     let body=br#"{"data":{"id":"event","event_type":"message.received","occurred_at":"1970-01-01T00:16:40Z","payload":{"direction":"inbound","id":"sms","messaging_profile_id":"profile","from":{"phone_number":"+12025550100"},"text":"hello"}}}"#;
     let signed = [b"1000|".as_slice(), body].concat();
     let mut headers = http::HeaderMap::new();
@@ -681,7 +685,9 @@ async fn telnyx_only_accepts_inbound_message_events() {
         )],
     )
     .unwrap();
-    let verifier = Verifier::Telnyx { registration };
+    let verifier = Verifier::Telnyx {
+        registration: Box::new(registration),
+    };
     for (event_type, direction, accepted) in [
         ("message.received", "inbound", true),
         ("message.finalized", "outbound", false),

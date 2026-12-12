@@ -23,7 +23,7 @@ pub enum Verifier {
     },
     #[cfg(feature = "github")]
     Github {
-        registration: rtk_webhooks::ingest::IngestRegistration,
+        registration: Box<rtk_webhooks::ingest::IngestRegistration>,
     },
     #[cfg(feature = "discord")]
     Discord {
@@ -31,7 +31,7 @@ pub enum Verifier {
     },
     #[cfg(feature = "sms")]
     Telnyx {
-        registration: rtk_webhooks::ingest::IngestRegistration,
+        registration: Box<rtk_webhooks::ingest::IngestRegistration>,
     },
     #[cfg(feature = "teams")]
     Teams(TeamsKeys),
