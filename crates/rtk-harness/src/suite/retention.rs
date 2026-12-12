@@ -582,6 +582,21 @@ pub(super) fn run(
     super::outbound::run(results, rng, &f.recipient, &target, &before_burn, &feed, at)?;
 
     let mut local = Message::new(rng, now, BurnTrigger::ViewOnce)?;
+    let preview = super::preflight::preview(
+        now,
+        rtk_explain::preflight::ActionKind::Operation,
+        Some(rtk_explain::preflight::BurnInput {
+            envelope: local.envelope.clone(),
+            class: local.header.statement.burn_class.clone(),
+            acceptance: None,
+            quote: None,
+            secret_expiry: None,
+        }),
+    )?;
+    results.entry("H-APR-4").or_default().push(check(
+        "view-once preflight issues no dispatch receipt before actual consumption",
+        local.receipts.is_empty() && preview.burn_conflicts.is_empty(),
+    ));
     local.receipts.push(Signed::sign(
         Receipt::new(
             ReceiptKind::DispatchAttempted,

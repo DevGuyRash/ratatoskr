@@ -10,6 +10,7 @@ mod membership;
 mod mls;
 mod origin;
 mod outbound;
+mod preflight;
 mod recovery;
 mod relay;
 mod retention;

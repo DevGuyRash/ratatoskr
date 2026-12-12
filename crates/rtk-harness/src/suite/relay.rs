@@ -132,8 +132,18 @@ pub(super) fn run(
     let mut ledger = LeakageLedger::new(policy.lineage, 128, 80, None)?;
     ledger.allocate(source.id, source.custodian, 48)?;
     let initial = UseState::new(&policy, now)?;
+    let predicted = initial
+        .clone()
+        .admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
     let mut spent = initial.clone();
-    spent.admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
+    let executed = spent.admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
+    results.entry("H-APR-4").or_default().push(check(
+        "secret admission on the snapshot preserves the last slice until execution",
+        predicted.handle() == policy.handle
+            && predicted.count() == executed.count()
+            && initial.counts().remaining(source.custodian) == Some(1)
+            && spent.counts().remaining(source.custodian) == Some(0),
+    ));
     let mut revoked = initial.clone();
     revoked.revoke();
     let denied = Outcome::SecretUseDenied { reason: None };

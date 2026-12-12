@@ -16,6 +16,7 @@ pub(super) fn run(
     results: &mut Results,
     rng: &mut SeededRng,
     devices: &DeviceSet,
+    agent: &SigningKey,
     now: Timestamp,
 ) -> Result<(), Error> {
     let at = |hours| now.saturating_add(DurationMs::from_hours(hours));
@@ -236,6 +237,33 @@ pub(super) fn run(
         &a,
         at(3),
     )?;
+    let shared = replay(
+        &solo,
+        &[entry(1, 3, IdentityEvent::Statement(statement.clone()))],
+        100,
+        &[],
+    )?;
+    let device_denied = matches!(
+        sign(
+            ControllerStatementBody::ConsentLoosen(loosened.clone()),
+            agent,
+            at(3)
+        ),
+        Err(rtk_proto::ProtoError::Crypto(
+            rtk_crypto::CryptoError::KeyClassMismatch { .. }
+        ))
+    );
+    separation(
+        results,
+        devices,
+        agent,
+        now,
+        device_denied,
+        shared
+            .statements
+            .iter()
+            .any(|s| matches!(s.state, StatementState::Applied { .. })),
+    )?;
     let suspect = replay(
         &pair,
         &[entry(1, 3, IdentityEvent::Statement(statement))],
@@ -263,5 +291,91 @@ pub(super) fn run(
             && matches!(decide(&reverted), rtk_policy::ConsentResult::Deny { .. }),
     ));
     results.insert("H-RPL-11", takeover);
+    Ok(())
+}
+
+fn separation(
+    results: &mut Results,
+    devices: &DeviceSet,
+    agent: &SigningKey,
+    now: Timestamp,
+    device_denied: bool,
+    controller_allowed: bool,
+) -> Result<(), Error> {
+    use rtk_api::dto::Reply;
+    use rtk_policy::{Constraint, InheritedConstraints, MemberDeclaration, OperationRequest};
+    use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision};
+    use rtk_sdk::{CeremonyLabel, Separation};
+    use rtk_types::ControllerSeparation::{Cc1, Cc2, Cc3};
+    let expires = now.saturating_add(DurationMs::from_hours(1));
+    let proposal = rtk_sdk::make_proposal(
+        p(1),
+        &rtk_sdk::TypedDecision::MentionPull {
+            space: space(),
+            sender: p(2),
+            generation: 1,
+            expires,
+        },
+        now,
+        expires,
+    )?;
+    let rendered = rtk_sdk::render_proposal(&proposal)?;
+    let Some(reply) =
+        rtk_identity::require_human_separation(None, Some(devices), &proposal, &rendered.text)
+            .err()
+            .and_then(|err| match err {
+                rtk_identity::IdentityError::CeremonyRequired { proposal } => {
+                    Some(Reply::<()>::ceremony(proposal))
+                }
+                _ => None,
+            })
+    else {
+        return Err(Error::Malformed);
+    };
+    let shell = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: CeremonyChannel::SharedShell,
+            device: d(1),
+            confirmed_at: now,
+        },
+        agent,
+    )?;
+    let confirm = |mode| rtk_sdk::verify_confirmation(&proposal, &shell, devices, mode, now);
+    let labeled = confirm(Separation::Labeled)? == CeremonyLabel::WithoutSeparatedConfirmation;
+    results.insert("H-RCH-3",vec![
+        check("API without a confirmation returns ceremony-required and the original proposal ID",
+            matches!(reply,Reply::Reported{outcome: Outcome::CeremonyRequired,proposal_id:Some(id),..} if id==proposal.id)),
+        check("a shared pseudo-terminal is labeled without a separated confirmation", labeled),
+    ]);
+    let checks = results.entry("H-RPL-10").or_default();
+    for class in [Cc1, Cc2, Cc3] {
+        let member = MemberDeclaration {
+            controller_separation: class,
+            ..Default::default()
+        };
+        let mut floors = true;
+        for floor in [Cc1, Cc2] {
+            let policy =
+                InheritedConstraints::new([Constraint::MinimumControllerSeparation(floor)].into());
+            floors &= policy.permits(
+                &OperationRequest::new("send", vec![]),
+                Some(&member),
+                EffectClass::E1,
+            ) == matches!((class, floor), (Cc1, _) | (Cc2, Cc2));
+        }
+        let shell_gate = if class == Cc3 {
+            labeled && controller_allowed
+        } else {
+            refused(confirm(Separation::Required), Outcome::SeparationRequired)
+        };
+        checks.push(check(
+            &format!("{class:?} device cannot sign controller consent and separation floors hold"),
+            device_denied && floors && shell_gate,
+        ));
+    }
     Ok(())
 }

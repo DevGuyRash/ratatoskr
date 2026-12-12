@@ -254,11 +254,28 @@ pub(super) async fn run(
                     reply.body().as_slice() == ciphertext
                 };
         }
+        let preflight = super::preflight::preview(
+            now,
+            rtk_explain::preflight::ActionKind::Link(LinkRequest {
+                level: LinkLevel::L1,
+                reader: ReachClass::R3,
+                retrieval: mode,
+                now,
+                expiry: Some(now.saturating_add(DurationMs::from_hours(1))),
+                author_allows: true,
+                ..Default::default()
+            }),
+            None,
+        )?;
         let before = store.inspect(link).await?;
         let untouched = before.redemptions() == 0
             && before.state(now) == State::Live
             && before.ciphertext_present()
             && store.redemption_receipt(link, 1).await?.is_none();
+        results.entry("H-APR-4").or_default().push(check(
+            "link preflight leaves use and receipt unspent",
+            untouched && preflight.action == rtk_explain::preflight::Decision::Allowed,
+        ));
         let post = store
             .serve(request(Method::Post), ready(Ok(facts.clone())), &broker)
             .await?;

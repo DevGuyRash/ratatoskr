@@ -196,7 +196,8 @@ pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
     GrowthDecision, HumanApprovalDecision, IntroductionDecision, RecoverySetupDecision,
-    RenderedProposal, TypedDecision,
+    RenderedProposal, Separation, TypedDecision, complete as verify_confirmation,
+    proposal as make_proposal, render as render_proposal,
 };
 pub use client::{
     BrokerClient, ClientStatus, Connector, MAX_APPLY_ATTEMPTS, SESSION_BATCH_OP, SessionBatch,

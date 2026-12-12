@@ -13,7 +13,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
     let context = ApprovalContext {
         space: space(),
         policy_generation: Generation(1),
-        op: "rehearsal.export".into(),
+        op: "send".into(),
         args: vec![1],
         scope: ApprovalScope::Resolved(vec![(Seq(1), HeaderDigest::from_bytes([1; 32]))]),
         request: request(),
@@ -169,20 +169,17 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
                 ),
         ));
     }
-    let mut pure = true;
-    for _ in 0..100 {
-        pure &= book
-            .evaluate(&context, std::slice::from_ref(&one), now)?
-            .digests()
-            .contains(&digest)
-            && !book.consumed(digest);
-    }
-    results.insert(
-        "H-APR-4",
-        vec![check(
-            "approval preflight uses evaluator and consumes nothing",
-            pure,
-        )],
-    );
-    Ok(())
+    let mut human = context.clone();
+    human.human_required = true;
+    let mut cc3 = one.clone();
+    cc3.ceremony_confirmed = true;
+    cc3.separation = ControllerSeparation::Cc3;
+    results.entry("H-RPL-10").or_default().push(check(
+        "CC-3 cannot satisfy a human-required approval",
+        refused(
+            book.evaluate(&human, &[cc3], now),
+            Outcome::SeparationRequired,
+        ),
+    ));
+    super::preflight::run(results, now, context, one)
 }

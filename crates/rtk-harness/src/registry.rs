@@ -219,19 +219,16 @@ fn missing(id: &str) -> &'static [&'static str] {
             &["This scenario lacks the custodian, secret policy and extraction or issuer fixtures"]
         }
         "H-LNK-7" => &["This scenario lacks the broker and link, webhook or bridge drivers"],
-        "H-RCH-1" | "H-RCH-3" | "H-RCH-4" => {
+        "H-RCH-1" | "H-RCH-4" => {
             &["Missing real process exercise through daemon, SDK, gateway or adapter"]
-        }
-        "H-APR-4" => {
-            &["Missing preflight and execution comparison over the same authority snapshot"]
         }
         "H-OFF-1" | "H-OFF-4" => {
             &["SDK bundle import, safe rejoin and durable endpoint driver are not available"]
         }
-        "H-RPL-10" => &["Missing SDK authority, consent or admission exercise in this scenario"],
         "H-ADV-8" | "H-CNT-4" | "H-EFF-4" | "H-FED-3" | "H-LNK-5" | "H-REST-1" | "H-REST-6"
         | "H-REST-7" => &[],
         "H-FED-4" | "H-REST-3" | "H-REST-5" => &[],
+        "H-APR-4" | "H-RCH-3" | "H-RPL-10" => &[],
         _ => &["Scenario coverage has not been assessed"],
     }
 }
