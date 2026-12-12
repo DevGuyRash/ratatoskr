@@ -39,6 +39,8 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
         (
             "H-LNK-8",
             &[
+                "requires operated custody",
+                "substituted invitation",
                 "platform-only account",
                 "pair label discloses",
                 "cannot attach to direct",

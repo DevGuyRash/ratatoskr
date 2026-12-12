@@ -25,13 +25,19 @@ impl Account {
     /// account identifier, for the MLS leaf and keep the conversation labeled.
     pub fn pair_kind(
         &self,
-        bridge: PrincipalId,
+        certificate: &rtk_proto::DeviceCertificate,
         linked_principal: Option<PrincipalId>,
         counterpart: PrincipalId,
     ) -> Result<rtk_sdk::SpaceKind> {
         self.validate()?;
+        if !matches!(
+            certificate.key_custody,
+            rtk_types::KeyCustody::OperatedBy(_)
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         Ok(rtk_sdk::SpaceKind::BridgedPair {
-            bridge,
+            bridge: certificate.principal,
             platform: self.platform.name().into(),
             platform_user: format!("{}/{}", self.workspace, self.user),
             linked_principal,
@@ -399,15 +405,9 @@ pub async fn start_bridged(
     template: rtk_policy::TemplateDocument,
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
     let identity = endpoint.identity().await.map_err(mapped)?;
-    if !matches!(
-        identity.certificate.statement.key_custody,
-        rtk_types::KeyCustody::OperatedBy(_)
-    ) {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    let bridge = identity.certificate.statement.principal;
+    let kind = account.pair_kind(&identity.certificate.statement, linked, counterpart)?;
     let space = endpoint
-        .create_space(template, account.pair_kind(bridge, linked, counterpart)?)
+        .create_space(template, kind)
         .await
         .map_err(mapped)?;
     let invitation = endpoint.invite(space, counterpart).await.map_err(mapped)?;

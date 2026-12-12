@@ -63,7 +63,9 @@ pub enum SpaceKind {
 }
 
 impl SpaceKind {
-    fn initial_group(
+    /// Derive MLS membership, mandatory capabilities and initial principals from the
+    /// authenticated space kind (§6.11). Space options may add more capabilities.
+    pub fn initial_group(
         &self,
         me: PrincipalId,
         history_none: bool,
@@ -127,6 +129,17 @@ impl SpaceKind {
             ..GroupPolicy::default()
         };
         Ok((group, principals))
+    }
+
+    /// Check the invitation's membership and mandatory capabilities before
+    /// using its group policy to select contact or admission consent.
+    pub fn verify_membership(&self, creator: PrincipalId, group: &GroupPolicy) -> Result<()> {
+        let (expected, _) = self.initial_group(creator, false)?;
+        if group.membership != expected.membership || !expected.required.is_subset(&group.required)
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        Ok(())
     }
 
     /// §6.11. Preview the same membership lock and reader disclosure as space creation.
@@ -2316,15 +2329,10 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
         &statement.policy,
         &statement.policy_statement,
     )?;
-    let (expected, _) = statement.policy.kind.initial_group(
-        statement.policy.creator,
-        statement.policy.policy.history_none,
-    )?;
-    if statement.group.membership != expected.membership
-        || !expected.required.is_subset(&statement.group.required)
-    {
-        return Err(Outcome::HeaderMismatch.into());
-    }
+    statement
+        .policy
+        .kind
+        .verify_membership(statement.policy.creator, &statement.group)?;
     if !crate::join::owner_matches(ctx, statement.space, statement.policy.creator)? {
         return Err(Outcome::PolicyDenied.into());
     }

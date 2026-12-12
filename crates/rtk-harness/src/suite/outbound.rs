@@ -86,13 +86,45 @@ pub(super) fn run(
         workspace: "team".into(),
         user: "visitor".into(),
     };
-    let kind = account.pair_kind(p(1), None, p(2))?;
+    let mut certificate = DeviceCertificate {
+        principal: p(1),
+        device: d(1),
+        device_key: signer.verifying_key(),
+        client_class: rtk_types::ClientClass::Native,
+        key_custody: rtk_types::KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::Device(d(1)),
+        issued_at: now,
+    };
+    let denied = refused(
+        account.pair_kind(&certificate, None, p(2)),
+        Outcome::PolicyDenied,
+    );
+    certificate.key_custody =
+        rtk_types::KeyCustody::OperatedBy("bridge-operator".parse().map_err(|_| Error::Malformed)?);
+    let kind = account.pair_kind(&certificate, None, p(2))?;
+    let (mut group, principals) = kind
+        .initial_group(p(1), true)
+        .map_err(|e| Error::Refused(e.outcome()))?;
+    let valid = kind.verify_membership(p(1), &group).is_ok()
+        && group.membership.check(&certificate).is_ok();
+    group.membership = Default::default();
     let label = kind
         .bridged_label(p(1))
         .map_err(|e| Error::Refused(e.outcome()))?;
     results.insert(
         "H-LNK-8",
         vec![
+            check(
+                "bridge creation requires operated custody",
+                denied && valid && principals == [p(1), p(2)],
+            ),
+            check(
+                "substituted invitation lock is refused",
+                refused(
+                    kind.verify_membership(p(1), &group),
+                    Outcome::HeaderMismatch,
+                ),
+            ),
             check(
                 "platform-only account offers only a bridged pair",
                 matches!(
