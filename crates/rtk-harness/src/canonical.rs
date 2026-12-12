@@ -93,7 +93,7 @@ impl Fixtures {
                 key: EffectKey::generate(rng),
                 args: Arguments {
                     handle: (index == 0).then_some(handle),
-                    enabled: true,
+                    enabled: request.as_bytes()[0] & 1 == 1,
                 },
             }
         });
@@ -1299,6 +1299,11 @@ impl World {
             self.store.set_journal(JournalKind::Evidence, image)?;
         }
         let complete = self.restart(input)?;
+        let preserved = self.custody.reload()?;
+        self.check(
+            "broker restore preserves committed custodian stamps",
+            preserved,
+        );
         let expected_complete = self.schedule.restore == RestoreVariant::JournalsIntact;
         self.check(
             "restore decision matches scheduled journal loss",
@@ -1737,6 +1742,8 @@ impl World {
         ] {
             self.acquire(request, 1)?;
         }
+        let preserved = self.custody.reload()?;
+        self.check("takeover reloads committed custodian stamps", preserved);
         self.issue_handle(1)?;
         let stale = self.store.e1(e1_key, c, self.clock.now());
         self.check(
@@ -1927,7 +1934,7 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
 /// Passing the available machine checks must never erase these §21.3 obligations.
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
-        "AT-CAN-07/08: simulated custodian state and HTTP destination require separate process evidence",
+        "AT-CAN-07/08: simulated custodian admission, destination origin and identity pin require separate process evidence",
         "INV-73: PostgreSQL and complete service/adversarial/federation fault combinations require their real drivers",
     ].map(str::to_owned).to_vec()
 }

@@ -18,6 +18,7 @@ pub(super) struct Custody {
     marker: Zeroizing<Vec<u8>>,
     owners: [CustodianId; 2],
     slices: [SliceId; 2],
+    storage: rusqlite::Connection,
     budget: CountBudget,
     audit: SpendAudit,
     spent: [u64; 2],
@@ -25,6 +26,30 @@ pub(super) struct Custody {
 }
 
 impl Custody {
+    fn snapshot(&self) -> Result<Vec<u8>, Error> {
+        Ok(rtk_codec::to_vec(&(&self.budget, &self.audit, self.spent))?)
+    }
+
+    fn persist(&self) -> Result<(), Error> {
+        self.storage
+            .execute(
+                "INSERT OR REPLACE INTO counts VALUES (1, ?1)",
+                [self.snapshot()?],
+            )
+            .map_err(|_| Error::Refused(Outcome::JournalUnavailable))?;
+        Ok(())
+    }
+
+    pub(super) fn reload(&mut self) -> Result<bool, Error> {
+        let before = self.snapshot()?;
+        let stored: Vec<u8> = self
+            .storage
+            .query_row("SELECT state FROM counts WHERE id=1", [], |row| row.get(0))
+            .map_err(|_| Error::Refused(Outcome::JournalUnavailable))?;
+        (self.budget, self.audit, self.spent) = rtk_codec::from_slice(&stored)?;
+        Ok(before == stored)
+    }
+
     pub(super) fn new(fixtures: &Fixtures, rng: &mut SeededRng) -> Result<Self, Error> {
         let owners = fixtures
             .actors
@@ -41,7 +66,15 @@ impl Custody {
                 size: LIMIT,
             }],
         };
+        let storage = rusqlite::Connection::open_in_memory().map_err(|_| Error::Worker)?;
+        storage
+            .execute(
+                "CREATE TABLE counts (id INTEGER PRIMARY KEY, state BLOB NOT NULL)",
+                [],
+            )
+            .map_err(|_| Error::Worker)?;
         Ok(Self {
+            storage,
             handle: fixtures.effects[0].args.handle.ok_or(Error::Malformed)?,
             marker: Zeroizing::new(
                 data_encoding::HEXLOWER
@@ -71,6 +104,7 @@ impl World {
                     size: 2,
                 },
             )?;
+            c.persist()?;
             c.actor = 1;
         }
         let key = X25519Secret::generate(&mut self.rng);
@@ -181,8 +215,10 @@ impl World {
             .spend_partitioned(c.owners[actor], c.slices[actor])?;
         c.audit.observe(stamp)?;
         c.spent[actor] += 1;
+        c.persist()?;
         let remaining = c.budget.total_remaining();
         self.capture("custodian-ledger", &(actor, stamp, remaining))?;
+        let expected_body = serde_json::json!({"enabled":self.fixtures.effects[0].args.enabled});
         let marker = &self.custody.marker;
         let mut duplicate = false;
         let projection = harness::project_http(adapter.as_ref(), &input, marker, |request| {
@@ -212,7 +248,8 @@ impl World {
                     if operation.effect == EffectClass::E2
                         && request.method == http::Method::PUT
                         && request.path == "/v1/enabled"
-                        && request.body == br#"{"enabled":true}"#
+                        && serde_json::from_slice::<serde_json::Value>(request.body)
+                            .is_ok_and(|body| body == expected_body)
                         && header("idempotency-key")
                             == Some(data_encoding::HEXLOWER.encode(&k.0).as_bytes()) =>
                 {
@@ -228,14 +265,18 @@ impl World {
             }
         })?
         .ok_or(Error::Malformed)?
-        .release(|_| true);
+        // Model a persisted field exclusion on the reference read.
+        .release(|field| field != "request_id");
         let output: serde_json::Value =
             serde_json::from_slice(&projection).map_err(|_| Error::Malformed)?;
-        self.check("bound adapter projects only documented response fields", if key.is_some() {
-            output == serde_json::json!({"applied":true})
-        } else {
-            output == serde_json::json!({"id":"ord-7","status":"paid","total_cents":4200,"request_id":"fixture"})
-        });
+        self.check(
+            "bound adapter projects only documented response fields",
+            if key.is_some() {
+                output == serde_json::json!({"applied":true})
+            } else {
+                output == serde_json::json!({"id":"ord-7","status":"paid","total_cents":4200})
+            },
+        );
         self.capture_bytes("bound-http-projection", projection);
         Ok(duplicate)
     }
@@ -253,16 +294,21 @@ impl World {
             "partitioned relay conserves both custodians' allowance",
             complete,
         );
-        for capture in &self.captures {
-            canary.scan(&capture.bytes)?;
+        let mut clean = canary.captures_clean(&self.captures);
+        for kind in [JournalKind::Authority, JournalKind::Evidence] {
+            for entry in self.store.applied(kind)? {
+                clean &= canary.scan(entry.body()).is_ok();
+            }
+        }
+        for message in self.store.messages()? {
+            clean &= canary.scan(&message.ciphertext).is_ok();
         }
         for record in self.driver.records() {
-            canary.scan(&record.input)?;
-            canary.scan(&record.decision)?;
+            clean &= canary.scan(&record.input).is_ok() && canary.scan(&record.decision).is_ok();
         }
         self.check(
             "canary absent from model, journal, ledger, trace and explain",
-            true,
+            clean,
         );
         Ok(())
     }

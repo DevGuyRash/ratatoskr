@@ -467,6 +467,18 @@ fn takeover_debits_separate_slices_and_restore_cannot_refund_calls() {
             )
             .unwrap();
             assert!(case.passed(), "{:?}", case.criteria);
+            assert_eq!(
+                case.criteria
+                    .get("takeover reloads committed custodian stamps"),
+                Some(&true)
+            );
+            if restore != RestoreVariant::None {
+                assert_eq!(
+                    case.criteria
+                        .get("broker restore preserves committed custodian stamps"),
+                    Some(&true)
+                );
+            }
             let balance = case
                 .captures
                 .iter()
@@ -503,4 +515,19 @@ fn takeover_debits_separate_slices_and_restore_cannot_refund_calls() {
             );
         }
     }
+}
+
+#[test]
+fn a_marker_in_rendered_explain_output_fails_the_capture_scan() {
+    let marker = b"public-rehearsal-fixture";
+    let canary = rtk_harness::secrets::Canary::from_bytes(marker.to_vec()).unwrap();
+    let mut case = run_case(8, FaultSchedule::for_seed(8)).unwrap();
+    assert!(canary.captures_clean(&case.captures));
+    case.captures
+        .iter_mut()
+        .find(|c| c.sink == "explain-diagram")
+        .unwrap()
+        .bytes
+        .extend_from_slice(marker);
+    assert!(!canary.captures_clean(&case.captures));
 }
